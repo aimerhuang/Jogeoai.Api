@@ -96,7 +96,7 @@ public sealed class ContentManagementTests
     }
 
     [Fact]
-    public async Task ArticleProviderUsesFixedLunaModelAndNeverPlacesCredentialInPrompt()
+    public async Task ArticleProviderUsesConfiguredModelAndNeverPlacesCredentialInPrompt()
     {
         var response = JsonSerializer.Serialize(new
         {
@@ -117,10 +117,11 @@ public sealed class ContentManagementTests
         var evidence = new KnowledgeEvidenceView("known", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "资料", "事实", "site", "a.md", "line:1", 0.9, null, null);
 
         var result = await provider.GenerateAsync(task,
-            new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName, "attacker-model", "https://llm.test/v1/chat/completions", "secret-token", false, 30, 1),
+            new ArticleModelConfiguration(Guid.NewGuid(), "DeepSeek（默认）", "https://llm.test/v1/chat/completions", "deepseek-flash", "secret-token", 30, true),
             [evidence], []);
 
         Assert.Equal("deepseek-flash", result.Model);
+        Assert.Equal(ArticleModelRules.LegacyProvider, result.Provider);
         Assert.NotNull(factory.RequestBody);
         using var request = JsonDocument.Parse(factory.RequestBody!);
         Assert.Equal("deepseek-flash", request.RootElement.GetProperty("model").GetString());

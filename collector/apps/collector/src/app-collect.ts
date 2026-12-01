@@ -1,6 +1,12 @@
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
+import {
+  activate,
+  activationUsage,
+  identityOverrideSet,
+  resolveTerminal,
+} from "./app-channel/activation.ts";
 import { AppAdapter, createLoginProbe } from "./app-channel/adapter.ts";
 import { AppiumDrivers } from "./app-channel/appium-driver.ts";
 import {
@@ -47,7 +53,7 @@ export const APP_COLLECT_EXIT_CODES = {
   interrupted: 3,
 } as const;
 
-const AVAILABLE_COMMANDS = ["check", "run", "serve", "report", "prune"] as const;
+const AVAILABLE_COMMANDS = ["activate", "check", "run", "serve", "report", "prune"] as const;
 
 type Log = (line: Record<string, unknown>) => void;
 export interface AppCollectOptions {
@@ -86,6 +92,41 @@ export async function runAppCollect(options: AppCollectOptions): Promise<number>
   const logError = options.logError ?? defaultLogError;
   try {
     switch (options.argv[0]) {
+      case "activate": {
+        const switchTerminal = options.argv.includes("--switch-terminal");
+        const argv = options.argv.filter((value) => value !== "--switch-terminal");
+        const [, flag, api, code] = argv;
+        if (
+          argv.length !== 4 ||
+          options.argv.length - argv.length > 1 ||
+          flag !== "--api" ||
+          !api ||
+          !code
+        )
+          throw usage("arguments", activationUsage);
+        const env = loadAppChannelEnv(options.env);
+        const response = await activate(
+          env,
+          api,
+          code,
+          await scriptRevision(env, options.runner ?? systemCommandRunner),
+          options.signal ?? new AbortController().signal,
+          options.sleep ?? realSleep,
+          options.fetch,
+          switchTerminal,
+        );
+        log({
+          event: "app_terminal_activated",
+          name: response.name,
+          maxDevices: response.maxDevices,
+          ...(response.switched ? { switchedTerminal: true } : {}),
+        });
+        if (identityOverrideSet(env)) log(environmentOverride);
+        const skew = (options.now?.() ?? new Date()).getTime() - Date.parse(response.serverTime);
+        if (Math.abs(skew) > 30000)
+          log({ event: "app_terminal_clock_skew", seconds: Math.round(skew / 1000) });
+        return APP_COLLECT_EXIT_CODES.finished;
+      }
       case "check":
         return await check(options, log);
       case "run":
@@ -139,10 +180,27 @@ function required<K extends keyof AppChannelEnv>(
 ): AppChannelEnv & { [P in K]-?: NonNullable<AppChannelEnv[P]> } {
   const issues: AppSetupIssue[] = keys
     .filter((key) => env[key] === undefined)
-    .map((key) => ({ path: key, message: "is required for this command" }));
+    .map((key) => ({
+      path: key,
+      message: [
+        "APP_COLLECTOR_NODE_ID",
+        "APP_COLLECTOR_NODE_TOKEN",
+        "APP_COLLECTOR_API_URL",
+      ].includes(key)
+        ? `Activate first with ${activationUsage} or configure this variable.`
+        : "is required for this command",
+    }));
   if (issues.length > 0) throw new AppSetupError("environment_invalid", issues);
   return env as AppChannelEnv & { [P in K]-?: NonNullable<AppChannelEnv[P]> };
 }
+// Printed by `activate` when the identity variables are set where it runs, and by `serve` when it
+// uses them although this computer holds an activated credential: a reauthorization has no effect
+// on `serve` until both variables are gone (for example from the env file a launchd agent sources).
+const environmentOverride = {
+  event: "app_terminal_environment_override",
+  message:
+    "APP_COLLECTOR_NODE_ID and APP_COLLECTOR_NODE_TOKEN take precedence over the activated credential. Remove both variables for serve to use the activation.",
+} as const;
 const unique = <T>(values: readonly T[]) => [...new Set(values)];
 
 function inspectorFor(options: AppCollectOptions, env: AppChannelEnv, devices: InspectorDevices) {
@@ -416,7 +474,8 @@ function adapterFor(
 // verification: such a binding is reported and stays stopped until an operator has dealt with it.
 async function serve(options: AppCollectOptions, log: Log): Promise<number> {
   parseOptions(options.argv, {});
-  const env = required(loadAppChannelEnv(options.env), [
+  const terminal = await resolveTerminal(loadAppChannelEnv(options.env));
+  const env = required(terminal.env, [
     "APP_COLLECTOR_EVIDENCE_DIR",
     "APP_COLLECTOR_CONTRACT_DIR",
     "APP_COLLECTOR_API_URL",
@@ -440,9 +499,12 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
       nodeId: env.APP_COLLECTOR_NODE_ID,
       bindingsSha256: loaded.sha256,
       revision,
+      credentialSource: terminal.credentialSource,
     });
+    if (terminal.activationIgnored) log(environmentOverride);
     await runNode({
       nodeId: env.APP_COLLECTOR_NODE_ID,
+      credentialSource: terminal.credentialSource,
       controlPlane: new AppControlPlaneClient(
         {
           apiUrl: env.APP_COLLECTOR_API_URL,

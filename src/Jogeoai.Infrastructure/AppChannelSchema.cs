@@ -125,4 +125,51 @@ internal static class AppChannelSchema
             """, c, t);
         return Convert.ToInt32(await query.ExecuteScalarAsync(ct)) == 3;
     }
+    private static readonly ConcurrentDictionary<string, bool> EnrollmentMigrated = new(StringComparer.Ordinal);
+
+    /// <summary>终端授权和设备状态的迁移 053 已完整执行时才允许相关读写。</summary>
+    internal static async Task RequireEnrollmentAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        if (!await HasEnrollmentAsync(c, t, ct))
+            throw new CollectorStoreException(NotMigratedCode, "App 终端授权所需的迁移 053 尚未部署。", 503);
+    }
+
+    /// <summary>按库缓存肯定结果，未完成迁移的库在下次请求时重新探测。</summary>
+    internal static async Task<bool> HasEnrollmentAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (EnrollmentMigrated.ContainsKey(key)) return true;
+        if (!await ProbeEnrollmentAsync(c, t, ct)) return false;
+        EnrollmentMigrated.TryAdd(key, true);
+        return true;
+    }
+
+    internal static async Task<bool> ProbeEnrollmentAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        await using var query = new MySqlCommand("""
+            SELECT (SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE()
+                       AND table_name IN ('collector_app_enrollment_codes','collector_app_devices'))
+                 + (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+                       AND ((table_name = 'collector_app_nodes' AND column_name IN ('display_name','active_enrollment_code_id'))
+                         OR (table_name = 'collector_app_device_attempts' AND column_name = 'reported_sent_at')));
+            """, c, t);
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct)) == 5;
+    }
+
+    private static readonly ConcurrentDictionary<string, bool> DeviceStatusMigrated = new(StringComparer.Ordinal);
+
+    /// <summary>终端与模拟器详细状态的读写需要 054 的五列全部就绪。</summary>
+    internal static async Task RequireDeviceStatusAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (DeviceStatusMigrated.ContainsKey(key)) return;
+        await using var query = new MySqlCommand("""
+            SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND
+                ((table_name = 'collector_app_nodes' AND column_name IN ('process_run_id','process_started_at','device_detail_supported'))
+                OR (table_name = 'collector_app_devices' AND column_name IN ('detail_state','detail_changed_at')));
+            """, c, t);
+        if (Convert.ToInt32(await query.ExecuteScalarAsync(ct)) != 5)
+            throw new CollectorStoreException(NotMigratedCode, "App 设备详细状态所需的迁移 054 尚未部署。", 503);
+        DeviceStatusMigrated.TryAdd(key, true);
+    }
 }

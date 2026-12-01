@@ -8,6 +8,9 @@ namespace Jogeoai.Application;
 /// </summary>
 public interface IAppCollectorPoolStore
 {
+    /// <summary>校验短期授权码和安装标识，签发替代旧凭证的终端令牌。</summary>
+    Task<AppActivationResult> ActivateNodeAsync(AppActivationRequest request, string? remoteIp, CancellationToken cancellationToken = default);
+
     /// <summary>记录实际发题时间；返回 accepted、duplicate 或 stale。</summary>
     Task<string> ReportSentAsync(AppSentCommand command, CancellationToken cancellationToken = default);
     /// <summary>按令牌查找节点。令牌只以 SHA-256 的形式比较；未知的令牌返回空值，被停用的节点照常返回并带状态。</summary>

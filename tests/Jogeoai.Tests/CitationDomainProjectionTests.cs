@@ -18,9 +18,9 @@ public sealed class CitationDomainProjectionTests
         "US", "en-US", "scraped", "observed_surface", [], null, "历史问题");
 
     private static CitationDomainProjection Project(IReadOnlyList<AnalyticsCheckFact> facts,
-        IEnumerable<CitationDomainEvent> events, SubjectConfiguration? configuration = null)
+        IEnumerable<CitationDomainEvent> events, SubjectConfiguration? configuration = null, CitationDomainTypeIndex? index = null)
     {
-        var accumulator = new CitationDomainAccumulator(facts, configuration ?? Config(), DetailedAnalyticsRules.UrlV2);
+        var accumulator = new CitationDomainAccumulator(facts, configuration ?? Config(), DetailedAnalyticsRules.UrlV2, index: index);
         foreach (var item in events.OrderBy(e => e.CheckId).ThenBy(e => e.Url, StringComparer.Ordinal)) accumulator.Add(item);
         return accumulator.Complete();
     }
@@ -45,7 +45,7 @@ public sealed class CitationDomainProjectionTests
         Assert.Equal(4, brand.AnswerCount);
         Assert.Equal(0.3, brand.EventShare.Value);
         Assert.Equal(0.4, brand.AnswerCoverage.Value);
-        Assert.Equal(11, projection.Categories.Count);
+        Assert.Equal(12, projection.Categories.Count);
         Assert.Equal(projection.Metrics.CitationEvents, projection.Categories.Sum(c => c.CitationEvents));
         Assert.All(projection.Domains, d => Assert.True(d.AnswerCoverage.Value <= 1));
     }
@@ -212,6 +212,73 @@ public sealed class CitationDomainProjectionTests
         Assert.Equal(CitationWebsiteCategory.Unclassified, Assert.Single(result.Domains).WebsiteCategory);
     }
 
+    [Theory]
+    [InlineData("amazon.com", CitationWebsiteCategory.Ecommerce, "host:amazon.com")]
+    [InlineData("amazon.co.uk", CitationWebsiteCategory.Ecommerce, "host:amazon.co.uk")]
+    [InlineData("amazon.co.jp", CitationWebsiteCategory.Ecommerce, "host:amazon.co.jp")]
+    [InlineData("amazon.de", CitationWebsiteCategory.Ecommerce, "host:amazon.de")]
+    [InlineData("ebay.com", CitationWebsiteCategory.Ecommerce, "host:ebay.com")]
+    [InlineData("ebay.co.uk", CitationWebsiteCategory.Ecommerce, "host:ebay.co.uk")]
+    [InlineData("ebay.de", CitationWebsiteCategory.Ecommerce, "host:ebay.de")]
+    [InlineData("brand.edu.cn", CitationWebsiteCategory.Corporate, "frozen-primary-domain")]
+    [InlineData("books.brand.edu.cn", CitationWebsiteCategory.Ecommerce, "dictionary:brand.edu.cn")]
+    [InlineData("maker.test", CitationWebsiteCategory.Corporate, "dictionary:maker.test")]
+    [InlineData("m.catalog.maker.test", CitationWebsiteCategory.Ecommerce, "dictionary:catalog.maker.test")]
+    [InlineData("forum.catalog.maker.test", CitationWebsiteCategory.CommunityForum, "dictionary:forum.catalog.maker.test")]
+    [InlineData("sub.forum.catalog.maker.test", CitationWebsiteCategory.Ecommerce, "dictionary:catalog.maker.test")]
+    [InlineData("unreviewed.edu.cn", CitationWebsiteCategory.Education, "type:.edu.cn")]
+    [InlineData("university.edu", CitationWebsiteCategory.Education, "type:.edu")]
+    [InlineData("institute.ac.cn", CitationWebsiteCategory.Education, "type:.ac.cn")]
+    [InlineData("agency.gov.cn", CitationWebsiteCategory.GovernmentNonprofit, "type:.gov.cn")]
+    [InlineData("agency.gov", CitationWebsiteCategory.GovernmentNonprofit, "type:.gov")]
+    [InlineData("ungov.cn", CitationWebsiteCategory.Unclassified, "insufficient-evidence")]
+    [InlineData("portal.test", CitationWebsiteCategory.Unclassified, "insufficient-evidence")]
+    public void WebsiteCategoryUsesOrderedEvidenceInTheProjectedRowAndDistribution(string host, CitationWebsiteCategory category, string basis)
+    {
+        var config = Config() with { Terms = [
+            new(BrandId, "brand", "primary_domain", host == "amazon.com" ? host : "brand.edu.cn")] };
+        var index = new CitationDomainTypeIndex([
+            new("amazon.com", true, CitationDomainSiteType.BrandSite, null, null, null),
+            new("brand.edu.cn", true, CitationDomainSiteType.EcommerceB2b, null, null, null),
+            new("maker.test", true, CitationDomainSiteType.BrandSite, null, null, null),
+            new("catalog.maker.test", true, CitationDomainSiteType.EcommerceB2b, null, null, null),
+            new("forum.catalog.maker.test", false, CitationDomainSiteType.MediaPlatform, null, null, null, CitationWebsiteCategory.CommunityForum),
+            new("unreviewed.edu.cn", false, CitationDomainSiteType.Other, null, null, null),
+            new("portal.test", true, CitationDomainSiteType.MediaPlatform, null, null, null)
+        ]);
+
+        var fact = Fact();
+        var projection = Project([fact], [Event(fact, $"https://{host}/a")], config, index);
+        var row = Assert.Single(projection.Domains);
+        Assert.Equal(category, row.WebsiteCategory);
+        Assert.Equal(basis, row.CategoryBasis.RuleId);
+        if (basis.StartsWith("dictionary:", StringComparison.Ordinal))
+            Assert.Contains(basis["dictionary:".Length..], row.CategoryBasis.Description);
+        Assert.Equal(1L, Assert.Single(projection.Categories, c => c.WebsiteCategory == category).CitationEvents);
+    }
+
+    [Fact]
+    public void DictionaryDigestTracksOnlyMatchingRulesAndEffectiveCategories()
+    {
+        var brand = new CitationDomainTypeRule("maker.test", true, CitationDomainSiteType.BrandSite, null, null, null);
+        var media = new CitationDomainTypeRule("portal.test", false, CitationDomainSiteType.MediaPlatform,
+            "portal", "门户", null, CitationWebsiteCategory.NewsMedia);
+        var index = new CitationDomainTypeIndex([brand, media]);
+        var equivalent = new CitationDomainTypeIndex([
+            media with { PlatformKey = "other-key", PlatformName = "新名称", PublishUrl = "https://publish.test" },
+            brand with { Domain = "Maker.Test.", WebsiteCategory = CitationWebsiteCategory.Corporate }
+        ]);
+        Assert.Equal(index.Digest, equivalent.Digest);
+        Assert.Matches("^[0-9a-f]{64}$", index.Digest);
+        Assert.Equal("website-category-v2+d:" + index.Digest[..16], CitationDomainRules.CategoryRulesVersion(index));
+        foreach (var changed in new[] {
+            media with { WebsiteCategory = CitationWebsiteCategory.CommunityForum },
+            media with { IncludeSubdomains = true }, media with { Domain = "other.test" }
+        })
+            Assert.NotEqual(index.Digest, new CitationDomainTypeIndex([brand, changed]).Digest);
+        Assert.NotEqual(index.Digest, new CitationDomainTypeIndex([brand]).Digest);
+    }
+
     [Fact]
     public void DetailKeepsOriginalIndicesConflictsAndUnsafeUrls()
     {
@@ -251,6 +318,7 @@ public sealed class CitationDomainProjectionTests
         var filter = AnalyticsQueryStore.NormalizeCitationDomainFilter(" %_AbC ", "news_media", "non_owned");
         Assert.Equal("%_ABC", filter.Search);
         Assert.Equal(CitationWebsiteCategory.NewsMedia, filter.Category);
+        Assert.Equal(CitationWebsiteCategory.Ecommerce, AnalyticsQueryStore.NormalizeCitationDomainFilter(null, "ecommerce", null).Category);
         Assert.Equal(CitationOwnership.NonOwned, filter.Ownership);
         foreach (var value in new[] { "NewsMedia", "1", "brand" })
             Assert.Equal("INVALID_FILTER", Assert.Throws<CollectorStoreException>(() =>

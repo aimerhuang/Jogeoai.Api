@@ -15,6 +15,7 @@ const absolutePath = z
 export const appChannelEnvSchema = z.object({
   // Defaults to the committed apps/collector/app-bindings.json.
   APP_COLLECTOR_BINDINGS_FILE: absolutePath.optional(),
+  APP_COLLECTOR_CREDENTIALS_FILE: absolutePath.optional(),
   // Required by commands that write evidence; `check` does not use it.
   APP_COLLECTOR_EVIDENCE_DIR: absolutePath.optional(),
   // Private directory with one operator-reviewed <platformCode>.json per platform. Required by

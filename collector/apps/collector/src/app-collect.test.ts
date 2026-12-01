@@ -49,6 +49,10 @@ async function run(
     argv,
     env: {
       APP_COLLECTOR_BINDINGS_FILE: await bindingsFile(options.bindings ?? bindingsFixture()),
+      APP_COLLECTOR_CREDENTIALS_FILE: join(
+        await evidenceDirectory(directories),
+        "credentials.json",
+      ),
       ...options.env,
     },
     runner,
@@ -67,7 +71,7 @@ describe("app-collect entry", () => {
         {
           event: "app_collect_failed",
           code: "invalid_command",
-          availableCommands: ["check", "run", "serve", "report", "prune"],
+          availableCommands: ["activate", "check", "run", "serve", "report", "prune"],
         },
       ]);
       expect(runner.calls).toEqual([]);
@@ -895,5 +899,79 @@ describe("app-collect run, report and prune", () => {
       status: "valid",
       video: { prunedAt: "2026-11-18T04:00:00.000Z" },
     });
+  });
+});
+
+describe("app-collect serve", () => {
+  it("serves as the activated terminal when no identity variable is set and never prints its token", async () => {
+    const origin = "http://127.0.0.1:5260";
+    const activationCode = "FIXTU-RE123-45678";
+    const token = "A".repeat(43);
+    const env = {
+      APP_COLLECTOR_BINDINGS_FILE: await bindingsFile(bindingsFixture()),
+      APP_COLLECTOR_EVIDENCE_DIR: await evidenceDirectory(directories),
+      APP_COLLECTOR_CONTRACT_DIR: await contractDirectory(directories, {
+        doubao: referenceContract(),
+      }),
+      APP_COLLECTOR_CREDENTIALS_FILE: join(
+        await evidenceDirectory(directories),
+        "credentials.json",
+      ),
+      APP_COLLECTOR_SCRIPT_REVISION: "test-revision",
+    };
+    const lines: Record<string, unknown>[] = [];
+    const log = (line: Record<string, unknown>) => void lines.push(line);
+    expect(
+      await runAppCollect({
+        argv: ["activate", "--api", origin, activationCode],
+        env,
+        fetch: async () =>
+          Response.json({
+            nodeId: "test-terminal",
+            name: "Test terminal",
+            token,
+            maxDevices: 2,
+            serverTime: new Date().toISOString(),
+          }),
+        log,
+        logError: log,
+      }),
+    ).toBe(APP_COLLECT_EXIT_CODES.finished);
+
+    // The first control-plane request asks for the stop; the control plane answers "unavailable".
+    const stop = new AbortController();
+    const requests: { url: string; authorization: string | null }[] = [];
+    expect(
+      await runAppCollect({
+        argv: ["serve"],
+        env,
+        runner: fakeAdb([emulatorA(), emulatorB()]),
+        drivers: new MockDrivers({}),
+        signal: stop.signal,
+        diskStat: async () => ({ bavail: 16 * 1024 ** 2, bsize: 4096 }),
+        fetch: async (url, init) => {
+          requests.push({
+            url: String(url),
+            authorization: new Headers(init?.headers).get("authorization"),
+          });
+          stop.abort();
+          return new Response("unavailable", { status: 503 });
+        },
+        log,
+        logError: log,
+      }),
+    ).toBe(APP_COLLECT_EXIT_CODES.finished);
+    expect(requests[0]).toEqual({
+      url: `${origin}/internal/collector/app/bindings/report`,
+      authorization: `Bearer ${token}`,
+    });
+    expect(lines.find((line) => line.event === "app_serve_started")).toMatchObject({
+      nodeId: "test-terminal",
+      revision: "test-revision",
+      credentialSource: "activation",
+    });
+    expect(lines.map((line) => line.event)).not.toContain("app_collect_failed");
+    expect(JSON.stringify(lines)).not.toContain(token);
+    expect(JSON.stringify(lines)).not.toContain(activationCode);
   });
 });

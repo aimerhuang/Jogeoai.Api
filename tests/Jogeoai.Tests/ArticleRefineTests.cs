@@ -29,6 +29,8 @@ public sealed class ArticleRefineTests
         Assert.Equal(["find", "reserve", "complete"], store.Calls);
         Assert.Equal(ArticleRefinePricing.UnitPrice, store.Reserved!.Credits);
         Assert.Equal(("新标题", "## 选型\n\n改写后的正文。\n\n![图](https://cdn.example/a.png)"), store.Completed);
+        // Without the 058 model store the deepseek-article row is used, recorded as the legacy model.
+        Assert.Equal(ArticleModelRules.LegacyModel, store.CompletedModel);
         Assert.False(result.Replayed);
         Assert.Equal(1, provider.Calls);
         Assert.Equal("更口语化", provider.LastRequest!.Instruction);
@@ -69,20 +71,20 @@ public sealed class ArticleRefineTests
     public async Task ModelFailureTimeoutAndUnsafeOutputReleaseTheHold()
     {
         var failing = new FakeEditorStore();
-        var error = await Assert.ThrowsAsync<CollectorStoreException>(() => Service(failing,
+        var error = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() => Service(failing,
             new FakeProvider(_ => throw new CollectorStoreException("ARTICLE_PROVIDER_RETRYABLE", "busy", 503))).RefineAsync(Tenant, Site, Article, User, Whole(), "f"));
         Assert.Equal(("ARTICLE_PROVIDER_RETRYABLE", 503), (error.Code, error.StatusCode));
         Assert.Equal(["find", "reserve", "release"], failing.Calls);
         Assert.Equal("ARTICLE_PROVIDER_RETRYABLE", failing.ReleasedCode);
 
         var slow = new FakeEditorStore();
-        var timeout = await Assert.ThrowsAsync<CollectorStoreException>(() => Service(slow, new FakeProvider(_ => null, hang: true), timeoutSeconds: 1)
+        var timeout = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() => Service(slow, new FakeProvider(_ => null, hang: true), timeoutSeconds: 1)
             .RefineAsync(Tenant, Site, Article, User, Whole(), "t"));
         Assert.Equal((ArticleEditorErrorCodes.RefineTimeout, 504), (timeout.Code, timeout.StatusCode));
         Assert.Equal(ArticleEditorErrorCodes.RefineTimeout, slow.ReleasedCode);
 
         var unsafeStore = new FakeEditorStore();
-        var unsafeOutput = await Assert.ThrowsAsync<CollectorStoreException>(() => Service(unsafeStore,
+        var unsafeOutput = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() => Service(unsafeStore,
             new FakeProvider(_ => new ArticleRefineModelOutput(null, "正文<script>alert(1)</script>", null))).RefineAsync(Tenant, Site, Article, User, Whole(), "u"));
         Assert.Equal((ArticleEditorErrorCodes.RefineOutputInvalid, 502), (unsafeOutput.Code, unsafeOutput.StatusCode));
         Assert.Equal(["find", "reserve", "release"], unsafeStore.Calls);
@@ -227,14 +229,57 @@ public sealed class ArticleRefineTests
         Assert.Equal(CreditUsageType.ArticleRefine, view.Latest!.Type);
     }
 
+    [Fact]
+    public async Task RefineFallsBackToTheNextModelAndRecordsTheSuccessfulModel()
+    {
+        var store = new FakeEditorStore();
+        var provider = new FakeProvider(_ => new ArticleRefineModelOutput(null, "改写后的正文。\n\n![图](https://cdn.example/a.png)", null));
+        provider.PerModel["primary"] = () => throw new CollectorStoreException("ARTICLE_PROVIDER_RETRYABLE", "busy", 503);
+        // Output that fails validation on the second model also falls back.
+        provider.PerModel["secondary"] = () => new ArticleRefineModelOutput(null, "正文<script>alert(1)</script>", null);
+        var service = new ArticleRefineService(store, StudioFakes.Unused<IResearchStore>(), provider,
+            Models(ModelConfig("primary"), ModelConfig("secondary"), ModelConfig("tertiary")));
+
+        await service.RefineAsync(Tenant, Site, Article, User, Whole(), "fallback");
+
+        Assert.Equal(["primary", "secondary", "tertiary"], provider.Models);
+        Assert.Equal(["find", "reserve", "complete"], store.Calls);
+        Assert.Equal("tertiary", store.CompletedModel);
+    }
+
+    [Fact]
+    public async Task EveryModelFailingReleasesOnceWithTheLastErrorAndNoUsableModelFailsBeforeReserving()
+    {
+        var store = new FakeEditorStore();
+        var provider = new FakeProvider(_ => throw new CollectorStoreException("ARTICLE_PROVIDER_CONFIG_INVALID", "invalid", 503));
+        provider.PerModel["secondary"] = () => new ArticleRefineModelOutput(null, "正文<script>alert(1)</script>", null);
+        var service = new ArticleRefineService(store, StudioFakes.Unused<IResearchStore>(), provider, Models(ModelConfig("primary"), ModelConfig("secondary")));
+        Assert.Equal((ArticleEditorErrorCodes.RefineOutputInvalid, 502), await CodeAsync(() => service.RefineAsync(Tenant, Site, Article, User, Whole(), "all")));
+        Assert.Equal(["find", "reserve", "release"], store.Calls);
+        Assert.Equal(ArticleEditorErrorCodes.RefineOutputInvalid, store.ReleasedCode);
+
+        var empty = new FakeEditorStore();
+        var none = new ArticleRefineService(empty, StudioFakes.Unused<IResearchStore>(), new FakeProvider(_ => null), Models());
+        Assert.Equal(("ARTICLE_PROVIDER_UNAVAILABLE", 503), await CodeAsync(() => none.RefineAsync(Tenant, Site, Article, User, Whole(), "none")));
+        Assert.DoesNotContain("reserve", empty.Calls);
+    }
+
+    private static ArticleModelConfiguration ModelConfig(string model)
+        => new(Guid.NewGuid(), model, "https://llm.test/v1/chat/completions", model, "key-" + model, 120, false);
+
+    private static IArticleModelStore Models(params ArticleModelConfiguration[] models)
+        => StudioFakes.Of<IArticleModelStore>((method, _) => method == nameof(IArticleModelStore.ListUsableAsync)
+            ? Task.FromResult<IReadOnlyList<ArticleModelConfiguration>>(models)
+            : throw new InvalidOperationException(method));
+
     private static async Task<(string, int)> CodeAsync(Func<Task> action)
     {
-        var error = await Assert.ThrowsAsync<CollectorStoreException>(action);
+        var error = await Assert.ThrowsAnyAsync<CollectorStoreException>(action);
         return (error.Code, error.StatusCode);
     }
 
     private static ArticleRefineService Service(FakeEditorStore store, FakeProvider provider, int timeoutSeconds = 120)
-        => new(store, Research(new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName, ArticleGenerationProvider.ModelName,
+        => new(store, Research(new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName, ArticleModelRules.LegacyModel,
             "https://api.deepseek.example/chat/completions", "synthetic-key", false, timeoutSeconds, 1)), provider);
 
     private static IResearchStore Research(ResearchProviderConfiguration? configuration)
@@ -246,12 +291,16 @@ public sealed class ArticleRefineTests
     {
         public int Calls { get; private set; }
         public ArticleRefineModelRequest? LastRequest { get; private set; }
+        public List<string> Models { get; } = [];
+        public Dictionary<string, Func<ArticleRefineModelOutput>> PerModel { get; } = new(StringComparer.Ordinal);
 
-        public async Task<ArticleRefineModelOutput> RefineAsync(ResearchProviderConfiguration configuration, ArticleRefineModelRequest request,
+        public async Task<ArticleRefineModelOutput> RefineAsync(ArticleModelConfiguration configuration, ArticleRefineModelRequest request,
             CancellationToken cancellationToken = default)
         {
             Calls++;
             LastRequest = request;
+            Models.Add(configuration.Model);
+            if (PerModel.TryGetValue(configuration.Model, out var scripted)) return scripted();
             if (hang) await Task.Delay(Timeout.Infinite, cancellationToken);
             return respond(request)!;
         }
@@ -263,6 +312,7 @@ public sealed class ArticleRefineTests
         public ArticleRefineOperationRecord? Existing { get; set; }
         public ArticleRefineReservation? Reserved { get; private set; }
         public (string Title, string Body)? Completed { get; private set; }
+        public string? CompletedModel { get; private set; }
         public string? ReleasedCode { get; private set; }
         public Exception? CompleteFailure { get; init; }
         public ArticleRefineHold Hold { get; private set; } = new(Guid.NewGuid(), "原标题", Body, "zh-CN", -1);
@@ -289,12 +339,13 @@ public sealed class ArticleRefineTests
             return Task.FromResult(Hold);
         }
 
-        public Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown,
+        public Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown, string model,
             CancellationToken cancellationToken = default)
         {
             Calls.Add("complete");
             if (CompleteFailure is not null) throw CompleteFailure;
             Completed = (title, bodyMarkdown);
+            CompletedModel = model;
             return Task.FromResult(Result(false));
         }
 

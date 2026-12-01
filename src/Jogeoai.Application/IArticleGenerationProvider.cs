@@ -2,21 +2,21 @@ using Jogeoai.Domain;
 
 namespace Jogeoai.Application;
 
-/// <summary>固定 DeepSeek 模型的文章生成 Provider。</summary>
+/// <summary>文章生成 Provider：对文章模型列表中的单个模型执行一次生成（含该模型的修复重试）；模型之间的回退由调用方编排。</summary>
 public interface IArticleGenerationProvider
 {
     /// <summary>Provider 标识。</summary>
     string Provider { get; }
 
-    /// <summary>执行一次冻结输入的文章生成。</summary>
+    /// <summary>用指定的文章模型执行一次冻结输入的文章生成。</summary>
     Task<ArticleGenerationResult> GenerateAsync(ArticleGenerationWorkItem workItem,
-        ResearchProviderConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
+        ArticleModelConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
         IReadOnlyList<ArticlePublicationLinkView> references,
         CancellationToken cancellationToken = default);
 
     /// <summary>文章创作阶段 6：在旧输入段之外追加优化目标、结构洞察、竞品名称与不可信来源后生成；未实现的 Provider 视为未配置。</summary>
     Task<ArticleGenerationResult> GenerateStudioAsync(ArticleGenerationWorkItem workItem,
-        ResearchProviderConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
+        ArticleModelConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
         ArticleStudioComposeInput studio, CancellationToken cancellationToken = default)
         => throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 不支持文章创作。", 503);
 }

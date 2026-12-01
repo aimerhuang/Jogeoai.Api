@@ -6,7 +6,10 @@ using Jogeoai.Domain;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>文章创作第 1 步准备与生成提交：自动补齐旧向导字段，复用现有素材预览、知识冻结与预占提交路径。</summary>
+/// <summary>
+/// 文章创作第 1 步准备与生成提交：自动补齐旧向导字段，复用现有素材预览、知识冻结与预占提交路径。
+/// 文章 Provider 可用性以「有启用且有 Key 的文章模型」为准（未注入 <see cref="IArticleModelStore"/> 时检查 deepseek-article 研究配置）。
+/// </summary>
 public sealed class ArticleStudioService(
     IManagementStore management,
     ICreditStore credits,
@@ -17,7 +20,8 @@ public sealed class ArticleStudioService(
     IAnalyticsQueryStore analytics,
     IKnowledgeRetrievalService knowledgeRetrieval,
     IArticleProductResolver? products = null,
-    TimeProvider? clock = null) : IArticleStudioService
+    TimeProvider? clock = null,
+    IArticleModelStore? articleModels = null) : IArticleStudioService
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
@@ -35,8 +39,10 @@ public sealed class ArticleStudioService(
         var options = prompts.Select(prompt => new ArticleStudioPromptOption(prompt.PromptId, prompt.Content, prompt.BrandedStatus,
             prompt.Locale, prompt.GroupId, prompt.GroupId is { } group && groups.TryGetValue(group, out var name) ? name : null)).ToArray();
         var account = await credits.GetAccountAsync(tenantId, cancellationToken);
-        var providerConfigured = (await research.ListProviderSettingsAsync(cancellationToken)).Any(item => item.Enabled
-            && item.CredentialConfigured && string.Equals(item.Provider, ArticleGenerationProvider.ProviderName, StringComparison.OrdinalIgnoreCase));
+        var providerConfigured = articleModels is not null
+            ? (await articleModels.ListUsableAsync(cancellationToken)).Count > 0
+            : (await research.ListProviderSettingsAsync(cancellationToken)).Any(item => item.Enabled
+                && item.CredentialConfigured && string.Equals(item.Provider, ArticleGenerationProvider.ProviderName, StringComparison.OrdinalIgnoreCase));
         ArticleStudioSelectedPromptView? selected = null;
         if (promptId is { } id)
         {
@@ -93,8 +99,10 @@ public sealed class ArticleStudioService(
 
         var prompt = await ResolvePromptAsync(tenantId, siteId, request.PromptId, cancellationToken);
         var language = ArticleStudioRules.LanguageFor(prompt.Locale);
-        var providerConfiguration = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken);
-        if (providerConfiguration is null || string.IsNullOrWhiteSpace(providerConfiguration.Credential))
+        var usableModels = articleModels is not null
+            ? await articleModels.ListUsableAsync(cancellationToken)
+            : ArticleModelStore.FromLegacy(await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken));
+        if (usableModels.Count == 0)
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
 
         var material = await ResolveMaterialAsync(tenantId, siteId, userId, prompt.PromptId, language, request.MaterialPreviewId, cancellationToken);

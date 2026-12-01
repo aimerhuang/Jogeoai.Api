@@ -16,6 +16,12 @@ public static class CollectorRateLimit
     /// <summary>限流策略名称。</summary>
     public const string Policy = "collector-internal";
 
+    /// <summary>独立的终端激活策略，来源未知时共用一个有限的桶。</summary>
+    public const string ActivationPolicy = "collector-activation";
+
+    /// <summary>每个来源每分钟可尝试激活的次数。</summary>
+    public const string ActivationPermitKey = "Collector:RateLimit:ActivationPermitPerMinute";
+
     /// <summary>每个客户端 IP 每分钟允许请求数的配置键。</summary>
     public const string PermitPerMinuteKey = "Collector:RateLimit:PermitPerMinute";
 
@@ -32,11 +38,17 @@ public static class CollectorRateLimit
     /// <param name="configuration">应用配置。</param>
     /// <returns>每个客户端 IP 每分钟允许的请求数。</returns>
     public static int ParsePermitPerMinute(IConfiguration configuration)
+        => ParseLimit(configuration, PermitPerMinuteKey, DefaultPermitPerMinute);
+
+    /// <summary>读取激活限流配置；默认每个来源每分钟 10 次。</summary>
+    public static int ParseActivationPermitPerMinute(IConfiguration configuration) => ParseLimit(configuration, ActivationPermitKey, 10);
+
+    private static int ParseLimit(IConfiguration configuration, string key, int fallback)
     {
-        var raw = configuration[PermitPerMinuteKey];
-        if (string.IsNullOrWhiteSpace(raw)) return DefaultPermitPerMinute;
+        var raw = configuration[key];
+        if (string.IsNullOrWhiteSpace(raw)) return fallback;
         if (!int.TryParse(raw.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var permit) || permit < 1)
-            throw new InvalidOperationException($"配置无效：{PermitPerMinuteKey} 必须是不小于 1 的整数。");
+            throw new InvalidOperationException($"配置无效：{key} 必须是不小于 1 的整数。");
         return permit;
     }
 
@@ -101,6 +113,19 @@ public static class CollectorRateLimit
         return options.AddPolicy(Policy, context => Partition(context, permitPerMinute));
     }
 
+    /// <summary>注册独立的激活限流策略。已知的客户端按地址分桶，未知来源统一限流。</summary>
+    public static RateLimiterOptions AddCollectorActivationPolicy(this RateLimiterOptions options, int permitPerMinute)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(permitPerMinute, 1);
+        return options.AddPolicy(ActivationPolicy, context =>
+        {
+            var ip = LimitedClient(context.RequestServices.GetService<ForwardedHeadersSettings>(), context.Connection.RemoteIpAddress);
+            var key = ip is null ? "unknown" : ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString();
+            return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
+                { PermitLimit = permitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+        });
+    }
+
     /// <summary>
     /// 启动时调用一次：没有启用受信转发头时采集接口不限流，记录一行日志（Development 为 Information，其他环境为 Warning）。
     /// 日志不包含任何配置值。
@@ -121,7 +146,7 @@ public static class CollectorRateLimit
         if (forwardedHeaders is { Enabled: true }) return;
         logger.Log(isDevelopment ? LogLevel.Information : LogLevel.Warning,
             "Collector rate limit inactive: trusted forwarded headers are not configured, so the client address is unknown. "
-            + "Requests to /internal/collector are not rate-limited by the application.");
+            + "Credentialed /internal/collector routes are unlimited. Activation requests share the unknown-client limit.");
     }
 }
 

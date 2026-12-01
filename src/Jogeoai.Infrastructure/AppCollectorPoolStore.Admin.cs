@@ -31,7 +31,7 @@ public sealed partial class AppCollectorPoolStore : IAppCollectorAdminStore
             throw new CollectorStoreException(InvalidLimitsCode, $"maxDevices 必须在 1–{AppPoolRules.MaxDevicesPerNodeLimit} 之间。", 400);
         return InTransactionAsync(async (c, t, ct) =>
         {
-            await AppChannelSchema.RequireBindingApprovalAsync(c, t, ct);
+            await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
             // The same node row lock as a bindings report: a report cannot register a new device between the count and the update.
             var row = await QuerySingleAsync(c, t, "SELECT max_devices FROM collector_app_nodes WHERE node_id = @node FOR UPDATE;", ct,
                     ("@node", nodeId))

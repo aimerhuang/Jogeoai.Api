@@ -70,17 +70,20 @@ public interface IManagementStore
     /// </summary>
     Task<SiteTargetsView> PutSiteTargetsAsync(Guid tenantId, Guid siteId, SiteTargetsWrite request, CancellationToken cancellationToken = default,
         bool markIndividual = false);
-    /// <summary>读取团队默认监控配置（从未保存时为虚拟基线，版本 0）及团队内启用品牌的跟随状态；返回值的 CanEdit 恒为 false，由调用方按角色填写。</summary>
+    /// <summary>
+    /// 读取团队默认监控配置及团队内启用品牌的跟随状态；从未保存时版本为 0，单元格取主品牌（团队内最早创建的启用品牌）当前启用的监控单元格，
+    /// 主品牌没有时为虚拟基线（见 DefaultSource）。返回值的 CanEdit 恒为 false，由调用方按角色填写。
+    /// </summary>
     Task<TeamMonitoringConfigView> GetTeamMonitoringConfigAsync(Guid tenantId, CancellationToken cancellationToken = default);
     /// <summary>按版本保存团队默认监控配置，并在同一事务内同步到所有启用且跟随的品牌（各品牌目标配置版本加 1）。</summary>
     Task<TeamMonitoringConfigView> PutTeamMonitoringConfigAsync(Guid tenantId, Guid userId, TeamMonitoringConfigWrite request,
         CancellationToken cancellationToken = default);
-    /// <summary>品牌恢复跟随团队默认监控配置：可监控目标立即替换为团队默认配置（物化到该品牌），并标为跟随。</summary>
+    /// <summary>品牌恢复跟随团队默认监控配置：可监控目标立即替换为有效团队默认配置（已保存 → 主品牌 → 基线，物化到该品牌），并标为跟随。</summary>
     Task<SiteTargetsView> FollowTeamDefaultAsync(Guid tenantId, Guid siteId, FollowTeamDefaultRequest request,
         CancellationToken cancellationToken = default);
     /// <summary>
-    /// 首次开启监控用：品牌跟随、团队保存过默认配置且品牌没有启用的可监控目标时，返回按该品牌物化的团队默认目标；
-    /// 其他情况（含虚拟基线、迁移 048 未部署）返回 null，调用方沿用原有基线逻辑。只读。
+    /// 首次开启监控用：品牌跟随、品牌没有启用的可监控目标，且有效团队默认配置来自已保存的配置或主品牌时，返回按该品牌物化的单元格；
+    /// 其他情况（有效默认为虚拟基线、迁移 048 未部署）返回 null，调用方沿用原有基线逻辑。只读。
     /// </summary>
     Task<IReadOnlyList<SiteTargetWrite>?> MaterializeTeamDefaultAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default);
     /// <summary>影响预估用：校验草稿单元格（与保存相同，但不因超过 20 个报错），并按每个启用且跟随的品牌物化为站点目标。只读。</summary>

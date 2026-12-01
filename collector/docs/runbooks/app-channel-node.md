@@ -19,10 +19,9 @@ classes are the same as for the local trial: see [app-channel-local.md](app-chan
 - No fingerprint, stealth or humanized-input changes; no device property is changed.
 - Screenshots, UI dumps and records stay in the local evidence directory. Only the screenshot's
   SHA-256 is submitted.
-- Not done yet (first version): starting an emulator that is down, or restoring the language and
-  time zone after an emulator restart. The binding is reported as `device_offline` until a person
-  fixes it. A login probe also isn't part of the periodic self-check; a lost login shows up on the
-  next question.
+- The operator starts the emulator and manages its language and time zone. The node reports
+  `device_offline` until it sees the emulator online and Android has finished booting. A lost
+  login shows up when a task opens the assigned App.
 
 ## Prerequisites
 
@@ -31,35 +30,79 @@ classes are the same as for the local trial: see [app-channel-local.md](app-chan
    `db/migrations/051_app_device_dispatch.sql` (per-attempt send history; no historical
    backfill). A binding report must advertise `device-v1` before the collector can
    lease. Do not mix old and new dispatchers on one queue.
-2. As a system administrator, check `GET /api/v1/admin/collector-app/nodes`. For a new node,
-   `POST /api/v1/admin/collector-app/nodes` with `{"nodeId":"<nodeId>"}`. The **201 response already
-   contains `nodeId` and `token`**. Save these directly to a private env file outside Git (mode 600);
-   do not print the response. For an existing node, reuse its saved token. Only call
-   `POST /api/v1/admin/collector-app/nodes/{nodeId}/token` to replace a lost or compromised token
-   or for planned rotation: the old token stops working immediately.
+2. Apply Jogeoai API migration 053. In device management, an administrator creates a terminal
+   activation code with a name and device quota. On the collector computer run the activation
+   command from this checkout. A successful activation prints the terminal name and quota.
+
+   ```bash
+   pnpm --silent collector:app:activate --api http://127.0.0.1:5260 <activation-code>
+   ```
+
+   The `--silent` flag suppresses pnpm’s command echo so the code stays out of its output.
+   Use the API origin supplied by the administrator and use HTTPS for remote access. The
+   command saves an installation ID before contacting the API, so a lost response can be
+   retried with the same code and installation. If the code is invalid or expired, request a
+   new code. Reauthorization of an existing terminal uses a code issued for that terminal.
+   Restart `serve` after activation. Keep the evidence directory and credential file across
+   restarts. A clock warning over 30 seconds is informational.
+
+   A failed activation prints `app_collect_failed` with one of these messages:
+
+   | Code                      | Message says                                                          | Cause and action                                                                                                                                                                                                                     |
+   | ------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+   | `activation_code_invalid` | Ask the administrator to generate a new activation code.              | The API refused the code (HTTP 403 `ACTIVATION_CODE_INVALID`): wrong, used or expired. Not retried.                                                                                                                                  |
+   | `activation_unavailable`  | The API answered in an unexpected format; the versions may not match. | A success reply the collector cannot read. Not retried, because every accepted activation issues a new token and invalidates the one before it. No credential was stored; align the collector and API versions, then activate again. |
+   | `activation_unavailable`  | The API has not been upgraded for terminal activation.                | HTTP 503 `APP_CHANNEL_SCHEMA_NOT_MIGRATED`: the API reports that its migration for terminal activation is missing. Not retried.                                                                                                      |
+   | `activation_unavailable`  | Check the API address and code, then retry the activation command.    | Any other refusal (including a 403 that is not the API's, for example a reverse proxy's), or no usable answer after three attempts: network errors, timeouts, other 5xx and 429 are retried, honouring `Retry-After`.                |
+
+   A code issued for a different terminal than the one already activated on this computer is
+   refused with `activation_terminal_mismatch` and nothing is written. Answers and reports
+   still pending in the evidence directory belong to the stored terminal and are only delivered
+   under it, so reauthorize that terminal instead. To move the computer to the other terminal
+   on purpose, rerun the same command with `--switch-terminal` while the code is valid; the
+   pending items of the old terminal are then not submitted.
+
 3. Set `Collector:AppTenantIds` in both the Jogeoai API and Worker for the intended tenant, and
    enable weekly App targets for the intended site. The node does not filter leases by brand or
    run. For a single-brand trial, verify that no other eligible App tasks or targets can feed it
    before starting `serve`. Newly enabled App targets first become due the next day; read back the
    plan's anchor and time zone to confirm the first slot.
-4. At least one configured emulator for the intended platform is online. `collector:app:check`
-   is an optional, operator-invoked diagnostic, not a startup or dispatch gate. Do not wrap `serve`
-   in a script that requires every binding to pass a login/version check. Run the first authorized
-   real collection in the foreground with an operator present.
+4. Configure the intended emulators and bindings. `serve` can start with all emulators offline
+   and report their status until one boots. Operators can run `collector:app:check` for a diagnostic.
+   Run the first authorized real collection in the foreground with an operator present.
 
 ## Environment
 
 | Variable                        | Required | Notes                                                                                                    |
 | ------------------------------- | -------- | -------------------------------------------------------------------------------------------------------- |
-| `APP_COLLECTOR_API_URL`         | yes      | Jogeoai API, e.g. `http://127.0.0.1:5260`. Ports 4311 (Mock queue) and 4312 (fixture queue) are refused. |
-| `APP_COLLECTOR_NODE_ID`         | yes      | The registered node ID.                                                                                  |
-| `APP_COLLECTOR_NODE_TOKEN`      | yes      | Secret. Never in Git, logs or shell history.                                                             |
+| `APP_COLLECTOR_API_URL`         | override | Jogeoai API, e.g. `http://127.0.0.1:5260`. Ports 4311 (Mock queue) and 4312 (fixture queue) are refused. |
+| `APP_COLLECTOR_NODE_ID`         | override | The registered node ID.                                                                                  |
+| `APP_COLLECTOR_NODE_TOKEN`      | override | Secret. Never in Git, logs or shell history.                                                             |
 | `APP_COLLECTOR_EVIDENCE_DIR`    | yes      | Reuse the node's private directory outside Git with an `aivc/` component; its ledger survives restarts.  |
 | `APP_COLLECTOR_CONTRACT_DIR`    | yes      | Operator-reviewed contracts.                                                                             |
 | `APP_COLLECTOR_LEASE_SECONDS`   | no       | Default 180 (60–900); renewed every third of it.                                                         |
 | `APP_COLLECTOR_HTTP_TIMEOUT_MS` | no       | Default 15000.                                                                                           |
 
-Keep these in a private env file, for example `~/.config/aivc/app-node.env` (mode 600):
+`APP_COLLECTOR_NODE_ID` and `APP_COLLECTOR_NODE_TOKEN` are one identity: set both or neither.
+Only one of them is refused at startup (`environment_invalid`). When both are set they are used
+instead of the activated credential, and nothing else is taken from the credential file, so
+`APP_COLLECTOR_API_URL` must be set as well. `APP_COLLECTOR_API_URL` alone overrides only the
+address of an activated terminal. Existing env-configured nodes can keep their settings.
+
+**Before reauthorizing an env-configured node, remove both identity variables** from the
+environment `serve` starts in (for example the env file a launchd agent sources). Otherwise the
+old token keeps winning after a successful activation and `serve` gets 401 again. `serve` prints
+`credentialSource` in `app_serve_started`, and `app_terminal_environment_override` when it uses
+the variables although an activated credential is stored; `activate` prints the same event when
+it runs where the variables are set.
+
+`APP_COLLECTOR_CREDENTIALS_FILE` defaults to
+`~/.config/aivc/app-terminal/credentials.json`. Use a dedicated directory outside the checkout,
+mode 0700, and a regular file owned by the operator, mode 0600. The activation command writes
+it atomically. If a hard-killed activation left `.collector.lock` beside this file, inspect its
+owner PID and remove only a confirmed stale lock before rerunning activation.
+
+Keep the remaining settings in a private env file, for example `~/.config/aivc/app-node.env` (mode 600):
 
 ```bash
 set -a; source ~/.config/aivc/app-node.env; set +a
@@ -94,9 +137,10 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
 
 ## What happens while it runs
 
-- `bindings/report` registers configured routes and reports whether their emulator is online.
-  Online is not proof of login or of a reviewed UI. The node does not open every App before
-  dispatch. The assigned App and send control must still be identifiable before a question is sent.
+- Every 15 seconds the read-only monitor checks emulator-console AVD names and the boot property of uniquely matched declarations. Every 60 seconds it reports all declared devices, including declarations without enabled bindings. It reports changes immediately and serializes overlapping reports.
+- `ready` means Android finished booting. `booting` means the uniquely identified emulator is still starting. `not_running` means no usable transport has the declared name. A transport listed as offline or unauthorized cannot be identified. `ambiguous` means the name appears more than once. `adb_unavailable` means the device could not be checked: `adb devices` failed (every device shows it; check ADB on this terminal), its boot query failed or timed out (a stuck emulator; only that device shows it), or an emulator did not answer the name query and the declaration was not found among the ones that did. A healthy emulator stays `ready` and keeps taking tasks while another one cannot be checked. The monitor only uses `adb devices`, the emulator-console name query and `getprop sys.boot_completed`.
+- Recovery to `ready` takes one scan. A transition to another non-ready state requires two consecutive samples differing from the published state. The later sample supplies the new value. The separate lease check blocks a device immediately when it cannot confirm that the target is ready. All enabled bindings on a non-ready emulator report `device_offline`.
+- Each report includes a random program run ID, monotonic uptime and the age of each observation. A legacy control plane may ignore them. `app_device_state_changed` records a device and its new state. `app_device_report_ignored` records a device and a reason code when that rejection first appears, and may recur after it clears. `DEVICE_NOT_REGISTERED` is expected for a declaration that has never registered an enabled binding. The program keeps polling.
 - One serial loop per `(nodeId, deviceId)`; other devices can run in parallel. A device may
   serve different authorized brands and Apps. Each task retains its own brand, batch and platform.
 - The API enforces one **100-second interval per device**, starting at the actual send. Time
@@ -176,8 +220,10 @@ is counted from the end of that lease.
 
 If a send remains unconfirmed, the device may wait up to 100 seconds after the last possible
 send before taking a different task. Keep the evidence directory on a filesystem supporting
-directory sync, and synchronize node and database clocks; investigate a rejected send timestamp
-without converting it to `not_sent`.
+directory sync. Lease and heartbeat responses supply server time through the HTTP `Date` header.
+The node uses a monotonic deadline for sending and preserves its actual local UTC send timestamp.
+The deadline is 3 seconds before the lease expiry: the header is cut to whole seconds, the
+server's clock for it can lag by about a second, and the tap takes time.
 
 For rollback, stop issuing new leases first. Drain or reconcile pending sends, answers and failures;
 preserve the evidence directory, attempt history and settlements. Do not reset completed tasks.
@@ -196,5 +242,32 @@ that the control plane received a result.
 
 JSON lines with identifiers, codes and counts only, never question or answer text. Useful
 events: `app_bindings_reported` (active / stopped / unhealthy bindings), `app_task_leased`,
-`app_task_attempted`, `app_result_submitted` (`disposition`), `app_failure_reported`,
-`app_lease_failed`, `app_result_submit_failed`, `app_node_stopped`.
+`app_task_attempted`, `app_sent_reported` (`disposition`), `app_sent_report_failed` (`kind`,
+`code`), `app_result_submitted` (`disposition`, `sampleId`), `app_failure_reported`,
+`app_lease_failed`, `app_result_submit_failed` (`kind`, `code`), `app_node_stopped`.
+
+A healthy task shows `app_sent_reported` with `accepted` a few seconds after the send, then
+`app_result_submitted` with `accepted` and a `sampleId`.
+
+On HTTP 401, `app_terminal_reauthorization_required` tells the operator to obtain a new code,
+activate this terminal and restart `serve`. Pending sends, failures and answers survive the
+restart. A disabled node (403) checks back at the report interval. A rate-limited node (429)
+waits for `Retry-After`. With `credentialSource` `environment` the 401 message also says to
+remove the two identity variables.
+
+When the node is disabled while a question is in flight, that attempt is aborted at its next
+heartbeat time (a third of the lease), whichever request learned of it first. Its failure
+report is kept in the task state and delivered after the node is enabled again.
+
+The node retries a captured answer while the control plane is unreachable or refuses the node
+itself (401, 403, 429), until it receives `accepted`, `duplicate`, `stale` or HTTP 409. A
+refusal of the answer's own body is not retried: HTTP 400, 404, 413 or 422, or a body the
+collector's contract rejects before sending (for example an answer over the size limit). The
+node logs `app_result_submit_abandoned` once with the reason, records it under
+`deliveryConflicts.result` in the task state and keeps the record on disk for an operator to
+inspect.
+
+`INVALID_SENT_AT` (HTTP 409) indicates incompatible send facts for this lease, such as two
+different timestamps or a previous `not_sent` report. Check the saved task state, original
+record and lease version. The node records the conflict in `deliveryConflicts` and keeps the
+original evidence. The server uses its own timestamps for lease decisions.

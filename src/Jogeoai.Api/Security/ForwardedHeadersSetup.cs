@@ -28,6 +28,8 @@ public sealed record ForwardedHeadersSettings(
 /// </summary>
 public static class ForwardedHeadersSetup
 {
+    internal static readonly object TrustedPeerKey = new();
+
     /// <summary>配置节名称。</summary>
     public const string SectionName = "ForwardedHeaders";
 
@@ -107,7 +109,16 @@ public static class ForwardedHeadersSetup
         // 这样的对端不是“已配置的受信代理”，所以只有对端地址存在时才进入框架中间件。
         return app.UseWhen(
             context => context.Connection.RemoteIpAddress is not null,
-            branch => branch.UseForwardedHeaders(options));
+            branch =>
+            {
+                branch.Use((context, next) =>
+                {
+                    if (CollectorRateLimit.IsTrustedProxy(settings, context.Connection.RemoteIpAddress!))
+                        context.Items[TrustedPeerKey] = true;
+                    return next(context);
+                });
+                branch.UseForwardedHeaders(options);
+            });
     }
 
     /// <summary>

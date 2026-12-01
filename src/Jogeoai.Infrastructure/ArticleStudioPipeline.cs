@@ -8,7 +8,8 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// 文章创作六阶段管线（pipeline = studio_v1）。阶段 1–4 失败或无数据只记录 skipped / failed 及原因，不阻断生成；
-/// 阶段 6 失败抛出原异常，由 Worker 按现有规则重试或释放积分。重试时跳过已完成的阶段并复用其持久化产物。
+/// 阶段 3 与阶段 6 按文章模型列表经 <see cref="ArticleModelFallback"/> 依次回退（阶段 3 总时长 120 秒）；阶段 4 联网搜索继续使用
+/// deepseek-article 研究配置。阶段 6 失败抛出原异常，由 Worker 按现有规则重试或释放积分。重试时跳过已完成的阶段并复用其持久化产物。
 /// 引用源正文与联网搜索结果全部作为不可信内容进入生成，永不作为品牌事实。
 /// </summary>
 public sealed class ArticleStudioPipeline(
@@ -23,8 +24,11 @@ public sealed class ArticleStudioPipeline(
 {
     private const int FetchConcurrency = 4;
     private static readonly TimeSpan FetchTimeout = TimeSpan.FromSeconds(30);
+    /// <summary>阶段 3 结构提取的总时长（含模型间回退）。</summary>
+    internal static readonly TimeSpan StructureBudget = TimeSpan.FromSeconds(120);
     private readonly TimeProvider time = clock ?? TimeProvider.System;
     private readonly ILogger log = (ILogger?)logger ?? NullLogger.Instance;
+    private readonly ArticleModelFallback fallback = new((ILogger?)logger);
 
     private sealed record StageOutcome(ArticleStudioStageStatus Status, ArticleStudioStageDetail? Detail = null, string? Output = null)
     {
@@ -36,12 +40,14 @@ public sealed class ArticleStudioPipeline(
 
     /// <summary>执行（或续跑）六个阶段并返回阶段 6 的生成结果。</summary>
     /// <param name="task">已认领的 studio 任务。</param>
-    /// <param name="configuration">deepseek-article 配置。</param>
+    /// <param name="models">可用的文章模型（按优先级排序），用于阶段 3 与阶段 6。</param>
+    /// <param name="webSearch">deepseek-article 研究配置，仅供阶段 4 联网搜索；为空时阶段 4 跳过（provider_not_configured）。</param>
     /// <param name="evidence">提交时冻结的知识依据。</param>
     /// <param name="cancellationToken">执行令牌（含租约丢失与 15 分钟期限）。</param>
-    public async Task<ArticleGenerationResult> RunAsync(ArticleGenerationWorkItem task, ResearchProviderConfiguration configuration,
-        IReadOnlyList<KnowledgeEvidenceView> evidence, CancellationToken cancellationToken)
+    public async Task<ArticleGenerationResult> RunAsync(ArticleGenerationWorkItem task, IReadOnlyList<ArticleModelConfiguration> models,
+        ResearchProviderConfiguration? webSearch, IReadOnlyList<KnowledgeEvidenceView> evidence, CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(models);
         var snapshot = await store.GetStudioSnapshotAsync(task.TenantId, task.BatchId, cancellationToken);
         var promptId = task.PromptId ?? snapshot?.PromptId;
         var goal = task.OptimizationGoal ?? snapshot?.Goal ?? ArticleOptimizationGoal.Mention;
@@ -126,8 +132,20 @@ public sealed class ArticleStudioPipeline(
             await ExecuteAsync(task, ArticleStudioStageKey.Structure, async token =>
             {
                 if (readable.Length == 0) return StageOutcome.Skip("no_fetched_content", 0);
-                extracted = await structure.ExtractAsync(configuration,
-                    new ArticleStructureRequest(question, task.Language, readable, competitorNames), token);
+                var request = new ArticleStructureRequest(question, task.Language, readable, competitorNames);
+                // One 120-second budget covers every model tried; when it runs out the stage fails (never blocks compose).
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(StructureBudget);
+                try
+                {
+                    extracted = (await fallback.RunAsync(models, (model, modelToken) => structure.ExtractAsync(model, request, modelToken),
+                        StructureBudget, ArticleModelFallback.StructureOperation, task.TaskId, budget.Token)).Value;
+                }
+                catch (OperationCanceledException) when (budget.IsCancellationRequested && !token.IsCancellationRequested)
+                {
+                    // The shared budget ran out (not the Worker deadline or lease): record the stage-specific timeout code.
+                    throw new CollectorStoreException("STRUCTURE_TIMEOUT", "结构提取超时。", 503);
+                }
                 return new StageOutcome(ArticleStudioStageStatus.Succeeded, new ArticleStudioStageDetail(ItemCount: readable.Length), extracted);
             }, "structure_failed", cancellationToken);
             insights = extracted;
@@ -147,7 +165,8 @@ public sealed class ArticleStudioPipeline(
             var results = new List<ArticleStudioSourceRecord>();
             await ExecuteAsync(task, ArticleStudioStageKey.WebResearch, async token =>
             {
-                var result = await webResearch.ResearchAsync(configuration,
+                if (webSearch is null) return StageOutcome.Skip("provider_not_configured");
+                var result = await webResearch.ResearchAsync(webSearch,
                     new ArticleWebResearchRequest(question, task.Language, goal, competitorNames), token);
                 if (result.Skipped) return StageOutcome.Skip(result.SkipReason ?? "provider_not_configured");
                 results.AddRange(result.Results.Select((item, index) => new ArticleStudioSourceRecord(ArticleStudioSourceKind.WebSearch,
@@ -177,7 +196,8 @@ public sealed class ArticleStudioPipeline(
         ArticleGenerationResult? generated = null;
         await ExecuteAsync(task, ArticleStudioStageKey.Compose, async token =>
         {
-            generated = await provider.GenerateStudioAsync(task, configuration, evidence, compose, token);
+            generated = (await fallback.RunAsync(models, (model, modelToken) => provider.GenerateStudioAsync(task, model, evidence, compose, modelToken),
+                null, ArticleModelFallback.GenerationOperation, task.TaskId, token)).Value;
             return new StageOutcome(ArticleStudioStageStatus.Succeeded);
         }, "compose_failed", cancellationToken, propagate: true);
         return generated!;

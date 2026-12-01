@@ -54,6 +54,7 @@ public sealed partial class AppCollectorPoolStore
     private static async Task<CollectorResultResponse?> SubmitAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string hash,
         string citations, string? queries, bool lastAttempt, CancellationToken ct)
     {
+        await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
         var task = ("@task", (object)command.TaskId.ToString());
         var glance = await QuerySingleAsync(c, t, "SELECT BIN_TO_UUID(lease_app_binding_id), channel FROM collector_tasks WHERE id = UUID_TO_BIN(@task);", ct, task);
         // A web task is not an App task: the App route does not say whether it exists.
@@ -69,7 +70,7 @@ public sealed partial class AppCollectorPoolStore
         var row = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(run_id), BIN_TO_UUID(check_id), status, lease_owner, lease_version,
                    (lease_until IS NOT NULL AND lease_until > UTC_TIMESTAMP(6)), BIN_TO_UUID(lease_app_binding_id), question_snapshot,
-                   COALESCE(prompt_rule_version, 0), region
+                   COALESCE(prompt_rule_version, 0), region, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ')
             FROM collector_tasks WHERE id = UUID_TO_BIN(@task) FOR UPDATE;
             """, ct, task) ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
         var moved = !string.Equals(row[7], glance[0], StringComparison.OrdinalIgnoreCase);
@@ -105,6 +106,19 @@ public sealed partial class AppCollectorPoolStore
             && (row[3] is "leased" or "collecting") && string.Equals(row[4], command.NodeId, StringComparison.Ordinal)
             && Int(row[5]) == command.LeaseVersion && Flag(row[6]) && check is not null && (check[0] is "pending" or "running");
 
+        // An expired submission is audit-only. It retains the client times as reported metadata and its server receipt time.
+        DateTimeOffset? sampleSentAt = null;
+        var sampleCompletedAt = ParseIso(row[11]);
+        if (live)
+        {
+            var send = await RecordSendAsync(c, t, new AppSentCommand(command.NodeId, binding!.Id, command.TaskId, command.LeaseVersion,
+                command.SentAt), true, ct);
+            if (send.Disposition == "stale")
+                throw new CollectorStoreException("ATTEMPT_NOT_FOUND", "无法核实设备尝试，必须先处理旧租约。", 409);
+            (sampleSentAt, sampleCompletedAt) = SampleTimes(send.LeasedAt, send.PreviouslySentAt, send.ReceivedAt,
+                command.CompletedAt - command.SentAt);
+        }
+
         await ExecuteAsync(c, t, """
             INSERT INTO collector_result_submissions
                 (id, tenant_id, collector_task_id, lease_version, node_id, region, idempotency_key, payload_hash, disposition,
@@ -116,7 +130,8 @@ public sealed partial class AppCollectorPoolStore
             ("@answer", command.AnswerText), ("@citations", citations), ("@revision", command.CollectorBuildRevision),
             ("@metadata", JsonSerializer.Serialize(new
             {
-                channel = AppChannel, sentAt = command.SentAt.UtcDateTime, citationsStatus = AppContractNames.ToStorage(command.CitationsStatus),
+                channel = AppChannel, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
+                reportedCompletedAt = command.CompletedAt.UtcDateTime, citationsStatus = AppContractNames.ToStorage(command.CitationsStatus),
                 citationsIssue = command.CitationsIssue,
                 searchState = new
                 {
@@ -126,7 +141,7 @@ public sealed partial class AppCollectorPoolStore
                 device = new { deviceId = command.DeviceId, androidVersion = command.AndroidVersion, abi = command.Abi },
                 app = new { package = command.AppPackage, version = command.AppVersion },
                 screenshotSha256 = command.ScreenshotSha256,
-            }, Stored)), ("@completed", command.CompletedAt.UtcDateTime));
+            }, Stored)), ("@completed", sampleCompletedAt.UtcDateTime));
         if (!live)
         {
             await InsertResultAttemptAsync(c, t, command, row, "stale", hash, null, ct);
@@ -136,8 +151,6 @@ public sealed partial class AppCollectorPoolStore
         // Credits first (the account row), then the check, the analysis state and the run. A check without a held
         // reservation (it should not exist) is still a valid sample: it is recorded and nothing is charged.
         var lease = binding!;
-        if (await RecordSendAsync(c, t, new AppSentCommand(command.NodeId, lease.Id, command.TaskId, command.LeaseVersion, command.SentAt), true, ct) == "stale")
-            throw new CollectorStoreException("ATTEMPT_NOT_FOUND", "无法核实设备尝试，必须先处理旧租约。", 409);
         if (!await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct))
             await InsertEventAsync(c, t, new AppEvent("result_without_reservation", NodeActor(command.NodeId), command.NodeId, lease.Id,
                 TaskId: command.TaskId, Detail: new { checkId, leaseVersion = command.LeaseVersion }), ct);
@@ -159,7 +172,7 @@ public sealed partial class AppCollectorPoolStore
             ("@evidence", AppChannelDefinition.EvidenceClass), ("@queries", queries),
             ("@availability", command.SearchQueries is null ? null : command.SearchQueries.Count > 0 ? "available" : "empty"),
             ("@node", command.NodeId), ("@region", row[10]), ("@revision", command.CollectorBuildRevision),
-            ("@completed", command.CompletedAt.UtcDateTime), ("@hash", hash), ("@binding", lease.Id.ToString()), ("@app", metadata),
+            ("@completed", sampleCompletedAt.UtcDateTime), ("@hash", hash), ("@binding", lease.Id.ToString()), ("@app", metadata),
             ("@check", checkId.ToString()), ("@tenant", tenantId.ToString()));
         // Only sources with a usable URL enter the citation table, numbered in the order they were shown (as the web intake does).
         for (var i = 0; i < withUrl.Count; i++)
@@ -180,6 +193,16 @@ public sealed partial class AppCollectorPoolStore
         await AnalysisEnqueue.QueueAsync(c, t, checkId, ct);
         await AppCollectionStore.UpdateRunStatusAsync(c, t, runId, ct);
         return new CollectorResultResponse(CollectorResultDisposition.Accepted, checkId);
+    }
+
+    // Bound the duration before arithmetic: even the full representable range of client timestamps cannot overflow server time.
+    internal static (DateTimeOffset SentAt, DateTimeOffset CompletedAt) SampleTimes(DateTimeOffset leasedAt, DateTimeOffset? priorReceipt,
+        DateTimeOffset receivedAt, TimeSpan reportedDuration)
+    {
+        var duration = reportedDuration > TimeSpan.Zero ? reportedDuration : TimeSpan.Zero;
+        if (priorReceipt is { } sentAt)
+            return (sentAt, receivedAt - sentAt <= duration ? receivedAt : sentAt + duration);
+        return (receivedAt - leasedAt <= duration ? leasedAt : receivedAt - duration, receivedAt);
     }
 
     /// <summary>

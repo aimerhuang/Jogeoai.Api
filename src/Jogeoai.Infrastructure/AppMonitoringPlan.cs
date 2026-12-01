@@ -7,12 +7,16 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// The App channel's weekly plan (design 4.1, KD-24): one <c>collection_schedules</c> row per brand, named
-/// <see cref="PromptMonitoringIdentity.AppScheduleName"/>, daily at <see cref="PromptMonitoringIdentity.AppLocalTime"/>.
-/// It is independent of the 09:01 main plan: a brand may have either plan or both. Its snapshot holds App cells only and
-/// is written with its own SQL — it never goes through <c>CollectionScheduleStore.Normalize</c>, which refuses providers
-/// outside the API registry. Nothing here creates a run, a slot, a collector task or a credit reservation: a due slot is
-/// left pending and <see cref="AppCollectionStore.CreateCycleRunAsync"/> expands it into the weekly cycle run.
+/// The App channel's plans (design 4.1, KD-24): one <c>collection_schedules</c> row per brand, named
+/// <see cref="PromptMonitoringIdentity.AppScheduleName"/>, daily at <see cref="PromptMonitoringIdentity.AppLocalTime"/>, plus,
+/// only while the brand has an enabled twice_daily App target, the App evening plan
+/// <see cref="PromptMonitoringIdentity.AppEveningScheduleName"/> at <see cref="PromptMonitoringIdentity.AppEveningLocalTime"/>
+/// (11-30-monitoring-unified-frequency). Each App target is due at these slots by its own frequency
+/// (<see cref="MonitoringFrequencyRules.IsDue"/>). The App plan is independent of the 09:01 main plan: a brand may have
+/// either plan or both. Their snapshots hold App cells only and are written with their own SQL — they never go through
+/// <c>CollectionScheduleStore.Normalize</c>, which refuses providers outside the API registry. Nothing here creates a run,
+/// a collector task or a credit reservation: a due slot is left pending and <see cref="AppCollectionStore.CreateCycleRunAsync"/>
+/// expands it into the cycle run.
 /// A tenant the App channel is not open for (Collector:AppTenantIds) is never read or written by this class.
 /// </summary>
 internal static class AppMonitoringPlan
@@ -56,15 +60,18 @@ internal static class AppMonitoringPlan
     internal static bool MirroredEnabled(bool? mainEnabled, bool appEnabled) => mainEnabled ?? appEnabled;
 
     /// <summary>
-    /// Decides one App slot. Skipped, in this order: tenant not open → <see cref="NotOpenCode"/>; main plan paused →
-    /// <see cref="MainPausedCode"/>; no App target due on <paramref name="slotLocalDate"/> → MONITORING_NOT_DUE; more than
-    /// 200 prompts → MONITORING_TOO_LARGE; no prompt × due target pair → MONITORING_SELECTION_EMPTY. Otherwise the slot is
-    /// left pending with the due selection frozen. The 20-target and 1000-check limits of the API round do not apply.
+    /// Decides one App slot (<paramref name="kind"/>: the 09:11 App slot or the 21:11 App evening slot). Skipped, in this
+    /// order: tenant not open → <see cref="NotOpenCode"/>; main plan paused → <see cref="MainPausedCode"/>; no App target due
+    /// on <paramref name="slotLocalDate"/> → MONITORING_NOT_DUE; more than 200 prompts → MONITORING_TOO_LARGE; no prompt ×
+    /// due target pair → MONITORING_SELECTION_EMPTY. Otherwise the slot is left pending with the due selection frozen. The
+    /// 20-target and 1000-check limits of the API round do not apply.
     /// </summary>
     internal static SlotPlan PlanSlot(bool open, bool? mainEnabled, IReadOnlyList<MonitoringPromptScope> prompts,
-        IReadOnlyList<AutomaticMonitoringSelection.Target> appTargets, DateOnly slotLocalDate)
+        IReadOnlyList<AutomaticMonitoringSelection.Target> appTargets, DateOnly slotLocalDate,
+        MonitoringSlotKind kind = MonitoringSlotKind.App)
     {
-        var due = appTargets.Where(t => MonitoringFrequencyRules.IsDue(t.Frequency, t.Anchor, slotLocalDate, MonitoringSlotKind.App)).ToArray();
+        if (kind is not (MonitoringSlotKind.App or MonitoringSlotKind.AppEvening)) throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
+        var due = appTargets.Where(t => MonitoringFrequencyRules.IsDue(t.Frequency, t.Anchor, slotLocalDate, kind)).ToArray();
         var selected = Snapshot(prompts, due);
         var skip = !open ? NotOpenCode
             : mainEnabled == false ? MainPausedCode
@@ -80,7 +87,7 @@ internal static class AppMonitoringPlan
     {
         NotOpenCode => "App 渠道尚未对该团队开放，本时隙未提交，也未预留积分。",
         MainPausedCode => "品牌监控已暂停，App 时隙未提交，也未预留积分。",
-        AutomaticMonitoringSelection.NotDueCode => "本时隙没有到期的 App 目标（1次/周），未提交，也未预留积分。",
+        AutomaticMonitoringSelection.NotDueCode => "本时隙没有按采集频率到期的 App 目标，未提交，也未预留积分。",
         TooLargeCode => "品牌启用的提问超过 200 个，App 时隙未提交。",
         AutomaticMonitoringSelection.AlreadyCollectedCode => "本时隙的 App 提问与平台已在当前周期内排入采集，未重复提交，也未预留积分。",
         PlatformUnavailableCode => "到期的 App 平台当前都不可用，本时隙未提交，也未预留积分。",
@@ -88,25 +95,30 @@ internal static class AppMonitoringPlan
     };
 
     /// <summary>
-    /// Plans a due App plan slot inside the materialization transaction (the App plan row is already locked). Plain reads
-    /// only. A tenant that is not open is skipped without reading anything; its slot freezes the stored plan snapshot.
+    /// Plans a due App plan or App evening plan slot inside the materialization transaction (the plan row is already
+    /// locked). Plain reads only. A tenant that is not open is skipped without reading anything; its slot freezes the stored
+    /// plan snapshot.
     /// </summary>
     internal static async Task<(string SelectionJson, string? SkipCode)> PlanSlotAsync(MySqlConnection connection, MySqlTransaction tx,
-        Guid tenant, Guid site, bool open, string planSelectionJson, string localSlotKey, CancellationToken ct)
+        Guid tenant, Guid site, bool open, string planSelectionJson, string localSlotKey, CancellationToken ct,
+        MonitoringSlotKind kind = MonitoringSlotKind.App)
     {
         if (!open) return (planSelectionJson, NotOpenCode);
         var main = await MainPlanAsync(connection, tx, tenant, site, ct);
         var targets = await TargetsAsync(connection, tx, tenant, site, ct);
         var prompts = await AutomaticMonitoringSelection.Prompts(connection, tx, tenant, site, ct);
-        var plan = PlanSlot(true, main?.Enabled, prompts, targets, AutomaticMonitoringSelection.SlotLocalDate(localSlotKey));
+        var plan = PlanSlot(true, main?.Enabled, prompts, targets, AutomaticMonitoringSelection.SlotLocalDate(localSlotKey), kind);
         return (JsonSerializer.Serialize(plan.Selected, Json), plan.SkipCode);
     }
 
-    /// <summary>The brand's enabled App targets (known platforms only) with their weekly anchor; empty before 047.</summary>
+    /// <summary>
+    /// The brand's enabled App targets (known platforms only) with their frequency and anchor; empty before 047. A frequency
+    /// that cannot be parsed reads as <see cref="AppChannelDefinition.DefaultFrequency"/> (weekly).
+    /// </summary>
     internal static async Task<IReadOnlyList<AutomaticMonitoringSelection.Target>> TargetsAsync(MySqlConnection connection,
         MySqlTransaction? tx, Guid tenant, Guid site, CancellationToken ct)
     {
-        // App targets are weekly, which cannot be stored before 047.
+        // App targets carry a frequency and an anchor, which cannot be stored before 047.
         if (!await AnswerModeSchema.IsMigratedAsync(connection, tx, ct)) return [];
         await using var query = Scoped(connection, tx, """
             SELECT BIN_TO_UUID(id), engine, monitoring_enabled_at, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')
@@ -125,7 +137,7 @@ internal static class AppMonitoringPlan
                     AppChannelDefinition.Country, null),
                 reader.IsDBNull(2) ? null : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc)),
                 MonitoringFrequencyRules.TryParse(reader.IsDBNull(3) ? null : reader.GetString(3), out var frequency)
-                    ? frequency : AppChannelDefinition.Frequency,
+                    ? frequency : AppChannelDefinition.DefaultFrequency,
                 reader.IsDBNull(4) ? null : DateOnly.ParseExact(reader.GetString(4), "yyyy-MM-dd", CultureInfo.InvariantCulture)));
         }
         return result;
@@ -141,8 +153,9 @@ internal static class AppMonitoringPlan
     /// <item>Existing plan: the snapshot is refreshed, and the version only moves when something changed. With a main plan
     /// the enabled flag and the zone follow it; without one they are left alone. A brand without enabled App targets keeps
     /// its plan and its flag (its slots simply have nothing due).</item>
+    /// <item>App evening plan (21:11), in the same transaction: see <see cref="ReconcileEveningAsync"/>.</item>
     /// </list>
-    /// Lock order: site → App plan row. Does nothing for a tenant the App channel is not open for.
+    /// Lock order: site → App plan row → App evening plan row. Does nothing for a tenant the App channel is not open for.
     /// </summary>
     internal static async Task ReconcileAsync(MySqlDatabase database, Guid tenant, Guid site, bool open, bool starting, CancellationToken ct)
     {
@@ -180,7 +193,8 @@ internal static class AppMonitoringPlan
             }
         }
         if (appId is null && (targets.Count == 0 || !(starting || main is not null))) return;
-        var selection = Snapshot(await AutomaticMonitoringSelection.Prompts(connection, tx, tenant, site, ct), targets);
+        var prompts = await AutomaticMonitoringSelection.Prompts(connection, tx, tenant, site, ct);
+        var selection = Snapshot(prompts, targets);
         var json = JsonSerializer.Serialize(selection, Json);
         var now = DateTimeOffset.UtcNow;
         if (appId is null)
@@ -207,6 +221,7 @@ internal static class AppMonitoringPlan
             insert.Parameters.AddWithValue("@now", now.UtcDateTime);
             await insert.ExecuteNonQueryAsync(ct);
             if (start) await TryInsertInstantSlotAsync(connection, tx, tenant, site, planId, planZone, json, selection, now, ct);
+            await ReconcileEveningAsync(connection, tx, tenant, site, start, planZone, prompts, targets, now, ct);
             await tx.CommitAsync(ct);
             return;
         }
@@ -218,6 +233,7 @@ internal static class AppMonitoringPlan
             && CollectionIdentity.SelectionHash(old) == CollectionIdentity.SelectionHash(selection))
         {
             if (wanted) await TryInsertInstantSlotAsync(connection, tx, tenant, site, appId.Value, zone, json, selection, now, ct);
+            await ReconcileEveningAsync(connection, tx, tenant, site, wanted, zone, prompts, targets, now, ct);
             await tx.CommitAsync(ct);
             return;
         }
@@ -236,7 +252,92 @@ internal static class AppMonitoringPlan
         update.Parameters.AddWithValue("@now", now.UtcDateTime);
         await update.ExecuteNonQueryAsync(ct);
         if (wanted) await TryInsertInstantSlotAsync(connection, tx, tenant, site, appId.Value, newZone, json, selection, now, ct);
+        await ReconcileEveningAsync(connection, tx, tenant, site, wanted, newZone, prompts, targets, now, ct);
         await tx.CommitAsync(ct);
+    }
+
+    /// <summary>
+    /// The App evening plan (21:11) exists only for twice_daily App targets, the way the API night plan exists for twice_daily
+    /// API cells: created (daily, in the App plan's zone) or enabled while the App plan is enabled and at least one enabled App
+    /// target is twice_daily, disabled otherwise. Its enabled flag and zone follow the App plan (which itself follows the main
+    /// plan); enabling or re-zoning starts at the next 21:11 after now (no catch-up and no instant slot: the App plan's instant
+    /// slot covers a newly enabled target up to its next due slot). The snapshot is the App selection restricted to the
+    /// twice_daily targets. Runs inside the App plan's reconcile transaction, after the App plan row is locked.
+    /// </summary>
+    private static async Task ReconcileEveningAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant, Guid site,
+        bool appEnabled, string zoneId, IReadOnlyList<MonitoringPromptScope> prompts,
+        IReadOnlyList<AutomaticMonitoringSelection.Target> targets, DateTimeOffset now, CancellationToken ct)
+    {
+        var twiceDaily = targets.Where(t => t.Frequency == MonitoringFrequency.TwiceDaily).ToArray();
+        var wanted = appEnabled && twiceDaily.Length > 0;
+        Guid? eveningId = null;
+        var enabled = false;
+        var zone = "";
+        CollectionScheduleSelection? old = null;
+        await using (var query = Scoped(connection, tx, """
+            SELECT BIN_TO_UUID(id), enabled, time_zone, selection_snapshot FROM collection_schedules
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+            """, tenant, site))
+        {
+            query.Parameters.AddWithValue("@name", PromptMonitoringIdentity.AppEveningScheduleName);
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+            {
+                eveningId = Guid.Parse(reader.GetString(0));
+                enabled = reader.GetBoolean(1);
+                zone = reader.GetString(2);
+                old = JsonSerializer.Deserialize<CollectionScheduleSelection>(reader.GetString(3), Json);
+            }
+        }
+        if (eveningId is null && !wanted) return;
+        if (!wanted)
+        {
+            if (!enabled) return;
+            await using var disable = new MySqlCommand("""
+                UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL, version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);
+                """, connection, tx);
+            disable.Parameters.AddWithValue("@id", eveningId!.Value.ToString());
+            disable.Parameters.AddWithValue("@now", now.UtcDateTime);
+            await disable.ExecuteNonQueryAsync(ct);
+            return;
+        }
+        var selection = Snapshot(prompts, twiceDaily);
+        var json = JsonSerializer.Serialize(selection, Json);
+        var next = NextSlot(zoneId, now, PromptMonitoringIdentity.AppEveningLocalTime);
+        if (eveningId is null)
+        {
+            await using var insert = new MySqlCommand("""
+                INSERT INTO collection_schedules
+                    (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone,
+                     selection_snapshot, enabled, next_slot_at, missed_slots, created_at, updated_at)
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @name, 'daily', NULL,
+                        @local, @zone, @selection, TRUE, @next, 0, @now, @now);
+                """, connection, tx);
+            insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString());
+            insert.Parameters.AddWithValue("@tenant", tenant.ToString());
+            insert.Parameters.AddWithValue("@site", site.ToString());
+            insert.Parameters.AddWithValue("@name", PromptMonitoringIdentity.AppEveningScheduleName);
+            insert.Parameters.AddWithValue("@local", PromptMonitoringIdentity.AppEveningLocalTime);
+            insert.Parameters.AddWithValue("@zone", zoneId);
+            insert.Parameters.AddWithValue("@selection", json);
+            insert.Parameters.AddWithValue("@next", next.UtcDateTime);
+            insert.Parameters.AddWithValue("@now", now.UtcDateTime);
+            await insert.ExecuteNonQueryAsync(ct);
+            return;
+        }
+        // An enabled plan keeps its pending next slot unless the zone moved; a re-enabled plan starts at the next 21:11.
+        var retime = !enabled || !string.Equals(zone, zoneId, StringComparison.Ordinal);
+        if (!retime && old is not null && CollectionIdentity.SelectionHash(old) == CollectionIdentity.SelectionHash(selection)) return;
+        await using var update = new MySqlCommand($"""
+            UPDATE collection_schedules SET enabled=TRUE, time_zone=@zone, selection_snapshot=@selection,
+                {(retime ? "next_slot_at=@next, " : "")}version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);
+            """, connection, tx);
+        update.Parameters.AddWithValue("@id", eveningId.Value.ToString());
+        update.Parameters.AddWithValue("@zone", zoneId);
+        update.Parameters.AddWithValue("@selection", json);
+        update.Parameters.AddWithValue("@next", next.UtcDateTime);
+        update.Parameters.AddWithValue("@now", now.UtcDateTime);
+        await update.ExecuteNonQueryAsync(ct);
     }
 
     /// <summary>
@@ -274,8 +375,11 @@ internal static class AppMonitoringPlan
             await using var reader = await state.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct) || reader.GetBoolean(0) || reader.GetBoolean(1)) return;
         }
+        // Same per-platform deadline bound as the expansion of this instant slot, so a pair whose task was queued under a lower
+        // frequency (longer deadline) gets an instant slot after the frequency is raised.
+        var coverBound = AppCollectionStore.CoverBoundFunc(key, zone, await AppCollectionStore.CadencesAsync(connection, tx, tenant, site, ct));
         var plan = await AppCollectionStore.PlanPairsAsync(connection, tx, tenant, site, selection,
-            AppCycleRules.NominalUtc(key, zone), ct);
+            AppCycleRules.NominalUtc(key, zone), ct, coverBound);
         if (plan.Skip is not null) return;
         await using var insert = new MySqlCommand("""
             INSERT INTO schedule_slots
@@ -306,9 +410,9 @@ internal static class AppMonitoringPlan
         return await reader.ReadAsync(ct) ? new(reader.GetBoolean(0), reader.GetString(1)) : null;
     }
 
-    private static DateTimeOffset NextSlot(string zone, DateTimeOffset now)
+    private static DateTimeOffset NextSlot(string zone, DateTimeOffset now, string localTime = PromptMonitoringIdentity.AppLocalTime)
         => CollectionScheduleCalendar.NextAfter("daily", null,
-            CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppLocalTime),
+            CollectionScheduleCalendar.ParseLocalTime(localTime),
             CollectionScheduleCalendar.ParseTimeZone(zone), now);
 
     // Same fallback as the frequency anchors (ManagementStore.BrandLocalDate): an invalid brand zone reads as Asia/Shanghai.

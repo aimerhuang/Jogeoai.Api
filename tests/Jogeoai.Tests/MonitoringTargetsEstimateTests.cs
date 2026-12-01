@@ -136,6 +136,51 @@ public sealed class MonitoringTargetsEstimateTests
     }
 
     [Fact]
+    public void EveryThreeDaysCountsSevenThirdsAWeekAndIsDueOnlyOnTheThreeDayGrid()
+    {
+        // 3 prompts × 7/3 = 7 checks a week (two decimals, never 6.999…), 70 credits.
+        var cells = Cells(Monday, DeepSeek with { Frequency = MonitoringFrequency.EveryThreeDays });
+        var estimate = PromptMonitoringScale.EstimateTargets(Snapshot(1, All(), All(), All()), cells, new HashSet<string>(), BeforeMain, Shanghai, 10_000m);
+        Assert.Equal((7m, 70m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
+        var cell = Assert.Single(estimate.Cells);
+        Assert.Equal((MonitoringFrequency.EveryThreeDays, 7m / 3m, 3), (cell.Frequency, cell.WeeklyRuns, cell.PromptCount));
+        // 1 prompt: 2.33 a week; with a daily cell next to it 7 + 2.33.
+        Assert.Equal(2.33m, PromptMonitoringScale.EstimateTargets(Snapshot(1, All()), cells, new HashSet<string>(), BeforeMain, Shanghai, 0m).WeeklyChecks);
+        var mixed = Cells(Monday, ChatGpt, DeepSeek with { Frequency = MonitoringFrequency.EveryThreeDays });
+        Assert.Equal(9.33m, PromptMonitoringScale.EstimateTargets(Snapshot(1, All()), mixed, new HashSet<string>(), BeforeMain, Shanghai, 0m).WeeklyChecks);
+
+        // Newly enabled → anchored today (Monday): due at today's 09:01, not at Tuesday's.
+        Assert.Equal(Monday, cells[0].Anchor);
+        Assert.Equal(2L, PromptMonitoringScale.EstimateTargets(Snapshot(1, All()), mixed, new HashSet<string>(), BeforeMain, Shanghai, 0m).NextSlotChecks);
+        Assert.Equal(1L, PromptMonitoringScale.EstimateTargets(Snapshot(1, All()), mixed, new HashSet<string>(), AfterMain, Shanghai, 0m).NextSlotChecks);
+    }
+
+    [Fact]
+    public void ProjectedAnchorsMoveForASwitchToEveryThreeDaysAndAreKeptWhileItStays()
+    {
+        var anchor = new DateOnly(2026, 11, 2);
+        var existing = new[]
+        {
+            new AutomaticMonitoringSelection.Target(Guid.NewGuid(), new CloroVisibilityTarget("deepseek_api", "deepseek", "zh-CN", "CN", "{}"),
+                DateTimeOffset.UnixEpoch, MonitoringFrequency.Weekly, anchor),
+            new AutomaticMonitoringSelection.Target(Guid.NewGuid(), new CloroVisibilityTarget("deepseek_api", "deepseek", "zh-CN", "CN", "{}", "deep"),
+                DateTimeOffset.UnixEpoch, MonitoringFrequency.EveryThreeDays, anchor),
+        };
+        var drafts = ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0,
+        [
+            DeepSeek with { Frequency = MonitoringFrequency.EveryThreeDays },                                    // weekly → every_three_days: today
+            DeepSeek with { AnswerMode = AnswerMode.Deep, Frequency = MonitoringFrequency.EveryThreeDays },     // unchanged: keep
+        ]), false);
+        var cells = PromptMonitoringScale.ProjectCells(drafts, existing, Monday);
+        Assert.Equal(Monday, Assert.Single(cells, c => c.Mode == AnswerMode.Fast).Anchor);
+        Assert.Equal(anchor, Assert.Single(cells, c => c.Key == DeepKey).Anchor);
+        // every_three_days → daily keeps the old anchor (daily ignores it), like every_other_day → daily.
+        var toDaily = PromptMonitoringScale.ProjectCells(ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0,
+            [DeepSeek with { AnswerMode = AnswerMode.Deep }]), false), existing, Monday);
+        Assert.Equal(anchor, Assert.Single(toDaily).Anchor);
+    }
+
+    [Fact]
     public void BlockersReportSizeMissingTargetsAndRuntimeUnsupportedModes()
     {
         var countries = new[] { "US", "GB", "DE", "FR" };

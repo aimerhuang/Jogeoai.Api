@@ -19,7 +19,7 @@ public sealed record AppResultCitation(string Title, string? Site, string? Url, 
 /// <param name="IdempotencyKey">幂等键，8–191 个字符；同一任务同一幂等键只接受一次。</param>
 /// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符。</param>
 /// <param name="SentAt">提问发出的时刻（UTC）。</param>
-/// <param name="CompletedAt">回答采集完成的时刻（UTC），写入检测的采集时间。</param>
+/// <param name="CompletedAt">终端报告的采集完成时刻（UTC），与 SentAt 共同计算耗时。</param>
 /// <param name="AnswerText">完整的回答正文，UTF-8 不超过 1 MiB。</param>
 /// <param name="Citations">引用来源，最多 100 条；读取状态为 read 时非空，否则为空。</param>
 /// <param name="CitationsStatus">引用来源的读取状态。</param>

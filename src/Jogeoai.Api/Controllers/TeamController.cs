@@ -38,7 +38,9 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
 
     /// <summary>
     /// 读取团队默认监控配置（模型 × 回答模式 × 采集频率）及团队内各启用品牌的跟随状态与已启用的监控单元格；所有角色可读，
-    /// canEdit 只对团队所有者或管理员为 true。从未保存过时 configVersion 为 0、cells 为系统基线（ChatGPT 快速回答 1次/天）。
+    /// canEdit 只对团队所有者或管理员为 true。从未保存过时 configVersion 为 0，cells 取主品牌（团队内最早创建的启用品牌）当前启用的
+    /// 监控单元格（defaultSource = main_brand，并返回主品牌标识与名称）；没有主品牌或主品牌没有启用的监控单元格时为系统基线
+    /// （ChatGPT 快速回答 1次/天，defaultSource = baseline）。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">团队默认配置与品牌列表。</response>
@@ -71,7 +73,8 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="409">团队默认配置版本已变化（CONFIG_VERSION_CONFLICT）。</response>
-    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
+    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含 every_three_days（3天1次）单元格、
+    /// 或含 weekly 以外频率（含省略频率时的 daily）的 App 单元格（provider=app_collector），而迁移 055 尚未部署（FREQUENCY_SCHEMA_NOT_MIGRATED）。</response>
     [HttpPut("monitoring-config")]
     [ProducesResponseType(typeof(TeamMonitoringConfigView), StatusCodes.Status200OK)]
     [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]

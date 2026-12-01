@@ -4,9 +4,10 @@ namespace Jogeoai.Domain;
 /// <param name="Provider">API 回答 Provider（如 cloro、deepseek_api）；只能是可参与每日监控的 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="Engine">模型（引擎）标识，必须属于该 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="AnswerMode">回答模式；省略为该 Provider 的默认模式（见目录 defaultAnswerMode）。不受支持返回 400 ANSWER_MODE_UNSUPPORTED。</param>
-/// <param name="Frequency">采集频率；省略为 daily（1次/天）。取值无效返回 400 FREQUENCY_INVALID。
-/// App 单元格（provider=app_collector，engine 为平台代码，answerMode 只能为 fast 或省略）的频率固定为 weekly，必须显式传 weekly，
-/// 省略或其他取值返回 400 FREQUENCY_INVALID；同步到品牌时固定为 CN / zh-CN，不取品牌的地区。</param>
+/// <param name="Frequency">采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。取值无效返回 400 FREQUENCY_INVALID；
+/// 迁移 055 未部署时，every_three_days（3天1次），以及 App 单元格 weekly 以外的频率（含省略时的 daily），保存返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
+/// App 单元格（provider=app_collector，engine 为平台代码，answerMode 只能为 fast 或省略）同样接受这五种频率，省略为 daily；
+/// 同步到品牌时固定为 CN / zh-CN，不取品牌的地区。</param>
 public sealed record TeamMonitoringCellWrite(string Provider, string Engine, AnswerMode? AnswerMode = null,
     MonitoringFrequency Frequency = MonitoringFrequency.Daily);
 
@@ -23,35 +24,57 @@ public sealed record TeamMonitoringCellView(string Provider, string Engine, stri
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="FollowsTeamDefault">是否跟随团队默认监控配置：true = 跟随，false = 单独配置。</param>
-/// <param name="MonitoringStarted">品牌监控是否已开启：09:01 主计划存在且启用；对已开放 App 渠道的团队，只有 App 每周计划（存在且启用）的品牌也算已开启。</param>
+/// <param name="MonitoringStarted">品牌监控是否已开启：09:01 主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
 /// <param name="TargetConfigVersion">品牌目标配置版本；恢复跟随（follow-default）与保存品牌目标时作为 expectedVersion。</param>
 /// <param name="Cells">品牌当前启用的可监控单元格（同一模型多个地区时去重），按目录顺序排列。</param>
 public sealed record TeamMonitoringBrandView(Guid SiteId, string DisplayName, bool FollowsTeamDefault, bool MonitoringStarted,
     uint TargetConfigVersion, IReadOnlyList<TeamMonitoringCellView> Cells);
 
+/// <summary>团队默认监控配置单元格的来源。</summary>
+public enum TeamMonitoringDefaultSource
+{
+    /// <summary>团队已保存的默认配置（configVersion ≥ 1）。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("saved")]
+    Saved,
+
+    /// <summary>团队从未保存过默认配置，取主品牌（团队内最早创建的启用品牌）当前启用的监控单元格。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("main_brand")]
+    MainBrand,
+
+    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（ChatGPT 快速回答 1次/天）。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("baseline")]
+    Baseline,
+}
+
 /// <summary>团队默认监控配置及团队内各启用品牌的跟随状态。</summary>
-/// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 cells 为系统基线（ChatGPT 快速回答 1次/天），保存时 expectedVersion 传 0。</param>
+/// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 cells 为主品牌（团队内最早创建的启用品牌）当前启用的监控单元格，
+/// 主品牌不存在或没有启用的监控单元格时为系统基线（ChatGPT 快速回答 1次/天），见 defaultSource；保存时 expectedVersion 传 0。</param>
 /// <param name="CanEdit">当前用户能否修改团队默认配置（团队所有者或管理员）。</param>
-/// <param name="Cells">团队默认配置的单元格，按目录顺序排列。</param>
+/// <param name="Cells">团队默认配置的单元格，按目录顺序排列。从未保存过时与恢复跟随、新品牌首次开启监控使用的单元格相同。</param>
 /// <param name="Brands">团队内的启用品牌，按创建时间排序。</param>
+/// <param name="DefaultSource">cells 的来源：saved = 已保存的团队默认配置；main_brand = 从未保存过，取主品牌的配置；baseline = 从未保存过且主品牌没有可用配置，取系统基线。</param>
+/// <param name="MainBrandSiteId">defaultSource 为 main_brand 时为主品牌的工作区标识，其他情况为空。</param>
+/// <param name="MainBrandDisplayName">defaultSource 为 main_brand 时为主品牌名称（用于提示「当前显示主品牌「X」的配置」），其他情况为空。</param>
 public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, IReadOnlyList<TeamMonitoringCellView> Cells,
-    IReadOnlyList<TeamMonitoringBrandView> Brands);
+    IReadOnlyList<TeamMonitoringBrandView> Brands, TeamMonitoringDefaultSource DefaultSource = TeamMonitoringDefaultSource.Saved,
+    Guid? MainBrandSiteId = null, string? MainBrandDisplayName = null);
 
 /// <summary>保存团队默认监控配置的请求；保存后在同一事务内同步到所有跟随的启用品牌。</summary>
 /// <param name="ExpectedVersion">当前团队默认配置版本（从未保存过时为 0）；不一致返回 409 CONFIG_VERSION_CONFLICT。</param>
 /// <param name="Cells">新的完整单元格集合，1–20 个：为空返回 400 MONITORING_TARGETS_REQUIRED，超过 20 个返回 400 MONITORING_TOO_LARGE，
-/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 单元格不计入这 20 个（每个平台最多一个 App 单元格）。</param>
+/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 单元格不计入这 20 个（每个平台最多一个 App 单元格）。
+/// 已保存的、属于全系统停用模型的单元格保存时原样保留，也计入这 20 个：合计超过时返回 400 MONITORING_TOO_LARGE，文案说明保留的隐藏单元格数。</param>
 public sealed record TeamMonitoringConfigWrite(uint ExpectedVersion, IReadOnlyList<TeamMonitoringCellWrite> Cells);
 
 /// <summary>团队默认监控配置草稿的影响预估请求；只计算，不保存。</summary>
-/// <param name="Cells">草稿单元格，校验与保存相同（不因超过 20 个返回 400，而在各品牌的 blockers 中报告）。</param>
+/// <param name="Cells">草稿单元格，校验与保存相同（不因超过 20 个返回 400，而在各品牌的 blockers 中报告；保存时会保留的已停用模型单元格同样计入 20 个）。</param>
 public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<TeamMonitoringCellWrite> Cells);
 
 /// <summary>一个跟随品牌在草稿配置下的预估（与品牌目标预估 POST /sites/{siteId}/targets/estimate 的口径相同）。</summary>
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
-/// <param name="WeeklyChecks">每周检测次数（每2天1次按 3.5 轮计，可能带小数）。</param>
+/// <param name="WeeklyChecks">每周检测次数（每2天1次按 3.5 轮、每3天1次按 7/3 轮计，可能带小数）。</param>
 /// <param name="WeeklyCredits">每周积分。</param>
 /// <param name="NextSlotChecks">下一轮时隙按采集频率过滤后的检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
@@ -82,7 +105,10 @@ public sealed record FollowTeamDefaultRequest(uint ExpectedVersion);
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="Targets">物化后的可监控站点目标（全部启用）。</param>
-public sealed record TeamMonitoringBrandTargets(Guid SiteId, string DisplayName, IReadOnlyList<SiteTargetWrite> Targets);
+/// <param name="TeamTooLarge">草稿中可见的单元格加上团队保存时会保留的已停用模型单元格超过 20 个（团队保存会返回 400 MONITORING_TOO_LARGE）；
+/// 影响预估据此为该品牌报告 MONITORING_TOO_LARGE 阻断项。</param>
+public sealed record TeamMonitoringBrandTargets(Guid SiteId, string DisplayName, IReadOnlyList<SiteTargetWrite> Targets,
+    bool TeamTooLarge = false);
 
 /// <summary>团队默认监控配置的纯函数规则：基线、单元格签名与排序。</summary>
 public static class TeamMonitoringRules
@@ -91,7 +117,7 @@ public static class TeamMonitoringRules
     public const string SchemaNotMigratedCode = "TEAM_MONITORING_SCHEMA_NOT_MIGRATED";
 
     /// <summary>
-    /// 系统基线（团队从未保存默认配置时的虚拟默认配置）：ChatGPT（Cloro）默认模式、1次/天，与首次开启监控的
+    /// 系统基线（团队从未保存默认配置、且主品牌没有启用的监控单元格时的虚拟默认配置）：ChatGPT（Cloro）默认模式、1次/天，与首次开启监控的
     /// <see cref="PromptMonitoringDefaults.Target"/> 选择的模型一致。
     /// </summary>
     public static TeamMonitoringCellWrite Baseline { get; } = new("cloro", "chatgpt");

@@ -24,7 +24,8 @@ public sealed record AppPoolBinding(string NodeId, string DeviceId, string Platf
 /// <param name="PlatformDailyCap">运营设置的平台每日上限；为空表示不设上限（默认）。</param>
 /// <param name="DeviceSecondsPerWeek">各设备每周分给该平台的秒数之和（<see cref="AppCapacityRules.DeviceSecondsByPlatform"/>）。</param>
 /// <param name="TaskDurationSeconds">最近 <see cref="AppCapacityRules.MeasurementWindowDays"/> 天里该平台成功任务的耗时（秒，同一任务同一租约版本 leased 到 accepted）。</param>
-/// <param name="WeeklyDemand">周需求：全部开放租户里启用了该平台 App 目标的品牌的“通过检查的启用提问数”之和。</param>
+/// <param name="WeeklyDemand">周需求：全部开放租户里启用了该平台 App 目标的品牌的“通过检查的启用提问数 × 该目标频率的每周次数”之和
+/// （每周次数不是整数时向上取整；1次/周 即提问数）。</param>
 public sealed record AppPlatformCapacityInput(string Platform, bool Available, IReadOnlyList<AppBindingRate> ActiveBindings,
     int PlatformIntervalSeconds, int? PlatformDailyCap, decimal DeviceSecondsPerWeek, IReadOnlyList<double> TaskDurationSeconds, long WeeklyDemand);
 

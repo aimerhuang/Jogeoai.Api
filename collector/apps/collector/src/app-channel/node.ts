@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type {
+  AppDeviceDetailState,
   AppPlatformCode,
   AppControlPlaneFailureCode,
   AppLeaseEmptyReason,
   AppLeasedTask,
   AppResultSubmission,
 } from "@aivc/contracts";
-import { APP_RESULT_LIMITS, appPlatformCodeSchema, estimatedJsonBytes } from "@aivc/contracts";
+import {
+  APP_RESULT_LIMITS,
+  appDeviceReportRejectionCodeSchema,
+  appPlatformCodeSchema,
+  estimatedJsonBytes,
+} from "@aivc/contracts";
 import type { AttemptRunner } from "./adapter.ts";
 import type { ResolvedBinding } from "./bindings.ts";
 import {
@@ -31,6 +37,8 @@ type RemoteBinding = BindingReportResponse["bindings"][number];
 
 export interface NodeOptions {
   nodeId: string;
+  // Where the terminal identity came from; only shapes the reauthorization hint after a 401.
+  credentialSource?: "environment" | "activation";
   controlPlane: AppControlPlane;
   store: Pick<
     EvidenceStore,
@@ -43,18 +51,20 @@ export interface NodeOptions {
   >;
   // Every binding of the file; only enabled ones are reported and worked.
   bindings: readonly ResolvedBinding[];
-  inspector: Pick<DeviceInspector, "onlineDevices">;
+  inspector: Pick<DeviceInspector, "scanDevices" | "onlineDevices">;
   attempt: AttemptRunner;
   revision: string;
   // Stop request: no new lease; the attempt in flight finishes, or is aborted after `graceMs`.
   stop: AbortSignal;
   leaseSeconds?: number;
   reportIntervalMs?: number;
+  devicePollIntervalMs?: number;
   unavailableBackoffMs?: number;
   graceMs?: number;
   // Longest sleep of an idle device loop, so a binding report's changes are picked up.
   idleMaxMs?: number;
   now?: () => Date;
+  monotonicNow?: () => number;
   sleep?: Sleep;
   log?: Log;
   newAnswerId?: () => string;
@@ -67,13 +77,16 @@ export interface NodeResult {
 
 const DEFAULTS = {
   leaseSeconds: 180,
-  reportIntervalMs: 5 * 60_000,
+  reportIntervalMs: 60_000,
+  devicePollIntervalMs: 15_000,
   unavailableBackoffMs: 60_000,
   graceMs: 10 * 60_000,
   idleMaxMs: 60_000,
 };
 // Applies when a lease is refused without a retry time (403, unexpected 4xx).
 const REFUSED_BACKOFF_MS = 10 * 60_000;
+const elapsedSeconds = (start: number, end: number, maximum: number) =>
+  Math.min(maximum, Math.max(0, Math.floor((end - start) / 1000)));
 
 // design §7.
 export function controlPlaneFailureCode(code: AppFailureCode): AppControlPlaneFailureCode {
@@ -201,6 +214,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const settings = { ...DEFAULTS, ...definedOnly(options) };
   const { controlPlane: cp, store, nodeId } = options;
   const now = options.now ?? (() => new Date());
+  const monotonicNow = options.monotonicNow ?? (() => performance.now());
+  const startedAt = monotonicNow();
+  const runId = randomUUID();
   const sleep = options.sleep ?? realSleep;
   const log = options.log ?? (() => undefined);
   const newAnswerId = options.newAnswerId ?? randomUUID;
@@ -214,6 +230,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const slots = new Map<string, BindingSlot>(
     enabled.map((binding) => [binding.key, { binding, nextLeaseAt: 0, revision: 0 }]),
   );
+  const deviceIds = [...new Set(enabled.map((binding) => binding.device.id))];
   // Until the server acknowledges a binding-level failure, even an "active" health report
   // cannot permit more work on that binding. Known pending holds are restored before leasing.
   const bindingHolds = new Map<string, string>(); // task ID -> binding ID
@@ -235,17 +252,51 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const platformNextAt = new Map<string, number>();
   let stopping = options.stop.aborted;
   let reported = false;
+  let authBlocked = false;
+  let nodeDisabled = false;
+  let disableGeneration = 0;
+  let blockedUntil = 0;
+  const requestsAllowed = () => !authBlocked && monotonicNow() >= blockedUntil;
+  const handleRefusal = (error: AppControlPlaneError) => {
+    if (error.status === 401 && !authBlocked) {
+      authBlocked = true;
+      reported = false;
+      log({
+        event: "app_terminal_reauthorization_required",
+        credentialSource: options.credentialSource,
+        message:
+          options.credentialSource === "environment"
+            ? "The refused credential comes from APP_COLLECTOR_NODE_ID and APP_COLLECTOR_NODE_TOKEN. Ask the administrator for a new activation code, activate this terminal, remove both variables from the environment serve starts in, and restart serve."
+            : "Ask the administrator for a new activation code, activate this terminal and restart serve.",
+      });
+      wake();
+    } else if (error.status === 403 && error.code === "APP_NODE_DISABLED") {
+      nodeDisabled = true;
+      disableGeneration++;
+      reported = false;
+    } else if (error.status === 429) {
+      blockedUntil = Math.max(
+        blockedUntil,
+        monotonicNow() + (error.retryAfterMs ?? settings.reportIntervalMs),
+      );
+    }
+  };
 
   // Wakes idle loops: a stop request or a binding report.
-  const waiters: (() => void)[] = [];
+  const waiters = new Set<() => void>();
   const wake = () => {
-    for (const waiter of waiters.splice(0)) waiter();
+    for (const waiter of waiters) waiter();
+    waiters.clear();
   };
-  const changed = () => new Promise<void>((resolve) => void waiters.push(resolve));
   const nap = async (ms: number) => {
     const timer = new AbortController();
-    await Promise.race([changed(), sleep(Math.max(0, ms), timer.signal)]);
-    timer.abort();
+    const interrupt = () => timer.abort();
+    waiters.add(interrupt);
+    try {
+      await sleep(Math.max(0, ms), timer.signal);
+    } finally {
+      waiters.delete(interrupt);
+    }
   };
 
   // Attempts in flight are aborted only after the grace period that follows a stop request.
@@ -282,17 +333,54 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   };
 
   // ---- binding report (design §4)
-  const online = async (deviceId?: string) => {
-    try {
-      return await options.inspector.onlineDevices(deviceId);
-    } catch (error) {
-      if (!(error instanceof AppSetupError || error instanceof AppChannelError)) throw error;
-      log({ event: "app_online_check_failed", device: deviceId, code: error.code });
-      return new Map<string, string>();
+  const samples = new Map<string, { state: AppDeviceDetailState; observedAt: number }>();
+  const pendingChange = new Set<string>();
+  const admissionBlocked = new Set<string>();
+  let ignoredLastReport = new Set<string>();
+  let healthRevision = 0;
+  let initialized = false;
+  let checkFailing = false;
+  const monitorDevices = async () => {
+    while (!stopping) {
+      const start = monotonicNow();
+      const blockedAtStart = [...admissionBlocked];
+      const devices = await options.inspector.scanDevices();
+      const observedAt = monotonicNow();
+      const failed = [...devices.values()].includes("adb_unavailable");
+      if (failed && !checkFailing)
+        log({ event: "app_online_check_failed", code: "adb_unavailable" });
+      checkFailing = failed;
+      let changed = false;
+      for (const [id, state] of devices) {
+        const previous = samples.get(id);
+        if (previous && previous.state !== state && state !== "ready" && !pendingChange.has(id)) {
+          pendingChange.add(id);
+          continue;
+        }
+        pendingChange.delete(id);
+        samples.set(id, { state, observedAt });
+        if (previous?.state === state) continue;
+        changed = true;
+        if (previous) {
+          log({ event: "app_device_state_changed", device: id, state });
+          const online = state === "ready";
+          if ((previous.state === "ready") !== online)
+            log({ event: "app_device_online_changed", device: id, online });
+        }
+      }
+      for (const id of blockedAtStart) admissionBlocked.delete(id);
+      if (!initialized || changed) {
+        initialized = true;
+        healthRevision++;
+        wake();
+      } else if (blockedAtStart.length) wake();
+      await sleep(
+        Math.max(0, start + settings.devicePollIntervalMs - monotonicNow()),
+        options.stop,
+      );
     }
   };
   const reportBindings = async () => {
-    const devices = await online();
     const items = enabled.map((binding) => ({
       deviceId: binding.device.id,
       platformCode: binding.platformCode,
@@ -301,14 +389,30 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       reviewedAppVersion: binding.reviewedAppVersion,
       installedAppVersion: null,
       androidVersion: binding.device.androidVersion,
-      health: devices.has(binding.device.id) ? ("ok" as const) : ("device_offline" as const),
+      health:
+        samples.get(binding.device.id)?.state === "ready"
+          ? ("ok" as const)
+          : ("device_offline" as const),
     }));
     try {
+      const generation = disableGeneration;
       const before = new Map([...slots.values()].map((slot) => [slot, slot.revision]));
+      const sentAt = monotonicNow();
       const response = await cp.reportBindings(
-        { nodeId, collectorBuildRevision: options.revision, bindings: items },
+        {
+          nodeId,
+          collectorBuildRevision: options.revision,
+          bindings: items,
+          terminal: { runId, uptimeSeconds: elapsedSeconds(startedAt, sentAt, 31_536_000) },
+          devices: [...samples].map(([deviceId, { state, observedAt }]) => ({
+            deviceId,
+            state,
+            observedAgeSeconds: elapsedSeconds(observedAt, sentAt, 86_400),
+          })),
+        },
         requestSignal,
       );
+      if (authBlocked || generation !== disableGeneration) return;
       if (response.dispatchProtocol !== "device-v1") {
         reported = false;
         log({ event: "app_dispatch_protocol_mismatch" });
@@ -327,6 +431,17 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           platform: rejection.platformCode,
           code: rejection.code,
         });
+      const ignored = new Set<string>();
+      for (const item of response.ignoredDevices ?? []) {
+        const code = appDeviceReportRejectionCodeSchema.safeParse(item.code).data ?? "OTHER";
+        const device = item.deviceId !== null && samples.has(item.deviceId) ? item.deviceId : null;
+        const key = JSON.stringify([device, code]);
+        if (!ignored.has(key) && !ignoredLastReport.has(key))
+          log({ event: "app_device_report_ignored", device, code });
+        ignored.add(key);
+      }
+      ignoredLastReport = ignored;
+      nodeDisabled = false;
       reported = true;
       log({
         event: "app_bindings_reported",
@@ -350,15 +465,26 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       });
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
+      handleRefusal(error);
       if (error.kind !== "unavailable" || error.status === 200) reported = false;
       log({ event: "app_bindings_report_failed", kind: error.kind, code: error.code });
     }
     wake();
   };
 
+  const conflict = (
+    state: TaskState,
+    route: "sent" | "result" | "failure",
+    code: string | null,
+    fallback = "HTTP_409",
+  ) => ({
+    ...state.deliveryConflicts,
+    [route]: code && /^[A-Z_0-9]{1,64}$/u.test(code) ? code : fallback,
+  });
+
   // ---- submissions (design §5, §6)
   const submit = async (state: TaskState): Promise<void> => {
-    if (!reported) return;
+    if (!reported || !requestsAllowed()) return;
     const record = await store.readRecord(state.batchId, state.answerId);
     const identity = {
       task: state.taskId,
@@ -396,10 +522,16 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       revision: record.scriptRevision,
       now: new Date(record.startedAt.utc),
     });
+    if (!reported || !requestsAllowed()) return;
     let final: Partial<TaskState>;
     try {
       const response = await cp.submitResult(body, requestSignal);
-      log({ event: "app_result_submitted", ...identity, disposition: response.disposition });
+      log({
+        event: "app_result_submitted",
+        ...identity,
+        disposition: response.disposition,
+        sampleId: response.sampleId,
+      });
       // A replay of a stale submission also returns duplicate, but without a sample ID.
       const accepted =
         response.disposition === "accepted" ||
@@ -408,9 +540,28 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       if (accepted) result.submitted += 1;
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
+      handleRefusal(error);
       log({ event: "app_result_submit_failed", ...identity, kind: error.kind, code: error.code });
-      if (error.kind === "unavailable") return; // retried later
-      final = { pendingSubmit: false };
+      // Kept for the next cycle: no answer from the control plane, and refusals that an operator
+      // can lift without changing the body (401 reauthorization, 403 disabled node, 429). Stopped:
+      // a refusal of this body itself, which every retry would only repeat. The record stays on
+      // disk either way.
+      const bodyRefused =
+        error.kind === "invalid_request" || [400, 404, 413, 422].includes(error.status ?? 0);
+      if (error.status !== 409 && !bodyRefused) return;
+      const deliveryConflicts = conflict(
+        state,
+        "result",
+        error.code,
+        error.status ? `HTTP_${error.status}` : "INVALID_REQUEST",
+      );
+      final = { pendingSubmit: false, deliveryConflicts };
+      if (bodyRefused)
+        log({
+          event: "app_result_submit_abandoned",
+          ...identity,
+          reason: deliveryConflicts.result,
+        });
     }
     await store.writeTaskState({ ...state, ...final, updatedAt: now().toISOString() });
   };
@@ -428,9 +579,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     if (!state.pendingSent || !state.sentAt || !state.bindingId || state.nodeId !== nodeId)
       return state;
     holdPending(state);
-    if (!reported) return state;
+    if (!reported || !requestsAllowed()) return state;
+    let response;
     try {
-      await cp.reportSent(
+      response = await cp.reportSent(
         {
           nodeId,
           bindingId: state.bindingId,
@@ -442,21 +594,40 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       );
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
+      handleRefusal(error);
+      // A 409 acknowledges a definitive conflict. Preserve the original physical send locally.
       log({
         event: "app_sent_report_failed",
         task: state.taskId,
         leaseVersion: state.leaseVersion,
         kind: error.kind,
+        code: error.code,
       });
-      return state;
+      if (error.status !== 409) return state;
+      const next = {
+        ...state,
+        pendingSent: false,
+        deliveryConflicts: conflict(state, "sent", error.code),
+        updatedAt: now().toISOString(),
+      };
+      await store.writeTaskState(next);
+      awaitingSent.delete(attemptKey(state));
+      return next;
     }
+    // `stale` here means the lease had already run out: the send is on record locally only.
+    log({
+      event: "app_sent_reported",
+      task: state.taskId,
+      leaseVersion: state.leaseVersion,
+      disposition: response.disposition,
+    });
     const next = { ...state, pendingSent: false, updatedAt: now().toISOString() };
     await store.writeTaskState(next);
     awaitingSent.delete(attemptKey(state));
     return next;
   };
   const deliverFailure = async (state: TaskState): Promise<boolean> => {
-    if (!reported) return false;
+    if (!reported || !requestsAllowed()) return false;
     const { bindingId, failureCode, phase } = state.failure!;
     const identity = {
       task: state.taskId,
@@ -510,6 +681,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       return true;
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
+      handleRefusal(error);
       log({
         event: "app_failure_report_failed",
         ...identity,
@@ -517,6 +689,17 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         kind: error.kind,
         code: error.code,
       });
+      if (error.status === 409) {
+        await store.writeTaskState({
+          ...state,
+          state: "reported",
+          deliveryConflicts: conflict(state, "failure", error.code),
+          failure: { ...state.failure!, pending: false },
+          updatedAt: now().toISOString(),
+        });
+        bindingHolds.delete(attemptKey(state));
+        return true;
+      }
       return false;
     }
   };
@@ -595,7 +778,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   };
 
   // ---- one leased task (design §5, §6)
-  const execute = async (slot: BindingSlot, task: AppLeasedTask) => {
+  const execute = async (slot: BindingSlot, task: AppLeasedTask, initialDeadline: number) => {
     const { binding } = slot;
     const answerId = newAnswerId();
     const batchId = `node-${shanghaiDay(now())}`;
@@ -662,12 +845,14 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
 
     // Heartbeats: renew well before expiry; a stale lease aborts the attempt.
     const attemptAbort = new AbortController();
-    let leaseUntil = Date.parse(task.leaseExpiresAt);
+    let leaseUntil = initialDeadline;
     const assertLiveLease = () => {
       if (
         attemptAbort.signal.aborted ||
         graceOver.signal.aborted ||
-        !(now().getTime() < leaseUntil)
+        authBlocked ||
+        nodeDisabled ||
+        !(monotonicNow() < leaseUntil)
       )
         throw new AppChannelError("collection_timeout", "pre_send");
     };
@@ -676,7 +861,14 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       const every = Math.max(5, Math.floor(settings.leaseSeconds / 3)) * 1_000;
       for (;;) {
         await sleep(every, heartbeatStop.signal).catch(() => undefined);
-        if (heartbeatStop.signal.aborted) return;
+        if (heartbeatStop.signal.aborted || authBlocked) return;
+        // Another loop (the binding report) learned first that the node is disabled: end the
+        // attempt as a refused heartbeat below does, instead of letting its lease run out.
+        if (nodeDisabled) {
+          attemptAbort.abort();
+          return;
+        }
+        if (!requestsAllowed()) continue;
         try {
           const renewed = await cp.heartbeat(
             {
@@ -687,11 +879,12 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
             },
             requestSignal,
           );
-          leaseUntil = Date.parse(renewed.leaseExpiresAt);
+          leaseUntil = renewed.deadlineMs ?? -Infinity;
         } catch (error) {
           if (!(error instanceof AppControlPlaneError)) return;
+          handleRefusal(error);
           log({ event: "app_heartbeat_failed", task: task.id, kind: error.kind, code: error.code });
-          if (error.kind === "stale") {
+          if (error.kind === "stale" || authBlocked || nodeDisabled) {
             attemptAbort.abort();
             return;
           }
@@ -783,6 +976,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     retryAfterSeconds: number,
   ) => {
     const until = now().getTime() + retryAfterSeconds * 1_000;
+    if (reason === "binding_stopped") {
+      slot.remote = undefined;
+      slot.revision++;
+      return;
+    }
     if (reason === "platform_paused" || reason === "platform_unavailable")
       platformNextAt.set(slot.binding.platformCode, until);
     else if (
@@ -802,7 +1000,14 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       const wakeTimes: number[] = [at + settings.idleMaxMs];
       const ready: BindingSlot[] = [];
       const deviceAt = deviceNextAt.get(deviceId) ?? 0;
-      if (reported && deviceAt <= at && ![...awaitingSent.values()].includes(deviceId))
+      if (
+        reported &&
+        requestsAllowed() &&
+        samples.get(deviceId)?.state === "ready" &&
+        !admissionBlocked.has(deviceId) &&
+        deviceAt <= at &&
+        ![...awaitingSent.values()].includes(deviceId)
+      )
         for (let index = 0; index < mine.length; index++) {
           const slot = mine[(cursor + index) % mine.length]!;
           const remote = slot.remote;
@@ -825,13 +1030,19 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       cursor = (mine.indexOf(slot) + 1) % mine.length;
       let response;
       const leasedBindingId = slot.remote!.bindingId;
-      if (!(await online(deviceId)).has(deviceId)) {
-        deviceNextAt.set(deviceId, now().getTime() + settings.unavailableBackoffMs);
-        continue;
+      let fresh = false;
+      try {
+        fresh = (await options.inspector.onlineDevices(deviceId)).has(deviceId);
+      } catch (error) {
+        if (!(error instanceof AppSetupError || error instanceof AppChannelError)) throw error;
       }
+      if (!fresh) admissionBlocked.add(deviceId);
       if (
         stopping ||
         !reported ||
+        !requestsAllowed() ||
+        !fresh ||
+        samples.get(deviceId)?.state !== "ready" ||
         slot.remote?.status !== "active" ||
         slot.remote.bindingId !== leasedBindingId
       )
@@ -849,6 +1060,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         );
       } catch (error) {
         if (!(error instanceof AppControlPlaneError)) throw error;
+        handleRefusal(error);
         log({
           event: "app_lease_failed",
           device: deviceId,
@@ -858,7 +1070,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         });
         if (error.kind === "unavailable")
           deviceNextAt.set(deviceId, now().getTime() + settings.unavailableBackoffMs);
-        else slot.nextLeaseAt = now().getTime() + REFUSED_BACKOFF_MS;
+        else if (error.status === 403 && error.code === "APP_BINDING_FORBIDDEN") {
+          slot.remote = undefined;
+          slot.revision++;
+        } else if (error.status !== 401 && error.status !== 429 && !nodeDisabled)
+          slot.nextLeaseAt = now().getTime() + REFUSED_BACKOFF_MS;
         continue;
       }
       if (!response.task) {
@@ -883,27 +1099,58 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         continue;
       }
       const task = response.task;
-      await forTask(task.id, () => execute(slot, task));
+      const deadline = response.deadlineMs ?? -Infinity;
+      await forTask(task.id, () => execute(slot, task, deadline));
     }
   };
 
+  let reportsForOutbox = 0;
   const reportLoop = async () => {
+    let sentRevision = -1;
+    let nextReportAt = 0;
     while (!stopping) {
+      const tick = monotonicNow();
+      if (authBlocked || !initialized) {
+        await nap(settings.reportIntervalMs);
+        continue;
+      }
+      if (!requestsAllowed()) {
+        await nap(blockedUntil - tick);
+        continue;
+      }
+      const needsReport = !nodeDisabled && healthRevision !== sentRevision;
+      if (!needsReport && tick < nextReportAt) {
+        await nap(nextReportAt - tick);
+        continue;
+      }
+      sentRevision = healthRevision;
+      nextReportAt = tick + settings.reportIntervalMs;
       await reportBindings();
+      if (blockedUntil > tick) nextReportAt = blockedUntil;
+      if (reported && requestsAllowed()) {
+        reportsForOutbox++;
+        wake();
+      }
+    }
+  };
+  // A slow pending result must not delay a binding report or the next device scan.
+  const outboxLoop = async () => {
+    let flushed = 0;
+    while (!stopping) {
+      if (flushed === reportsForOutbox || !reported || !requestsAllowed()) {
+        await nap(settings.reportIntervalMs);
+        continue;
+      }
+      flushed = reportsForOutbox;
       await flushPending();
-      if (stopping) return;
-      await nap(settings.reportIntervalMs);
     }
   };
 
   log({ event: "app_node_started", nodeId, bindings: enabled.length });
   try {
     for (const pending of await store.pendingTaskStates()) holdPending(pending);
-    await Promise.all([
-      reportLoop(),
-      ...[...new Set(enabled.map((binding) => binding.device.id))].map(deviceLoop),
-    ]);
-    await flushPending();
+    await Promise.all([monitorDevices(), reportLoop(), outboxLoop(), ...deviceIds.map(deviceLoop)]);
+    if (reported && requestsAllowed()) await flushPending();
   } finally {
     graceTimer.abort();
     options.stop.removeEventListener("abort", onStop);
@@ -916,6 +1163,7 @@ function definedOnly(options: NodeOptions) {
   const keys = [
     "leaseSeconds",
     "reportIntervalMs",
+    "devicePollIntervalMs",
     "unavailableBackoffMs",
     "graceMs",
     "idleMaxMs",

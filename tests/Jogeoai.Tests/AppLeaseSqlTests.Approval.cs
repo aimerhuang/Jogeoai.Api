@@ -18,6 +18,29 @@ public sealed partial class AppLeaseSqlTests
         => pool.RowAsync("SELECT DATE_FORMAT(approved_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id);",
             ("@id", binding.ToString()));
 
+    [AppChannelMySqlFact]
+    public Task QuotaApprovalAllowsNewBindingsToLeaseAndKeepsExistingPendingBindingsStopped() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = new AppCollectorPoolStore(pool.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
+        var (node, _) = await pool.NodeAsync("mac");
+        var label = $"app-{Guid.NewGuid():N}";
+        var pending = await pool.BindAsync(node, "AVD", "kimi", label, approve: false);
+        await store.SetNodeMaxDevicesAsync(node, 1, null);
+        var cycle = await CycleAsync(rig, "配额内自动批准", 1, "doubao");
+        var result = await store.ReportBindingsAsync(new(node, "rev", [Report("AVD", "doubao", label), Report("AVD", "kimi", label),
+            Report("OTHER", "qwen", label)]));
+        Assert.Equal(AppPoolRules.DeviceLimitExceededCode, Assert.Single(result.Rejected).Code);
+        var working = Assert.Single(result.Bindings, x => x.PlatformCode == "doubao");
+        Assert.Equal(AppBindingStatus.Active, working.Status);
+        Assert.Equal("active|-|1", await pool.ApprovalAsync(working.BindingId));
+        Assert.Equal("stopped|disabled_by_operator|0", await pool.ApprovalAsync(pending));
+        var registered = await pool.LastEventAsync("binding_registered", working.BindingId);
+        Assert.False(registered.GetProperty("approvalPending").GetBoolean());
+        Assert.Equal("device_quota", registered.GetProperty("approvedBy").GetString());
+        Assert.Equal(cycle.Run, (await store.LeaseAsync(new(node, working.BindingId, 120))).Task!.RunId);
+    });
+
     // RF1. A reported binding is stored stopped / disabled_by_operator and unapproved; nothing the node reports changes that;
     // it cannot lease; the operator's resume approves it, once; a later operator stop and resume keeps the approval time.
     [AppChannelMySqlFact]
@@ -183,8 +206,8 @@ public sealed partial class AppLeaseSqlTests
                 await using (var command = new MySqlCommand($"SELECT 1 FROM collector_app_nodes WHERE node_id = '{node}' FOR UPDATE;", holder, transaction))
                     await command.ExecuteNonQueryAsync();
                 running = [Task.Run(() => store.ReportBindingsAsync(With("D4"))), Task.Run(() => store.ReportBindingsAsync(With("D5")))];
-                // Both reports start by stamping the node row, which the holder has locked.
-                await BlockedAsync(pool, "%UPDATE collector_app_nodes%SET last_seen_at%", 2);
+                // Both reports acquire the node lock before applying the full snapshot.
+                await BlockedAsync(pool, "%SELECT max_devices FROM collector_app_nodes WHERE node_id =%FOR UPDATE%", 2);
                 Assert.All(running, task => Assert.False(task.IsCompleted));
                 await transaction.CommitAsync();
             }

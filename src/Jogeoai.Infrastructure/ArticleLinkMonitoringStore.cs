@@ -40,9 +40,11 @@ public sealed class ArticleLinkMonitoringStore(
     public async Task<IReadOnlyList<(Guid TenantId, Guid SiteId)>> ListSitesAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
-        var rows = await RowsAsync(connection, null,
-            "SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(id) FROM sites WHERE status='active' ORDER BY created_at, id;",
-            cancellationToken);
+        var rows = await RowsAsync(connection, null, """
+            SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(id) FROM sites
+            WHERE status='active' AND tenant_id<>UUID_TO_BIN(@freeCheckTenant)
+            ORDER BY created_at, id;
+            """, cancellationToken, ("@freeCheckTenant", FreeCheckDefinition.TenantId.ToString()));
         return rows.Select(row => (Guid.Parse(row[0]), Guid.Parse(row[1]))).ToArray();
     }
 

@@ -57,6 +57,17 @@ services:
     restart: unless-stopped
     environment:
       <<: *dotnet-env
+      FreeCheck__Enabled: ${FREE_CHECK_ENABLED:-false}
+      FreeCheck__DailyLimit: ${FREE_CHECK_DAILY_LIMIT:-20}
+      FreeCheck__PerIpDailyLimit: ${FREE_CHECK_PER_IP_DAILY_LIMIT:-1}
+      FreeCheck__CollectWindowMinutes: ${FREE_CHECK_COLLECT_WINDOW_MINUTES:-90}
+      FreeCheck__ReportRetentionDays: ${FREE_CHECK_REPORT_RETENTION_DAYS:-30}
+      FreeCheck__SentimentGraceMinutes: ${FREE_CHECK_SENTIMENT_GRACE_MINUTES:-5}
+      FreeCheck__StallMinutes: ${FREE_CHECK_STALL_MINUTES:-10}
+      FreeCheck__TimeZone: ${FREE_CHECK_TIME_ZONE:-Asia/Shanghai}
+      AppChannel__AutoApproveBindings: ${APP_CHANNEL_AUTO_APPROVE_BINDINGS:-true}
+      AppChannel__TerminalStaleSeconds: ${APP_CHANNEL_TERMINAL_STALE_SECONDS:-180}
+      Collector__RateLimit__ActivationPermitPerMinute: ${COLLECTOR_ACTIVATION_PERMIT_PER_MINUTE:-10}
       # Trusted forwarded headers (API only; the worker has no HTTP entry point, so these stay out of x-dotnet-env).
       # The host gateway reaches the container through the published port, so the peer the API sees is an
       # address of this compose network: trust that subnet as the first hop.

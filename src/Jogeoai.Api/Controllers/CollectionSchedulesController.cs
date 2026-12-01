@@ -55,8 +55,10 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <summary>
     /// 修改计划配置或启停状态；已领取的时隙仍使用领取时快照。App 采集计划（jogeoai:auto-prompt-monitoring:app:v1）由系统维护，
     /// 只能修改 enabled，修改其他属性返回 400 INVALID_SCHEDULE；品牌已有每日监控计划时它的启停跟随每日监控计划，
-    /// 单独修改返回 409 APP_SCHEDULE_FOLLOWS_MAIN。每日监控主计划与凌晨计划不能改名（409 SCHEDULE_NAME_LOCKED）；
-    /// 自定义计划不能改名为系统保留的计划名称（409 SCHEDULE_NAME_RESERVED，App 采集计划名称为 400 INVALID_SCHEDULE_NAME）。
+    /// 单独修改返回 409 APP_SCHEDULE_FOLLOWS_MAIN。App 晚间计划（jogeoai:auto-prompt-monitoring:app-evening:v1，本地 21:11，只包含 1天2次 的 App 目标）
+    /// 同样由系统维护：修改 enabled 以外的属性返回 400 INVALID_SCHEDULE，它的启停跟随 App 采集计划，修改 enabled 返回 409 APP_SCHEDULE_FOLLOWS_MAIN。
+    /// 每日监控主计划与凌晨计划不能改名（409 SCHEDULE_NAME_LOCKED）；
+    /// 自定义计划不能改名为系统保留的计划名称（409 SCHEDULE_NAME_RESERVED，两个 App 计划名称为 400 INVALID_SCHEDULE_NAME）。
     /// </summary>
     /// <param name="siteId">站点标识。</param>
     /// <param name="id">计划标识。</param>

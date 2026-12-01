@@ -362,6 +362,56 @@ public sealed class VisibilityRunPermissionTests
     private static CreateVisibilityRunRequest DeepSeekRequest(Guid site)
         => new(site, [Guid.NewGuid()], null, Targets: [new("deepseek_api", "deepseek", "zh-CN", "CN")]);
 
+    // 057 review B: a preview is frozen as a whole. A disabled model in it is a 400 MODEL_DISABLED asking to re-preview, and the
+    // run store (whose 409 PREVIEW_EXPIRED would otherwise answer a subset of the preview) is never called.
+    [Fact]
+    public async Task PreviewWithADisabledModelIsRefusedWithModelDisabledBeforeAnyRunStoreCall()
+    {
+        var f = new Fixture("member", disabledModels: ModelVisibilityRules.DisabledSet(["doubao"]))
+        {
+            ResolvedTargets = [new("cloro", "chatgpt", "zh-CN", "US", "{}"), new("doubao_api", "doubao", "zh-CN", "CN", "{}")],
+        };
+        var result = (await f.Controller.Create(Request(f.Site) with { Targets = null, PromptIds = null, PreviewId = Guid.NewGuid() }, default)).Result!;
+        AssertError(result, 400, ModelVisibilityRules.DisabledCode);
+        var message = JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString();
+        Assert.Contains("豆包", message);
+        Assert.Contains("重新预览", message);
+        Assert.Empty(f.RunStoreCalls);
+        Assert.Null(f.Command);
+    }
+
+    // The site-Target shape (no preview) keeps dropping the disabled model and runs the rest; a preview without one runs as before.
+    [Theory]
+    [InlineData("managed", true)]
+    [InlineData("preview", false)]
+    public async Task SiteTargetShapeDropsADisabledModelAndAFullyVisiblePreviewRuns(string shape, bool withDoubao)
+    {
+        var f = new Fixture("member", disabledModels: ModelVisibilityRules.DisabledSet(["doubao"]))
+        {
+            ResolvedTargets = withDoubao
+                ? [new("cloro", "chatgpt", "zh-CN", "US", "{}"), new("doubao_api", "doubao", "zh-CN", "CN", "{}")]
+                : [new("cloro", "chatgpt", "zh-CN", "US", "{}")],
+        };
+        var request = shape == "managed"
+            ? Request(f.Site) with { Targets = null, TargetIds = [Guid.NewGuid(), Guid.NewGuid()] }
+            : Request(f.Site) with { Targets = null, PromptIds = null, PreviewId = Guid.NewGuid() };
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(request, default)).Result);
+        Assert.Equal("chatgpt", Assert.Single(f.Command!.Targets).Engine);
+    }
+
+    [Fact]
+    public void FreshPreviewRefusesToFreezeADisabledModel()
+    {
+        var disabled = ModelVisibilityRules.DisabledSet(["doubao"]);
+        var chatGpt = new SiteTargetWrite("cloro", "chatgpt", "scraped", "US", "zh-CN");
+        var doubao = new SiteTargetWrite("doubao_api", "doubao", "api", "CN", "zh-CN");
+        Assert.Null(ManagementStore.PreviewDisabledError([chatGpt], disabled));
+        Assert.Null(ManagementStore.PreviewDisabledError([chatGpt, doubao], ModelVisibilityRules.NoneDisabled));
+        var error = ManagementStore.PreviewDisabledError([chatGpt, doubao], disabled);
+        Assert.Equal((ModelVisibilityRules.DisabledCode, 400), (error!.Code, error.StatusCode));
+        Assert.Contains("豆包", error.Message);
+    }
+
     private static CreateVisibilityRunRequest Request(Guid site, string engine = "copilot")
         => new(site, [Guid.NewGuid()], null, Targets: [new("cloro", engine, "zh-CN", "US")]);
     private static CreateVisibilityRunRequest DoubaoRequest(Guid site)
@@ -395,8 +445,10 @@ public sealed class VisibilityRunPermissionTests
         internal bool DeepSeekConfigured { get; set; }
         internal List<string> SettingsLookups { get; } = [];
         internal CloroKeyPoolAvailability Availability { get; set; } = new(1, 1, null);
+        /// <summary>Targets returned by IManagementStore.ResolveRunAsync (preview / site Target shapes).</summary>
+        internal IReadOnlyList<CloroVisibilityTarget> ResolvedTargets { get; set; } = [new CloroVisibilityTarget("cloro", "chatgpt", "zh-CN", "US", "{}")];
 
-        internal Fixture(string? role, string environment = "Production")
+        internal Fixture(string? role, string environment = "Production", IReadOnlySet<string>? disabledModels = null)
         {
             var context = new DefaultHttpContext();
             context.Request.Headers["Idempotency-Key"] = "manual-permission-fixture";
@@ -408,7 +460,8 @@ public sealed class VisibilityRunPermissionTests
             Controller = new(Proxy<IVisibilityCollectorStore>(), Proxy<ICloroVisibilityStore>(),
                 Proxy<ICloroSettingsStore>(), Proxy<ICloroKeyPool>(), Proxy<IAnswerProviderSettingsStore>(), Proxy<IManagementStore>(),
                 Proxy<IVisibilityRunQueryStore>(), new TenantContextResolver(host),
-                Proxy<IAppCollectionStore>(), host, Proxy<IResearchStore>())
+                Proxy<IAppCollectionStore>(), host, Proxy<IResearchStore>(),
+                disabledModels is null ? null : new DisabledModels(disabledModels))
             { ControllerContext = new() { HttpContext = context } };
         }
 
@@ -431,7 +484,7 @@ public sealed class VisibilityRunPermissionTests
                         return AdministratorFailure is null ? Task.FromResult(SystemAdministrator) : Task.FromException<bool>(AdministratorFailure);
                     case nameof(IManagementStore.ResolveRunAsync):
                         return Task.FromResult<(IReadOnlyList<Guid> PromptIds, IReadOnlyList<CloroVisibilityTarget> Targets, int SampleCount)>(
-                            ([Guid.NewGuid()], [new CloroVisibilityTarget("cloro", "chatgpt", "zh-CN", "US", "{}")], 1));
+                            ([Guid.NewGuid()], ResolvedTargets, 1));
                     case nameof(IVisibilityCollectorStore.CreateRunAsync) when method.DeclaringType == typeof(IVisibilityCollectorStore):
                         DomesticCommand = Assert.IsType<CreateVisibilityRunCommand>(args[0]);
                         return Task.FromResult(Created);
@@ -456,6 +509,15 @@ public sealed class VisibilityRunPermissionTests
             };
             return proxy;
         }
+    }
+
+    // Model visibility (057) with a fixed disabled set; only the cached read is used by the controller.
+    private sealed class DisabledModels(IReadOnlySet<string> disabled) : IModelVisibilityStore
+    {
+        public Task<ModelVisibilityListView> ListAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
+            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<IReadOnlySet<string>> GetDisabledEnginesAsync(CancellationToken cancellationToken = default) => Task.FromResult(disabled);
     }
 
     public class StoreProxy : DispatchProxy

@@ -62,10 +62,11 @@ public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptio
         {
             try
             {
-                await ExecuteAsync(c, t, """
-                    INSERT INTO collector_app_nodes (node_id, token_hash, status, created_at, updated_at)
-                    VALUES (@node, @hash, 'active', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
-                    """, ct, ("@node", nodeId), ("@hash", HashToken(token)));
+                var enrollment = await AppChannelSchema.HasEnrollmentAsync(c, t, ct);
+                var sql = enrollment
+                    ? "INSERT INTO collector_app_nodes(node_id,token_hash,status,created_at,updated_at,activated_at) VALUES(@node,@hash,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));"
+                    : "INSERT INTO collector_app_nodes(node_id,token_hash,status,created_at,updated_at) VALUES(@node,@hash,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));";
+                await ExecuteAsync(c, t, sql, ct, ("@node", nodeId), ("@hash", HashToken(token)));
             }
             catch (MySqlException exception) when (exception.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)
             {
@@ -84,7 +85,9 @@ public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptio
         return InTransactionAsync(async (c, t, ct) =>
         {
             await LockNodeAsync(c, t, nodeId, ct);
-            await ExecuteAsync(c, t, "UPDATE collector_app_nodes SET token_hash = @hash, updated_at = UTC_TIMESTAMP(6) WHERE node_id = @node;",
+            var assignment = await AppChannelSchema.HasEnrollmentAsync(c, t, ct)
+                ? ", activated_at=UTC_TIMESTAMP(6), credential_revoked_at=NULL, active_enrollment_code_id=NULL" : "";
+            await ExecuteAsync(c, t, $"UPDATE collector_app_nodes SET token_hash=@hash, updated_at=UTC_TIMESTAMP(6){assignment} WHERE node_id=@node;",
                 ct, ("@hash", HashToken(token)), ("@node", nodeId));
             await InsertEventAsync(c, t, new AppEvent("node_token_rotated", Operator(operatorUserId), nodeId), ct);
             return Done(new AppNodeCredential(nodeId, token));

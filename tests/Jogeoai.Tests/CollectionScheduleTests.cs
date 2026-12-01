@@ -46,40 +46,143 @@ public sealed class CollectionScheduleTests
         Assert.False(await CollectionScheduleStore.IsKeyPoolExhaustedAsync(unmigrated, default));
     }
 
-    [Fact]
-    public async Task ExhaustedCloroPoolSkipsOnlySelectionsThatContainACloroTarget()
-    {
-        var exhausted = new InMemoryCloroKeyPool();
-        exhausted.Add("account-a", "key-aaaa-1111", status: "exhausted");
-        var configured = new FakeProviderSettings(Configured: true);
-        CloroVisibilityTarget cloro = new("cloro", "chatgpt", "zh-CN", "US", "{}"), doubao = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
+    private static readonly CloroVisibilityTarget CloroChatGpt = new("cloro", "chatgpt", "zh-CN", "US", "{}");
+    private static readonly CloroVisibilityTarget CloroGemini = new("cloro", "gemini", "zh-CN", "US", "{}");
+    private static readonly CloroVisibilityTarget DoubaoApi = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
 
-        var skip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([cloro, doubao], exhausted, configured, default);
-        Assert.Equal("CLORO_KEY_POOL_EXHAUSTED", skip?.Code);
-        // A Doubao-only plan does not depend on the Cloro key pool at all.
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], exhausted, configured, default));
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], null, configured, default));
+    private static InMemoryCloroKeyPool ExhaustedPool()
+    {
+        var pool = new InMemoryCloroKeyPool();
+        pool.Add("account-a", "key-aaaa-1111", status: "exhausted");
+        return pool;
+    }
+
+    [Fact]
+    public async Task ExhaustedCloroPoolDropsOnlyTheCloroTargetsAndKeepsTheRestOfTheSlot()
+    {
+        var configured = new FakeProviderSettings(Configured: true);
+        var prompts = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        var selection = new CollectionScheduleSelection(prompts, [CloroChatGpt, DoubaoApi, CloroGemini], 2);
+
+        var preflight = await CollectionScheduleStore.PreflightAsync(selection, ExhaustedPool(), configured, default);
+
+        Assert.Null(preflight.Skip);
+        Assert.Equal([DoubaoApi], preflight.Selection.Targets);
+        Assert.Equal(prompts, preflight.Selection.PromptIds);
+        Assert.Null(preflight.Selection.PromptTargets);
+        Assert.Equal(2, preflight.Selection.SampleCount);
+        Assert.Equal(CollectionScheduleStore.CloroTargetsSkippedCode, preflight.Note?.Code);
+        Assert.Contains("其余模型照常采集", preflight.Note?.Message);
+        // The trimmed slot run carries the same idempotency key, so a crash retry still finds it.
+        Guid tenant = Guid.NewGuid(), site = Guid.NewGuid(), schedule = Guid.NewGuid();
+        var full = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", selection);
+        var trimmed = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901",
+            preflight.Selection);
+        Assert.Equal(full.IdempotencyKey, trimmed.IdempotencyKey);
         Assert.Equal(0, configured.CloroLookups);
+    }
+
+    [Fact]
+    public async Task ExhaustedCloroPoolSkipsTheSlotOnlyWhenNothingButCloroIsLeft()
+    {
+        var configured = new FakeProviderSettings(Configured: true);
+        var cloroOnly = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, CloroGemini]);
+        var skip = await CollectionScheduleStore.PreflightAsync(cloroOnly, ExhaustedPool(), configured, default);
+        Assert.Equal("CLORO_KEY_POOL_EXHAUSTED", skip.Skip?.Code);
+        Assert.Equal("Cloro 积分池已耗尽，本时隙未提交，也未预留积分。", skip.Skip?.Message);
+
+        // Every custom prompt only scoped to Cloro: the trimmed selection would expand to zero checks.
+        var only = Guid.NewGuid();
+        var scoped = MonitoringMatrix.BuildSelection(
+            [new MonitoringPromptScope(only, [CollectionIdentity.TargetKey(CloroChatGpt)])], [CloroChatGpt, DoubaoApi], 1);
+        Assert.Equal("CLORO_KEY_POOL_EXHAUSTED", (await CollectionScheduleStore.PreflightAsync(scoped, ExhaustedPool(), configured, default)).Skip?.Code);
+
+        // A Doubao-only plan does not depend on the Cloro key pool at all and is returned unchanged.
+        var doubaoOnly = new CollectionScheduleSelection([Guid.NewGuid()], [DoubaoApi]);
+        var unchanged = await CollectionScheduleStore.PreflightAsync(doubaoOnly, ExhaustedPool(), configured, default);
+        Assert.Same(doubaoOnly, unchanged.Selection);
+        Assert.Null(unchanged.Skip);
+        Assert.Null(unchanged.Note);
+    }
+
+    [Fact]
+    public async Task HealthyOrBusyCloroPoolLeavesTheSelectionUntouched()
+    {
+        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi]);
+        var healthy = new InMemoryCloroKeyPool();
+        healthy.Add("account-a", "key-aaaa-1111");
+        var busy = new InMemoryCloroKeyPool();
+        busy.Add("account-a", "key-aaaa-1111", status: "cooling");
+        foreach (var pool in new[] { healthy, busy, null })
+        {
+            var preflight = await CollectionScheduleStore.PreflightAsync(selection, pool, new FakeProviderSettings(Configured: true), default);
+            Assert.Same(selection, preflight.Selection);
+            Assert.Null(preflight.Skip);
+            Assert.Null(preflight.Note);
+        }
+    }
+
+    [Fact]
+    public void WithoutTargetsTrimsCustomScopesAndDropsPromptsLeftWithoutTargets()
+    {
+        Guid all = Guid.NewGuid(), mixed = Guid.NewGuid(), cloroScoped = Guid.NewGuid();
+        string chatGpt = CollectionIdentity.TargetKey(CloroChatGpt), doubao = CollectionIdentity.TargetKey(DoubaoApi);
+        var selection = MonitoringMatrix.BuildSelection(
+        [
+            new MonitoringPromptScope(all), new MonitoringPromptScope(mixed, [chatGpt, doubao]), new MonitoringPromptScope(cloroScoped, [chatGpt]),
+        ], [CloroChatGpt, DoubaoApi], 1);
+
+        var trimmed = MonitoringMatrix.WithoutTargets(selection, CollectionScheduleStore.IsCloroTarget);
+
+        Assert.Equal([DoubaoApi], trimmed.Targets);
+        Assert.Equal(new[] { all, mixed }.Order(), trimmed.PromptIds.Order());
+        Assert.Equal(2, MonitoringMatrix.CountChecks(trimmed));
+        Assert.All(MonitoringMatrix.Expand(trimmed.PromptIds, trimmed.Targets, trimmed.PromptTargets), p => Assert.Equal(doubao, p.TargetKey));
+        Assert.Same(selection, MonitoringMatrix.WithoutTargets(selection, _ => false));
+    }
+
+    [Fact]
+    public async Task SlotRunLookupAcceptsARunCreatedFromTheCloroTrimmedRequest()
+    {
+        Guid tenant = Guid.NewGuid(), site = Guid.NewGuid(), schedule = Guid.NewGuid();
+        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi]);
+        var runs = new FakeRuns { CheckRequest = true };
+        // The pool was exhausted when the run was created, and has recovered when the slot is retried after a crash.
+        var trimmed = MonitoringMatrix.WithoutTargets(selection, CollectionScheduleStore.IsCloroTarget);
+        var created = await runs.CreateRunAsync(CollectionScheduleStore.SlotRunCommand(tenant, site, schedule,
+            PromptMonitoringIdentity.ScheduleName, "20261201T0901", trimmed));
+        var full = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", selection);
+
+        Assert.Equal(created.RunId, await CollectionScheduleStore.FindSlotRunAsync(runs, full, tenant, site, schedule,
+            PromptMonitoringIdentity.ScheduleName, "20261201T0901", selection, default));
+
+        // A genuinely different request under the key is still a conflict.
+        var other = new CollectionScheduleSelection([Guid.NewGuid()], [DoubaoApi]);
+        await Assert.ThrowsAsync<CollectorStoreException>(() => CollectionScheduleStore.FindSlotRunAsync(runs,
+            CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", other),
+            tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", other, default));
     }
 
     [Fact]
     public async Task UnconfiguredDoubaoSkipsTheSlotAsTargetUnavailableBeforeAnyReservation()
     {
-        CloroVisibilityTarget cloro = new("cloro", "chatgpt", "zh-CN", "US", "{}"), doubao = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
-        var healthy = new InMemoryCloroKeyPool();
-        healthy.Add("account-a", "key-aaaa-1111");
-
-        var unconfigured = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([cloro, doubao], healthy, new FakeProviderSettings(Configured: false), default);
+        var unconfigured = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([CloroChatGpt, DoubaoApi], new FakeProviderSettings(Configured: false), default);
         Assert.Equal("TARGET_UNAVAILABLE", unconfigured?.Code);
         Assert.Contains("豆包", unconfigured?.Message);
         var unmigrated = new FakeProviderSettings(Configured: true)
         {
             Failure = new CollectorStoreException("ANSWER_PROVIDER_SCHEMA_NOT_MIGRATED", "025", 503),
         };
-        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], healthy, unmigrated, default))?.Code);
+        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([DoubaoApi], unmigrated, default))?.Code);
         // Cloro-only plans never consult the Doubao settings, and a missing settings store is advisory only.
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([cloro], healthy, new FakeProviderSettings(Configured: false), default));
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], healthy, null, default));
+        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([CloroChatGpt], new FakeProviderSettings(Configured: false), default));
+        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([DoubaoApi], null, default));
+
+        // With an exhausted pool the remaining Doubao target is still checked: the whole slot is skipped as TARGET_UNAVAILABLE.
+        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi]);
+        var preflight = await CollectionScheduleStore.PreflightAsync(selection, ExhaustedPool(), new FakeProviderSettings(Configured: false), default);
+        Assert.Equal("TARGET_UNAVAILABLE", preflight.Skip?.Code);
+        Assert.Null(preflight.Note);
     }
 
     [Fact]
@@ -243,6 +346,8 @@ public sealed class CollectionScheduleTests
     [InlineData("JOGEOAI:Auto-Prompt-Monitoring:V1", "SCHEDULE_NAME_RESERVED", 409)]
     [InlineData("jogeoai:auto-prompt-monitoring:app:V1", "SCHEDULE_NAME_RESERVED", 409)]
     [InlineData(PromptMonitoringIdentity.AppScheduleName, "INVALID_SCHEDULE_NAME", 400)]
+    [InlineData(PromptMonitoringIdentity.AppEveningScheduleName, "INVALID_SCHEDULE_NAME", 400)]
+    [InlineData("jogeoai:auto-prompt-monitoring:APP-EVENING:v1", "SCHEDULE_NAME_RESERVED", 409)]
     public async Task PublicCreateRefusesReservedPlanNamesBeforeTouchingTheDatabase(string name, string code, int status)
     {
         var selection = new CollectionScheduleSelection([Guid.NewGuid()], [new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US")]);
@@ -272,6 +377,7 @@ public sealed class CollectionScheduleTests
     [InlineData(PromptMonitoringIdentity.ScheduleName, true)]
     [InlineData(PromptMonitoringIdentity.NightScheduleName, true)]
     [InlineData(PromptMonitoringIdentity.AppScheduleName, true)]
+    [InlineData(PromptMonitoringIdentity.AppEveningScheduleName, true)]
     [InlineData("JOGEOAI:AUTO-PROMPT-MONITORING:NIGHT:V1", true)]
     [InlineData("ｊｏｇｅｏａｉ：auto-prompt-monitoring：v1", true)]
     [InlineData("ｊｏｇｅｏａｉ:auto-prompt-monitoring:v１", true)]
@@ -312,7 +418,7 @@ public sealed class CollectionScheduleTests
         var helper = source[source.IndexOf("private static async Task<bool> HasReservedNameAsync(", StringComparison.Ordinal)..];
         helper = helper[..helper.IndexOf("private static async Task<int> CountCustomSchedulesAsync(", StringComparison.Ordinal)];
         Assert.Contains("FROM collection_schedules", helper, StringComparison.Ordinal);
-        Assert.Contains("AND name IN (@main, @night, @app);", helper, StringComparison.Ordinal);
+        Assert.Contains("AND name IN (@main, @night, @app, @appEvening);", helper, StringComparison.Ordinal);
         Assert.DoesNotContain("COLLATE", helper, StringComparison.Ordinal);
     }
 
@@ -438,11 +544,21 @@ public sealed class CollectionScheduleTests
     {
         public ConcurrentDictionary<string, VisibilityRunCreated> Created { get; } = new();
         public int Attempts;
-        public Task<Guid?> GetExistingRunByKeyAsync(CreateCloroVisibilityRunCommand expected, CancellationToken ct = default) =>
-            Task.FromResult<Guid?>(Created.TryGetValue(expected.IdempotencyKey, out var run) ? run.RunId : null);
+        // When set, a lookup whose request differs from the stored one is an idempotency conflict, like the real store.
+        public bool CheckRequest { get; init; }
+        private readonly ConcurrentDictionary<string, string> requests = new();
+        private static string Shape(CreateCloroVisibilityRunCommand c) => JsonSerializer.Serialize(new { c.PromptIds, c.Targets, c.SampleCount, c.PromptTargetKeys });
+        public Task<Guid?> GetExistingRunByKeyAsync(CreateCloroVisibilityRunCommand expected, CancellationToken ct = default)
+        {
+            if (!Created.TryGetValue(expected.IdempotencyKey, out var run)) return Task.FromResult<Guid?>(null);
+            if (CheckRequest && requests[expected.IdempotencyKey] != Shape(expected))
+                throw new CollectorStoreException("RUN_IDEMPOTENCY_CONFLICT", "conflict", 409);
+            return Task.FromResult<Guid?>(run.RunId);
+        }
         public Task<VisibilityRunCreated> CreateRunAsync(CreateCloroVisibilityRunCommand command, CancellationToken ct = default)
         {
             Interlocked.Increment(ref Attempts);
+            requests.TryAdd(command.IdempotencyKey, Shape(command));
             return Task.FromResult(Created.GetOrAdd(command.IdempotencyKey,
                 _ => new VisibilityRunCreated(Guid.NewGuid(), "queued",
                     command.PromptIds.Count * command.Targets.Count * command.SampleCount, DateTimeOffset.UtcNow)));

@@ -21,6 +21,8 @@
 
 每个去重后的主问题生成一篇，选择多个目标平台不增加篇数；1–10 个主问题、1–5 个目标平台，支持 `zh-CN` / `en-US` 和 `answer_guide`、`product_selection`、`pain_comparison`、`reference_structure` 四种策略（产品选型 2026-10-25 源码新增，尚未部署）。实际生成模型固定为 DeepSeek-V4.1-Flash（API 模型名 `deepseek-flash`；`deepseek-v4.1-flash` 只是展示名，接口返回 400。2026-10-28 由 `gpt-6-luna` 切换）；目标平台只是写作输入，不是额外的模型调用。Provider 读取 `research_provider_settings` 中的独立行 `deepseek-article`（[033](../db/migrations/033_article_deepseek_provider.sql) 种子，`https://api.deepseek.com/chat/completions`，请求带 `response_format=json_object`、`max_tokens=16000` 与 `thinking.type=disabled`），不再读取 `openai-compatible` / `openai-api`；品牌研究、产品识别与品牌识别仍用 Luna。本机 Key 用 `./scripts/set-article-deepseek-key.sh` 隐藏输入写入，不在文档或接口中复制凭据。发布须先执行 033 并写入 Key，否则生文返回 503 `ARTICLE_PROVIDER_UNAVAILABLE`。
 
+**2026-12-01 起（迁移 058）上段的「固定模型」改为可配置列表**：写作（阶段 6 与旧向导）、结构提取（阶段 3）与智能微调改读 `article_model_settings`（后台「模型配置 → 文章写作模型」，最多 10 个，OpenAI 兼容 `/chat/completions`，每个模型有名称、地址、模型名、Key、优先级、超时、「关闭思考」与启用开关），按优先级依次调用、失败自动回退；058 把原 `deepseek-article` 配置复制为第一条，不改配置时请求与上段一致。`deepseek-article` 行此后只用于阶段 4 联网搜索（后台显示为「文章联网搜索」）以及未执行 058 时的单一回退配置。没有任何启用且有 Key 的模型时，提交生成与微调返回 503 `ARTICLE_PROVIDER_UNAVAILABLE`，不预占积分。回退分类、任务重跑规则与本机状态见 README「文章写作模型列表与自动回退」。
+
 2026-10-28 本机真实验证（5260 API + 完整 Worker 重启后，临时会话用后已删除）：szulink.com.cn 品牌、主问题「预算3万元以内…512Hz定位的管道内窥镜」、指定产品 3188DH、`product_selection` + `medium`，批次 `bea0b2db…` 首次尝试成功，约 21 秒，正文 2783 个非空白字符，2 条证据 ID，4 条待核对项，版本记录 `deepseek-article` / `deepseek-flash` / `article-writing-v2`，捕获 100 积分。单样本质量问题：正文把问题中的「3万元以内」写成「万元以内」，提示链路未改动数字，属模型输出偏差。此前用错误模型名提交的批次 `f8a11ab5…` 三次 400 后失败，积分已释放，留下一篇「生成失败」文章 `8c8a3cc6…`。
 
 ### 产品选型模板（2026-10-25，源码）

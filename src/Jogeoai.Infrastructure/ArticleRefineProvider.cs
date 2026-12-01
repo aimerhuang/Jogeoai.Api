@@ -7,8 +7,9 @@ using Jogeoai.Domain;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 智能微调的模型调用：复用 deepseek-article 设置行与 research HttpClient，DeepSeek 官方 Chat Completions JSON 模式、关闭思考，
-/// 单次请求（不做修复重试，保证 120 秒内返回）。输出校验由 <see cref="ArticleRefineRules.BuildResult"/> 完成。
+/// 智能微调的模型调用：文章模型列表中单个模型的 OpenAI 兼容 Chat Completions JSON 模式（research HttpClient），只有开启「关闭思考」
+/// 的模型才发送 thinking；每个模型单次请求（不做修复重试），模型间回退与 120 秒总预算由 <see cref="ArticleRefineService"/> 编排。
+/// 输出校验由 <see cref="ArticleRefineRules.BuildResult"/> 完成。
 /// </summary>
 public sealed class ArticleRefineProvider(IHttpClientFactory clients) : IArticleRefineProvider
 {
@@ -62,25 +63,17 @@ public sealed class ArticleRefineProvider(IHttpClientFactory clients) : IArticle
     }
 
     /// <inheritdoc />
-    public async Task<ArticleRefineModelOutput> RefineAsync(ResearchProviderConfiguration configuration, ArticleRefineModelRequest request,
+    public async Task<ArticleRefineModelOutput> RefineAsync(ArticleModelConfiguration configuration, ArticleRefineModelRequest request,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(configuration);
-        if (string.IsNullOrWhiteSpace(configuration.Credential)
-            || !string.Equals(configuration.Provider, ArticleGenerationProvider.ProviderName, StringComparison.OrdinalIgnoreCase)
+        if (string.IsNullOrWhiteSpace(configuration.Credential) || string.IsNullOrWhiteSpace(configuration.Model)
             || !Uri.TryCreate(configuration.ApiUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
         var (system, user) = BuildPrompt(request);
         using var message = new HttpRequestMessage(HttpMethod.Post, configuration.ApiUrl);
         message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", configuration.Credential);
-        message.Content = JsonContent.Create(new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["model"] = ArticleGenerationProvider.ModelName,
-            ["messages"] = new[] { new { role = "system", content = system }, new { role = "user", content = user } },
-            ["response_format"] = new { type = "json_object" },
-            ["max_tokens"] = MaxOutputTokens,
-            ["thinking"] = new { type = "disabled" },
-        });
+        message.Content = JsonContent.Create(ArticleGenerationProvider.BuildRequestBody(configuration, system, user, MaxOutputTokens));
         string body;
         try
         {

@@ -22,12 +22,15 @@ public sealed class AppBindingApprovalRulesTests
 
     // RF1: whatever the node reports for a binding it registers, the binding is stored stopped / disabled_by_operator.
     [Fact]
-    public void ANewBindingIsAlwaysDisabledByOperatorWhateverHealthIsReported()
+    public void ANewBindingFollowsHealthOnlyWhenAutoApprovalIsEnabled()
     {
         foreach (var health in ReportableHealth)
-            Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(registered: false, approved: false, null, health));
+        {
+            Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(false, false, null, health, false));
+            Assert.Equal(health, AppPoolRules.StopReasonAfterReport(false, false, null, health, true));
+        }
         // "approved" has no meaning for a binding that is not registered yet.
-        Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(false, true, null, null));
+        Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(false, true, null, null, false));
     }
 
     // RF1: nothing a node can report turns an unapproved binding active or gives it another reason. The second half covers a
@@ -37,7 +40,8 @@ public sealed class AppBindingApprovalRulesTests
     {
         foreach (var current in new AppBindingStopReason?[] { AppBindingStopReason.DisabledByOperator, null, AppBindingStopReason.LoginRequired })
             foreach (var health in ReportableHealth)
-                Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(true, approved: false, current, health));
+                foreach (var autoApprove in new[] { false, true })
+                    Assert.Equal(AppBindingStopReason.DisabledByOperator, AppPoolRules.StopReasonAfterReport(true, false, current, health, autoApprove));
 
         // The two rules the report path and the failure path are built on: an ok report never clears the operator stop, and
         // no stop reason a node can report (as health or through a failure code) replaces it.
@@ -64,7 +68,10 @@ public sealed class AppBindingApprovalRulesTests
     [InlineData(AppBindingStopReason.DisabledByOperator, null, AppBindingStopReason.DisabledByOperator)]
     [InlineData(AppBindingStopReason.DisabledByOperator, AppBindingStopReason.LoginRequired, AppBindingStopReason.DisabledByOperator)]
     public void AnApprovedBindingFollowsTheReportedHealthAsBefore(AppBindingStopReason? current, AppBindingStopReason? health, AppBindingStopReason? expected)
-        => Assert.Equal(expected, AppPoolRules.StopReasonAfterReport(registered: true, approved: true, current, health));
+    {
+        foreach (var autoApprove in new[] { false, true })
+            Assert.Equal(expected, AppPoolRules.StopReasonAfterReport(true, true, current, health, autoApprove));
+    }
 
     // RF2: the cap counts distinct devices; another platform on a registered device is never a new device.
     [Fact]
@@ -159,8 +166,9 @@ public sealed class AppBindingApprovalRulesTests
 
         var stored = JsonSerializer.Serialize(quiet, Api);
         Assert.Contains("\"pendingApprovalBindings\":[]", stored);
-        var older = JsonSerializer.Deserialize<AppAlertsView>(stored.Replace(",\"pendingApprovalBindings\":[]", ""), Api)!;
+        var older = JsonSerializer.Deserialize<AppAlertsView>(stored.Replace(",\"pendingApprovalBindings\":[]", "").Replace(",\"offlineDevices\":[]", ""), Api)!;
         Assert.Empty(older.PendingApprovalBindings);
+        Assert.Empty(older.OfflineDevices);
         var round = JsonSerializer.Deserialize<AppAlertsView>(JsonSerializer.Serialize(view, Api), Api)!;
         Assert.Equal(pending, Assert.Single(round.PendingApprovalBindings));
         Assert.Empty(round.StoppedBindings);
@@ -179,7 +187,7 @@ public sealed class AppBindingApprovalRulesTests
             [new AppBindingResponse("AI_Apps_4KB", "doubao", binding, AppBindingStatus.Stopped, AppBindingStopReason.DisabledByOperator, null, 100, null)],
             [new AppBindingRejection("AI_Apps_4KB_5", "doubao", AppPoolRules.DeviceLimitExceededCode, "超出设备上限")]);
         var json = JsonSerializer.SerializeToNode(response, Api)!.AsObject();
-        Assert.Equal(["bindings", "rejected", "dispatchProtocol"], json.Select(member => member.Key));
+        Assert.Equal(["bindings", "rejected", "dispatchProtocol", "terminalAccepted", "ignoredDevices"], json.Select(member => member.Key));
         Assert.Equal(["deviceId", "platformCode", "bindingId", "status", "stopReason", "cooldownUntil", "minIntervalSeconds", "dailyQuota"],
             json["bindings"]![0]!.AsObject().Select(member => member.Key));
         Assert.Equal(("stopped", "disabled_by_operator"), ((string)json["bindings"]![0]!["status"]!, (string)json["bindings"]![0]!["stopReason"]!));
@@ -211,11 +219,11 @@ public sealed class AppBindingApprovalRulesTests
     private static int FirstOf(string text, params string[] calls)
         => calls.Select(call => text.IndexOf(call, StringComparison.Ordinal)).Where(index => index >= 0).DefaultIfEmpty(int.MaxValue).Min();
 
-    // RF1 / RF3 pinned on the source (the SQL cases need a database): approved_at is written in one place only, the
-    // operator's resume; an unapproved binding's lease request and failure report return before the first write, lock of
+    // RF1 / RF3: only a new binding can be approved by quota. For an existing pending binding only the
+    // operator's resume writes approval; an unapproved binding's lease request and failure report return before the first write, lock of
     // another row or task lookup; and every platform-wide count looks at approved bindings only.
     [Fact]
-    public void OnlyTheOperatorsResumeApprovesAndAnUnapprovedBindingReturnsBeforeAnyWrite()
+    public void ExistingPendingBindingsRequireResumeAndCannotLeaseOrReportFailures()
     {
         var directory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src/Jogeoai.Infrastructure"));
         var writers = Directory.GetFiles(directory, "App*.cs")
@@ -224,9 +232,9 @@ public sealed class AppBindingApprovalRulesTests
         var bindings = SourceText("AppCollectorPoolStore.Bindings.cs");
         Assert.Contains("approved_at = COALESCE(approved_at, UTC_TIMESTAMP(6))",
             bindings[bindings.IndexOf("public Task<bool> ResumeBindingAsync", StringComparison.Ordinal)..], StringComparison.Ordinal);
-        // The insert of a new binding names the column and gives it NULL; the node row is locked before the binding is read.
+        // The insert of a new binding uses the quota approval option; the node row is locked before the binding is read.
         Assert.Matches(@"stopped_at, approved_at,\s+last_seen_at, created_at, updated_at\)", bindings);
-        Assert.Matches(@"END, NULL, UTC_TIMESTAMP\(6\), UTC_TIMESTAMP\(6\), UTC_TIMESTAMP\(6\)\);", bindings);
+        Assert.Contains("END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))", bindings, StringComparison.Ordinal);
         var upsert = Between(bindings, "UpsertBindingAsync(MySqlConnection c", "ReadBindingStateAsync(MySqlConnection c");
         Assert.True(upsert.IndexOf("FROM collector_app_nodes WHERE node_id = @node FOR UPDATE", StringComparison.Ordinal)
             < FirstOf(upsert, "FROM collector_app_bindings", "INSERT INTO", "InsertEventAsync("));
@@ -321,13 +329,14 @@ public sealed class AppBindingApprovalRulesTests
 
     // deploy/Dockerfile.mysql copies db/migrations/*.sql and runs them in file-name order before the completion marker.
     [Fact]
-    public void Migration052IsTheLatestFileAndStillSortsBeforeTheCompletionMarker()
+    public void EnrollmentFollowsBindingApprovalAndBothSortBeforeTheCompletionMarker()
     {
         var directory = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../db/migrations"));
         var files = Directory.GetFiles(directory, "*.sql").Select(Path.GetFileName).OfType<string>().Order(StringComparer.Ordinal).ToArray();
         Assert.Contains("052_app_binding_approval.sql", files);
         var approval = Array.IndexOf(files, "052_app_binding_approval.sql");
         Assert.True(Array.IndexOf(files, "049_app_channel.sql") < approval && Array.IndexOf(files, "051_app_device_dispatch.sql") < approval);
+        Assert.True(approval < Array.IndexOf(files, "053_app_node_enrollment.sql"));
         Assert.All(files, file => Assert.True(string.CompareOrdinal(file, "999-jogeoai-initdb-complete.sh") < 0, file));
         Assert.True(File.Exists(Path.Combine(directory, "rollback", "052_app_binding_approval_rollback.sql")));
     }

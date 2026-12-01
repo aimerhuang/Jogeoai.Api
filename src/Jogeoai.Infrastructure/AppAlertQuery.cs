@@ -149,8 +149,19 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
             .OrderBy(alert => alert.NodeId, StringComparer.Ordinal).ThenBy(alert => alert.DeviceId, StringComparer.Ordinal)
             .ThenBy(alert => PlatformOrder(alert.PlatformCode)).ToArray();
 
-        return new AppAlertsView(ParseIso(clock[1]), AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending),
-            offline, stopped, platforms, notCollected, activity, usage) { PreSendFailures = preSend, PendingApprovalBindings = pending };
+        var offlineDevices = !await AppChannelSchema.HasEnrollmentAsync(c, null, ct) ? [] : (await QueryRowsAsync(c, null, $"""
+                SELECT n.node_id, n.display_name, d.device_id, {Iso("d.status_changed_at")}, TIMESTAMPDIFF(SECOND, d.status_changed_at, {Now})
+                FROM collector_app_devices d JOIN collector_app_nodes n ON n.node_id = d.node_id
+                {NodeBindingsJoin}
+                WHERE d.online = FALSE AND d.status_changed_at < {Now} - INTERVAL {AppDailyReportRules.NodeOfflineMinutes} MINUTE
+                  AND n.status = 'active' AND n.token_hash IS NOT NULL
+                  AND {NodeLastActivity} > {Now} - INTERVAL {AppDailyReportRules.NodeOfflineMinutes} MINUTE
+                ORDER BY COALESCE(n.display_name, n.node_id), n.node_id, d.device_id;
+                """, ct, now)).Select(row => new AppOfflineDeviceAlert(row[0], Text(row[1]), row[2], ParseIso(row[3]), Long(row[4]))).ToArray();
+
+        return new AppAlertsView(ParseIso(clock[1]), AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending, offlineDevices),
+            offline, stopped, platforms, notCollected, activity, usage)
+        { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices };
     }
 
     private static int IndexOf(IReadOnlyList<string> values, string value)

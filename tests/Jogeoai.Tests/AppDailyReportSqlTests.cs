@@ -253,6 +253,30 @@ public sealed class AppDailyReportSqlTests
     });
 
     [AppChannelMySqlFact]
+    public Task PersistentlyOfflineDevicesAppearInTheReportUntilTheirTerminalIsLost() => PoolAsync(async (pool, _) =>
+        await WithDatesAsync(pool.Cs, 1, async dates =>
+        {
+            var ops = BuildOps(pool);
+            var (node, _) = await pool.NodeAsync("mac");
+            await BindStoppedAsync(pool, node, "AVD", "doubao", "device_offline");
+            Assert.Empty((await ops.Alerts.GetAlertsAsync()).OfflineDevices);
+            await pool.ExecAsync("UPDATE collector_app_devices SET status_changed_at = UTC_TIMESTAMP(6) - INTERVAL 16 MINUTE WHERE node_id = @n;", ("@n", node));
+            var report = (await ops.Reports.GenerateAsync(dates[0])).Report;
+            var device = Assert.Single(report.Alerts.OfflineDevices);
+            Assert.Equal((node, "AVD"), (device.NodeId, device.DeviceId));
+            Assert.InRange(device.OfflineSeconds, 960, 1019);
+            Assert.Equal(device, Assert.Single((await ops.Reports.GetAsync(dates[0]))!.Alerts.OfflineDevices));
+            Assert.Contains("掉线的模拟器 1 台", report.Body);
+            await pool.ExecAsync("""
+                UPDATE collector_app_nodes SET last_seen_at = UTC_TIMESTAMP(6) - INTERVAL 16 MINUTE WHERE node_id = @n;
+                UPDATE collector_app_bindings SET last_seen_at = UTC_TIMESTAMP(6) - INTERVAL 16 MINUTE WHERE node_id = @n;
+                """, ("@n", node));
+            var stale = await ops.Alerts.GetAlertsAsync();
+            Assert.Contains(stale.OfflineNodes, entry => entry.NodeId == node);
+            Assert.Empty(stale.OfflineDevices);
+        }));
+
+    [AppChannelMySqlFact]
     public Task ANodeSilentForMoreThan15MinutesAppearsInTheNextReport() => PoolAsync(async (pool, _) =>
         await WithDatesAsync(pool.Cs, 3, async dates =>
         {

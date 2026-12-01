@@ -56,6 +56,31 @@ public sealed class MonitoringScheduleFrequencyTests
     }
 
     [Fact]
+    public void EveryThreeDaysCellsJoinTheMainSlotOnlyEveryThirdDayAndNeverTheNightSlot()
+    {
+        var prompts = new[] { new MonitoringPromptScope(Guid.NewGuid()) };
+        var targets = new[] { Cell(ChatGpt, MonitoringFrequency.Daily), Cell(DeepSeekDeep, MonitoringFrequency.EveryThreeDays) };
+        // Monday anchor: due on the anchor day, Thursday, Sunday; off on the days between.
+        foreach (var (offset, due) in new[] { (0, true), (1, false), (2, false), (3, true), (4, false), (5, false), (6, true), (7, false) })
+        {
+            var slot = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, targets, Anchor.AddDays(offset), Nominal);
+            Assert.Null(slot.SkipCode);
+            Assert.Equal(2, slot.Current.Targets.Count);
+            Assert.Equal(due, slot.Selected.Targets.Contains(DeepSeekDeep));
+            Assert.Equal(due ? 2 : 1, slot.Selected.Targets.Count);
+        }
+        // Alone on an off-day it is "not due" (no run, no reservation); before the anchor too.
+        var alone = new[] { Cell(DeepSeekDeep, MonitoringFrequency.EveryThreeDays) };
+        Assert.Equal(AutomaticMonitoringSelection.NotDueCode,
+            AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, alone, Anchor.AddDays(1), Nominal).SkipCode);
+        Assert.Equal(AutomaticMonitoringSelection.NotDueCode,
+            AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, alone, Anchor.AddDays(-3), Nominal).SkipCode);
+        // The night slot only ever takes twice_daily cells.
+        Assert.Equal("MONITORING_SELECTION_EMPTY", AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Night,
+            new CollectionScheduleSelection([], [DeepSeekDeep], 1), prompts, alone, Anchor, Nominal).SkipCode);
+    }
+
+    [Fact]
     public void AllDailyCellsProduceTheHistoricalSelection()
     {
         var prompts = new[] { new MonitoringPromptScope(Guid.NewGuid()) };

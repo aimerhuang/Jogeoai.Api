@@ -20,8 +20,10 @@ public sealed class CloroAdapterOptions
     public TimeSpan MaximumPollDelay { get; set; } = TimeSpan.FromSeconds(10);
     /// <summary>生成阶段最长等待时间。</summary>
     public TimeSpan GenerationTimeout { get; set; } = TimeSpan.FromMinutes(10);
-    /// <summary>单任务诊断最长等待时间。</summary>
+    /// <summary>Worker 单任务最长等待时间（诊断请求另用 <see cref="DiagnosticTimeout"/>）。</summary>
     public TimeSpan TotalTimeout { get; set; } = TimeSpan.FromHours(1);
+    /// <summary>管理员连通性测试从提交到拿到回答的最长等待时间；超时即判定不可用。</summary>
+    public TimeSpan DiagnosticTimeout { get; set; } = TimeSpan.FromSeconds(30);
     /// <summary>单次 HTTP 请求（含响应体读取）的最长时间。</summary>
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 }
@@ -248,8 +250,10 @@ public sealed class CloroAdapter(
     {
         ArgumentNullException.ThrowIfNull(request);
         var engine = request.Model.ToProviderModelName();
+        // A diagnostic is a connectivity check, not a collection: one short deadline covers submit and polling.
+        var diagnosticTimeout = Positive(options.Value.DiagnosticTimeout, TimeSpan.FromSeconds(30));
         using var totalDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        totalDeadline.CancelAfter(Positive(options.Value.TotalTimeout, TimeSpan.FromHours(1)));
+        totalDeadline.CancelAfter(diagnosticTimeout);
         try
         {
             var (submitted, key) = await SubmitWithPoolAsync(new CloroTaskRequest(engine, request.Prompt, "en-US", request.Country), totalDeadline.Token);
@@ -279,9 +283,20 @@ public sealed class CloroAdapter(
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            throw new CloroProviderException("CLORO_POLL_TIMEOUT", "Cloro diagnostic task timed out.", false);
+            throw DiagnosticTimedOut(diagnosticTimeout);
+        }
+        // A request cut by the deadline surfaces as SubmissionUnknown / poll failure; report it as the timeout it is.
+        catch (CloroProviderException) when (totalDeadline.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw DiagnosticTimedOut(diagnosticTimeout);
         }
     }
+
+    private static CloroProviderException DiagnosticTimedOut(TimeSpan timeout) =>
+        new(DiagnosticTimeoutCode, $"Cloro did not return an answer within {timeout.TotalSeconds:0} seconds; treated as unavailable.", false);
+
+    /// <summary>连通性测试在 <see cref="CloroAdapterOptions.DiagnosticTimeout"/> 内未拿到回答时的错误码。</summary>
+    public const string DiagnosticTimeoutCode = "CLORO_TEST_TIMEOUT";
 
     private async Task<JsonElement> SendAsync(HttpRequestMessage request, bool submitting, CancellationToken cancellationToken)
     {

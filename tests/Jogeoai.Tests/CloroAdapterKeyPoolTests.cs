@@ -359,6 +359,64 @@ public sealed class CloroAdapterKeyPoolTests
     }
 
     [Fact]
+    public void DiagnosticDeadlineDefaultsToThirtySeconds() =>
+        Assert.Equal(TimeSpan.FromSeconds(30), new CloroAdapterOptions().DiagnosticTimeout);
+
+    [Fact]
+    public async Task DiagnosticRunStopsAtTheDeadlineWhileTheTaskIsStillQueued()
+    {
+        var pool = new InMemoryCloroKeyPool();
+        pool.Add("account-a", KeyA);
+        var handler = new FakeHandler(request => request.Method == HttpMethod.Post
+            ? Json("""{"task":{"id":"diag-stuck"}}""")
+            : Json("""{"status":"QUEUED"}"""));
+        var adapter = Diagnostic(handler, pool, TimeSpan.FromMilliseconds(300));
+
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var exception = await Assert.ThrowsAsync<CloroProviderException>(
+            () => adapter.RunAsync(new CloroTestRequest(CloroModel.ChatGpt, "Which product?")));
+
+        Assert.Equal(CloroAdapter.DiagnosticTimeoutCode, exception.Code);
+        Assert.False(exception.Retryable);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), $"took {started.Elapsed}");
+    }
+
+    [Fact]
+    public async Task DiagnosticSubmitCutByTheDeadlineIsReportedAsTimeout()
+    {
+        var pool = new InMemoryCloroKeyPool();
+        pool.Add("account-a", KeyA);
+        var slow = new SlowHandler();
+        var adapter = new CloroAdapter(new HttpClient(slow), new StaticSettings(), pool,
+            Microsoft.Extensions.Options.Options.Create(new CloroAdapterOptions
+            {
+                DiagnosticTimeout = TimeSpan.FromMilliseconds(200),
+                RequestTimeout = TimeSpan.FromSeconds(5),
+            }),
+            Microsoft.Extensions.Options.Options.Create(new CloroKeyPoolOptions()),
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<CloroAdapter>.Instance);
+
+        var exception = await Assert.ThrowsAsync<CloroProviderException>(
+            () => adapter.RunAsync(new CloroTestRequest(CloroModel.ChatGpt, "Which product?")));
+
+        Assert.Equal(CloroAdapter.DiagnosticTimeoutCode, exception.Code);
+        Assert.Equal(1, slow.Calls);
+    }
+
+    private static CloroAdapter Diagnostic(FakeHandler handler, ICloroKeyPool pool, TimeSpan deadline) => new(
+        new HttpClient(handler) { BaseAddress = new Uri("https://cloro.test") },
+        new StaticSettings(), pool,
+        Microsoft.Extensions.Options.Options.Create(new CloroAdapterOptions
+        {
+            InitialPollDelay = TimeSpan.FromMilliseconds(20),
+            MaximumPollDelay = TimeSpan.FromMilliseconds(50),
+            RequestTimeout = TimeSpan.FromSeconds(2),
+            DiagnosticTimeout = deadline,
+        }),
+        Microsoft.Extensions.Options.Options.Create(new CloroKeyPoolOptions()),
+        Microsoft.Extensions.Logging.Abstractions.NullLogger<CloroAdapter>.Instance);
+
+    [Fact]
     public void LeaseNeverPrintsOrSerializesTheKey()
     {
         var lease = new CloroKeyLease(Guid.NewGuid(), "account-a", KeyA, "1111");

@@ -90,4 +90,64 @@ public sealed class CloroKeyPoolSqlTests
         Assert.DoesNotContain(await admin.ListAsync(false), view => view.Id == later.Id);
         Assert.NotNull((await store.GetAsync(later.Id))?.ApiKey);
     }
+
+    // Requires the isolated stage-1 test database with migration 022 applied. Every change runs in one transaction that is
+    // rolled back, so keys left by other runs are hidden only inside it and nothing is written.
+    [Stage1MySqlFact]
+    public async Task MigratedMySql_SummaryReportsExhaustedOnlyWhenNoKeyIsSelectableOrCooling()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_STAGE1_TEST_CONNECTION")!;
+        Assert.Equal("jogeoai_stage1_20260926", new MySqlConnectionStringBuilder(connectionString).Database);
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        async Task Exec(string sql)
+        {
+            await using var command = new MySqlCommand(sql, connection, transaction);
+            await command.ExecuteNonQueryAsync();
+        }
+        async Task Insert(string name, string status, string? credits, string? cooldownUntil = null)
+        {
+            var suffix = Guid.NewGuid().ToString("N");
+            await Exec($"""
+                INSERT INTO cloro_api_keys (id, account_label, api_key, api_key_sha256, key_hint, status, credits_remaining,
+                    cooldown_until, exhausted_at, created_at, updated_at)
+                VALUES (UUID_TO_BIN(UUID()), 'summary-{name}-{suffix[..8]}', 'k-{suffix}', SHA2('{suffix}', 256), 'abcd', '{status}',
+                    {credits ?? "NULL"}, {cooldownUntil ?? "NULL"}, IF('{status}' = 'exhausted', UTC_TIMESTAMP(6), NULL),
+                    UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+                """);
+        }
+        Task<(CloroKeyPoolSummary Summary, int EnabledKeys)> Read() =>
+            CloroKeyPoolStore.ReadSummaryAsync(connection, transaction, 1m, 100m, CancellationToken.None);
+        try
+        {
+            await Exec("UPDATE cloro_api_keys SET archived_at = UTC_TIMESTAMP(6) WHERE archived_at IS NULL;");
+            Assert.Equal((0, null), ((await Read()).EnabledKeys, (await Read()).Summary.UnavailableReason));
+
+            // Six keys out of credit, like the local pool on 2026-11-29: exhausted, or balance at or under the threshold.
+            await Insert("a", "exhausted", "0");
+            await Insert("b", "exhausted", "2");
+            await Insert("c", "active", "1");
+            var exhausted = await Read();
+            Assert.Equal(3, exhausted.EnabledKeys);
+            Assert.Equal(0, exhausted.Summary.AvailableKeys);
+            Assert.Equal(CloroKeyPoolStatus.Exhausted, exhausted.Summary.Status);
+            Assert.Equal(CloroAvailabilityRules.KeysExhausted, exhausted.Summary.UnavailableReason?.Code);
+
+            // A key that is only cooling down after a 429 keeps the models available.
+            await Insert("cooling", "cooling", "50", "DATE_ADD(UTC_TIMESTAMP(6), INTERVAL 30 SECOND)");
+            Assert.Null((await Read()).Summary.UnavailableReason);
+            await Exec("UPDATE cloro_api_keys SET cooldown_until = NULL, credits_remaining = 80 WHERE account_label LIKE 'summary-cooling-%';");
+            var healthy = await Read();
+            Assert.Equal(1, healthy.Summary.AvailableKeys);
+            Assert.Null(healthy.Summary.UnavailableReason);
+
+            await Exec("UPDATE cloro_api_keys SET status = 'invalid' WHERE account_label LIKE 'summary-%';");
+            Assert.Equal(CloroAvailabilityRules.KeysInvalid, (await Read()).Summary.UnavailableReason?.Code);
+        }
+        finally
+        {
+            await transaction.RollbackAsync();
+        }
+    }
 }

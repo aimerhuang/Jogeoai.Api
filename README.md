@@ -2,9 +2,55 @@
 
 AI 可见性服务的 .NET 后端。本文是当前实现与本机开发的入口；[底层框架设计](docx/cloro-foundation-design.md) 描述后续目标，[Elmo 参考](docx/elmo-reference.md) 提供架构与页面参考。
 
+App 设备详细状态依赖迁移 054。接口接收模拟器状态和进程运行信息，管理视图显示设备活动与终端失联原因。升级顺序、兼容路径与隔离验收见 [App 渠道说明](docx/app-channel.md) 和 [054 验证记录](.trellis/tasks/11-30-app-device-status-api/verification.md)。
+
 采集上层的需求见 [Elmo 级管理与分析接口 PRD](.trellis/tasks/09-26-elmo-collection-upper-api/prd.md)。品牌管理、多样本采集、提及证据、Overview/Visibility/Share of Voice、Fan-Out 与引用细分已实现；Opportunities 属第二期。
 
 最新服务快照见 [本机状态核对](docx/local-state-verification.md)（2026-11-27 安全修复的本机验证；保留 11-12 / 10-11 / 10-19 历史记录）。各模块带日期的部署与实测段落只说明当次证据，不代表服务一直运行或其他环境已部署；健康检查、后台消费和完整验收分别判断。
+
+## 首页免费 AI 可见度体检（迁移 059）
+
+首页通过公开 API 接收品牌、品类与竞品，按三个固定提问创建 App 采集任务。访客凭报告链接查看提及对比、平台结果和回答摘要，登录后可看全文及完整引用。本机 `jogeoai` 已于 2026-12-01 执行 059 并启用入口。同日的审计修复（失败任务停滞时提前出报告、与竞品的先后代替名次、访客摘要、来源未知时的共用限流）已在源码和隔离库测试中完成，本机 API 与完整 Worker 已于同日晚用新构建重启；真实模拟器上的提前收尾尚未实测。其他环境的开关默认关闭，部署顺序为执行 059、将内部租户加入 API 与 Worker 的 App 名单、发布两者、启用入口并发布前端。配置、回滚和验收记录见[免费体检说明](docx/free-visibility-check.md)。
+
+## 文章写作模型列表与自动回退（2026-12-01，源码、定向单测与隔离库 SQL 测试；本机库已执行 058，5260 API 与 Worker 已于 16:51（北京时间）重启为新构建）
+
+Trellis `12-01-article-model-fallback`。文章写作用的模型改由系统管理员在后台「模型配置 → 文章写作模型」维护，最多 10 个，按优先级（数字小者先）调用，失败自动改用下一个。
+
+- **使用范围**：阶段 6 写作（含旧向导）、阶段 3 结构提取、编辑器智能微调。阶段 4 联网搜索不在列表内，仍用 `research_provider_settings` 的 `deepseek-article` 行（后台卡片改名「文章联网搜索」，模型固定 `deepseek-flash`）。
+- **回退规则**：接口错误、网络、该模型超时、修复重试后仍未通过校验都换下一个模型；输入 / 快照 / 知识依据 / 租约类错误不回退。全部模型失败时，只要有一个是临时性错误（网络、超时、408/429/5xx）任务按原规则重跑，否则直接失败并释放积分（不再因长度不合格整体重跑 3 次）。智能微调所有模型共享 120 秒预算。
+- **请求**：只支持 OpenAI 兼容 `/chat/completions`；`model` 取配置，`thinking: disabled` 仅在模型开启「关闭思考」时发送。生成版本与微调记录的 provider 记为 `article-model`，model 为实际成功的模型。
+- **接口**：`GET|POST /api/v1/admin/article-models`、`PUT|DELETE /api/v1/admin/article-models/{id}`，仅系统管理员。新错误码 `INVALID_ARTICLE_MODEL`、`ARTICLE_MODEL_NOT_FOUND`、`ARTICLE_MODEL_NAME_EXISTS`、`ARTICLE_MODEL_LIMIT_REACHED`、`ARTICLE_MODEL_SCHEMA_NOT_MIGRATED`。
+- **迁移 058**（`db/migrations/058_article_model_settings.sql`，回滚在 `rollback/`，应用账号 + utf8mb4）：新表 `article_model_settings`；表为空时把 `deepseek-article` 行复制为「DeepSeek（默认）」（`deepseek-flash`、关闭思考、沿用 Key 与超时）。未执行时运行侧退回 `deepseek-article` 单一配置（行为同旧版），只有管理接口 503。
+- **部署顺序**：先执行 058 → **同时**发布 API 与 Worker → 发布前端。
+- **本机状态（2026-12-01）**：
+  - 隔离库 `jogeoai_article_model_test_20261201` 已执行 001–058，`ArticleModelStoreSqlTests` 5/5 通过（含 12 并发新增不超 10 条）；该库与其授权已于当日经用户同意删除。
+  - 共享库 `jogeoai` 已以应用账号执行 058，种子行为「DeepSeek（默认）」/ `deepseek-flash` / 优先级 10 / 关闭思考 / 600 秒 / Key `****00d1`。
+  - 5260 API 已重启为新构建（Claude 终端 c1），`/health/ready` 200，管理接口未登录返回 401。完整 Worker 已于 16:51 在 Claude 终端 c2 重启为新构建（重启前确认无进行中的文章 / Provider / 微调任务）。
+- **未验证**：真实回退链路（需付费调用）、管理员会话下的接口写入（只有进程内与 SQL 测试）、前端真实 API 页面（只做了夹具预览）。
+
+## 采集模型全系统显示开关（2026-12-01，源码、定向单测与隔离库 SQL 测试；本机库已执行 057，5260 API / Worker 已于 14:40（北京时间）重启为新构建）
+
+Trellis `12-01-model-visibility-toggle`。后台「模型配置」页把采集模型分为「国内模型」（7 个，含文心一言）和「国际模型」（Cloro 共享接入 + 6 个模型）。每个模型有「全系统显示」开关，按引擎代码同时作用于 API、网页、App 渠道。
+
+- **禁用后**：
+  - 目录、品牌监控配置、团队默认、提问平台范围、概览 / 洞察 / 口碑 / 团队概览的模型筛选与指标、套餐模型图标都不再出现该模型。
+  - 回答记录列表与详情保留其历史回答。
+  - 品牌已勾选的配置不改，保存时服务端保留隐藏行，重新启用即自动恢复采集。
+  - 时隙、立即采集、手动运行、App 计划、预估都在可用性判定前剔除禁用模型（说明码 `MODEL_TARGETS_SKIPPED`），不会整轮 `TARGET_UNAVAILABLE` 跳过。
+- **接口**：`GET /api/v1/admin/model-visibility` 与 `PUT /api/v1/admin/model-visibility/{engine}`，仅系统管理员可调用。新错误码 `MODEL_DISABLED`、`MODEL_NOT_FOUND`、`MODEL_VISIBILITY_CONFLICT`、`MODEL_VISIBILITY_SCHEMA_NOT_MIGRATED`。分析 `meta.filters.excludedEngines` 冻结在快照里。
+- **迁移 057**（`db/migrations/057_model_visibility.sql`，回滚在 `rollback/`）：全局表 `model_visibility`，种子 13 行全部启用。未执行时所有读路径视同全部启用，只有管理接口返回 503。
+- **部署顺序**：先执行 057 → **同时**发布 API 与 Worker → 发布前端。
+- **本机状态（2026-12-01）**：
+  - 隔离库 `jogeoai_model_visibility_20261201` 已执行 001–057，`ModelVisibilitySqlTests` 2/2 通过（隐藏行保留、提问范围并回）。
+  - 共享库 `jogeoai` 已以应用账号（utf8mb4）执行 057，13 行全部启用。
+  - 用临时 5280 API（当前构建）在优联真实数据上核对过：禁用文心后目录与品牌目标不再含文心，概览快照带 `excludedEngines=["ernie"]`，模型卡片不含文心，回答记录仍可按文心查到 40 条历史；未登录调用管理接口返回 401。核对后已恢复启用并停止 5280。
+- **未验证**：
+  - 真实时隙中的剔除与扣费；
+  - 管理员会话下的开关写入（只有进程内测试覆盖）；
+  - 前端真实 API 页面（只做了夹具预览）。
+  - 2026-12-01 14:40 已停止旧 5260 API 与 Worker，并在 Claude 终端标签用 `./scripts/run-local.sh api|worker` 以新构建重启；`/health/live`、`/health/ready` 正常，未登录访问管理接口返回 401。13 个模型仍全部启用。
+
+见 [模型显示开关说明](docx/model-visibility.md)。
 
 ## 部署与仓库结构（2026-11-20）
 
@@ -12,6 +58,21 @@ AI 可见性服务的 .NET 后端。本文是当前实现与本机开发的入�
 - **采集端**：`collector/` 是采集端（Node.js，原 Ai-visiblility-collector）的源码快照。安卓 App 采集节点在每台采集电脑上原生运行，不放进服务器的 Docker；“加一台采集电脑”的步骤见 [部署说明](docx/deployment.md) 第 3 节。
 - **公开仓库**：GitHub 上的仓库由 `scripts/export-public-repo.sh` 从本机两个目录导出，不包含 `.env`、数据库备份、本机数据、`.trellis` 开发记录（含安全审计）、第三方参考代码。下文中指向 `.trellis/` 的链接在公开仓库里不可用。
 - **上线前**：当前代码不宜直接开放公网，必须先完成 [部署说明](docx/deployment.md) 第 4 节列出的事项。
+
+## 监控配置：团队默认取主品牌 + 统一五档频率（2026-11-30，源码、定向单测与隔离库 SQL 测试；本机库已执行 055，API / Worker 已重启为新构建）
+
+Trellis `11-30-monitoring-unified-frequency`。「大模型监控配置」页（`/team/monitoring`）的两处变化：
+
+- **2026-12-01 前端更新（无后端改动）**：页面只按品牌配置，去掉团队默认配置选项、跟随 / 单独配置标签与恢复跟随入口；预计消耗按所选频率的周期显示（/天、/2天、/3天、/周），问号只列官方接口与手机 App 的积分。团队默认接口与跟随语义仍在后端（新品牌首次开启监控仍写入有效团队默认配置）。本机真实 API 页面已核对选择器、默认品牌与预估显示，未做保存。见 [团队默认监控配置说明](docx/team-monitoring-config.md)。
+
+- **团队默认取主品牌**：团队从未保存过默认配置时，`GET /api/v1/team/monitoring-config`、恢复跟随（`follow-default`）和新品牌首次开启监控的物化，都使用主品牌（团队内最早创建的启用品牌）当前启用的监控单元格；主品牌没有启用单元格时才回退 ChatGPT 基线。响应新增 `defaultSource`（`saved` / `main_brand` / `baseline`）、`mainBrandSiteId`、`mainBrandDisplayName`，`configVersion` 仍为 0。无迁移。见 [团队默认监控配置说明](docx/team-monitoring-config.md)。
+- **统一五档频率**：新增频率「3天1次」（`every_three_days`，每周 7/3 轮，09:01 主时隙自锚点日起每 3 天到期；改为 2天1次 / 3天1次 / 1周1次时锚点移到当天）。手机 App 接受全部五档：App 主计划 09:11，新增只含 1天2次的 App 晚间计划 `jogeoai:auto-prompt-monitoring:app-evening:v1`（21:11）；每个平台的截止为该频率下一个到期 App 时隙，容量、预估和采集状态按频率计算；1周1次的 App 时隙键、截止和幂等键不变。前端改为一个作用于全部已选项（含 App）的五档频率控件，删除按模型单独设置和「品牌配置一览」。见 [品牌监控模型配置说明](docx/brand-monitoring-config.md) 与 [App 渠道说明](docx/app-channel.md)。
+- **迁移 055**（`db/migrations/055_monitoring_every_three_days.sql`，回滚在 `rollback/`）：放宽 `ck_site_targets_frequency` 与 `ck_tmdc_frequency`。未执行时，写入 `every_three_days` 或给 App 写入非每周频率的保存返回 503 `FREQUENCY_SCHEMA_NOT_MIGRATED`，其余保存不受影响。**部署顺序**：先执行 055 → 同时发布 API 与 Worker（旧 Worker 永远不会让非每周的 App 目标到期）→ 发布前端。回滚脚本在存在 `every_three_days` 行时拒绝；回退代码前先把非每周的 App 目标改回每周。
+- **本机状态（2026-11-30 19:50）**：本机共享库 `jogeoai` 已以 root（utf8mb4 客户端）执行 055，两处 CHECK 已含 `every_three_days`（执行前未备份；055 只放宽约束）。原 5260 API（`.local/citation-v2-api`）与 Worker 已 SIGTERM 停止，并用当前源码经 `./scripts/run-local.sh api|worker` 在 Claude 终端标签重启；`/health/live`、`/health/ready` 正常。已验证：定向单测、隔离库 SQL 测试、前端夹具预览走查；真实 API 上目录 App 行 `fixedFrequency=null`、优联 `POST /targets/estimate`（DeepSeek 3天1次，10 个提问）返回每周 23.33 次 / 233.3 积分。未验证：真实时隙里 3天1次与 App 非每周频率的周期 Run、21:11 晚间时隙、团队默认主品牌回退（需真实会话）。
+
+## Cloro 积分池耗尽时只跳过 Cloro 目标（2026-11-30，源码与定向单测；本机 API / Worker 已于 15:25（北京时间）重启为新构建，真实时隙未核对）
+
+此前 Cloro 积分池耗尽时，每日监控时隙整轮跳过（`CLORO_KEY_POOL_EXHAUSTED`），同一轮里的豆包、DeepSeek、PackyAPI 等国内 API 模型也一起停掉。本机优联科技 2026-11-24 至 11-30 的 7 个 09:01 时隙都因此没有数据。现在时隙与立即采集在预留积分前只剔除 Cloro 目标，其余模型照常采集；时隙记为 `completed`，并带说明码 `CLORO_TARGETS_SKIPPED`。只有剔除后没有检测可跑时才按 `CLORO_KEY_POOL_EXHAUSTED` 跳过。API Provider 未配置时仍整轮 `TARGET_UNAVAILABLE` 跳过。无 migration，需同时重启 API 与 Worker（时隙由 Worker 执行，立即采集在 API 内）。规则详见 [Cloro key 池说明](docx/cloro-key-pool.md)。
 
 ## 代理与来源校验（2026-11-27，源码与进程内测试；真实网关未验证）
 
@@ -54,19 +115,19 @@ Trellis `11-27-sec-collector-preauth-cost`。`/internal/collector/*` 上，匿�
 
 - **先鉴权后读请求体**：App 节点令牌（`AppNodeAuthenticationFilter`）和网页共享令牌（`CollectorServiceTokenFilter`）在模型绑定之前校验。令牌缺失、错误、节点被停用或未执行 049 时，直接返回与原来相同的 401 / 403 / 503 响应体，应用不读取也不解析请求体。因此“令牌错误”的请求不论请求体如何都是 401：此前损坏的 JSON 会先得到 400，网页通道区域不是 `cn` 会先得到 403、`tenantId` 不合法会先得到 400。请求体里的 `nodeId`、区域和租户名单仍在动作内检查，顺序不变。`GET /internal/collector/health` 仍然匿名。
 - **不查用户会话**：`/internal` 与 `/mcp`（及其子路径，不区分大小写）的请求不再查询 `auth_sessions`。需要用户会话的 Controller 不能放在这两个前缀下。
-- **按客户端 IP 限流（只在客户端地址已知时生效）**：策略 `collector-internal` 覆盖两个采集控制器的全部接口（含 health），固定窗口 1 分钟，不排队，超出返回 429 `RATE_LIMITED` 和 `Retry-After`。限流发生在鉴权和读请求体之前，被拒请求不查库。
+- **按客户端 IP 限流（只在客户端地址已知时生效）**：策略 `collector-internal` 覆盖网页与 App 采集控制器的带令牌接口（含 health），固定窗口 1 分钟，不排队，超出返回 429 `RATE_LIMITED` 和 `Retry-After`。限流发生在鉴权和读请求体之前，被拒请求不查库。
 
   | 键 | 说明 |
   | --- | --- |
   | `Collector:RateLimit:PermitPerMinute` | 每个客户端 IP 每分钟允许的请求数，缺省 600（环境变量 `Collector__RateLimit__PermitPerMinute`）。不是不小于 1 的整数时 API 拒绝启动，错误信息只包含配置键名 |
 
-  - **没有配置受信转发头时，采集接口没有任何应用内限流。** 请求体上限和先鉴权后读请求体照常生效。本机开发默认就是这种状态。启动时会记录一行 `Collector rate limit inactive: …`（Development 为 Information，其他环境为 Warning），不含配置值。
+  - **没有配置受信转发头时，带令牌接口跳过按 IP 的应用内限流。匿名激活仍共用未知来源的激活限额。** 请求体上限和先鉴权后读请求体照常生效。本机开发默认就是这种状态。启动时会记录一行 `Collector rate limit inactive: …`（Development 为 Information，其他环境为 Warning），不含配置值。
   - 配置了受信转发头后，客户端 IP 取处理后的 `Connection.RemoteIpAddress`。下面两种情况同样不限流：连接没有对端地址；处理后的地址仍然是受信代理自己（在 `KnownProxies` 里或落在 `KnownNetworks` 内，IPv4 与它的 IPv4 映射 IPv6 写法视为同一个地址），也就是网关没有写 `X-Forwarded-For`。
   - 原因（2026-11-27 评审后修订）：限流先于鉴权，不带令牌的请求也计数。如果按代理地址限流，所有采集电脑共用一个桶，任何能访问 App 采集路径的人每秒发约 10 个请求就能让全部采集电脑收到 429 并各自退避 10 分钟。所以客户端地址未知时宁可不限流。
   - 客户端不能靠伪造转发头退出限流：网关覆盖或追加 `X-Forwarded-For` 时，API 采用的是网关写的对端地址（有测试）。只有网关原样透传客户端的头时客户端才能选择地址，那种配置下限流本来就能被绕过，[部署说明](docx/deployment.md) 2.4 节禁止这样配置。
   - 从受信代理主机自己发出的请求（前端服务器、能直连 API 端口的本机进程、compose 网络里的其他容器）不受限流。
 - 所有限流策略（注册、验证码、品牌识别、候选问题、MCP、采集）共用的 429 响应现在都带 `Retry-After`，状态码和响应体没有变。
-- 现行采集端把任何 4xx 都当作“被拒绝”并退避 10 分钟，413 和 429 也一样；采集端区分它们的改动不在本仓库。
+- 2026-11-27 的旧采集端遇到 4xx 退避约 10 分钟。新版 App 终端遇到 401 停止请求并提示重新激活，429 遵守 `Retry-After`。053 的免 Bearer 激活接口使用独立限流，未知来源共用一个桶。
 - 验证范围：`CollectorRequestLimitTests`、`CollectorPreBindingAuthTests`、`SessionMiddlewareBypassTests`、`CollectorRateLimitTests`（进程内 Kestrel 监听 127.0.0.1:0，Store 都是桩，不连数据库；限流测试里的网关对端地址是用测试专用中间件模拟的）。本机 5260 已于 2026-11-27 22:07 用新构建重启（Development），启动日志有一行 Information 级别的 `Collector rate limit inactive`。在 5260 上用 HTTP 核对过：`/internal/collector/app/leases` 不带令牌时，合法 JSON、损坏的 JSON 和 1.1 MB 的请求体都返回 401（改动前损坏的 JSON 会先得到 400）；错误令牌加损坏的 JSON 返回 401；`/internal/collector/leases` 不带令牌返回 401；`GET /internal/collector/health` 返回 200；`/mcp` 不带令牌返回 401；带本机配置的网页采集令牌时，损坏的 JSON 返回 400（鉴权通过，绑定失败），向 16 KiB 上限的接口发送 1.1 MB 请求体返回 413。没有在运行态验证的：用真实节点令牌走 App 接口的 413；429 限流（本机按设计不生效）；真实采集端收到 413 / 429 后的表现；真实网关。网关层限流仍建议配置，没有验证过。
 
 ## 知识库摄取重领上限与文件解析预算（2026-11-27，SQL 测试已在本机隔离库通过，本机 Worker 已重启；真实 PDF 未核对）
@@ -133,13 +194,23 @@ Trellis `11-07-sec-task-storage-quota` 的 R10（R11 内容图片额度本轮未
   - 两个研究 Worker 同时领取时，公平顺序只是近似的。
 - **验证范围**：`dotnet build Jogeoai.slnx` 0 错误；`BrandResearchQuotaTests`（额度默认值与启动校验、API / Worker 两种注册方式下 `ResearchStore` 可解析、两个新错误在 Controller 的映射与 `details.jobId`、只读成员先得到 403 且 Store 零调用、Swagger 中的 409 / 429 说明）及受影响的既有无库测试类通过，命令和数量见 `.trellis/tasks/11-07-sec-task-storage-quota/verification.md`。入队检查与领取顺序的 7 个 SQL 用例（`BrandResearchQuotaSqlTests`，需要 `JOGEOAI_KNOWLEDGE_TEST_CONNECTION` 指向已迁移的独立测试库）已在本机隔离测试库运行并全部通过（同一品牌并发在 READ COMMITTED 下只插入一条任务、滚动 24 小时上限、领取顺序、新团队不插队）。`BrandResearchQuotaSqlTests` 与 `BrandResearchStoreTests` 合计 8 项通过、1 项跳过；跳过的是既有用例 `BrandResearchStoreTests.PersistsContext…`，它需要带有既有租户数据的专用库 `jogeoai_registration_20260929`，这个用例调整后的断言仍未运行。本机 5260 API 和 Worker 已于 2026-11-27 22:07 用新构建重启，健康检查为 200；Worker 重启后运行一分多钟日志没有错误，研究循环按新的领取语句轮询。409 `RESEARCH_ALREADY_ACTIVE` 已于 2026-11-27 22:57 在运行态触发：优联品牌发起推荐后刷新页面，再次推荐得到 409（`details.jobId` 为遗留任务），弹窗接管轮询并通过「取消」取消该任务（204，状态 `cancelled`），两次 409 都没有新增任务行。429 `RESEARCH_DAILY_LIMIT` 没有在运行态触发过。
 
+## App 采集终端授权与设备管理（2026-11-28）
+
+系统管理员在「设备管理」按终端名称、模拟器配额和有效期签发授权码。采集电脑运行页面生成的 `pnpm --silent collector:app:activate` 命令，把凭证保存到本机私有文件，再启动 `pnpm collector:app:serve`。后台支持查看终端和模拟器、改名、调整配额、停用、吊销凭证及重新授权。原有脚本仍可使用节点令牌。线上部署顺序为目标库执行 [053](db/migrations/053_app_node_enrollment.sql)、发布 API 与 Worker、发布后台和采集端。
+
+配额内的新绑定默认按健康状态自动批准。配额默认 4 台，范围 1–64，约束设备数。持有有效凭证的终端可以使用剩余名额或在已登记设备上增加平台。要求运营逐条核验时，在 API 设置 `AppChannel:AutoApproveBindings=false`。已有待批准或运营停用的绑定保留原状。
+
+新版采集端每 15 秒探测设备，状态变化立即上报，每 60 秒全量上报。`AppChannel:TerminalStaleSeconds` 默认 180 秒。本机为兼容每 5 分钟上报一次的旧节点，过渡期设为 660 秒，确认所有终端都已按 60 秒上报后可恢复 180 秒。设备间隔使用服务器登记的发送时间，终端时钟偏差供排查。
+
+本机 `jogeoai` 已于 2026-11-28 执行 053 并重启 API / Worker。迁移时核对原有 1 个节点回填为已激活、2 台模拟器回填，12 条绑定保留。迁移回填与新终端激活分别记录，命令、结果及现场验收边界见 [053 验证记录](.trellis/tasks/11-28-collector-device-auth-api/verification.md)。部署步骤见 [部署说明](docx/deployment.md)，状态和审批规则见 [App 渠道说明](docx/app-channel.md)。
+
 ## App 渠道采集（2026-11-17，本机已执行 049 并重启 API / Worker；默认不对任何租户开放）
 
-Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A。采集器接入（子任务 B，Collector 仓库）和前端（子任务 C）都还没有做。
+Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A。采集器接入（子任务 B，Collector 仓库）和前端（子任务 C）在 049 发布当日尚未接入。
 
 **做了什么**
 
-- 增加一种监控目标：安卓模拟器上的消费级 App。Provider 是 `app_collector`，采集模式是 `app`，固定 CN / zh-CN，只支持快速回答，频率只能是每周一次。
+- 增加一种监控目标：安卓模拟器上的消费级 App。Provider 是 `app_collector`，采集模式是 `app`，固定 CN / zh-CN，只支持快速回答，频率只能是每周一次（2026-11-30 起可选全部五档，依赖 055，见上文「监控配置：团队默认取主品牌 + 统一五档频率」）。
 - 可用的平台有 6 个：豆包、DeepSeek、元宝、千问、Kimi、智谱清言。文心一言的入口种子就是停用的。
 - App 没有加入 `AnswerProviderDefinition.All`。它不进主计划、夜间计划、立即采集和手动采集，也不进默认统计口径，不占 20 个目标的上限。只有三处文章相关功能不筛选来源。
 - 每个品牌有一个独立的 App 计划，名称 `jogeoai:auto-prompt-monitoring:app:v1`，每天 09:11 运行。目标到期时一次创建一个周期 Run，截止时间是 7 天后，到截止仍未采到的记为未采集（`cancelled`）。
@@ -166,12 +237,14 @@ Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A�
 
 - 2026-11-19：本机 `jogeoai` 已执行 [051](db/migrations/051_app_device_dispatch.sql)（device-v1：按设备派单、设备级 100 秒冷却、失败转给其他设备；执行前全库备份 `.backups/jogeoai-db-pre-051-20261119-114756.sql.gz`），API 与监控模式 Worker 已用新构建重启，健康检查为 200。详见 [App 渠道说明](docx/app-channel.md) 第 0 节。
 - 本机 `jogeoai` 已于 2026-11-17 执行 049（执行前备份 `~/jogeoai-backups/jogeoai-pre049-20261117-221551.sql.gz`；118 → 124 张表，现有各表行数与关键内容哈希不变），API 与完整模式 Worker 已用新构建重启并通过健康检查。`Collector:AppTenantIds` 为空，没有任何 App 任务。其他运行库未执行。
-- API 和 Worker 没有用新构建重启过，没有发过真实 HTTP 请求，也没有用真实设备验证过。
+- 049 阶段的真实 HTTP 仅核对健康和只读请求，未在该阶段做真实设备采集。
 - `Collector:AppTenantIds` 默认为空，所以 App 不对任何租户开放。提问检查规则（DC-01）还没有经用户确认。
 
 配置项、运营操作、三级回滚和完整的未验证项见 [App 渠道说明](docx/app-channel.md)，命令与证据见 [verification.md](.trellis/tasks/11-16-app-channel-monitoring-api/verification.md)，规范见 [.trellis/spec/backend/app-channel.md](.trellis/spec/backend/app-channel.md)。
 
-## App 节点绑定审批与限速（2026-11-27，本机 `jogeoai` 已执行 052 并重启 API / Worker；管理端新接口与真实采集节点未验证）
+## App 节点绑定审批与限速（2026-11-27 的 052 部署记录）
+
+以下为 052 当日行为和验证结果。053 的默认审批规则和本机部署情况见上文「App 采集终端授权与设备管理」。
 
 Trellis `11-27-sec-app-node-binding-approval`（公网上线前安全修复的子任务 F，审计 P2 / P2b）。App 采集路径在网关上不限来源 IP，节点令牌一旦泄露可以从任何地方使用。这次改动把一个令牌能造成的影响限制在“运营批准过的那几台设备”之内。
 
@@ -376,6 +449,8 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 
 当前源码已具备国内 AI Web Collector 控制面和结果入库、品牌管理、分析、知识库及内容管理能力。以下按模块列出实现；部署和实测结论以各段绝对日期及对应说明为准：
 
+- 2026-12-01 回答记录列表（`GET …/monitoring/records`，含 MCP `list_monitoring_records`）不再返回采集失败（`failed`）和未采集/已取消（`cancelled`）的检测，即使传了 `status` 筛选也不返回；`totalCount`、分页和提及筛选都在排除后计算。按 id 读取详情不变，App 规范 7.2 的未采集原因码仍可读。游标作用域和其他统计口径不变。无迁移，只需发布 API（Worker 不涉及）；`Jogeoai.web` 的采集状态筛选同步去掉这两项。源码与定向单测已完成，本机 API 尚未重启为新构建。见 [回答记录契约](.trellis/spec/backend/monitoring-records.md)「列表成员」。
+- 引用来源和首页引用域名 Top5 共用 `website-category-v2`。网站类别新增「电商/B2B 平台」，域名行的 `categoryBasis.ruleId` 可查到命中的规则。先执行 034 和 056，再发布 API 与前端。2026-11-30 本机 `jogeoai` 已执行 056，5260 API 已重启。优联品牌同窗 13,213 次有效引用中，未分类从 12,063 次降至 1,947 次。376 条建议获批，57 条暂缓。见[分类契约](.trellis/spec/backend/citation-domain-summary.md)与[验收记录](.trellis/tasks/archive/2026-11/11-30-citation-website-category-v2/verification.md)。
 - API 提供进程健康检查、MySQL readiness、Cloro 连接配置和 Cloro 测试调用；Development 环境提供 OpenAPI JSON、Swagger UI 和本地跨域调试。
 - Worker 启动时检查数据库连接；国内 Collector 租约每 30 秒恢复，Cloro 任务由独立 Submit/Poll 循环领取和恢复。Cloro 轮询会先读取 Provider 状态再应用本地超时，避免服务短暂停止后把已经完成的外部任务误标为失败；旧版 Worker 已留下的超时失败记录可按 Run 显式重核；浏览器执行仍由独立 Node.js Collector 负责。
 - MySQL 8.4 使用独立命名卷，默认库 `jogeoai`、应用账号 `jogeoai_app`，字符集 `utf8mb4`、排序规则 `utf8mb4_0900_ai_ci`、时区 UTC；`db/migrations/002_visibility_foundation.sql` 已落地首期业务基础表。
@@ -435,6 +510,8 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
   - 回滚见 `db/migrations/rollback/049_app_channel_rollback.sql`。存在 App 回答、App 站点目标、启用的 App 计划或 App 任务时，脚本拒绝执行。
   - 见上文「App 渠道采集」和 [App 渠道说明](docx/app-channel.md)。
 - `052_app_binding_approval.sql`（2026-11-27 本机 `jogeoai` 已用应用账号执行，执行前备份 `.backups/jogeoai-db-pre-052-20261127-220615.sql.gz`，API / Worker 已重启为新构建；另在六个本机隔离测试库执行；其他库未执行）依赖 049，给 `collector_app_bindings` 增加可空列 `approved_at`（已有绑定回填为登记时间，即全部视为已批准），给 `collector_app_nodes` 增加 `max_devices`（默认 4，CHECK 1–64；已有节点回填为 4 与已登记设备数中较大的一个）。不新增停止原因的取值。可重放：两条回填只在最后一步的 CHECK 还不存在时执行，重放不会把待批准的绑定批准掉。某个节点已登记超过 64 台设备时拒绝执行。可以用应用账号执行，不需要 root（2026-11-27 在本机 `jogeoai` 实测），执行须加 `--default-character-set=utf8mb4`。须先迁移，再同时发布 API 与 Worker；未执行时用到这两列的 App 入口返回 503 `APP_CHANNEL_SCHEMA_NOT_MIGRATED`。回滚见 `db/migrations/rollback/052_app_binding_approval_rollback.sql`（先回退 API / Worker）。见上文「App 节点绑定审批与限速」。
+- `053_app_node_enrollment.sql`（2026-11-28 已在本机 `jogeoai` 执行）依赖 051 和 052，增加终端激活资料、授权码摘要、模拟器状态和尝试的原始发送时刻。支持使用应用账号重放。先迁移，再发布 API / Worker，最后更新后台和采集端。回滚涉及授权和状态数据，步骤见 [App 渠道说明](docx/app-channel.md)。
+- `055_monitoring_every_three_days.sql`（2026-11-30 源码；本机 `jogeoai` 已于 2026-11-30 执行，其他运行库未执行）依赖 047 / 048，只放宽 `site_targets.ck_site_targets_frequency` 与 `tenant_monitoring_default_cells.ck_tmdc_frequency`，增加 `every_three_days`，不改数据；可重放，须用 root、加 `--default-character-set=utf8mb4`。未执行时写入 `every_three_days` 或 App 非每周频率返回 503 `FREQUENCY_SCHEMA_NOT_MIGRATED`。须先迁移，再同时发布 API 与 Worker，最后发布前端。回滚见 `db/migrations/rollback/055_monitoring_every_three_days_rollback.sql`（存在 `every_three_days` 行时拒绝）；见上文「监控配置：团队默认取主品牌 + 统一五档频率」。
 - `008_auth_brand_onboarding.sql` 新增邮箱密码用户、可撤销会话、租户成员、品牌引导进度、全局研究 Provider 配置和异步品牌研究任务，并为站点增加报告标题与子域名开关。`009_system_admin_provider_access.sql` 再增加默认关闭的系统管理员标记，`010_research_provider_plaintext_credential.sql` 将 Provider 凭据切换为明文列并写入默认 OpenAI 配置；三份 migration 均需手动执行，只有数据库显式授权的系统管理员可以修改全局 Provider。
 
 ## 品牌概览首位 / 前三提及率（2026-11-02）
@@ -571,7 +648,7 @@ Trellis 任务 `11-09-content-domain-detail-ownership`，无 migration：
 
 旧版 Worker 曾将外部任务已完成、但本地已超时的记录标为失败时，可用 `dotnet run --project src/Jogeoai.Worker -- --ReconcileCloroRun=<runId>` 对指定 Run 做一次外部状态重核；该命令只修复带外部任务 ID 且错误码为本地超时的 Check，完成后退出。正常 Worker 启动不再批量重开历史失败任务。
 
-前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日 09:01 主计划（047 起由 09:00 改为 09:01）；品牌有「2次/天」的监控单元格时，另有品牌时区 00:05 的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
+前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日 09:01 主计划（047 起由 09:00 改为 09:01）；品牌有「2次/天」的监控单元格时，另有品牌时区 00:05 的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时，2026-11-30 起写入主品牌当前启用的监控单元格；主品牌也没有启用单元格时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
 
 2026-10-08 的 Gemini 增量复用这些表，新增 [021 加法迁移](db/migrations/021_gemini_result_quality.sql) 保存回答/来源质量及目标启用时间。Gemini 须由品牌显式启用，进入未来自动轮次，不加入启用前遗漏时隙；自定义计划和已冻结轮次不自动扩展。Check、监控列表和回答详情新增 `resultQuality`，区分明确空来源、未暴露、异常、安全过滤与截断，历史质量保持未知。021 已经用户授权部署至本机 `jogeoai`；优联科技 5 个原问题的 Gemini 单样本真实采集 **5/5 成功，保存 47 条引用**，数据库、Check、监控列表及同快照详情回查一致。实测暴露并修复了列表按长正文分组导致的 MySQL 排序内存错误，追加 87 项定向测试及单节点编译通过。原 169 项代码验证与本次真实验收分别记录；6 项隔离 SQL 套件仍未执行，不能据此声称所有数据库场景通过。手动采集当时的入口不扣项目积分（2026-11-27 起代码改为与自动监控同价预占，见下文「手动采集与采集计划计费」），Cloro 真实用量新增 5；自动监控仍为 10 积分/问题/目标/采样。已知 Run 汇总分析字段仍为旧常量，应以监控列表/详情判断本批实际分析完成状态。合同、结果全文及证据入口见 [Gemini 回答记录说明](docx/gemini-answer-recording.md)。
 
@@ -581,7 +658,7 @@ Perplexity 复用同一 Cloro 链路，没有新表、迁移或接口。2026-10-
 
 Perplexity 故障期间，Google AI Overview（`google-ai-overview`）作为替代回答面，复用同一 Cloro 链路，没有新表、迁移或接口。请求以 Target locale 作为 `hl` 界面语言。Google 没展示 AI 概览时，Check 记为无回答，`resultQuality.answerAbsence=ai_overview_not_shown`，不计入可见率分母。2026-10-16 定向 359 项测试通过（1 项需隔离库的 SQL 测试跳过）。本机 `szulink.com.cn` 5 个问题实采 5/5 成功，均出现 AI 概览，共 141 条引用，每题 5 Cloro 额度。已为该品牌启用每日监控（目标配置 9 → 10），首个含该引擎的每日轮次尚未发生。详见 [Google AI Overview 接入说明](docx/google-ai-overview-recording.md)。
 
-2026-10-11 Cloro 多账号 key 池已实现，本机 `jogeoai` 已备份后执行 [022 加法迁移](db/migrations/022_cloro_api_key_pool.sql)。新代码依赖 022：其他运行库在执行 022 之前重启 API/Worker，Cloro 采集会停止领取任务，手动 Cloro Run 和 key 管理接口返回 503。一行代表一个 Cloro 账号（积分按组织共享，同一组织只录一个 key）。只有在提交被明确拒绝（401/403/429）时才换账号；超时或 5xx 仍按“提交结果未知”处理，不重提。轮询使用提交时的 key。所有账号都积分不足时，任务延后，最多等 2 小时后失败并释放用户积分预留；仅 429 冷却不计入。Worker 每 10 分钟刷新各账号余额。Cloro 配置、测试和 key 管理接口仅限系统管理员。定向测试 202 项通过、6 项依赖隔离测试库的 SQL 测试未执行。真实验收：故意无效的 key 被 Cloro 以 401 拒绝后，同一次调用内换账号提交成功；Worker 链路的任务绑定提交账号并轮询完成。两个任务各扣 7 Cloro 积分，不扣用户积分。真实的 403 积分不足、429 和 2 小时上限尚未触发。运维与回滚见 [Cloro key 池说明](docx/cloro-key-pool.md)。
+2026-10-11 Cloro 多账号 key 池已实现，本机 `jogeoai` 已备份后执行 [022 加法迁移](db/migrations/022_cloro_api_key_pool.sql)。新代码依赖 022：其他运行库在执行 022 之前重启 API/Worker，Cloro 采集会停止领取任务，手动 Cloro Run 和 key 管理接口返回 503。一行代表一个 Cloro 账号（积分按组织共享，同一组织只录一个 key）。只有在提交被明确拒绝（401/403/429）时才换账号；超时或 5xx 仍按“提交结果未知”处理，不重提。轮询使用提交时的 key。所有账号都积分不足时，任务延后，最多等 2 小时后失败并释放用户积分预留；仅 429 冷却不计入。Worker 每 10 分钟刷新各账号余额。Cloro 配置、测试和 key 管理接口仅限系统管理员。定向测试 202 项通过、6 项依赖隔离测试库的 SQL 测试未执行。真实验收：故意无效的 key 被 Cloro 以 401 拒绝后，同一次调用内换账号提交成功；Worker 链路的任务绑定提交账号并轮询完成。两个任务各扣 7 Cloro 积分，不扣用户积分。真实的 403 积分不足、429 和 2 小时上限尚未触发。2026-11-29 起，池中没有可选 key（也没有仅在冷却期的 key）时，采集目标目录把 6 个国外模型返回为 `unavailable`，原因码 `CLORO_KEYS_EXHAUSTED` / `CLORO_KEYS_INVALID`（停用、未配置分别为 `CLORO_DISABLED` / `CLORO_NOT_CONFIGURED`），`GET /api/v1/providers/cloro/pool` 新增同一 `unavailableReason`；已勾选的国外模型保留，无 migration，需重启 API 生效。运维与回滚见 [Cloro key 池说明](docx/cloro-key-pool.md)。
 
 2026-10-19 套餐与免费体验版后端已实现并在本机验收（[024 加法迁移](db/migrations/024_subscription_plans.sql) 已于备份后执行到本机 `jogeoai`，5260 API / Worker 已重启为该构建；其他运行库未执行）。每个租户一行订阅，注册默认免费体验版并按目录赠送 500 积分；付费套餐按开通日为锚每月清零可用积分再发放额度；品牌 / 成员 / 提问 / 竞品上限在 Store 事务内强制校验；升级只通过卡密兑换或系统管理员指派，不做平台内支付。API 定向测试、Swagger 中文核对与本机运行态验收（上限 409、指派、卡密、Worker 滚动与降级）见 [套餐说明](docx/subscription-plans.md)；隔离库 SQL 场景仍待授权执行，验收租户等临时对象待确认后清理。前端 `Jogeoai.web` 的升级套餐页、卡密兑换页与兑换码管理页已实现，2026-10-20 完成 fixture 走查和本机 5260 联调（临时会话已删除）；联调暴露并修复了回填租户免费版「已用」口径（消耗基线），本机已重放 024。
 
@@ -671,6 +748,8 @@ Swagger 是否启用由 `Swagger:Enabled` 控制；默认配置仅在 Developmen
 Swagger UI 使用 API、Domain、Application 和 Provider 契约中的 XML 注释展示接口摘要、参数和响应说明；新增或修改公开接口时同步维护 Controller、DTO 和枚举的中文 XML 注释。
 
 `POST /api/v1/providers/cloro/test` 的 `model` 可填 `chatgpt`、`perplexity`、`copilot`、`gemini`、`google-ai-mode` 或 `google-ai-overview`。这里选择的是 Cloro 的回答引擎/页面类型；若提供方返回具体版本，响应的 `model` 会保留它，否则可能回退为引擎标识，不能把该回退值当作具体模型版本。当前适配器没有额外传入 GPT 版本参数。
+
+该测试是连通性检查：从提交到拿到回答最多等 30 秒（`CloroAdapterOptions.DiagnosticTimeout`，代码默认值，未绑定配置节），超时返回 504、`code=CLORO_TEST_TIMEOUT`，后台模型配置页显示「30 秒内未返回结果，判定为不可用」。超时前 Cloro 可能已建任务并扣额度。Worker 采集仍按原来的 1 小时总时长与 10 分钟生成时长等待，不受影响。
 
 配置并测试 Cloro 的最小请求如下（`apiUrl` 填 Cloro 的异步任务地址，例如 `https://api.cloro.dev/v1/async/task`）：
 
@@ -810,7 +889,7 @@ SET is_system_admin = TRUE, updated_at = UTC_TIMESTAMP(6)
 WHERE id = UUID_TO_BIN('<registered-user-id>') AND status = 'active';
 ```
 
-授权后，使用该用户登录并调用 Provider 配置接口；接口接收 `model`、完整 `apiUrl` 和 `credential`，凭据按当前部署方案直接保存到 MySQL，列表接口只返回 `credentialConfigured` 与末尾脱敏提示。撤销权限时将同一用户的 `is_system_admin` 改回 `FALSE`。
+授权后，使用该用户登录前端，进入「后台管理 → 模型配置」（`/admin/models`）。在「采集模型」中配置 Cloro 地址与 key 池、豆包、DeepSeek 及 PackyAPI 四个渠道。启用后重新加载监控配置即可看到目录可用性。在「功能模型」中分别维护通用模型和文章模型。也可调用 Provider 配置接口，提交 `model`、完整 `apiUrl` 和 `credential`。凭据按当前部署方案保存到 MySQL，列表接口只返回 `credentialConfigured` 和脱敏提示。撤销权限时将同一用户的 `is_system_admin` 改回 `FALSE`。
 
 注册先调用 `POST /api/v1/auth/register/email-code` 发送 6 位邮件验证码，再向 `POST /api/v1/auth/register` 提交 `email`、`password`、`emailCode` 和可选 `displayName`。前端仅显示邮箱、验证码、密码三项，不提交 `displayName`。验证成功后才创建账号、初始团队和会话。163 邮箱使用 `smtp.163.com:465` 隐式 TLS；API `.env` 中的 `Email__Username`、`Email__Password` 需填写真实邮箱及 SMTP 授权码。本机已执行新增迁移 `015_registration_onboarding.sql`；2026-09-29 已验证保存后的凭据可通过 SMTP 登录（235），并重启 API 加载配置，健康检查正常。该 SMTP 登录结果不证明实际验证码投递；发送验证状态以注册引导说明中的日期记录为准。配置、合同及定向测试见 [邮箱注册与五步引导](docx/registration-onboarding.md)。
 

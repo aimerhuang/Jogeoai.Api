@@ -33,6 +33,35 @@ public sealed class AppAdminSqlTests
             .Select(row => row[0]!).ToArray();
 
     [AppChannelMySqlFact]
+    public Task TerminalViewTracksActivityQuotaClockAndCredentialState() => PoolAsync(async (pool, _) =>
+    {
+        var store = pool.Store();
+        var code = await store.EnrollNodeAsync(new AppEnrollRequest(Guid.NewGuid().ToString("N")), null);
+        pool.Track(code.NodeId);
+        var pending = await store.GetNodeAsync(code.NodeId);
+        Assert.Equal((AppTerminalState.PendingActivation, code.Id, 0), (pending.State, pending.PendingCode?.Id, pending.Devices));
+        await store.ActivateNodeAsync(new AppActivationRequest(code.Code, Guid.NewGuid().ToString("N")), "127.0.0.1");
+        await pool.BindAsync(code.NodeId, "A", "doubao");
+        await pool.ExecAsync("UPDATE collector_app_nodes SET clock_skew_ms=67000 WHERE node_id=@node;", ("@node", code.NodeId));
+        var online = await store.GetNodeAsync(code.NodeId);
+        Assert.Equal((AppTerminalState.Online, 1, 1, 67L, true), (online.State, online.Devices, online.OnlineDevices, online.ClockSkewSeconds, online.ClockSkewWarning));
+        Assert.Null(online.PendingCode);
+        var json = JsonSerializer.SerializeToElement(online, new JsonSerializerOptions(JsonSerializerDefaults.Web));
+        Assert.Matches(@"\.\d{3}Z$", json.GetProperty("lastActivityAt").GetString());
+        Assert.Matches(@"\.\d{3}Z$", json.GetProperty("activatedAt").GetString());
+        await pool.ExecAsync("""
+            UPDATE collector_app_nodes SET last_seen_at=UTC_TIMESTAMP(6)-INTERVAL 4 MINUTE, clock_skew_ms=-30000 WHERE node_id=@node;
+            UPDATE collector_app_bindings SET last_seen_at=UTC_TIMESTAMP(6)-INTERVAL 4 MINUTE WHERE node_id=@node;
+            """, ("@node", code.NodeId));
+        var offline = await store.GetNodeAsync(code.NodeId);
+        Assert.Equal((AppTerminalState.Offline, 0, false), (offline.State, offline.OnlineDevices, offline.ClockSkewWarning));
+        await store.RevokeCredentialAsync(code.NodeId, null);
+        Assert.Equal(AppTerminalState.Revoked, (await store.GetNodeAsync(code.NodeId)).State);
+        await store.SetNodeStatusAsync(code.NodeId, AppNodeStatus.Disabled, null);
+        Assert.Equal(AppTerminalState.Disabled, (await store.GetNodeAsync(code.NodeId)).State);
+    });
+
+    [AppChannelMySqlFact]
     public Task AnOperatorStopOutlivesEveryCollectorReportAndLeasingResumesOnlyWhenTheOperatorResumes() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());

@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+
 namespace Jogeoai.Domain;
 
 /// <summary>引用来源域名类型（citation_domain_types.site_type）。</summary>
@@ -20,9 +23,18 @@ public enum CitationDomainSiteType
 /// <param name="PlatformKey">平台标识；同一平台的多条规则共用，为空时按规则域名合并。</param>
 /// <param name="PlatformName">媒体平台中文显示名。</param>
 /// <param name="PublishUrl">媒体平台发布入口（https）。</param>
+/// <param name="WebsiteCategory">审核确定的网站类别；为空时仅品牌官网和电商粗类可直接推导。</param>
 public sealed record CitationDomainTypeRule(string Domain, bool IncludeSubdomains, CitationDomainSiteType SiteType,
-    string? PlatformKey, string? PlatformName, string? PublishUrl)
+    string? PlatformKey, string? PlatformName, string? PublishUrl, CitationWebsiteCategory? WebsiteCategory = null)
 {
+    /// <summary>引用域名汇总使用的类别，缺少细分依据时为空。</summary>
+    public CitationWebsiteCategory? EffectiveWebsiteCategory => WebsiteCategory ?? (SiteType switch
+    {
+        CitationDomainSiteType.BrandSite => CitationWebsiteCategory.Corporate,
+        CitationDomainSiteType.EcommerceB2b => CitationWebsiteCategory.Ecommerce,
+        _ => null
+    });
+
     /// <summary>存储值到类型的映射；未知值返回空。</summary>
     public static CitationDomainSiteType? ParseSiteType(string value) => value switch
     {
@@ -48,10 +60,20 @@ public sealed class CitationDomainTypeIndex
     {
         this.rules = new(StringComparer.Ordinal);
         foreach (var rule in rules) this.rules[Normalize(rule.Domain)] = rule;
+        var categoryRules = this.rules.OrderBy(pair => pair.Key, StringComparer.Ordinal).Select(pair => new
+        {
+            Domain = pair.Key,
+            pair.Value.IncludeSubdomains,
+            Category = pair.Value.EffectiveWebsiteCategory is { } category ? AppContractNames.ToStorage(category) : null
+        });
+        Digest = Convert.ToHexStringLower(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(categoryRules)));
     }
 
     /// <summary>规则数量。</summary>
     public int Count => rules.Count;
+
+    /// <summary>按规范化域名排序后计算的 SHA-256 摘要，仅绑定规则域名、子域覆盖与有效网站类别。</summary>
+    public string Digest { get; }
 
     /// <summary>查找域名命中的规则；逐级去掉最左一段向上查找包含子域名的规则，因此最长规则优先。</summary>
     /// <param name="domain">规范化 ASCII 主机域名。</param>
@@ -64,5 +86,5 @@ public sealed class CitationDomainTypeIndex
         return null;
     }
 
-    private static string Normalize(string domain) => domain.Trim().TrimEnd('.').ToLowerInvariant();
+    internal static string Normalize(string domain) => domain.Trim().TrimEnd('.').ToLowerInvariant();
 }

@@ -200,7 +200,15 @@ public sealed class CitationDomainApiDocumentationTests(ITestOutputHelper output
                 .GetProperty("modelVersionUnavailable").GetProperty("description").GetString()!, character => character is >= '\u4e00' and <= '\u9fff');
             var categories = swaggerSchemas.GetProperty("CitationWebsiteCategory").GetProperty("enum")
                 .EnumerateArray().Select(item => item.GetString()).ToArray();
-            Assert.Equal(11, categories.Length);
+            Assert.Equal(12, categories.Length);
+            Assert.Contains("ecommerce", categories);
+            var openApiCategories = openApi.RootElement.GetProperty("components").GetProperty("schemas")
+                .GetProperty("CitationWebsiteCategory").GetProperty("enum").EnumerateArray().Select(item => item.GetString());
+            Assert.Equal(categories, openApiCategories);
+            var categoryFilter = domains.GetProperty("parameters").EnumerateArray()
+                .Single(parameter => parameter.GetProperty("name").GetString() == "websiteCategory");
+            Assert.Equal(categories, categoryFilter.GetProperty("schema").GetProperty("enum")
+                .EnumerateArray().Select(item => item.GetString()));
             Assert.Contains("government_nonprofit", categories);
             Assert.Contains("unclassified", categories);
             var ownership = swaggerSchemas.GetProperty("CitationOwnership").GetProperty("enum")

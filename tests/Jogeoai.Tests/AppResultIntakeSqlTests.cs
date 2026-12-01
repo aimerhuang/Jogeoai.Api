@@ -52,6 +52,55 @@ public sealed partial class AppResultIntakeSqlTests
             """, ("@id", check.ToString())));
 
     [AppChannelMySqlFact]
+    public Task BothClockOffsetsKeepAValidAnswerItsAuditTimesAndOneCharge() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = pool.Store(rig.Tenant);
+        await CycleAsync(rig, "时钟", 4, "doubao");
+        var (node, _) = await pool.NodeAsync("clock");
+        var binding = await pool.BindAsync(node, "AI_Apps_4KB", "doubao");
+        foreach (var offset in new[] { -67, 67 })
+        foreach (var withReceipt in new[] { true, false })
+        {
+            var task = (await store.LeaseAsync(new(node, binding, 120))).Task!;
+            var sent = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).AddSeconds(offset);
+            var result = Result(node, task) with { SentAt = sent, CompletedAt = sent.AddSeconds(4) };
+            if (withReceipt) Assert.Equal("accepted", await store.ReportSentAsync(new(node, binding, task.Id, task.LeaseVersion, sent)));
+            Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(result)).Disposition);
+            Assert.Equal(CollectorResultDisposition.Duplicate, (await store.SubmitResultAsync(result)).Disposition);
+            Assert.Equal("captured|10.000|1|0", await ItemAsync(pool, task.CheckId));
+            var row = Assert.Single(await RowsAsync(pool.Cs, """
+                SELECT CAST(s.provider_metadata AS CHAR), DATE_FORMAT(a.leased_at, '%Y-%m-%dT%H:%i:%s.%fZ'),
+                       DATE_FORMAT(a.sent_at, '%Y-%m-%dT%H:%i:%s.%fZ'), DATE_FORMAT(s.completed_at, '%Y-%m-%dT%H:%i:%s.%fZ'),
+                       s.completed_at = c.captured_at AND c.captured_at <= s.received_at AND a.reported_sent_at = @reported
+                FROM collector_result_submissions s JOIN collector_app_device_attempts a ON a.task_id = s.collector_task_id
+                  AND a.lease_version = s.lease_version JOIN visibility_checks c ON c.id = UUID_TO_BIN(@check)
+                WHERE s.collector_task_id = UUID_TO_BIN(@task);
+                """, ("@check", task.CheckId.ToString()), ("@task", task.Id.ToString()), ("@reported", sent.UtcDateTime)));
+            var meta = JsonSerializer.Deserialize<JsonElement>(row[0]!);
+            var canonical = meta.GetProperty("sentAt").GetDateTimeOffset();
+            var leased = DateTimeOffset.Parse(row[1]!);
+            var receipt = DateTimeOffset.Parse(row[2]!);
+            var captured = DateTimeOffset.Parse(row[3]!);
+            Assert.Equal((sent, result.CompletedAt), (meta.GetProperty("reportedSentAt").GetDateTimeOffset(), meta.GetProperty("reportedCompletedAt").GetDateTimeOffset()));
+            Assert.Equal("1", row[4]);
+            if (withReceipt)
+            {
+                Assert.Equal(receipt, canonical);
+                Assert.InRange(captured, receipt, receipt.AddSeconds(4));
+            }
+            else
+            {
+                Assert.Equal(receipt, captured);
+                Assert.Equal(captured - leased <= TimeSpan.FromSeconds(4) ? leased : captured.AddSeconds(-4), canonical);
+            }
+            await pool.AgeBindingAsync(binding);
+            await pool.AgePlatformAsync("doubao");
+        }
+        Assert.Equal("960.000|0.000|40.000", await AccountAsync(pool, rig.Tenant));
+    });
+
+    [AppChannelMySqlFact]
     public Task AnAcceptedResultWritesTheSampleFromTheLeaseAndOnlyUrlBearingSourcesBecomeCitations() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
@@ -65,7 +114,7 @@ public sealed partial class AppResultIntakeSqlTests
         const string answer = "推荐随手记、鲨鱼记账和钱迹。\n它们都支持多账本。";
 
         // Untrusted top-level binding/account guesses do not replace the real lease. The reported device must match it.
-        var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+        var now = DateTimeOffset.FromUnixTimeMilliseconds(DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()).AddSeconds(67);
         var request = JsonSerializer.Deserialize<AppResultRequest>($$"""
             { "nodeId": "{{node}}", "taskId": "{{task.Id}}", "leaseVersion": 1, "idempotencyKey": "intake-key-0001",
               "collectorBuildRevision": "collector-rev-7", "bindingId": "{{other}}", "appBindingId": "{{other}}", "accountLabel": "someone-else",
@@ -91,7 +140,13 @@ public sealed partial class AppResultIntakeSqlTests
             new("公众号文章", "微信", "weixin://article/1", "more"), new("钱迹官网", null, "http://QianJi.example.com/a?b=1", "more"), new("只有标题", null, null, null)];
         var hash = AppResultRules.PayloadHash(answer, sources);
         // No egress country, no web session profile, no error.
-        string?[] expected = ["succeeded", answer, "1", "app", "observed_surface", """["记账 App 推荐", "记账工具 对比"]""", "available", now.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff"),
+        // The first send fact arrived with this result; zero reported duration makes send, completion and receipt identical.
+        var captured = await pool.RowAsync("""
+            SELECT DATE_FORMAT(sent_at, '%Y-%m-%dT%H:%i:%s.%f') FROM collector_app_device_attempts
+            WHERE task_id = UUID_TO_BIN(@id) AND sent_at >= leased_at AND sent_at <= UTC_TIMESTAMP(6) AND reported_sent_at = @reported;
+            """, ("@id", task.Id.ToString()), ("@reported", now.UtcDateTime));
+        Assert.NotEqual(now.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff"), captured);
+        string?[] expected = ["succeeded", answer, "1", "app", "observed_surface", """["记账 App 推荐", "记账工具 对比"]""", "available", captured,
             node, "cn", "collector-rev-7", task.Id.ToString(), hash, binding.ToString(), null, null, null, "app_collector", "doubao"];
         Assert.Equal(expected.AsEnumerable(), await CheckAsync(pool, task.CheckId));
         var app = await AppBlockAsync(pool, task.CheckId);
@@ -120,7 +175,7 @@ public sealed partial class AppResultIntakeSqlTests
                 ("@id", task.CheckId.ToString()))).Select(row => row[0]!));
 
         // The raw submission keeps the whole list (URL-less sources too) and the request's own device block.
-        Assert.Equal($"accepted|{hash}|5|CN|{node}|1|cn|collector-rev-7|intake-key-0001|AI_Apps_4KB|consumer_app|知乎回答|1|{now:yyyy-MM-dd HH:mm:ss.ffffff}", await pool.RowAsync("""
+        Assert.Equal($"accepted|{hash}|5|CN|{node}|1|cn|collector-rev-7|intake-key-0001|AI_Apps_4KB|consumer_app|知乎回答|1|{captured.Replace('T', ' ')}", await pool.RowAsync("""
             SELECT disposition, payload_hash, JSON_LENGTH(citations), egress_country, node_id, lease_version, region, collector_build_revision, idempotency_key,
                    JSON_UNQUOTE(JSON_EXTRACT(provider_metadata, '$.device.deviceId')), JSON_UNQUOTE(JSON_EXTRACT(provider_metadata, '$.channel')),
                    JSON_UNQUOTE(JSON_EXTRACT(citations, '$[1].title')), JSON_TYPE(JSON_EXTRACT(citations, '$[1].url')) = 'NULL',
@@ -143,7 +198,7 @@ public sealed partial class AppResultIntakeSqlTests
             """, ("@id", task.Id.ToString())));
         Assert.Equal("captured|10.000|1|0", await ItemAsync(pool, task.CheckId));
         Assert.Equal("990.000|0.000|10.000", await AccountAsync(pool, rig.Tenant));
-        Assert.Equal($"1|{now:yyyy-MM-dd HH:mm:ss.ffffff}", await pool.RowAsync("""
+        Assert.Equal($"1|{captured.Replace('T', ' ')}", await pool.RowAsync("""
             SELECT COUNT(*), DATE_FORMAT(MIN(captured_at), '%Y-%m-%d %H:%i:%s.%f') FROM analytics_check_arrivals WHERE check_id = UUID_TO_BIN(@id);
             """, ("@id", task.CheckId.ToString())));
         Assert.Equal("running|3|1|0|1|0", await RunAsync(pool.Cs, cycle.Run));

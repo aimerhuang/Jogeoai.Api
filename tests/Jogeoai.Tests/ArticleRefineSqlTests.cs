@@ -28,6 +28,10 @@ public sealed class ArticleRefineSqlTests
         Assert.Equal((result.VersionId, ArticleVersionKind.Refined, "微调标题", "## 选型\n\n改写后的正文。"),
             (detail.CurrentVersion!.VersionId, detail.CurrentVersion.VersionKind, detail.CurrentVersion.Title, detail.CurrentVersion.BodyMarkdown));
         Assert.Equal("合成摘要", detail.CurrentVersion.Summary);
+        // The refined version records the model that actually answered (deepseek-article fallback = deepseek-flash).
+        Assert.Equal("article-model/deepseek-flash", await f.TextAsync(
+            "SELECT CONCAT(provider,'/',model) FROM content_article_versions WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@version);",
+            ("@version", result.VersionId.ToString())));
 
         var replay = await service.RefineAsync(f.Tenant, f.Site, article, f.User,
             new ArticleRefineRequest(ArticleRefineScope.Whole, null, "更口语化", generated, 0), "refine-sql-1");
@@ -53,7 +57,8 @@ public sealed class ArticleRefineSqlTests
         var (article, generated) = await f.ArticleAsync(Body);
 
         var failing = Service(f, new ScriptedProvider(_ => throw new CollectorStoreException("ARTICLE_PROVIDER_RETRYABLE", "busy", 503)));
-        var error = await Assert.ThrowsAsync<CollectorStoreException>(() => failing.RefineAsync(f.Tenant, f.Site, article, f.User,
+        // A model failure on the only model surfaces as the fallback's exhaustion (same code / status).
+        var error = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() => failing.RefineAsync(f.Tenant, f.Site, article, f.User,
             new ArticleRefineRequest(ArticleRefineScope.Whole, null, "改写", generated, 0), "refine-fail"));
         Assert.Equal(503, error.StatusCode);
         Assert.Equal(["1000", "0", "0"], await f.AccountAsync());
@@ -100,14 +105,14 @@ public sealed class ArticleRefineSqlTests
     private static ArticleRefineService Service(EditorSqlFixture f, ScriptedProvider provider)
         => new(f.Store, StudioFakes.Of<IResearchStore>((method, _) => method == nameof(IResearchStore.GetProviderConfigurationAsync)
             ? Task.FromResult<ResearchProviderConfiguration?>(new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName,
-                ArticleGenerationProvider.ModelName, "https://api.deepseek.example/chat/completions", "synthetic-key", false, 120, 1))
+                ArticleModelRules.LegacyModel, "https://api.deepseek.example/chat/completions", "synthetic-key", false, 120, 1))
             : throw new InvalidOperationException(method)), provider);
 
     private sealed class ScriptedProvider(Func<ArticleRefineModelRequest, ArticleRefineModelOutput> respond) : IArticleRefineProvider
     {
         public int Calls { get; private set; }
 
-        public Task<ArticleRefineModelOutput> RefineAsync(ResearchProviderConfiguration configuration, ArticleRefineModelRequest request,
+        public Task<ArticleRefineModelOutput> RefineAsync(ArticleModelConfiguration configuration, ArticleRefineModelRequest request,
             CancellationToken cancellationToken = default)
         {
             Calls++;

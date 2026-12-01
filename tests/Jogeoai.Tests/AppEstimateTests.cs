@@ -283,6 +283,74 @@ public sealed class AppEstimateTests
     }
 
     [Fact]
+    public void AppCellsCarryTheirFrequencyAndCountItsWeeklyRuns()
+    {
+        AppMonitoringEstimate.BrandPrompt[] prompts = [.. Enumerable.Range(0, 3).Select(_ => Prompt(null))];
+        var api = ApiEstimate(prompts);
+        // Plenty of capacity on doubao: 3 prompts × weekly runs of the cell's frequency.
+        AppBrandCapacityShare Wide(string engine, long demand) => AppCapacityRules.ForBrand(Input(engine, bindings: 1), [], demand);
+        foreach (var (frequency, runs) in new[] { (MonitoringFrequency.TwiceDaily, 14m), (MonitoringFrequency.Daily, 7m),
+                     (MonitoringFrequency.EveryOtherDay, 3.5m), (MonitoringFrequency.EveryThreeDays, 7m / 3m), (MonitoringFrequency.Weekly, 1m) })
+        {
+            var estimate = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday, false, frequency)], Wide, BeforeMain, Shanghai);
+            var cell = Assert.Single(estimate.Cells);
+            Assert.Equal(new MonitoringTargetCellEstimate(DoubaoKey, "doubao", AnswerMode.Fast, frequency, runs, 3, CollectionChannel.App), cell);
+            // Two decimals, like the API figures: every_three_days reads 7 (not 6.99…), the others are exact.
+            var checks = Math.Round(3 * runs, 2, MidpointRounding.AwayFromZero);
+            Assert.Equal(frequency == MonitoringFrequency.EveryThreeDays ? 7m : 3 * runs, checks);
+            Assert.Equal(checks, estimate.Channels!.App.WeeklyChecks);
+            Assert.Equal(checks * PromptMonitoringPricing.UnitPrice, estimate.Channels.App.WeeklyCredits);
+            Assert.Equal(api.WeeklyChecks + checks, estimate.WeeklyChecks);
+            // The capacity sees whole checks a week (7/3 rounded up).
+            Assert.Equal(AppMonitoringEstimate.WeeklyDemand(3, frequency), estimate.Channels.App.Platforms[0].WeeklyDemand);
+            // Anchored today, before 09:11: the first result is today's 09:11 slot for every frequency.
+            Assert.Equal(AppCycleCalendar.SlotUtc(Monday, Shanghai), estimate.Channels.App.FirstResultAt);
+        }
+        Assert.Equal((3L, 7L, 21L, 42L), (AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Weekly),
+            AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.EveryThreeDays), AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Daily),
+            AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.TwiceDaily)));
+        Assert.Equal(3L, AppMonitoringEstimate.WeeklyDemand(1, MonitoringFrequency.EveryThreeDays));
+        // Two prompts every three days: 14/3 checks a week, reported as 4.67 (credits 46.70), not 28 decimals.
+        var twoEveryThree = AppMonitoringEstimate.Combine(api, new(prompts[..2], false),
+            [new("doubao", Monday, false, MonitoringFrequency.EveryThreeDays)], Wide, BeforeMain, Shanghai).Channels!.App;
+        Assert.Equal((4.67m, 46.70m), (twoEveryThree.WeeklyChecks, twoEveryThree.WeeklyCredits));
+        Assert.Equal("4.67", twoEveryThree.WeeklyChecks.ToString(System.Globalization.CultureInfo.InvariantCulture));
+
+        // After 09:11: a twice_daily cell's next slot is today's 21:11, a daily cell's tomorrow's 09:11.
+        var afterMorning = BeforeMain.AddHours(2);
+        Assert.Equal(new DateTimeOffset(2026, 11, 9, 13, 11, 0, TimeSpan.Zero), AppMonitoringEstimate.Combine(api, new(prompts, false),
+            [new("doubao", Monday, false, MonitoringFrequency.TwiceDaily)], Wide, afterMorning, Shanghai).Channels!.App.FirstResultAt);
+        Assert.Equal(AppCycleCalendar.SlotUtc(Monday.AddDays(1), Shanghai), AppMonitoringEstimate.Combine(api, new(prompts, false),
+            [new("doubao", Monday, false, MonitoringFrequency.Daily)], Wide, afterMorning, Shanghai).Channels!.App.FirstResultAt);
+
+        // A tight platform: the brand's share of whole checks is what is counted.
+        AppBrandCapacityShare Tight(string engine, long demand)
+            => AppCapacityRules.ForBrand(Input(engine, bindings: 1, deviceSeconds: OneDevice, taskSeconds: 43200, samples: 20), [10, 10], demand);
+        var tight = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday, false, MonitoringFrequency.Daily)], Tight, BeforeMain, Shanghai);
+        Assert.Equal(new AppPlatformEstimate("doubao", 14, 41, 27), tight.Channels!.App.Platforms[0]);
+        Assert.Equal(4m, tight.Channels.App.WeeklyChecks);
+    }
+
+    [Fact]
+    public void TheFrequencyAwareCalendarMatchesTheWeeklyOneForWeeklyTargets()
+    {
+        var anchor = Monday.AddDays(-14);
+        foreach (var now in new[] { BeforeMain, BeforeMain.AddHours(2), BeforeMain.AddDays(3), BeforeMain.AddDays(-20) })
+        {
+            Assert.Equal(AppCycleCalendar.CurrentCycleStart(anchor, now, Shanghai),
+                AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } current ? DateOnly.FromDateTime(current) : null);
+            Assert.Equal(AppCycleCalendar.NextCycleStart(anchor, now, Shanghai),
+                AppCycleCalendar.NextCycleStart(MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } next ? DateOnly.FromDateTime(next) : null);
+        }
+        // twice_daily: after 21:11 the current cycle is the evening one; daily: the morning one.
+        var night = new DateTimeOffset(2026, 11, 9, 14, 0, 0, TimeSpan.Zero); // 22:00 Shanghai
+        Assert.Equal(Monday.ToDateTime(new TimeOnly(21, 11)), AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.TwiceDaily, Monday, night, Shanghai));
+        Assert.Equal(Monday.ToDateTime(new TimeOnly(9, 11)), AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.Daily, Monday, night, Shanghai));
+        Assert.Equal("20261109T2111", AppCycleCalendar.SlotKey(Monday.ToDateTime(new TimeOnly(21, 11))));
+        Assert.Equal(AppCycleCalendar.SlotKey(Monday), AppCycleCalendar.SlotKey(Monday.ToDateTime(new TimeOnly(9, 11))));
+    }
+
+    [Fact]
     public void TheResponseUsesTheContractFieldNames()
     {
         var estimate = AppMonitoringEstimate.Combine(ApiEstimate(Mixed, ChatGpt), new(Mixed, false), Tomorrow, Share, BeforeMain, Shanghai);

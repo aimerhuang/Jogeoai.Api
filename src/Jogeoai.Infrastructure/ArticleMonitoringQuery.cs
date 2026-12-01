@@ -9,11 +9,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>在已发布分析快照下，将真实 Citation 事件关联到文章发布链接。</summary>
-public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySqlDatabase database,
-    ICitationDomainTypeStore? domainTypes = null) : IArticleMonitoringQuery
+public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySqlDatabase database) : IArticleMonitoringQuery
 {
-    private readonly ICitationDomainTypeStore domainTypeStore = domainTypes ?? new CitationDomainTypeStore(database);
-
     private sealed record SnapshotInfo(Guid ReleaseId, long ArrivalWatermark, long AnalysisWatermark,
         DateTimeOffset AsOf, DateTimeOffset ExpiresAt, CitationsView Citations, TimeZoneInfo Zone,
         string UrlVersion);
@@ -174,32 +171,16 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         return new ArticleDomainRankingPage(page.Meta, items, page.NextCursor, page.FilteredDomainCount);
     }
 
-    private const int RecommendedChannelPageSize = 100;
-    private const int RecommendedChannelMaxPages = 50;
-
     /// <inheritdoc />
     public async Task<ArticleRecommendedChannelList> RecommendedChannelsAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, int limit, CancellationToken cancellationToken = default)
     {
         if (limit is < 1 or > 20) throw new CollectorStoreException("INVALID_LIMIT", "limit 必须在 1–20。", 400);
-        var summary = await analytics.CitationDomainSummaryAsync(tenantId, siteId,
+        var (meta, rows, dictionary) = await analytics.CitationDomainsForRecommendationsAsync(tenantId, siteId,
             new AnalyticsFilterRequest(From: request.From, To: request.To, TimeZone: request.TimeZone,
-                Engines: request.Engines), null, cancellationToken);
-        var token = summary.Meta.SnapshotToken;
-        // Merging subdomains needs the complete domain set, so walk every page
-        // of the frozen projection (already cached in memory by the store).
-        var rows = new List<CitationDomainSummaryRow>();
-        string? cursor = null;
-        for (var pages = 0; pages < RecommendedChannelMaxPages; pages++)
-        {
-            var page = await analytics.CitationDomainSummaryDomainsAsync(tenantId, siteId, token, null, null, null,
-                cursor, RecommendedChannelPageSize, cancellationToken);
-            rows.AddRange(page.Items);
-            cursor = page.NextCursor;
-            if (cursor is null) break;
-        }
-        var index = await domainTypeStore.LoadAsync(cancellationToken);
-        return new ArticleRecommendedChannelList(summary.Meta, RankRecommendedChannels(rows, index, limit));
+                Engines: request.Engines), cancellationToken);
+        // 与原先 50 页、每页 100 个域名的上限一致。
+        return new(meta, RankRecommendedChannels(rows.Take(5000), dictionary, limit));
     }
 
     /// <summary>

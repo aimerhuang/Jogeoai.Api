@@ -21,6 +21,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="appStore">App 周期运行查询。</param>
 /// <param name="environment">宿主环境；非 Development 环境下 platforms 形态只允许系统管理员发起。</param>
 /// <param name="adminStore">系统管理员校验。</param>
+/// <param name="modelVisibility">采集模型的全系统可见性（迁移 057）；已禁用模型的目标在创建运行前被剔除。不提供时不剔除。</param>
 [ApiController]
 [Route("api/v1/visibility-runs")]
 public sealed class VisibilityRunsController(
@@ -34,7 +35,8 @@ public sealed class VisibilityRunsController(
     TenantContextResolver tenantContext,
     IAppCollectionStore appStore,
     IHostEnvironment environment,
-    IResearchStore adminStore) : ControllerBase
+    IResearchStore adminStore,
+    IModelVisibilityStore? modelVisibility = null) : ControllerBase
 {
     /// <summary>没有会话用户（Development 的 X-Tenant-Id 兼容桥）时写入运行的发起人标识。</summary>
     public const string DevBridgeRequestedBy = "dev-bridge";
@@ -44,6 +46,9 @@ public sealed class VisibilityRunsController(
     /// 按每日监控同价预占积分（检测数 × 10），余额不足返回 402 <c>CREDIT_INSUFFICIENT</c> 且不创建运行；同一 Idempotency-Key 重放不重复预占。
     /// <c>platforms</c> 形态走国内网页采集通道，不计费：非 Development 环境只允许系统管理员发起（否则 403 <c>ADMIN_REQUIRED</c>），
     /// 最多 200 个 Prompt、20 个平台入口（超出返回 400 <c>INVALID_RUN</c>）。运行的发起人标识由服务端写入，请求中的 requestedBy 不被存储。
+    /// 已在全系统停用的模型（后台模型可见性开关）不会被采集：所选目标或平台中的这些模型被剔除、只采集其余模型并按其余模型预占积分；
+    /// 所选全部为已停用模型时返回 400 <c>MODEL_DISABLED</c>，不创建运行。使用 <c>previewId</c> 时预览按整体冻结、不能只运行其中一部分：
+    /// 预览中任一模型已停用即返回 400 <c>MODEL_DISABLED</c>（请在该模型重新启用后或取消选择后重新预览），不创建运行。
     /// </summary>
     /// <param name="request">站点、Prompt 和平台入口。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -85,9 +90,16 @@ public sealed class VisibilityRunsController(
                 var resolved = await managementStore.ResolveRunAsync(tenantId, request.SiteId,
                     new CollectionSelection(request.PromptIds, request.TagIds, request.TargetIds, request.SampleCount ?? 1),
                     request.PreviewId, cancellationToken);
-                if (await ProviderUnavailableAsync(resolved.Targets, cancellationToken) is { } unavailable) return unavailable;
+                // Disabled models leave before the provider check: their connection state never refuses the rest.
+                var resolvedTargets = await VisibleTargetsAsync(resolved.Targets, cancellationToken);
+                // A preview is frozen as a whole (selection hash, expected checks and price): a subset of it can never be run
+                // from that preview, so a dropped target means "re-preview", not the store's 409 PREVIEW_EXPIRED.
+                if (request.PreviewId is not null && resolvedTargets.Count < resolved.Targets.Count)
+                    return PreviewModelDisabled(resolved.Targets.Where(t => !resolvedTargets.Contains(t)).Select(t => t.Engine));
+                if (resolvedTargets.Count == 0) return ModelDisabled(resolved.Targets.Select(t => t.Engine));
+                if (await ProviderUnavailableAsync(resolvedTargets, cancellationToken) is { } unavailable) return unavailable;
                 var planned = await cloroStore.CreateRunAsync(new CreateCloroVisibilityRunCommand(
-                    tenantId, request.SiteId, resolved.PromptIds, resolved.Targets, key, requestedBy,
+                    tenantId, request.SiteId, resolved.PromptIds, resolvedTargets, key, requestedBy,
                     resolved.SampleCount, request.PreviewId, RequireEnabledTargets: true, HttpRequestHash: httpRequestHash,
                     ChargeMonitoringCredits: true), cancellationToken);
                 return AcceptedAtAction(nameof(Get), new { runId = planned.RunId }, planned);
@@ -96,9 +108,11 @@ public sealed class VisibilityRunsController(
             {
                 if (request.Platforms is { Count: > 0 })
                     return BadRequest(new { error = new { code = "TARGETS_PLATFORMS_MUTUALLY_EXCLUSIVE", message = "targets and platforms cannot be used together." } });
-                var targets = request.Targets.Select(ToTarget).ToArray();
-                // App targets are only expanded by the weekly App plan; naming one in a manual run is refused, not ignored.
-                if (targets.Any(target => MonitoringProviders.IsApp(target.Provider))) return AppTargetNotAllowed();
+                var requestedTargets = request.Targets.Select(ToTarget).ToArray();
+                // App targets are only expanded by the App plans; naming one in a manual run is refused, not ignored.
+                if (requestedTargets.Any(target => MonitoringProviders.IsApp(target.Provider))) return AppTargetNotAllowed();
+                var targets = await VisibleTargetsAsync(requestedTargets, cancellationToken);
+                if (targets.Count == 0) return ModelDisabled(requestedTargets.Select(t => t.Engine));
                 if (await ProviderUnavailableAsync(targets, cancellationToken) is { } unavailable) return unavailable;
                 var cloroResult = await cloroStore.CreateRunAsync(new CreateCloroVisibilityRunCommand(
                     tenantId, request.SiteId, request.PromptIds ?? [], targets, key, requestedBy,
@@ -185,6 +199,30 @@ public sealed class VisibilityRunsController(
         }
         throw ReplayConflict();
     }
+
+    // 057: targets of models disabled system-wide are dropped from a manual run (same instance when none is disabled).
+    private async Task<IReadOnlyList<CloroVisibilityTarget>> VisibleTargetsAsync(IReadOnlyList<CloroVisibilityTarget> targets,
+        CancellationToken cancellationToken)
+        => modelVisibility is null ? targets
+            : ModelVisibilityRules.Visible(targets, t => t.Engine, await modelVisibility.GetDisabledEnginesAsync(cancellationToken));
+
+    private BadRequestObjectResult ModelDisabled(IEnumerable<string?> engines) => BadRequest(new
+    {
+        error = new
+        {
+            code = ModelVisibilityRules.DisabledCode,
+            message = $"所选模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，未创建运行。",
+        },
+    });
+
+    private BadRequestObjectResult PreviewModelDisabled(IEnumerable<string?> engines) => BadRequest(new
+    {
+        error = new
+        {
+            code = ModelVisibilityRules.DisabledCode,
+            message = $"预览中的模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，未创建运行。请在该模型重新启用后重新预览，或取消选择这些目标后重新预览。",
+        },
+    });
 
     private BadRequestObjectResult AppTargetNotAllowed() => BadRequest(new
     {

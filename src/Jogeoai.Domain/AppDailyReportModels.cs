@@ -9,6 +9,14 @@ namespace Jogeoai.Domain;
 /// <param name="OfflineSeconds">失联了多少秒：从最近一次出现（从未出现时从登记时间）算到数据截止时刻。</param>
 public sealed record AppOfflineNodeAlert(string NodeId, DateTimeOffset? LastActivityAt, long OfflineSeconds);
 
+/// <summary>持续掉线超过 15 分钟且终端仍有上报的模拟器。</summary>
+/// <param name="NodeId">采集终端标识。</param>
+/// <param name="NodeName">采集终端名称。</param>
+/// <param name="DeviceId">模拟器标识。</param>
+/// <param name="OfflineSince">本次掉线开始时间。</param>
+/// <param name="OfflineSeconds">截至汇报时持续掉线的秒数。</param>
+public sealed record AppOfflineDeviceAlert(string NodeId, string? NodeName, string DeviceId, [property: AppUtcTimestamp] DateTimeOffset OfflineSince, long OfflineSeconds);
+
 /// <summary>停止的 App 绑定（已被运营批准过的；待批准的绑定见 <see cref="AppPendingApprovalBindingAlert"/>）。只含节点、设备、平台和账号代号，不含任何账号凭证。</summary>
 /// <param name="BindingId">绑定标识。</param>
 /// <param name="NodeId">所属节点。</param>
@@ -107,6 +115,9 @@ public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnl
     /// 它们不出现在 stoppedBindings 里。数量受每个节点的设备上限 × 平台数限制。
     /// </summary>
     public IReadOnlyList<AppPendingApprovalBindingAlert> PendingApprovalBindings { get; init; } = [];
+
+    /// <summary>持续掉线超过 15 分钟的模拟器；失联终端下的设备不重复列出，旧汇报读作空数组。</summary>
+    public IReadOnlyList<AppOfflineDeviceAlert> OfflineDevices { get; init; } = [];
 }
 
 /// <summary>每日告警汇报的历史列表中的一项（不含内容）。</summary>
@@ -188,11 +199,14 @@ public static class AppDailyReportRules
     /// <param name="capacity">容量占用。</param>
     /// <param name="preSendFailures">最近连续在发题前失败的绑定。</param>
     /// <param name="pendingApproval">待批准的绑定；不提供时按没有处理。</param>
+    /// <param name="offlineDevices">掉线超过 15 分钟且终端仍有活动的模拟器。</param>
     public static bool HasAlerts(IReadOnlyCollection<AppOfflineNodeAlert> offline, IReadOnlyCollection<AppStoppedBindingAlert> stopped,
         IReadOnlyCollection<AppPlatformAlert> platforms, IEnumerable<AppNotCollectedCount> notCollected, IEnumerable<AppCapacityUsage> capacity,
-        IReadOnlyCollection<AppPreSendFailureAlert> preSendFailures, IReadOnlyCollection<AppPendingApprovalBindingAlert>? pendingApproval = null)
+        IReadOnlyCollection<AppPreSendFailureAlert> preSendFailures, IReadOnlyCollection<AppPendingApprovalBindingAlert>? pendingApproval = null,
+        IReadOnlyCollection<AppOfflineDeviceAlert>? offlineDevices = null)
         => offline.Count > 0 || stopped.Count > 0 || platforms.Count > 0 || notCollected.Any(item => item.Count > 0)
-           || capacity.Any(item => item.Capacity.ExpectedUncollected > 0) || preSendFailures.Count > 0 || pendingApproval is { Count: > 0 };
+           || capacity.Any(item => item.Capacity.ExpectedUncollected > 0) || preSendFailures.Count > 0 || pendingApproval is { Count: > 0 }
+           || offlineDevices is { Count: > 0 };
 
     /// <summary>周需求占周容量的百分比（四舍五入为整数）；周容量不大于 0 时为空。</summary>
     /// <param name="capacity">平台的容量视图。</param>
@@ -224,6 +238,7 @@ public static class AppDailyReportRules
             var shortPlatforms = alerts.Capacity.Count(item => item.Capacity.ExpectedUncollected > 0);
             if (shortPlatforms > 0) parts.Add($"预计排不到的平台 {shortPlatforms} 个");
             if (alerts.PreSendFailures.Count > 0) parts.Add($"连续发题前失败的绑定 {alerts.PreSendFailures.Count} 条");
+            if (alerts.OfflineDevices.Count > 0) parts.Add($"掉线的模拟器 {alerts.OfflineDevices.Count} 台");
             if (alerts.PendingApprovalBindings.Count > 0) parts.Add($"待批准的绑定 {alerts.PendingApprovalBindings.Count} 条");
             text.Append("结论：有告警（").Append(string.Join("，", parts)).AppendLine("）。");
         }
@@ -285,6 +300,12 @@ public static class AppDailyReportRules
         foreach (var binding in alerts.PendingApprovalBindings)
             text.Append("  - ").Append(binding.NodeId).Append(" / ").Append(binding.DeviceId).Append(" / ").Append(Platform(binding.PlatformCode))
                 .Append(" / ").Append(binding.AccountLabel).Append("：登记于 ").AppendLine(Utc(binding.RegisteredAt));
+
+        text.AppendLine().AppendLine($"九、掉线的模拟器（超过 {NodeOfflineMinutes} 分钟）");
+        if (alerts.OfflineDevices.Count == 0) text.AppendLine("  无");
+        foreach (var device in alerts.OfflineDevices)
+            text.Append("  - ").Append(device.NodeName ?? device.NodeId).Append(" / ").Append(device.DeviceId)
+                .Append("，自 ").Append(Utc(device.OfflineSince)).Append(" 起掉线 ").Append(device.OfflineSeconds).AppendLine(" 秒");
 
         var body = text.ToString();
         const string truncated = "\n……（正文过长，已截断；完整内容见汇报的告警信息）";

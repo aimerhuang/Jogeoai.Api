@@ -32,8 +32,9 @@ public interface IArticleEditorStore
     /// <param name="operationId">微调操作标识。</param>
     /// <param name="title">新标题。</param>
     /// <param name="bodyMarkdown">新正文（已通过输出校验）。</param>
+    /// <param name="model">实际成功的文章模型名，写入 refined 版本的 model 列（provider 记为 article-model）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown,
+    Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown, string model,
         CancellationToken cancellationToken = default);
 
     /// <summary>释放预占并记录失败原因；已结算或已释放时不做任何修改。</summary>
@@ -98,14 +99,14 @@ public interface IArticleRefineService
         string idempotencyKey, CancellationToken cancellationToken = default);
 }
 
-/// <summary>智能微调的模型调用（deepseek-article 设置行，JSON 输出）。</summary>
+/// <summary>智能微调的模型调用（文章模型列表中的单个模型，JSON 输出）。</summary>
 public interface IArticleRefineProvider
 {
     /// <summary>调用一次模型并返回未校验的输出字段。</summary>
-    /// <param name="configuration">deepseek-article 配置。</param>
+    /// <param name="configuration">文章模型配置。</param>
     /// <param name="request">微调输入。</param>
     /// <param name="cancellationToken">取消令牌（含 120 秒超时）。</param>
-    Task<ArticleRefineModelOutput> RefineAsync(ResearchProviderConfiguration configuration, ArticleRefineModelRequest request,
+    Task<ArticleRefineModelOutput> RefineAsync(ArticleModelConfiguration configuration, ArticleRefineModelRequest request,
         CancellationToken cancellationToken = default);
 }
 

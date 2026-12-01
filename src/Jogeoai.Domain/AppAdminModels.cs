@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Jogeoai.Domain;
 
 /// <summary>
@@ -58,6 +60,28 @@ public static class AppAdminRules
     public static bool MaxDevicesValid(int maxDevices) => maxDevices is >= 1 and <= AppPoolRules.MaxDevicesPerNodeLimit;
 }
 
+/// <summary>管理页展示的终端状态，兼顾激活、停用、吊销和最近活动时间。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<AppTerminalState>))]
+public enum AppTerminalState
+{
+    /// <summary>尚未激活。</summary>
+    [JsonStringEnumMemberName("pending_activation")] PendingActivation,
+    /// <summary>终端最近有活动。</summary>
+    [JsonStringEnumMemberName("online")] Online,
+    /// <summary>终端已超过失联阈值。</summary>
+    [JsonStringEnumMemberName("offline")] Offline,
+    /// <summary>终端已由管理员停用。</summary>
+    [JsonStringEnumMemberName("disabled")] Disabled,
+    /// <summary>凭证已吊销，等待重新授权。</summary>
+    [JsonStringEnumMemberName("revoked")] Revoked,
+}
+
+/// <summary>终端当前仍可使用的授权码摘要信息。</summary>
+/// <param name="Id">授权记录标识。</param>
+/// <param name="Purpose">授权用途。</param>
+/// <param name="ExpiresAt">授权码到期时间。</param>
+public sealed record AppPendingCodeView(Guid Id, AppEnrollmentPurpose Purpose, [property: AppUtcTimestamp] DateTimeOffset ExpiresAt);
+
 /// <summary>运营视图里的一个 App 采集节点（一台电脑上的采集器）。不含令牌或令牌哈希。</summary>
 /// <param name="NodeId">节点标识。</param>
 /// <param name="Status">节点状态。</param>
@@ -69,14 +93,42 @@ public static class AppAdminRules
 /// <param name="ActiveBindings">其中状态为 active 的绑定数。</param>
 /// <param name="CreatedAt">登记时间。</param>
 /// <param name="UpdatedAt">最近一次修改时间。</param>
-public sealed record AppNodeView(string NodeId, AppNodeStatus Status, DateTimeOffset? LastSeenAt, DateTimeOffset? LastActivityAt, bool Offline,
-    string? CollectorBuildRevision, int Bindings, int ActiveBindings, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt)
+public sealed record AppNodeView(string NodeId, AppNodeStatus Status, [property: AppUtcTimestamp] DateTimeOffset? LastSeenAt, [property: AppUtcTimestamp] DateTimeOffset? LastActivityAt, bool Offline,
+    string? CollectorBuildRevision, int Bindings, int ActiveBindings, [property: AppUtcTimestamp] DateTimeOffset CreatedAt, [property: AppUtcTimestamp] DateTimeOffset UpdatedAt)
 {
     /// <summary>
     /// 该节点可登记的不同设备（AVD）数上限，默认 4，范围 1–64；超出上限的新设备的绑定在上报时被拒绝（device_limit_exceeded），不入库。
     /// 用 PUT nodes/{nodeId}/max-devices 调整。
     /// </summary>
     public int MaxDevices { get; init; } = AppPoolRules.DefaultMaxDevicesPerNode;
+    /// <summary>管理员指定的终端名称。</summary>
+    public string? Name { get; init; }
+    /// <summary>终端当前状态。</summary>
+    public AppTerminalState State { get; init; }
+    /// <summary>最近激活时上报的主机名。</summary>
+    public string? Hostname { get; init; }
+    /// <summary>最近上报来源地址。</summary>
+    public string? LastSeenIp { get; init; }
+    /// <summary>最近激活时间。</summary>
+    [AppUtcTimestamp]
+    public DateTimeOffset? ActivatedAt { get; init; }
+    /// <summary>已占用配额的模拟器数。</summary>
+    public int Devices { get; init; }
+    /// <summary>终端在线时，上报为在线的模拟器数。</summary>
+    public int OnlineDevices { get; init; }
+    /// <summary>服务器时间减终端时间的估计秒数。</summary>
+    public long? ClockSkewSeconds { get; init; }
+    /// <summary>时钟偏差绝对值是否超过 30 秒。</summary>
+    public bool ClockSkewWarning => ClockSkewSeconds is > 30 or < -30;
+    /// <summary>服务端根据进程首次上报的运行时长推算的启动时刻。</summary>
+    [AppUtcTimestamp] public DateTimeOffset? ProcessStartedAt { get; init; }
+    /// <summary>距服务端上次收到节点活动的秒数。</summary>
+    public long? SecondsSinceLastActivity { get; init; }
+    /// <summary>最近一次绑定上报携带了模拟器状态数组。</summary>
+    public bool DeviceDetailSupported { get; init; }
+    /// <summary>这个终端当前可以使用的未消费授权记录。</summary>
+    public AppPendingCodeView? PendingCode { get; init; }
+
 }
 
 /// <summary>运营对节点的一次启停操作的结果。</summary>

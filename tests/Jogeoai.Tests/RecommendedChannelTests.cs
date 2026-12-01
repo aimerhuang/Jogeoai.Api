@@ -195,7 +195,7 @@ public sealed class RecommendedChannelTests
     private static readonly Guid Site = Guid.NewGuid();
 
     [Fact]
-    public async Task ControllerForwardsEnginesFreezesOneSnapshotAndWalksEveryDomainPage()
+    public async Task ControllerForwardsEnginesAndRanksDomainsFromOneFrozenSnapshot()
     {
         var calls = new List<string>();
         var controller = Controller("?engine=doubao,qwen&engine=deepseek&limit=2", (method, args) =>
@@ -203,36 +203,19 @@ public sealed class RecommendedChannelTests
             calls.Add(method.Name);
             Assert.Equal(Tenant, args[0]);
             Assert.Equal(Site, args[1]);
-            switch (method.Name)
-            {
-                case nameof(IAnalyticsQueryStore.CitationDomainSummaryAsync):
-                    var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-                    Assert.Equal(["doubao", "qwen", "deepseek"], filter.Engines);
-                    Assert.Null(args[3]);
-                    return Task.FromResult(new CitationDomainSummaryView(Meta("frozen"), null!, [], null!));
-                case nameof(IAnalyticsQueryStore.CitationDomainSummaryDomainsAsync):
-                    Assert.Equal("frozen", args[2]);
-                    Assert.Equal(100, args[7]);
-                    return Task.FromResult(args[6] is null
-                        ? new CitationDomainSummaryPage(Meta("frozen"), [Row("zhihu.com", 3)], "page-2", 4)
-                        : new CitationDomainSummaryPage(Meta("frozen"),
-                            [Row("brand.com", 50, CitationOwnership.Owned), Row("a.cn", 5), Row("zy-cam.com", 30), Row("zhuanlan.zhihu.com", 4)],
-                            null, 4));
-                default:
-                    throw new InvalidOperationException(method.Name);
-            }
+            Assert.Equal(nameof(IAnalyticsQueryStore.CitationDomainsForRecommendationsAsync), method.Name);
+            var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
+            Assert.Equal(["doubao", "qwen", "deepseek"], filter.Engines);
+            IReadOnlyList<CitationDomainSummaryRow> rows = [Row("zhihu.com", 3), Row("brand.com", 50, CitationOwnership.Owned),
+                Row("a.cn", 5), Row("zy-cam.com", 30), Row("zhuanlan.zhihu.com", 4)];
+            return Task.FromResult((Meta("frozen"), rows, Index));
         });
 
         var result = Assert.IsType<OkObjectResult>(await controller.RecommendedChannels(Site, ["doubao,qwen", "deepseek"], 2));
         var list = Assert.IsType<ArticleRecommendedChannelList>(result.Value);
         Assert.Equal("frozen", list.Meta.SnapshotToken);
         Assert.Equal([("知乎", 7L), ("a.cn", 5L)], list.Items.Select(item => (item.Name, item.CitationEvents)));
-        Assert.Equal(
-        [
-            nameof(IAnalyticsQueryStore.CitationDomainSummaryAsync),
-            nameof(IAnalyticsQueryStore.CitationDomainSummaryDomainsAsync),
-            nameof(IAnalyticsQueryStore.CitationDomainSummaryDomainsAsync),
-        ], calls);
+        Assert.Single(calls);
     }
 
     [Theory]
@@ -248,7 +231,7 @@ public sealed class RecommendedChannelTests
         anonymous.HttpContext.Items.Clear();
         await AssertError(anonymous.RecommendedChannels(Site, null), "AUTHENTICATION_REQUIRED", 401);
 
-        var foreign = Controller("", (_, _) => Task.FromException<CitationDomainSummaryView>(
+        var foreign = Controller("", (_, _) => Task.FromException<(CitationDomainMeta, IReadOnlyList<CitationDomainSummaryRow>, CitationDomainTypeIndex)>(
             new CollectorStoreException("RESOURCE_NOT_FOUND", "资源不存在。", 404)));
         await AssertError(foreign.RecommendedChannels(Site, null), "RESOURCE_NOT_FOUND", 404);
     }
@@ -265,7 +248,7 @@ public sealed class RecommendedChannelTests
         context.Items[SessionAuthenticationMiddleware.ContextItemKey] = new AuthenticatedRequestContext(
             new AuthUserView(Guid.NewGuid(), "viewer@fixture.test", "Viewer", "active",
                 [new TenantMembershipView(Tenant, "Team", "viewer", "active")]), Guid.NewGuid(), "fixture-token");
-        return new(new ArticleMonitoringQuery(analytics, null!, new FixedDomainTypes()), null!, new TenantContextResolver(new TestEnvironment()))
+        return new(new ArticleMonitoringQuery(analytics, null!), null!, new TenantContextResolver(new TestEnvironment()))
         { ControllerContext = new ControllerContext { HttpContext = context } };
     }
 
@@ -278,10 +261,7 @@ public sealed class RecommendedChannelTests
         Assert.Equal(code, JsonSerializer.SerializeToElement(result.Value).GetProperty("error").GetProperty("code").GetString());
     }
 
-    private sealed class FixedDomainTypes : ICitationDomainTypeStore
-    {
-        public Task<CitationDomainTypeIndex> LoadAsync(CancellationToken cancellationToken = default) => Task.FromResult(Index);
-    }
+
 
     private sealed class TestEnvironment : IHostEnvironment
     {

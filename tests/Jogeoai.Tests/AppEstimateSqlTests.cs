@@ -252,4 +252,34 @@ public sealed class AppEstimateSqlTests
         // Read-only: nothing written by the estimates.
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", a.ToString())));
     });
+
+    // 11-30-monitoring-unified-frequency: the weekly demand of an App target is its prompts × the weekly runs of its frequency
+    // (7/3 rounded up), both in the stored capacity view and for the estimate's draft; the cells carry their frequency.
+    [AppChannelMySqlFact]
+    public Task TheWeeklyDemandAndTheEstimateFollowTheAppFrequency() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    {
+        var database = new MySqlDatabase(cs);
+        var a = await seedTenant();
+        var store = AppSiteTargetsSqlTests.OpenStore(database, a);
+        var service = Service(database, store, a);
+        var brand = await SeedBrandAsync(cs, a, "按频率的需求", follows: false, locale: "zh-CN", created: "2026-07-05");
+        await store.PutSiteTargetsAsync(a, brand, new SiteTargetsWrite((await store.GetSiteTargetsAsync(a, brand)).ConfigVersion,
+            [App("doubao") with { Frequency = MonitoringFrequency.Daily }, App("kimi") with { Frequency = MonitoringFrequency.EveryThreeDays }]),
+            markIndividual: true);
+        await SeedPromptAsync(cs, brand, "哪个记账工具好用？", 1);
+        await SeedPromptAsync(cs, brand, "预算管理应用怎么选？", 2);
+
+        var capacities = await new AppCapacityQuery(database, AppSiteTargetsSqlTests.OpenFor(a)).GetPlatformCapacitiesAsync();
+        // doubao: 2 prompts × 7; kimi: 2 prompts × 7/3 = 4.67 → 5. Neither has a binding.
+        Assert.Equal((14L, 5L), (capacities.Single(c => c.Platform == "doubao").WeeklyDemand, capacities.Single(c => c.Platform == "kimi").WeeklyDemand));
+
+        // A draft that raises doubao to twice_daily and keeps kimi: the draft's demand replaces the stored one.
+        var estimate = await service.EstimateTargetsAsync(a, brand, new MonitoringTargetsEstimateRequest(
+            [App("doubao") with { Frequency = MonitoringFrequency.TwiceDaily }, App("kimi") with { Frequency = MonitoringFrequency.EveryThreeDays }]));
+        Assert.Equal([("doubao", MonitoringFrequency.TwiceDaily, 14m, 2), ("kimi", MonitoringFrequency.EveryThreeDays, 7m / 3m, 2)],
+            estimate.Cells.Select(cell => (cell.Engine, cell.Frequency, cell.WeeklyRuns, cell.PromptCount)));
+        Assert.Equal([new AppPlatformEstimate("doubao", 0, 28, 28), new AppPlatformEstimate("kimi", 0, 5, 5)], estimate.Channels!.App.Platforms);
+        // No capacity anywhere: nothing is expected to be collected.
+        Assert.Equal((0m, (DateTimeOffset?)null), (estimate.Channels.App.WeeklyChecks, estimate.Channels.App.FirstResultAt));
+    });
 }

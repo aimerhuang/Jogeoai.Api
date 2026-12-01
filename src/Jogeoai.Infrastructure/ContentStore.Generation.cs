@@ -9,6 +9,14 @@ namespace Jogeoai.Infrastructure;
 
 public sealed partial class ContentStore
 {
+    /// <summary>提交前的文章 Provider 可用性：有启用且有 Key 的文章模型（未注入模型存储时检查 deepseek-article 研究配置）。</summary>
+    private async Task<bool> ArticleProviderAvailableAsync(CancellationToken cancellationToken)
+    {
+        if (articleModels is not null) return (await articleModels.ListUsableAsync(cancellationToken)).Count > 0;
+        var configuration = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken);
+        return configuration is not null && !string.IsNullOrWhiteSpace(configuration.Credential);
+    }
+
     /// <inheritdoc />
     public async Task<ArticleGenerationOptionsView> GetGenerationOptionsAsync(Guid tenantId, Guid siteId,
         CancellationToken cancellationToken = default)
@@ -22,9 +30,25 @@ public sealed partial class ContentStore
         var prompts = await management.ListPromptsAsync(tenantId, siteId, null, null, null, 100, cancellationToken);
         var tags = await management.ListTagsAsync(tenantId, siteId, null, 100, cancellationToken);
         var account = await credits.GetAccountAsync(tenantId, cancellationToken);
-        var settings = await research.ListProviderSettingsAsync(cancellationToken);
-        var provider = settings.FirstOrDefault(item => item.Enabled && item.CredentialConfigured
-            && string.Equals(item.Provider, ArticleGenerationProvider.ProviderName, StringComparison.OrdinalIgnoreCase));
+        bool providerConfigured;
+        string? providerModel;
+        DateTimeOffset? providerCheckedAt;
+        if (articleModels is not null)
+        {
+            var usable = await articleModels.ListUsableAsync(cancellationToken);
+            providerConfigured = usable.Count > 0;
+            providerModel = usable.Count > 0 ? usable[0].Model : null;
+            providerCheckedAt = null;
+        }
+        else
+        {
+            var settings = await research.ListProviderSettingsAsync(cancellationToken);
+            var provider = settings.FirstOrDefault(item => item.Enabled && item.CredentialConfigured
+                && string.Equals(item.Provider, ArticleGenerationProvider.ProviderName, StringComparison.OrdinalIgnoreCase));
+            providerConfigured = provider is not null;
+            providerModel = provider is null ? null : ArticleModelRules.LegacyModel;
+            providerCheckedAt = provider?.UpdatedAt;
+        }
         var folders = await knowledge.ListFoldersAsync(tenantId, siteId, cancellationToken);
         var docsPage = await knowledge.ListDocumentsAsync(tenantId, siteId, null, 100,
             new KnowledgeDocumentListFilter(KnowledgeScopeMode.Default), cancellationToken);
@@ -39,7 +63,7 @@ public sealed partial class ContentStore
         return new ArticleGenerationOptionsView(targets.Items.Where(target => !MonitoringProviders.IsApp(target.Provider)).ToArray(), prompts.Items.Where(p => p.Enabled && p.ArchivedAt is null).ToArray(), tags.Items,
             ["zh-CN", "en-US"], ArticleWritingRules.Strategies, ArticleWritingRules.LengthProfiles,
             ["professional", "plain_explainer", "purchase_decision"],
-            provider is not null, provider is null ? null : ArticleGenerationProvider.ModelName, provider?.UpdatedAt, account, docs, approvedProducts);
+            providerConfigured, providerModel, providerCheckedAt, account, docs, approvedProducts);
     }
 
     /// <inheritdoc />
@@ -250,8 +274,7 @@ public sealed partial class ContentStore
             && preview.TargetIds.Contains(target.TargetId.Value)).ToArray();
         if (selectedTargets.Length != preview.TargetIds.Distinct().Count() || selectedTargets.Any(target => !target.Enabled))
             throw new CollectorStoreException("SELECTION_STALE", "目标平台配置已变化，请重新预览。", 409);
-        var providerConfiguration = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken);
-        if (providerConfiguration is null || string.IsNullOrWhiteSpace(providerConfiguration.Credential))
+        if (!await ArticleProviderAvailableAsync(cancellationToken))
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
         var knowledgeSnapshot = preview.KnowledgeSelectionSnapshot;
         if (!preview.Request.WithoutRag && frozenContext is not null)

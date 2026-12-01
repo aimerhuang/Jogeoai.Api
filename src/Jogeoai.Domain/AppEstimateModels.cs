@@ -15,28 +15,31 @@ public sealed record ApiChannelEstimate(int Targets, decimal WeeklyChecks, decim
 /// <summary>预估中一个 App 平台的容量（design 6.5）。是估算，不阻止保存。</summary>
 /// <param name="Engine">平台代码（App 目标的引擎）。</param>
 /// <param name="WeeklyCapacity">该平台的周容量（全部开放团队共用）；平台的 App 入口不可用时为 0。</param>
-/// <param name="WeeklyDemand">该平台的周需求：全部开放团队里启用了该平台 App 目标的品牌的“通过检查的启用提问数”之和，本品牌按草稿计算。</param>
+/// <param name="WeeklyDemand">该平台的周需求：全部开放团队里启用了该平台 App 目标的品牌的“通过检查的启用提问数 × 该目标频率的每周次数”之和
+/// （每周次数不是整数时向上取整），本品牌按草稿计算。</param>
 /// <param name="ExpectedUncollected">该平台预计排不到的检测数：max(0, 周需求 − 周容量)。</param>
 public sealed record AppPlatformEstimate(string Engine, long WeeklyCapacity, long WeeklyDemand, long ExpectedUncollected);
 
-/// <summary>预估中 App 渠道的部分（每周一次，按次计费）。</summary>
+/// <summary>预估中 App 渠道的部分（按各单元格的采集频率，以每周为单位，按次计费）。</summary>
 /// <param name="Targets">草稿中已启用的 App 单元格数。</param>
-/// <param name="WeeklyChecks">App 渠道每周检测次数：只数通过检查、且按平台容量与排队顺序预计排得到的检测。</param>
+/// <param name="WeeklyChecks">App 渠道每周检测次数：通过检查的提问数 × 单元格频率的每周次数，只数按平台容量与排队顺序预计排得到的部分。</param>
 /// <param name="WeeklyCredits">App 渠道每周积分：WeeklyChecks × 单价。</param>
 /// <param name="ExcludedPrompts">不进入 App 渠道的启用提问（只数平台范围包含至少一个草稿 App 单元格的提问），按原因码汇总，按原因码排序；没有时为空列表。</param>
 /// <param name="Platforms">草稿中每个已启用 App 单元格所在平台的容量，按目录顺序排列。</param>
-/// <param name="FirstResultAt">预计首次结果时间（UTC）：草稿 App 单元格里预计排得到检测的那些，下一个 App 时隙（计划时区 09:11）中最早的一个；
+/// <param name="FirstResultAt">预计首次结果时间（UTC）：草稿 App 单元格里预计排得到检测的那些，按各自频率下一个到期的 App 时隙
+/// （计划时区 09:11，2次/天 还有 21:11）中最早的一个；
 /// 新启用的 App 目标在保存后立即开始第一个周期（即时时隙），此时为当前时刻。没有预计排得到的检测时为空。</param>
 public sealed record AppChannelEstimate(int Targets, decimal WeeklyChecks, decimal WeeklyCredits, IReadOnlyList<AppReasonCount> ExcludedPrompts,
     IReadOnlyList<AppPlatformEstimate> Platforms, DateTimeOffset? FirstResultAt);
 
 /// <summary>预估的渠道分项。只在草稿含已启用的 App 单元格时出现；没有 App 单元格时响应里没有这个字段，与引入 App 渠道之前完全相同。</summary>
 /// <param name="Api">API 渠道（每日监控）的部分。</param>
-/// <param name="App">App 渠道（每周一次）的部分。</param>
+/// <param name="App">App 渠道（按单元格的采集频率）的部分。</param>
 public sealed record MonitoringEstimateChannels(ApiChannelEstimate Api, AppChannelEstimate App);
 
 /// <summary>
-/// App 周期的日历（design 3.5 / 4.1 / 4.2）：App 目标从锚点日开始，每 7 天在计划时区的 09:11 开始一个周期，截止时点是下一个周期的开始。
+/// App 周期的日历（design 3.5 / 4.1 / 4.2）：App 目标从锚点日开始，按采集频率在计划时区的到期时隙（09:11，2次/天 还有 21:11）开始一个周期，
+/// 截止时点是下一个到期时隙（<see cref="AppCycleRules.NextDueLocal"/>）。不带频率的方法是 1次/周（每 7 天一个周期）的形式。
 /// 纯函数，不访问数据库。
 /// </summary>
 public static class AppCycleCalendar
@@ -53,41 +56,71 @@ public static class AppCycleCalendar
     public static DateTimeOffset SlotUtc(DateOnly date, TimeZoneInfo zone)
     {
         ArgumentNullException.ThrowIfNull(zone);
-        var local = date.ToDateTime(SlotLocalTime, DateTimeKind.Unspecified);
-        while (zone.IsInvalidTime(local)) local = local.AddMinutes(1);
-        var offset = zone.IsAmbiguousTime(local) ? zone.GetAmbiguousTimeOffsets(local).Max() : zone.GetUtcOffset(local);
-        return new DateTimeOffset(local, offset).ToUniversalTime();
+        return AppCycleRules.LocalToUtc(date.ToDateTime(SlotLocalTime, DateTimeKind.Unspecified), zone);
     }
 
     /// <summary>某个周期起始日的时隙键（<c>yyyyMMddT0911</c>，与 schedule_slots.local_slot_key 相同）。</summary>
     /// <param name="cycleStart">周期起始的本地日期。</param>
     public static string SlotKey(DateOnly cycleStart) => CollectionScheduleCalendar.LocalSlotKey(cycleStart, SlotLocalTime);
 
+    /// <summary>某个周期起始时隙的时隙键（<c>yyyyMMddT0911</c> 或 App 晚间计划的 <c>yyyyMMddT2111</c>）。</summary>
+    /// <param name="cycleStart">周期起始时隙的当地时刻。</param>
+    public static string SlotKey(DateTime cycleStart)
+        => CollectionScheduleCalendar.LocalSlotKey(DateOnly.FromDateTime(cycleStart), TimeOnly.FromDateTime(cycleStart));
+
     /// <summary>
-    /// 包含 <paramref name="nowUtc"/> 的周期的起始日期：不晚于现在、不早于锚点、与锚点同一星期几的最近一个时隙。
+    /// 1次/周：包含 <paramref name="nowUtc"/> 的周期的起始日期：不晚于现在、不早于锚点、与锚点同一星期几的最近一个时隙。
     /// 锚点为空，或第一个周期还没有开始时返回空。
     /// </summary>
     /// <param name="anchor">目标的周期锚点（frequency_anchor）。</param>
     /// <param name="nowUtc">现在。</param>
     /// <param name="zone">计划时区。</param>
     public static DateOnly? CurrentCycleStart(DateOnly? anchor, DateTimeOffset nowUtc, TimeZoneInfo zone)
-    {
-        if (anchor is not { } start) return null;
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(nowUtc, zone).DateTime);
-        if (today < start) return null;
-        var candidate = start.AddDays((today.DayNumber - start.DayNumber) / AppCycleRules.CycleDays * AppCycleRules.CycleDays);
-        if (SlotUtc(candidate, zone) > nowUtc) candidate = candidate.AddDays(-AppCycleRules.CycleDays);
-        return candidate < start ? null : candidate;
-    }
+        => CurrentCycleStart(MonitoringFrequency.Weekly, anchor, nowUtc, zone) is { } start ? DateOnly.FromDateTime(start) : null;
 
-    /// <summary>下一个（严格晚于现在的）周期的起始日期；锚点在未来时就是锚点。锚点为空时返回空。</summary>
+    /// <summary>1次/周：下一个（严格晚于现在的）周期的起始日期；锚点在未来时就是锚点。锚点为空时返回空。</summary>
     /// <param name="anchor">目标的周期锚点。</param>
     /// <param name="nowUtc">现在。</param>
     /// <param name="zone">计划时区。</param>
     public static DateOnly? NextCycleStart(DateOnly? anchor, DateTimeOffset nowUtc, TimeZoneInfo zone)
+        => NextCycleStart(MonitoringFrequency.Weekly, anchor, nowUtc, zone) is { } start ? DateOnly.FromDateTime(start) : null;
+
+    /// <summary>
+    /// 包含 <paramref name="nowUtc"/> 的周期的起始时隙（当地时刻）：该频率下不晚于现在、不早于锚点的最后一个到期时隙。
+    /// 锚点为空，或第一个周期还没有开始时返回空。
+    /// </summary>
+    /// <param name="frequency">目标的采集频率。</param>
+    /// <param name="anchor">目标的周期锚点。</param>
+    /// <param name="nowUtc">现在。</param>
+    /// <param name="zone">计划时区。</param>
+    public static DateTime? CurrentCycleStart(MonitoringFrequency frequency, DateOnly? anchor, DateTimeOffset nowUtc, TimeZoneInfo zone)
     {
-        if (anchor is not { } start) return null;
-        return CurrentCycleStart(start, nowUtc, zone) is { } current ? current.AddDays(AppCycleRules.CycleDays)
-            : SlotUtc(start, zone) > nowUtc ? start : start.AddDays(AppCycleRules.CycleDays);
+        ArgumentNullException.ThrowIfNull(zone);
+        var local = TimeZoneInfo.ConvertTime(nowUtc, zone).DateTime;
+        // A slot whose resolved instant is still ahead (DST) has not started yet; step back past it.
+        while (AppCycleRules.PreviousDueLocal(frequency, anchor, local) is { } start)
+        {
+            if (AppCycleRules.LocalToUtc(start, zone) <= nowUtc) return start;
+            local = start.AddTicks(-1);
+        }
+        return null;
+    }
+
+    /// <summary>该频率下一个（严格晚于现在的）周期的起始时隙（当地时刻）；锚点为空时返回空。</summary>
+    /// <param name="frequency">目标的采集频率。</param>
+    /// <param name="anchor">目标的周期锚点。</param>
+    /// <param name="nowUtc">现在。</param>
+    /// <param name="zone">计划时区。</param>
+    public static DateTime? NextCycleStart(MonitoringFrequency frequency, DateOnly? anchor, DateTimeOffset nowUtc, TimeZoneInfo zone)
+    {
+        ArgumentNullException.ThrowIfNull(zone);
+        if (anchor is null) return null;
+        var local = TimeZoneInfo.ConvertTime(nowUtc, zone).DateTime.AddMinutes(-1);
+        while (true)
+        {
+            var next = AppCycleRules.NextDueLocal(frequency, anchor, local);
+            if (AppCycleRules.LocalToUtc(next, zone) > nowUtc) return next;
+            local = next;
+        }
     }
 }

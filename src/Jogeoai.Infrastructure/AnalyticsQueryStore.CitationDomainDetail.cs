@@ -252,7 +252,8 @@ public sealed partial class AnalyticsQueryStore
         // Same release/rule binding and 503/409 error codes as /domains; also rejects unsupported releases.
         await BindCitationProjectionAsync(data.Snapshot, data.Meta.DataUpdatedAt, cancellationToken);
         var completed = await LoadDetailedCompletionChecksAsync(data.Snapshot, null, cancellationToken);
-        var facts = MarkUnprovenDetailedPending(data.Facts, completed);
+        // Records membership (057): answers of models disabled system-wide stay in the records list, citedDomain included.
+        var facts = MarkUnprovenDetailedPending(data.RecordFacts, completed);
         var gate = new CitationDomainEventGate(CitationDomainEventGate.Eligible(facts, data.Configuration), data.Configuration);
         var result = new HashSet<Guid>();
         // ORDER BY check_id keeps the gate's per-answer dedup contract.

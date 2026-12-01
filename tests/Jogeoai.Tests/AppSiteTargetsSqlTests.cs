@@ -231,8 +231,8 @@ public sealed partial class AppSiteTargetsSqlTests
         // The response lists the App rows after the other rows, with the three new fields.
         Assert.Equal(["cloro:chatgpt", "app_collector:doubao", "app_collector:kimi"], view.Items.Select(i => $"{i.Provider}:{i.Engine}"));
         var item = view.Items[1];
-        Assert.Equal((CollectionChannel.App, MonitoringFrequency.Weekly, MonitoringFrequency.Weekly, DateOnly.Parse(today), AnswerMode.Fast),
-            (item.Channel!.Value, item.FixedFrequency!.Value, item.Frequency!.Value, item.FrequencyAnchor!.Value, item.AnswerMode!.Value));
+        Assert.Equal((CollectionChannel.App, (MonitoringFrequency?)null, MonitoringFrequency.Weekly, DateOnly.Parse(today), AnswerMode.Fast),
+            (item.Channel!.Value, item.FixedFrequency, item.Frequency!.Value, item.FrequencyAnchor!.Value, item.AnswerMode!.Value));
         Assert.Equal(("豆包", "app", "CN", "zh-CN", true, "available", true, CollectionIdentity.AppTargetKey("doubao")),
             (item.DisplayName, item.CaptureMode, item.Country, item.Locale, item.Enabled, item.Availability, item.MonitoringEligible, item.TargetKey));
         Assert.Null(item.UnavailableReason);
@@ -258,7 +258,7 @@ public sealed partial class AppSiteTargetsSqlTests
         view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [targets[0], App("doubao"), App("kimi")]), markIndividual: true);
         Assert.Equal(today, (await TargetRowsAsync(cs, site))[CollectionIdentity.AppTargetKey("doubao")].Anchor);
 
-        // Rejected saves change nothing: an unavailable platform (with the reason), a non-weekly frequency, a wrong surface.
+        // Rejected saves change nothing: an unavailable platform (with the reason), an undefined frequency, a wrong surface.
         var before = await TargetRowsAsync(cs, site);
         var unavailable = await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutSiteTargetsAsync(tenant, site,
             new SiteTargetsWrite(view.ConfigVersion, [targets[0], App("ernie")]), markIndividual: true));
@@ -266,7 +266,7 @@ public sealed partial class AppSiteTargetsSqlTests
         Assert.Contains("App 内容无法读取", unavailable.Message, StringComparison.Ordinal);
         foreach (var (target, code) in new[]
         {
-            (App("doubao", frequency: MonitoringFrequency.Daily), MonitoringFrequencyRules.FrequencyInvalid),
+            (App("doubao", frequency: (MonitoringFrequency)9), MonitoringFrequencyRules.FrequencyInvalid),
             (App("doubao") with { Country = "US", Locale = "en-US" }, "TARGET_NOT_ALLOWED"),
             (App("doubao") with { AnswerMode = AnswerMode.Deep }, AnswerModeRules.AnswerModeUnsupported),
         })

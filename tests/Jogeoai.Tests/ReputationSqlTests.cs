@@ -97,7 +97,8 @@ public sealed class ReputationSqlTests
             Assert.Equal(score.Pending, await Count("pending"));
             Assert.Equal(score.Failed, await Count("failed"));
             Assert.Equal(view.Metrics.NotMentioned, await Count("not_mentioned"));
-            Assert.Equal(1, await Count("not_applicable"));
+            // 唯一的非有效回答是采集失败的 failedCapture；回答记录列表从不列出 failed / cancelled 检测（2026-12-01）。
+            Assert.Equal(0, await Count("not_applicable"));
             var term = Assert.Single(view.TermGroups.Positive.Concat(view.TermGroups.Neutral).Concat(view.TermGroups.Negative), t => t.TermKey == "excellent");
             Assert.Equal(2, term.AnswerCount);
             Assert.Equal(term.AnswerCount, await Count(null, " EXCELLENT "));

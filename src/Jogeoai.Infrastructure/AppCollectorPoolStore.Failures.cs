@@ -22,6 +22,7 @@ public sealed partial class AppCollectorPoolStore
     public Task<AppFailureResult> ReportFailureAsync(AppFailureCommand command, CancellationToken cancellationToken = default)
         => InTransactionAsync(async (c, t, ct) =>
         {
+            await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
             // Locks: binding → platform → task (→ credit account → check → run when the task becomes terminal).
             var binding = await LockBindingAsync(c, t, command.NodeId, command.BindingId, wholeDevice: false, ct);
             if (binding is null) return Reject<AppFailureResult>(await ForbidBindingAsync(c, t, command.NodeId, command.BindingId, "failures", ct));
@@ -99,8 +100,8 @@ public sealed partial class AppCollectorPoolStore
                     || state == "not_sent" && command.Phase != CollectorPhase.PreSend
                     || command.SendState is "sent" or "unknown" && command.Phase != CollectorPhase.PostSend)
                     throw new CollectorStoreException("INVALID_FAILURE", "发送状态、阶段和发送时间不一致。", 400);
-                if (command.SentAt is { } sent && await RecordSendAsync(c, t,
-                    new AppSentCommand(command.NodeId, binding.Id, task.Id, reportedTask.LeaseVersion, sent), true, ct) == "stale")
+                if (command.SentAt is { } sent && (await RecordSendAsync(c, t,
+                    new AppSentCommand(command.NodeId, binding.Id, task.Id, reportedTask.LeaseVersion, sent), true, ct)).Disposition == "stale")
                     throw new CollectorStoreException("ATTEMPT_NOT_FOUND", "没有对应的设备尝试。", 409);
                 var updated = await ExecuteAsync(c, t, """
                     UPDATE collector_app_device_attempts SET failed_at = UTC_TIMESTAMP(6), failure_code = @code, send_state = @state

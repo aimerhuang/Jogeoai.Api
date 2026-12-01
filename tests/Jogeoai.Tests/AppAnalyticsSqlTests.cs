@@ -316,13 +316,14 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Contains("\"captureMode\":\"app\"", listJson);
         Assert.DoesNotContain(label, listJson);
 
-        // The default list: the four other samples, each with its own channel.
+        // The default list: the other samples, each with its own channel. The failed Cloro check (api[1]) is never listed
+        // (answer records hide failed and cancelled checks since 2026-12-01).
         var defaultRecords = await a.MonitoringRecordsAsync(t, s, w.All, null, null, 100);
-        Assert.Equal(api.Order(), defaultRecords.Items.Select(row => row.CheckId).Order());
-        Assert.Equal(["cloro|scraped|Api", "cloro|scraped|Api", "domestic_collector|scraped|Web", "doubao_api|api|Api"],
+        Assert.Equal(api.Where(check => check != api[1]).Order(), defaultRecords.Items.Select(row => row.CheckId).Order());
+        Assert.Equal(3, defaultRecords.TotalCount);
+        Assert.Equal(["cloro|scraped|Api", "domestic_collector|scraped|Web", "doubao_api|api|Api"],
             defaultRecords.Items.Select(row => $"{row.Provider}|{row.CaptureMode}|{row.Channel}").Order(StringComparer.Ordinal));
-        // The failed Cloro check is listed with its status; it has no error code in this fixture.
-        Assert.Equal("failed", defaultRecords.Items.Single(row => row.CheckId == api[1]).CheckStatus);
+        Assert.DoesNotContain(defaultRecords.Items, row => row.CheckStatus is "failed" or "cancelled");
 
         var appSummary = await a.MonitoringSummaryAsync(t, s, w.AppView, null);
         var defaultSummary = await a.MonitoringSummaryAsync(t, s, w.All, null);

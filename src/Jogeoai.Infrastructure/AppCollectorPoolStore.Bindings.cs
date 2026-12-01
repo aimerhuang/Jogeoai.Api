@@ -6,9 +6,11 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// 绑定登记（implement 5.3）：按（节点、设备、平台）登记或更新；账号代号全局唯一；健康状态的转换；运营恢复。
-/// 迁移 052 起：新绑定以“被运营停用、未批准”登记，运营恢复即批准；每个节点可登记的不同设备数有上限。
+/// 每个节点可登记的不同设备数有上限；迁移 053 起按配置批准配额内的新绑定。
 /// 加锁顺序：节点行 → 绑定行。节点行锁让同一个节点的并发上报（以及运营调整设备上限）逐个进行，设备数不会被并发突破；
 /// 领取、失败上报、结果提交从不锁节点行，所以与“绑定 → 平台 → 任务”的顺序不冲突。
+/// 迁移 054 起整份上报在一个事务里，持有本节点的全部绑定行直到提交。领取按唯一键（节点、设备、平台）的顺序一次锁住一台设备的全部绑定，
+/// 所以上报锁住节点行后先按同一顺序一次锁住本节点的全部已有绑定，再逐条处理；两边加锁顺序一致，不会互相等待成死锁。
 /// </summary>
 public sealed partial class AppCollectorPoolStore
 {
@@ -26,30 +28,52 @@ public sealed partial class AppCollectorPoolStore
             || command.Bindings.Any(binding => binding is null))
             throw new CollectorStoreException("INVALID_BINDING_REPORT",
                 $"collectorBuildRevision 必须为 1–128 个字符，bindings 最多 {AppPoolRules.MaxReportedBindings} 条。", 400);
-        await InTransactionAsync(async (c, t, ct) =>
+        var terminal = command.Terminal;
+        var terminalAccepted = terminal?.RunId is { Length: >= 16 and <= 64 } runId
+            && runId.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')
+            && terminal.UptimeSeconds is >= 0 and <= 31536000;
+        return await InTransactionAsync(async (c, t, ct) =>
         {
-            // Before anything is written: without 052 the report is refused as a whole (503).
+            await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
             await AppChannelSchema.RequireBindingApprovalAsync(c, t, ct);
-            return Done(await ExecuteAsync(c, t, """
+            await AppChannelSchema.RequireDeviceStatusAsync(c, t, ct);
+            var node = await QuerySingleAsync(c, t, "SELECT max_devices FROM collector_app_nodes WHERE node_id = @node FOR UPDATE;", ct,
+                ("@node", command.NodeId)) ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集终端不存在。", 404);
+            var maxDevices = Int(node[0]);
+            // Same order as a lease (uq_collector_app_bindings_device), taken before any binding is touched in request order.
+            await QueryRowsAsync(c, t, """
+                SELECT id FROM collector_app_bindings FORCE INDEX (uq_collector_app_bindings_device)
+                WHERE node_id = @node ORDER BY node_id, device_id, platform_code FOR UPDATE;
+                """, ct, ("@node", command.NodeId));
+            await ExecuteAsync(c, t, """
                 UPDATE collector_app_nodes
-                SET last_seen_at = UTC_TIMESTAMP(6), collector_build_revision = @revision, updated_at = UTC_TIMESTAMP(6)
+                SET process_started_at = CASE WHEN @missing THEN NULL WHEN @valid AND NOT (process_run_id <=> @run)
+                        THEN UTC_TIMESTAMP(6) - INTERVAL @uptime SECOND ELSE process_started_at END,
+                    process_run_id = CASE WHEN @missing THEN NULL WHEN @valid THEN @run ELSE process_run_id END,
+                    device_detail_supported = @supports, last_seen_at = UTC_TIMESTAMP(6), last_seen_ip = @ip,
+                    collector_build_revision = @revision, updated_at = UTC_TIMESTAMP(6)
                 WHERE node_id = @node;
-                """, ct, ("@revision", revision), ("@node", command.NodeId)));
+                """, ct, ("@ip", command.RemoteIp), ("@revision", revision), ("@node", command.NodeId),
+                ("@valid", terminalAccepted), ("@missing", terminal is null), ("@run", terminalAccepted ? terminal!.RunId : null),
+                ("@uptime", terminalAccepted ? terminal!.UptimeSeconds : 0), ("@supports", command.Devices is not null));
+            var time = await QuerySingleAsync(c, t, "SELECT DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_nodes WHERE node_id = @node;",
+                ct, ("@node", command.NodeId));
+            var receivedAt = time![0];
+            // One node lock orders whole snapshots, including their omissions. Expected binding rejections remain per item.
+            var accepted = new List<AppBindingState>();
+            var rejected = new List<AppBindingRejection>();
+            var observations = new List<ValidBinding>();
+            foreach (var reported in command.Bindings)
+            {
+                if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
+                observations.Add(binding!);
+                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, ct);
+                if (state is not null) accepted.Add(state);
+                else rejected.Add(rejection!);
+            }
+            var ignored = await RecordDevicesAsync(c, t, command.NodeId, observations, command.Devices, receivedAt, ct);
+            return Done(new AppBindingReportResult(accepted, rejected) { TerminalAccepted = terminalAccepted, IgnoredDevices = ignored });
         }, cancellationToken);
-
-        // One transaction per binding: a rejected binding does not undo the others, and no transaction ever holds the
-        // rows of two bindings (a lease locks every binding of one device). Each of them takes the node row first.
-        var accepted = new List<AppBindingState>();
-        var rejected = new List<AppBindingRejection>();
-        foreach (var reported in command.Bindings)
-        {
-            if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
-            var (state, rejection) = await InTransactionAsync(async (c, t, ct) => Done(await UpsertBindingAsync(c, t, command.NodeId, binding!, ct)),
-                cancellationToken);
-            if (state is not null) accepted.Add(state);
-            else rejected.Add(rejection!);
-        }
-        return new AppBindingReportResult(accepted, rejected);
     }
 
     private static AppBindingRejection? Validate(AppBindingReport reported, out ValidBinding? binding)
@@ -77,14 +101,10 @@ public sealed partial class AppCollectorPoolStore
         return null;
     }
 
-    private static async Task<(AppBindingState? State, AppBindingRejection? Rejection)> UpsertBindingAsync(MySqlConnection c, MySqlTransaction t,
-        string nodeId, ValidBinding binding, CancellationToken ct)
+    private async Task<(AppBindingState? State, AppBindingRejection? Rejection)> UpsertBindingAsync(MySqlConnection c, MySqlTransaction t,
+        string nodeId, int maxDevices, ValidBinding binding, CancellationToken ct)
     {
         var actor = NodeActor(nodeId);
-        // RF2. The node row is locked first and held to the end of this transaction: reports of one node (and the operator's
-        // change of the cap) run one after another, so the device count read below cannot be passed by a concurrent report.
-        var maxDevices = Int((await QuerySingleAsync(c, t, "SELECT max_devices FROM collector_app_nodes WHERE node_id = @node FOR UPDATE;", ct,
-            ("@node", nodeId)) ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集节点不存在。", 404))[0]);
         var existing = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(id), account_label, stop_reason, approved_at IS NOT NULL FROM collector_app_bindings
             WHERE node_id = @node AND device_id = @device AND platform_code = @platform FOR UPDATE;
@@ -120,9 +140,8 @@ public sealed partial class AppCollectorPoolStore
             && await AccountTakenAsync() is { } taken) return (null, taken);
 
         AppBindingStopReason? current = existing is not null && AppContractNames.TryParse<AppBindingStopReason>(existing[2], out var held) ? held : null;
-        // RF1. A new binding, and a binding the operator has not approved yet, is always stopped / disabled_by_operator:
-        // nothing the node reports makes it active. Only the operator's resume (ResumeBindingAsync) approves it.
-        var next = AppPoolRules.StopReasonAfterReport(existing is not null, approved, current, binding.Health);
+        var autoApprove = appChannel?.Value.AutoApproveBindings ?? true;
+        var next = AppPoolRules.StopReasonAfterReport(existing is not null, approved, current, binding.Health, autoApprove);
         var reason = next is { } value ? AppContractNames.ToStorage(value) : null;
         var id = existingId ?? Guid.NewGuid();
         object[] columns =
@@ -139,8 +158,8 @@ public sealed partial class AppCollectorPoolStore
                         reviewed_app_version, installed_app_version, android_version, status, stop_reason, stopped_at, approved_at,
                         last_seen_at, created_at, updated_at)
                     VALUES (UUID_TO_BIN(@id), @node, @device, @platform, @label, @package, @reviewed, @installed, @android, @status, @reason,
-                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, NULL, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
-                    """, ct, [.. columns, ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode)]);
+                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+                    """, ct, [.. columns, ("@auto", autoApprove), ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode)]);
             }
             // A concurrent report took the account label or the same device slot between the checks and the insert.
             catch (MySqlException exception) when (exception.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)
@@ -149,7 +168,7 @@ public sealed partial class AppCollectorPoolStore
                     "BINDING_REPORT_CONFLICT", "同一绑定正在被并发上报，请重试。"));
             }
             await InsertEventAsync(c, t, new AppEvent("binding_registered", actor, nodeId, id, binding.PlatformCode,
-                Detail: new { deviceId = binding.DeviceId, accountLabel = binding.AccountLabel, stopReason = reason, approvalPending = true }), ct);
+                Detail: new { deviceId = binding.DeviceId, accountLabel = binding.AccountLabel, stopReason = reason, approvalPending = !autoApprove, approvedBy = autoApprove ? "device_quota" : null }), ct);
         }
         else
         {

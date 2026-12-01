@@ -8,7 +8,8 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 采集渠道的周期 Run（design 4.2 / 4.3）：按每周时隙展开「提问 × 到期的 App 目标」，每个检测配一条 consumer_app 采集任务；
+/// App 采集渠道的周期 Run（design 4.2 / 4.3）：按 App 计划的时隙（09:11，2次/天 另有 21:11）展开「提问 × 按频率到期的 App 目标」，
+/// 每个检测配一条 consumer_app 采集任务；
 /// 截止时把未成功的检测置为未采集；提问的人工排除；App Run 的读取。
 /// 这里不领取任务、不接收结果（见 <see cref="AppCollectorPoolStore"/>）；创建周期 Run 时不写任何积分记录，
 /// 检测记为未采集时释放它在领取时预留的积分。不创建 provider_tasks，所以 API Worker 不会处理这些检测。
@@ -32,8 +33,8 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     internal static string CycleRunKey(Guid scheduleId, string localSlotKey) => $"schedule:{scheduleId:N}:{localSlotKey}";
 
     /// <summary>
-    /// Creates the weekly cycle run of one due App slot inside the caller's slot transaction (the slot row is locked, so
-    /// one slot is never expanded twice concurrently). In order:
+    /// Creates the cycle run of one due App slot (App plan or App evening plan) inside the caller's slot transaction (the
+    /// slot row is locked, so one slot is never expanded twice concurrently). In order:
     /// <list type="number">
     /// <item>A run with the slot's idempotency key already exists → it is returned (linked), whatever happened since.</item>
     /// <item>Tenant not open → APP_CHANNEL_NOT_OPEN; plan or brand not active → SCHEDULE_DISABLED.</item>
@@ -41,7 +42,9 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     /// that fail <see cref="AppPromptRules"/> on their current text, carry an active operator exclusion, or are no longer
     /// enabled produce no check. Nothing left → MONITORING_SELECTION_EMPTY.</item>
     /// <item>Platforms without an enabled consumer_app entry produce no check. Nothing left → APP_PLATFORM_UNAVAILABLE.</item>
-    /// <item>One run, one run target per collected platform, one pending check and one pending consumer_app task per pair.</item>
+    /// <item>One run, one run target per collected platform, one pending check and one pending consumer_app task per pair.
+    /// Each task's deadline is its platform's next due App slot under the platform target's current frequency and anchor
+    /// (<see cref="AppCycleRules.SlotDeadlineUtc"/>; weekly: slot + 7 days, unchanged); the run audit keeps the latest one.</item>
     /// </list>
     /// No provider task, no credit reservation, no credit item and no ledger entry is written. The excluded prompts and
     /// their reasons are stored in the run's <c>selection_snapshot</c> under <c>$.app</c>.
@@ -61,21 +64,21 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
 
         var selection = slot.Selection;
         var zone = CollectionScheduleCalendar.ParseTimeZone(slot.TimeZone);
-        var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct);
-        if (plan.Skip is { } skipped) return skipped;
-        var (targets, pairs, prompts, creationOrder, excluded, unavailable, entries, brand) =
-            (plan.Targets, plan.Pairs, plan.Prompts, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Entries, plan.Brand!);
-
-        var runId = Guid.NewGuid();
-        var now = DateTime.UtcNow;
-        // A regular slot's cycle ends at the next regular slot (slot + 7 days). An instant slot (design: 11-27-app-first-cycle-now)
-        // covers each platform up to that platform's next regular slot, so the weekly rhythm of its anchor continues unchanged.
+        // Every platform's cycle ends at its next due App slot under its target's frequency (11-30-monitoring-unified-frequency):
+        // a regular slot's cycle runs to the platform's next regular slot (weekly: slot + 7 days, as before); an instant slot
+        // (design: 11-27-app-first-cycle-now) covers each platform up to its next regular slot on a later date, so the rhythm of
+        // its anchor continues unchanged. Read live, like the instant path always did; a platform whose target is no longer
+        // enabled reads as weekly without an anchor (slot + 7 days).
         var instant = AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
-        var anchors = instant ? await AnchorsAsync(c, t, slot.TenantId, slot.SiteId, ct) : null;
-        var slotDate = AutomaticMonitoringSelection.SlotLocalDate(slot.LocalSlotKey);
-        DateTimeOffset DeadlineOf(string engine) => instant
-            ? AppCycleRules.InstantDeadlineUtc(slotDate, anchors!.GetValueOrDefault(engine), zone)
-            : AppCycleRules.DeadlineUtc(slot.LocalSlotKey, zone);
+        var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        var deadlineOf = DeadlineFunc(slot.LocalSlotKey, zone, cadences);
+        DateTimeOffset DeadlineOf(string engine) => deadlineOf(engine);
+        var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct,
+            CoverBoundFunc(slot.LocalSlotKey, zone, cadences));
+        if (plan.Skip is { } skipped) return skipped;
+        var (targets, pairs, creationOrder, excluded, unavailable, brand) =
+            (plan.Targets, plan.Pairs, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Brand!);
+        var now = DateTime.UtcNow;
         // An instant slot expanded late (the Worker was down) never queues tasks that are already past their deadline: the
         // platform's regular slot, due by then, collects those pairs.
         if (instant)
@@ -107,13 +110,29 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
                 UnavailablePlatforms = unavailable,
             },
         }, Web);
+        var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
+        var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, ct);
+        return new(runId, null, null);
+    }
+
+    private sealed record AppRunWrite(string Tenant, string Site, string Key, string RequestedBy, DateTime CreatedAt, string Audit);
+
+    // Both scheduled and free checks must write the same snapshots, targets and collector task fields.
+    private static async Task<Guid> InsertAppRunAsync(MySqlConnection c, MySqlTransaction t, AppRunWrite run,
+        CollectionScheduleSelection selection, PairPlan plan, IReadOnlyList<int> ranks, Func<string, DateTimeOffset> deadlineOf,
+        CancellationToken ct)
+    {
+        var runId = Guid.NewGuid();
+        var (tenant, site, key, requestedBy, now, audit) = run;
+        var (targets, pairs, prompts, entries, brand) = (plan.Targets, plan.Pairs, plan.Prompts, plan.Entries, plan.Brand!);
+        var configVersion = int.Parse(brand[0], CultureInfo.InvariantCulture);
         await ExecuteAsync(c, t, """
             INSERT INTO visibility_runs (id, tenant_id, site_id, status, idempotency_key, requested_by, requested_at,
                 total_checks, request_hash, subject_config_version, target_config_version, selection_snapshot, created_at, updated_at)
             VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), 'queued', @key, @by, @now, @total, @hash,
                 @version, @target_version, @selection, @now, @now);
             """, ct, ("@id", runId.ToString()), ("@tenant", tenant), ("@site", site), ("@key", key),
-            ("@by", $"schedule:{slot.ScheduleId:N}"), ("@now", now), ("@total", pairs.Length),
+            ("@by", requestedBy), ("@now", now), ("@total", pairs.Length),
             ("@hash", CollectionIdentity.SelectionHash(selection)), ("@version", configVersion),
             ("@target_version", int.Parse(brand[1], CultureInfo.InvariantCulture)), ("@selection", audit));
 
@@ -164,9 +183,9 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
                 """, ct, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenant), ("@run", runId.ToString()), ("@check", checkId.ToString()),
                 ("@entry", entries[engine].ToString()), ("@platform", engine), ("@language", AppChannelDefinition.Locale),
                 ("@channel", AppChannelDefinition.CollectorChannel), ("@question", prompt[1]), ("@now", now),
-                ("@deadline", DeadlineOf(engine).UtcDateTime), ("@rank", ranks[i]), ("@rule", AppPromptRules.RuleVersion));
+                ("@deadline", deadlineOf(engine).UtcDateTime), ("@rank", ranks[i]), ("@rule", AppPromptRules.RuleVersion));
         }
-        return new(runId, null, null);
+        return runId;
     }
 
     /// <summary>

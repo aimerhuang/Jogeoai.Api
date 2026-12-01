@@ -11,7 +11,8 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// GET /sites/{siteId}/app-collection/status (implement 8.2): per enabled App target, the cycle that contains now and the one
-/// before it, with the counts of the checks of the cycle run (planned, collected, in progress, not collected by reason code)
+/// before it — bounded by the target's due App slots under its current frequency (twice_daily: 09:11 / 21:11, half a day;
+/// daily / every_other_day / every_three_days / weekly: 1 / 2 / 3 / 7 days at 09:11) — with the counts of the checks of the cycle run (planned, collected, in progress, not collected by reason code)
 /// and the prompts that did not enter the App channel. A cycle that has a run reads its excluded prompts from the run's
 /// <c>selection_snapshot</c> (<c>$.app</c>); a cycle without one (slot skipped, not materialized yet, or the target was not in
 /// the run) computes them from the current prompts. One REPEATABLE READ snapshot, no lock, no write.
@@ -44,12 +45,20 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
         if (appChannel?.Value.IsOpen(tenantId) != true || !await AppChannelSchema.IsMigratedAsync(c, t, ct))
             return new AppCollectionStatusView(false, []);
 
+        // 057: platforms of models disabled system-wide are hidden here like everywhere on the user side (cached read).
+        var disabled = await ModelVisibilityStore.DisabledAsync(database, ct);
         var targets = (await AppMonitoringPlan.TargetsAsync(c, t, tenantId, siteId, ct))
+            .Where(target => !ModelVisibilityRules.IsDisabled(disabled, target.Value.Engine))
             .OrderBy(target => Position(target.Value.Engine)).ToArray();
         var plan = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(id), enabled, time_zone FROM collection_schedules
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name ORDER BY created_at, id LIMIT 1;
             """, ct, tenant, site, ("@name", PromptMonitoringIdentity.AppScheduleName));
+        // The 21:11 slots of twice_daily targets belong to the App evening plan; their runs carry its id in the idempotency key.
+        var evening = plan is null ? null : await QuerySingleAsync(c, t, """
+            SELECT BIN_TO_UUID(id) FROM collection_schedules
+            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name ORDER BY created_at, id LIMIT 1;
+            """, ct, tenant, site, ("@name", PromptMonitoringIdentity.AppEveningScheduleName));
         var planActive = plan is not null && plan[1] is "1" or "True";
         if (targets.Length == 0) return new AppCollectionStatusView(planActive, []);
         // The App plan's zone; before the plan exists, the zone it will be created in (the main plan's, else the brand's).
@@ -58,49 +67,51 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
                 SELECT DISTINCT platform_code FROM collector_platform_entries WHERE channel = 'consumer_app' AND region = 'cn' AND enabled = TRUE;
                 """, ct)).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
 
-        // The two cycles of each target, as local start dates.
+        // The two cycles of each target, as local start slots of its frequency.
         // Without an App plan (monitoring never started) there is no cycle yet, whatever the anchor says.
         var cycles = targets.Select(target =>
         {
-            var current = plan is null ? null : AppCycleCalendar.CurrentCycleStart(target.Anchor, nowUtc, zone);
-            DateOnly? last = current is { } start && target.Anchor is { } anchor && start.AddDays(-AppCycleRules.CycleDays) >= anchor
-                ? start.AddDays(-AppCycleRules.CycleDays) : null;
+            var current = plan is null ? null : AppCycleCalendar.CurrentCycleStart(target.Frequency, target.Anchor, nowUtc, zone);
+            var last = current is { } start ? AppCycleRules.PreviousDueLocal(target.Frequency, target.Anchor, start.AddTicks(-1)) : null;
             return (Target: target, Current: current, Last: last);
         }).ToArray();
-        var keys = cycles.SelectMany(cycle => new[] { cycle.Current, cycle.Last }).OfType<DateOnly>()
+        var keys = cycles.SelectMany(cycle => new[] { cycle.Current, cycle.Last }).OfType<DateTime>()
             .Select(AppCycleCalendar.SlotKey).Distinct(StringComparer.Ordinal).ToArray();
-        // Instant slots (11-27-app-first-cycle-now) of the last two cycles: their runs belong to the cycle that ends at their
-        // per-platform deadline, i.e. the cycle starting 7 days before it.
+        // Instant slots (11-27-app-first-cycle-now, App plan only) of the last cycles: their runs belong to the cycle that ends at
+        // their per-platform deadline, i.e. the cycle starting one period of the target's frequency before it.
+        var regularSuffixes = string.Join(" AND ", AppCycleRules.RegularSlotSuffixes.Select(suffix => $"local_slot_key NOT LIKE '%T{suffix}'"));
         var instantKeys = plan is null ? [] : (await QueryRowsAsync(c, t, $"""
                 SELECT local_slot_key FROM schedule_slots
-                WHERE schedule_id = UUID_TO_BIN(@schedule) AND created_at >= @since AND local_slot_key NOT LIKE '%T{PromptMonitoringIdentity.AppLocalTime.Replace(":", "", StringComparison.Ordinal)}'
+                WHERE schedule_id = UUID_TO_BIN(@schedule) AND created_at >= @since AND {regularSuffixes}
                 ORDER BY local_slot_key;
                 """, ct, ("@schedule", plan[0]), ("@since", nowUtc.UtcDateTime.AddDays(-3 * AppCycleRules.CycleDays))))
             .Select(row => row[0]).Where(AppCycleRules.IsInstantSlotKey).ToArray();
         keys = [.. keys, .. instantKeys.Where(key => !keys.Contains(key, StringComparer.Ordinal))];
 
+        // A key's plan: 21:11 slots are the App evening plan's, everything else (09:11 and instant slots) the App plan's.
+        Guid? PlanOf(string key) => !AppCycleRules.IsInstantSlotKey(key) && AppCycleRules.SlotLocal(key).TimeOfDay == AppCycleRules.EveningSlotTime.ToTimeSpan()
+            ? evening is null ? null : Guid.Parse(evening[0])
+            : plan is null ? null : Guid.Parse(plan[0]);
         var slots = new Dictionary<string, (string Status, string? SkipCode)>(StringComparer.Ordinal);
         var runs = new Dictionary<string, RunRecord>(StringComparer.Ordinal);
-        if (plan is not null && keys.Length > 0)
+        var planned = keys.Where(key => PlanOf(key) is not null).ToArray();
+        if (planned.Length > 0)
         {
-            var planId = Guid.Parse(plan[0]);
-            object[] slotArgs = [("@schedule", planId.ToString()), .. keys.Select((key, i) => (object)($"@key{i}", key))];
+            object[] slotArgs = [.. planned.Select((key, i) => (object)($"@key{i}", key)), .. planned.Select((key, i) => (object)($"@plan{i}", PlanOf(key)!.Value.ToString()))];
             foreach (var row in await QueryRowsAsync(c, t, $"""
                 SELECT local_slot_key, status, skip_code FROM schedule_slots
-                WHERE schedule_id = UUID_TO_BIN(@schedule) AND local_slot_key IN ({string.Join(",", keys.Select((_, i) => $"@key{i}"))});
+                WHERE {string.Join(" OR ", planned.Select((_, i) => $"(schedule_id = UUID_TO_BIN(@plan{i}) AND local_slot_key = @key{i})"))};
                 """, ct, slotArgs))
                 slots[row[0]] = (row[1], row[2].Length == 0 ? null : row[2]);
-            // The cycle run of a slot has the slot's idempotency key (AppCollectionStore.CycleRunKey).
-            object[] runArgs = [tenant, site, .. keys.Select((key, i) => (object)($"@run{i}", AppCollectionStore.CycleRunKey(planId, key)))];
+            // The cycle run of a slot has the slot's idempotency key (AppCollectionStore.CycleRunKey) with the slot's plan.
+            var runKeys = planned.ToDictionary(key => AppCollectionStore.CycleRunKey(PlanOf(key)!.Value, key), key => key, StringComparer.Ordinal);
+            object[] runArgs = [tenant, site, .. runKeys.Keys.Select((key, i) => (object)($"@run{i}", key))];
             foreach (var row in await QueryRowsAsync(c, t, $"""
                 SELECT idempotency_key, BIN_TO_UUID(id), CAST(selection_snapshot AS CHAR) FROM visibility_runs
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)
-                  AND idempotency_key IN ({string.Join(",", keys.Select((_, i) => $"@run{i}"))});
+                  AND idempotency_key IN ({string.Join(",", runKeys.Keys.Select((_, i) => $"@run{i}"))});
                 """, ct, runArgs))
-            {
-                var key = keys.First(candidate => AppCollectionStore.CycleRunKey(planId, candidate) == row[0]);
-                runs[key] = RunRecord.Parse(Guid.Parse(row[1]), row[2]);
-            }
+                if (runKeys.TryGetValue(row[0], out var key)) runs[key] = RunRecord.Parse(Guid.Parse(row[1]), row[2]);
         }
 
         // Check counts of the runs: run | engine | status | error code.
@@ -139,35 +150,37 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
             return AppMonitoringEstimate.Excluded(prompts.Prompts, [engine]);
         }
 
-        // Instant cycle start of an instant run for one target: 7 days before its deadline (the target's next regular slot).
-        // An instant run freezes every App target of the plan but only has checks for its uncovered pairs: it counts for a
-        // target only when it has checks on that platform.
-        DateOnly? InstantStart(string key, AutomaticMonitoringSelection.Target target)
+        // Instant cycle start of an instant run for one target: one period of its frequency before its deadline (the instant
+        // slot's per-platform deadline, AppCycleRules.InstantDeadlineLocal; weekly: 7 days). An instant run freezes every App
+        // target of the plan but only has checks for its uncovered pairs: it counts for a target only when it has checks on that
+        // platform.
+        DateTime? InstantStart(string key, AutomaticMonitoringSelection.Target target)
         {
             if (!runs.TryGetValue(key, out var run) || !counts.ContainsKey((run.Id, target.Value.Engine))) return null;
-            var deadline = AppCycleRules.InstantDeadlineUtc(AutomaticMonitoringSelection.SlotLocalDate(key), target.Anchor, zone);
-            return DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(deadline, zone).DateTime).AddDays(-AppCycleRules.CycleDays);
+            var deadline = AppCycleRules.InstantDeadlineLocal(target.Frequency, target.Anchor, AppCycleRules.SlotLocal(key));
+            return AppCycleRules.PreviousPatternLocal(target.Frequency, deadline);
         }
-        // An instant run that has started makes its cycle the current one (it may start before that cycle's 09:11).
+        // An instant run that has started makes its cycle the current one (it may start before that cycle's regular slot).
         cycles = cycles.Select(cycle =>
         {
             var started = instantKeys.Where(key => AppCycleRules.NominalUtc(key, zone) <= nowUtc)
-                .Select(key => InstantStart(key, cycle.Target)).OfType<DateOnly>().DefaultIfEmpty().Max();
+                .Select(key => InstantStart(key, cycle.Target)).OfType<DateTime>().DefaultIfEmpty().Max();
             if (started == default || cycle.Current is { } current && current >= started) return cycle;
-            return (Target: cycle.Target, Current: (DateOnly?)started, Last: cycle.Current ?? cycle.Last);
+            return (Target: cycle.Target, Current: (DateTime?)started, Last: cycle.Current ?? cycle.Last);
         }).ToArray();
 
-        async Task<AppCollectionCycleStatus> CycleAsync(DateOnly start, AutomaticMonitoringSelection.Target target)
+        async Task<AppCollectionCycleStatus> CycleAsync(DateTime start, AutomaticMonitoringSelection.Target target)
         {
             var engine = target.Value.Engine;
             var key = AppCycleCalendar.SlotKey(start);
             var skip = slots.TryGetValue(key, out var slot) && slot.Status == "skipped" ? slot.SkipCode : null;
-            var (startsAt, endsAt) = (AppCycleCalendar.SlotUtc(start, zone), AppCycleCalendar.SlotUtc(start.AddDays(AppCycleRules.CycleDays), zone));
+            var (startsAt, endsAt) = (AppCycleRules.LocalToUtc(start, zone),
+                AppCycleRules.LocalToUtc(AppCycleRules.NextDueLocal(target.Frequency, target.Anchor ?? DateOnly.FromDateTime(start), start), zone));
             var cycleRuns = new List<RunRecord>();
             var hasRegular = runs.TryGetValue(key, out var regular) && regular.Engines.Contains(engine);
             if (hasRegular) cycleRuns.Add(regular!);
-            // Without a regular run the cycle starts at its first instant run (an instant cycle can be shorter than 7 days when
-            // the platform's next regular slot is close, e.g. an anchor in the future).
+            // Without a regular run the cycle starts at its first instant run (an instant cycle can be shorter than one period
+            // when the platform's next regular slot is close, e.g. an anchor in the future).
             DateTimeOffset? firstInstant = null;
             foreach (var instantKey in instantKeys.Where(candidate => InstantStart(candidate, target) == start))
             {
@@ -202,7 +215,8 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
             DateTimeOffset? expected = null;
             if (planActive && !hasResult)
                 expected = current is { InProgress: > 0 } ? current.StartsAt
-                    : AppCycleCalendar.NextCycleStart(target.Anchor, nowUtc, zone) is { } next ? AppCycleCalendar.SlotUtc(next, zone) : null;
+                    : AppCycleCalendar.NextCycleStart(target.Frequency, target.Anchor, nowUtc, zone) is { } next
+                        ? AppCycleRules.LocalToUtc(next, zone) : null;
             result.Add(new AppTargetCollectionStatus(target.Id, engine, AppChannelDefinition.TryGetPlatform(engine)?.DisplayName ?? engine,
                 CollectionIdentity.AppTargetKey(engine), available.Contains(engine) ? "available" : "unavailable", target.Anchor,
                 current, last, expected));

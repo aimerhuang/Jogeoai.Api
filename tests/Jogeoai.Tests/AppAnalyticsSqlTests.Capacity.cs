@@ -8,13 +8,13 @@ namespace Jogeoai.Tests;
 
 /// <summary>
 /// 总 PRD AC-C9 的“未采集（容量不足）”在 App 口径（captureMode=app&amp;provider=app_collector）下的读取：一个周期里有成功的检测，
-/// 也有到截止都没有排到的检测。回答记录按 status=cancelled 列出它们并带 APP_NOT_COLLECTED_CAPACITY；监控汇总、看板、提问表现的比率分母
+/// 也有到截止都没有排到的检测。回答记录不列出它们（即使筛 status=cancelled，2026-12-01 起），按 id 读取详情带 APP_NOT_COLLECTED_CAPACITY；监控汇总、看板、提问表现的比率分母
 /// 不含它们；全部未采集时比率为 null 而不是 0；未采集的检测没有扣费（只有释放，或从未预留）。
 /// </summary>
 public sealed partial class AppAnalyticsSqlTests
 {
     [AppChannelMySqlFact]
-    public Task CapacityNotCollectedChecksAreListedWithTheirReasonLeaveEveryRateDenominatorAndAreNeverCharged() => PoolAsync(async (pool, seedTenant) =>
+    public Task CapacityNotCollectedChecksAreUnlistedReadableWithTheirReasonLeaveEveryRateDenominatorAndAreNeverCharged() => PoolAsync(async (pool, seedTenant) =>
     {
         var (w, appRun) = await SeedWorldAsync(pool, await seedTenant());
         var (t, s, a) = (w.Tenant, w.Site, w.Analytics);
@@ -40,12 +40,16 @@ public sealed partial class AppAnalyticsSqlTests
             ("@run", appRun.ToString()))).Select(row => Guid.Parse(row[0]!)).ToHashSet();
         Assert.Equal(3, cancelled.Count);
 
-        // ---- Answer records: listed by status=cancelled with the reason code.
+        // ---- Answer records: never listed, not even by status=cancelled; each stays readable by id with the reason code.
         var listed = await a.MonitoringRecordsAsync(t, s, w.AppView with { Statuses = ["cancelled"] }, null, null, 100);
-        Assert.Equal(3, listed.TotalCount);
-        Assert.True(cancelled.SetEquals(listed.Items.Select(row => row.CheckId)));
-        Assert.All(listed.Items, row => Assert.Equal(("cancelled", AppNotCollectedCodes.Capacity, CollectionChannel.App, false),
-            (row.CheckStatus, row.ErrorCode, row.Channel, row.AnswerPresent)));
+        Assert.Equal(0, listed.TotalCount);
+        Assert.Empty(listed.Items);
+        foreach (var check in cancelled)
+        {
+            var detail = (await a.MonitoringAnswerDetailAsync(t, s, check, listed.Meta.SnapshotToken, null))!;
+            Assert.Equal(("cancelled", AppNotCollectedCodes.Capacity, CollectionChannel.App, false),
+                (detail.Status, detail.ErrorCode, detail.Channel, detail.AnswerPresent));
+        }
         var succeeded = await a.MonitoringRecordsAsync(t, s, w.AppView with { Statuses = ["succeeded"] }, null, null, 100);
         Assert.Equal(collected.CheckId, Assert.Single(succeeded.Items).CheckId);
 

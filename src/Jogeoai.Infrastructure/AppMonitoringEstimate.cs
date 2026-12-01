@@ -22,11 +22,14 @@ internal static class AppMonitoringEstimate
     internal sealed record BrandPrompts(IReadOnlyList<BrandPrompt> Prompts, bool TooLarge);
 
     /// <summary>
-    /// A draft App cell: its platform and the anchor it will have once saved (kept when already enabled, else today).
-    /// <see cref="Instant"/>: the cell is newly enabled by the draft, so its first cycle starts at once through an instant slot
-    /// of the App plan (11-27-app-first-cycle-now) and its first result is expected now rather than at the next 09:11.
+    /// A draft App cell: its platform, the anchor it will have once saved (kept when already enabled with the same or an
+    /// unanchored frequency, else today) and its frequency (weekly when omitted).
+    /// <see cref="Instant"/>: the cell is newly enabled by the draft (or no current cycle covers it), so its first cycle starts
+    /// at once through an instant slot of the App plan (11-27-app-first-cycle-now) and its first result is expected now rather
+    /// than at its next due App slot.
     /// </summary>
-    internal sealed record AppCell(string Engine, DateOnly Anchor, bool Instant = false);
+    internal sealed record AppCell(string Engine, DateOnly Anchor, bool Instant = false,
+        MonitoringFrequency Frequency = MonitoringFrequency.Weekly);
 
     /// <summary>Reads the brand's enabled prompts, their scopes, their text and the active operator exclusions.</summary>
     internal static async Task<BrandPrompts> BrandPromptsAsync(MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId,
@@ -50,9 +53,17 @@ internal static class AppMonitoringEstimate
     internal static bool InScope(MonitoringPromptScope scope, string engine)
         => scope.TargetKeys is not { } keys || keys.Contains(CollectionIdentity.AppTargetKey(engine), StringComparer.Ordinal);
 
-    /// <summary>Enabled prompts that pass the App check and are in scope of the platform (0 for a brand whose App slots are skipped as too large).</summary>
+    /// <summary>Enabled prompts that pass the App check and are in scope of the platform (0 for a brand whose App slots are skipped as too large).
+    /// One check per prompt per cycle; <see cref="WeeklyDemand"/> turns it into checks per week.</summary>
     internal static long Demand(BrandPrompts prompts, string engine)
         => prompts.TooLarge ? 0 : prompts.Prompts.Count(prompt => prompt.Eligibility.Eligible && InScope(prompt.Scope, engine));
+
+    /// <summary>
+    /// The weekly demand of one App target: <see cref="Demand"/> × <see cref="MonitoringFrequencyRules.WeeklyRuns"/> of its frequency,
+    /// rounded up (every_three_days runs 7/3 times a week). Weekly: exactly <see cref="Demand"/>, as before.
+    /// </summary>
+    internal static long WeeklyDemand(long promptDemand, MonitoringFrequency frequency)
+        => (long)Math.Ceiling(promptDemand * MonitoringFrequencyRules.WeeklyRuns(frequency));
 
     /// <summary>
     /// Prompts in scope of at least one of the platforms that do not enter the App channel, counted by reason code, ordered by
@@ -67,13 +78,14 @@ internal static class AppMonitoringEstimate
     /// <summary>
     /// Adds the App part to the API estimate (contract.md section 10):
     /// <list type="bullet">
-    /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (weekly, fast, one run a week,
-    /// prompt count = prompts in scope that pass the App check);</item>
-    /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> counts only checks
-    /// that pass the check and fit the platform capacity (<see cref="AppCapacityRules.ForBrand"/>);</item>
+    /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (fast, the cell's frequency,
+    /// weekly runs of that frequency, prompt count = prompts in scope that pass the App check);</item>
+    /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> counts prompts that
+    /// pass the check × weekly runs, only as far as they fit the platform capacity (<see cref="AppCapacityRules.ForBrand"/>,
+    /// fed with the weekly demand of <see cref="WeeklyDemand"/>);</item>
     /// <item>the top-level weekly figures are the sum of both; next slot, shortfall and blockers stay the API figures;</item>
-    /// <item><c>firstResultAt</c> is the earliest next App slot (09:11 in <paramref name="zone"/>) of a cell that gets at least
-    /// one check, null when no cell does.</item>
+    /// <item><c>firstResultAt</c> is the earliest next due App slot (09:11, or 21:11 for twice_daily, in <paramref name="zone"/>)
+    /// of a cell that gets at least one check, now for an instant cell, null when no cell does.</item>
     /// </list>
     /// Without App cells the API estimate is returned as it is.
     /// </summary>
@@ -89,7 +101,6 @@ internal static class AppMonitoringEstimate
         if (appCells.Count == 0) return api;
         var ordered = appCells.DistinctBy(cell => cell.Engine, StringComparer.Ordinal)
             .OrderBy(cell => Position(cell.Engine)).ThenBy(cell => cell.Engine, StringComparer.Ordinal).ToArray();
-        var runs = MonitoringFrequencyRules.WeeklyRuns(AppChannelDefinition.Frequency);
         var cells = new List<MonitoringTargetCellEstimate>(api.Cells.Select(cell => cell with { Channel = CollectionChannel.Api }));
         var platforms = new List<AppPlatformEstimate>();
         decimal appChecks = 0;
@@ -97,18 +108,24 @@ internal static class AppMonitoringEstimate
         foreach (var cell in ordered)
         {
             var eligible = prompts.Prompts.Count(prompt => prompt.Eligibility.Eligible && InScope(prompt.Scope, cell.Engine));
-            var platform = share(cell.Engine, Demand(prompts, cell.Engine));
+            var runs = MonitoringFrequencyRules.WeeklyRuns(cell.Frequency);
+            var demand = Demand(prompts, cell.Engine);
+            var platform = share(cell.Engine, WeeklyDemand(demand, cell.Frequency));
             cells.Add(new MonitoringTargetCellEstimate(CollectionIdentity.AppTargetKey(cell.Engine), cell.Engine, AppChannelDefinition.DefaultAnswerMode,
-                AppChannelDefinition.Frequency, runs, eligible, CollectionChannel.App));
+                cell.Frequency, runs, eligible, CollectionChannel.App));
             platforms.Add(new AppPlatformEstimate(cell.Engine, platform.Capacity.WeeklyCapacity, platform.Capacity.WeeklyDemand,
                 platform.Capacity.ExpectedUncollected));
-            // One sample per check: the App cycle run always uses a sample count of 1.
-            appChecks += platform.Scheduled * runs;
+            // One sample per check: the App cycle run always uses a sample count of 1. The capacity share is whole checks per
+            // week; when the whole weekly demand fits it the exact (possibly fractional) demand × runs is counted.
+            appChecks += Math.Min(demand * runs, platform.Scheduled);
             if (platform.Scheduled > 0 && (cell.Instant ? nowUtc
-                    : AppCycleCalendar.NextCycleStart(cell.Anchor, nowUtc, zone) is { } next ? AppCycleCalendar.SlotUtc(next, zone)
+                    : AppCycleCalendar.NextCycleStart(cell.Frequency, cell.Anchor, nowUtc, zone) is { } next ? AppCycleRules.LocalToUtc(next, zone)
                     : (DateTimeOffset?)null) is { } slot)
                 if (firstResult is null || slot < firstResult) firstResult = slot;
         }
+        // Same rounding as the API figures (PromptMonitoringScale.EstimateTargets): every_three_days runs 7/3 times a week, so
+        // keep two decimals instead of 28; every other frequency yields multiples of 0.5 and is unchanged by the rounding.
+        appChecks = Math.Round(appChecks, 2, MidpointRounding.AwayFromZero);
         var appCredits = appChecks * PromptMonitoringPricing.UnitPrice;
         var channels = new MonitoringEstimateChannels(
             new ApiChannelEstimate(api.Cells.Count, api.WeeklyChecks, api.WeeklyCredits),

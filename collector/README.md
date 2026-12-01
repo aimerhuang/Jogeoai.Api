@@ -86,7 +86,7 @@ queue isolation and original-conversation recovery requirements.
 - Real mode, one runbook per platform: [Doubao](docs/runbooks/real-doubao-smoke.md), [Ernie](docs/runbooks/real-ernie-smoke.md), [Qingyan](docs/runbooks/real-qingyan-smoke.md), [Qwen](docs/runbooks/real-qwen-smoke.md), [DeepSeek](docs/runbooks/real-deepseek-smoke.md), [Tencent Yuanbao](docs/runbooks/real-yuanbao-smoke.md), [ChatGPT](docs/runbooks/real-chatgpt-smoke.md), [Gemini](docs/runbooks/real-gemini-smoke.md). Kimi has an adapter but no runbook.
 - [Account pool and challenge cooldown](docs/runbooks/account-pool.md): several accounts per platform, quotas, breaker, the pool supervisor.
 - [App channel on local emulators](docs/runbooks/app-channel-local.md): the `collector:app:*` commands, limits, contracts, failure classes.
-- [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:serve`, the resident unattended node that leases App tasks from Jogeoai and submits answers.
+- [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:activate` enrolls a terminal with an administrator code. `collector:app:serve` starts the resident node that leases App tasks from Jogeoai and submits answers.
 
 ## Local setup
 

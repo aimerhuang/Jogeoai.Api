@@ -166,7 +166,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         if (command.ExpectedVersion != old.Version)
             throw new CollectorStoreException("SCHEDULE_VERSION_CONFLICT", "计划版本已变化，请刷新后重试。", 409);
         // App plan (design 4.1): its snapshot holds App targets, which Normalize below refuses. Only its pause switch is editable.
-        if (PromptMonitoringIdentity.IsAppSchedule(old.Name))
+        // The App evening plan (21:11) follows the App plan entirely, so nothing about it is editable.
+        if (PromptMonitoringIdentity.IsAppSchedule(old.Name) || PromptMonitoringIdentity.IsAppEveningSchedule(old.Name))
             return await UpdateAppPlanAsync(connection, tx, command, old, cancellationToken);
         // The name decides which plan is the system-maintained monitoring plan (reconciliation, same-day guard, per-prompt
         // scopes), so a monitoring plan keeps its name and a custom plan cannot take one. Charging does not depend on it.
@@ -320,13 +321,13 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 }
                 slotSelection = JsonSerializer.Serialize(selected, SnapshotJson);
             }
-            // App plan slot (design 4.1): planned by its own rules and never by the main / night branch above. A skipped
-            // slot is final; a due slot stays pending for ProcessSlotAsync, which never builds an API run for it.
+            // App plan or App evening plan slot (design 4.1): planned by its own rules and never by the main / night branch
+            // above. A skipped slot is final; a due slot stays pending for ProcessSlotAsync, which never builds an API run for it.
             string? appSkipMessage = null;
-            if (PromptMonitoringIdentity.IsAppSchedule(due.Name))
+            if (PromptMonitoringIdentity.AppSlotKind(due.Name) is { } appKind)
             {
                 (slotSelection, skip) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
-                    AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken);
+                    AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken, appKind);
                 appSkipMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip);
             }
             await using (var insert = Command(connection, tx, """
@@ -447,14 +448,15 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             timeZone = reader.GetString(3);
             enabled = reader.GetBoolean(4);
         }
-        // App plan slot (design 4.1 / 4.2 / 4.4): it never reaches SlotRunCommand, CreateRunAsync or Normalize below — no API
-        // run, no provider task, no reservation. The weekly cycle run (checks + consumer_app collector tasks) is created in
-        // this transaction, so the run and the completed slot commit together.
-        if (PromptMonitoringIdentity.IsAppSchedule(scheduleName))
+        // App plan or App evening plan slot (design 4.1 / 4.2 / 4.4): it never reaches SlotRunCommand, CreateRunAsync or
+        // Normalize below — no API run, no provider task, no reservation. The cycle run (checks + consumer_app collector tasks)
+        // is created in this transaction, so the run and the completed slot commit together.
+        if (PromptMonitoringIdentity.AppSlotKind(scheduleName) is not null)
         {
-            // Two App slots of one brand (a regular 09:11 slot and an instant slot) both read which prompt × platform pairs are
-            // already covered; a brand-level App lock keeps them from expanding concurrently and queueing a pair twice. It is not
-            // the prompt-monitor lock, so a large App expansion never makes Ensure or the API instant collection busy.
+            // Two App slots of one brand (a regular 09:11 or 21:11 slot and an instant slot) both read which prompt × platform
+            // pairs are already covered; one brand-level App lock, shared by both App plans, keeps them from expanding
+            // concurrently and queueing a pair twice. It is not the prompt-monitor lock, so a large App expansion never makes
+            // Ensure or the API instant collection busy.
             var appLock = AppCycleLockName(siteId);
             if (!await TryAcquireNamedLockAsync(connection, tx, appLock, cancellationToken))
             {
@@ -495,8 +497,12 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         var command = SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, selection);
         try
         {
+            // 057: models disabled system-wide, read in this transaction without the process cache (a plain consistent read: no
+            // lock, so the site → slot → schedule lock order is unchanged). Every reservation below follows this read.
+            var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, tx, cancellationToken);
             // A committed Run is linked even if the plan, site, or tenant was disabled after a crash.
-            var existing = await runs.GetExistingRunByKeyAsync(command, cancellationToken);
+            var existing = await FindSlotRunAsync(runs, command, tenantId, siteId, scheduleId, scheduleName, keyPart, selection,
+                cancellationToken, disabled);
             if (existing is not null)
             {
                 await FinishSlotAsync(connection, tx, slot.Id, "completed", existing, cancellationToken);
@@ -528,17 +534,35 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 await tx.CommitAsync(cancellationToken);
                 return false;
             }
-            // Skip before CreateRunAsync so an exhausted Cloro pool or an unconfigured settings-backed provider (Doubao, DeepSeek) never reserves user credits.
-            if (await EvaluateProviderAvailabilityAsync(selection.Targets, keyPool, providerSettings, cancellationToken) is { } unavailable)
+            // 057: targets of models disabled system-wide leave the frozen selection first, before the provider availability
+            // check below, so a disabled model whose connection is off never skips the whole slot as TARGET_UNAVAILABLE. The
+            // rest runs normally (completed with the MODEL_TARGETS_SKIPPED note); nothing left skips as MONITORING_SELECTION_EMPTY.
+            var visibility = ModelVisibilityRules.Trim(selection, disabled);
+            if (visibility.SkipCode is { } emptyCode)
+            {
+                await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken, emptyCode, visibility.SkipMessage);
+                await tx.CommitAsync(cancellationToken);
+                return false;
+            }
+            // Pre-flight before CreateRunAsync so nothing unavailable reserves user credits: an exhausted Cloro pool drops only the
+            // Cloro targets (the slot is skipped only when nothing else is left); an unconfigured settings-backed provider
+            // (Doubao, DeepSeek, Packy) still skips the whole slot.
+            var preflight = await PreflightAsync(visibility.Selection, keyPool, providerSettings, cancellationToken);
+            if (preflight.Skip is { } unavailable)
             {
                 await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken, unavailable.Code, unavailable.Message);
                 await tx.CommitAsync(cancellationToken);
                 return false;
             }
+            if (!ReferenceEquals(preflight.Selection, selection))
+                command = SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, preflight.Selection);
             // The slot lock serializes workers; Run creation is separately tenant-idempotent.
-            // If either transaction is interrupted, the pending slot retries its frozen request.
+            // If either transaction is interrupted, the pending slot retries its frozen request (FindSlotRunAsync accepts the
+            // Run under either the full or the Cloro-trimmed request).
             var run = await runs.CreateRunAsync(command, cancellationToken);
-            await FinishSlotAsync(connection, tx, slot.Id, "completed", run.RunId, cancellationToken);
+            // A completed slot keeps a note code when disabled models or Cloro targets were dropped; only 'skipped' slots are read as skips.
+            var note = SlotNote(visibility, preflight.Note);
+            await FinishSlotAsync(connection, tx, slot.Id, "completed", run.RunId, cancellationToken, note?.Code, note?.Message);
             await tx.CommitAsync(cancellationToken);
             return true;
         }
@@ -565,6 +589,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
 
     // The App plan is maintained by AppMonitoringPlan; through this API only its enabled flag can change, and only for a
     // brand without a main plan (with one, pause is the main plan's switch and the App plan follows it at the next reconcile).
+    // The App evening plan follows the App plan: its enabled flag cannot be changed here either.
     private static async Task<CollectionScheduleView> UpdateAppPlanAsync(MySqlConnection connection, MySqlTransaction tx,
         UpdateCollectionScheduleCommand command, CollectionScheduleView old, CancellationToken ct)
     {
@@ -572,6 +597,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             || command.TimeZone is not null || command.Selection is not null)
             throw Bad("INVALID_SCHEDULE", "App 采集计划由系统维护，只能修改启用状态（enabled）。");
         var enabled = command.Enabled ?? old.Enabled;
+        if (enabled != old.Enabled && PromptMonitoringIdentity.IsAppEveningSchedule(old.Name))
+            throw new CollectorStoreException("APP_SCHEDULE_FOLLOWS_MAIN", "App 晚间计划的启停跟随 App 采集计划，请暂停或恢复 App 采集计划（或每日监控计划）。", 409);
         if (enabled != old.Enabled && await MainPlanSelectionAsync(connection, tx, command.TenantId, command.SiteId, ct) is not null)
             throw new CollectorStoreException("APP_SCHEDULE_FOLLOWS_MAIN", "品牌已有每日监控计划，App 采集计划的启停跟随每日监控计划，请暂停或恢复每日监控计划。", 409);
         var now = DateTimeOffset.UtcNow;
@@ -594,6 +621,23 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             if (await sql.ExecuteNonQueryAsync(ct) != 1)
                 throw new CollectorStoreException("SCHEDULE_VERSION_CONFLICT", "计划版本已变化，请刷新后重试。", 409);
         }
+        // Pausing the App plan of a brand without a main plan pauses its App evening plan in the same transaction (lock order
+        // site → App plan → App evening plan, as in AppMonitoringPlan.ReconcileAsync). Nothing else reconciles such a brand
+        // soon (it has no main / night slot and its App slots stop), and an evening slot only checks the main plan's flag, so
+        // an enabled evening plan would keep collecting twice_daily targets while the brand is paused. Resuming leaves the
+        // evening plan to the next reconcile (at the latest after the next App slot).
+        if (!enabled && old.Enabled && PromptMonitoringIdentity.IsAppSchedule(old.Name))
+        {
+            await using var evening = Command(connection, tx, """
+                UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL, version=version+1, updated_at=@now
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name AND enabled=TRUE;
+                """);
+            evening.Parameters.AddWithValue("@now", now.UtcDateTime);
+            evening.Parameters.AddWithValue("@tenant", command.TenantId.ToString());
+            evening.Parameters.AddWithValue("@site", command.SiteId.ToString());
+            evening.Parameters.AddWithValue("@name", PromptMonitoringIdentity.AppEveningScheduleName);
+            await evening.ExecuteNonQueryAsync(ct);
+        }
         await tx.CommitAsync(ct);
         return old with { Enabled = enabled, NextSlotAt = next, Version = old.Version + 1, UpdatedAt = now };
     }
@@ -610,18 +654,80 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             ChargeMonitoringCredits: true, PromptTargetKeys: monitoring && selection.PromptTargets is { Count: > 0 } ? selection.PromptTargets : null);
     }
 
+    /// <summary>Note code left on a completed slot whose Cloro targets were dropped because the key pool was exhausted.</summary>
+    internal const string CloroTargetsSkippedCode = "CLORO_TARGETS_SKIPPED";
+
+    /// <summary>Slot pre-flight result: the selection to run, a whole-slot skip, or a note about dropped Cloro targets.</summary>
+    internal sealed record SlotPreflight(CollectionScheduleSelection Selection, (string Code, string Message)? Skip,
+        (string Code, string Message)? Note);
+
+    // Slot pre-flight. An exhausted Cloro pool drops only the Cloro targets so the domestic API providers of the same round still
+    // run (11-30: a Cloro outage had silently stopped every brand's daily collection); the slot is skipped as
+    // CLORO_KEY_POOL_EXHAUSTED only when no check would remain. The settings-backed rule below then runs on what is left.
+    internal static async Task<SlotPreflight> PreflightAsync(CollectionScheduleSelection selection, ICloroKeyPool? keyPool,
+        IAnswerProviderSettingsStore? providerSettings, CancellationToken ct, string subject = "本时隙")
+    {
+        (string Code, string Message)? note = null;
+        if (selection.Targets.Any(IsCloroTarget) && await IsKeyPoolExhaustedAsync(keyPool, ct))
+        {
+            var trimmed = MonitoringMatrix.WithoutTargets(selection, IsCloroTarget);
+            if (trimmed.Targets.Count == 0 || MonitoringMatrix.CountChecks(trimmed) == 0)
+                return new(selection, ("CLORO_KEY_POOL_EXHAUSTED", $"Cloro 积分池已耗尽，{subject}未提交，也未预留积分。"), null);
+            selection = trimmed;
+            note = (CloroTargetsSkippedCode, $"Cloro 积分池已耗尽，{subject}跳过 Cloro 目标（未提交、未预留其积分），其余模型照常采集。");
+        }
+        return await EvaluateProviderAvailabilityAsync(selection.Targets, providerSettings, ct, subject) is { } unavailable
+            ? new(selection, unavailable, null)
+            : new(selection, null, note);
+    }
+
+    internal static bool IsCloroTarget(CloroVisibilityTarget target)
+        => string.Equals(target.Provider, AnswerProviderDefinition.Cloro.Provider, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// The note left on a completed slot: the disabled-model note (<see cref="ModelVisibilityRules.TargetsSkippedCode"/>), the Cloro
+    /// note (<see cref="CloroTargetsSkippedCode"/>), or both messages under the Cloro code when both trimmed the selection.
+    /// </summary>
+    internal static (string Code, string Message)? SlotNote(ModelSelectionTrim visibility, (string Code, string Message)? preflightNote)
+    {
+        if (visibility.NoteCode is not { } code) return preflightNote;
+        return preflightNote is { } cloro ? (cloro.Code, visibility.NoteMessage + cloro.Message) : (code, visibility.NoteMessage!);
+    }
+
+    // A committed slot Run was created from the full frozen request or from a trimmed one: without the targets of models disabled
+    // system-wide (057) and/or without the Cloro targets (when the pool was exhausted at the time). Either may have changed since,
+    // so a hash mismatch on the full request retries each trimmed request under the unchanged idempotency key. A model whose
+    // visibility changed between the crash and the retry cannot be matched; the slot then ends as RUN_IDEMPOTENCY_CONFLICT.
+    internal static async Task<Guid?> FindSlotRunAsync(ICloroVisibilityStore runs, CreateCloroVisibilityRunCommand command, Guid tenantId,
+        Guid siteId, Guid scheduleId, string scheduleName, string keyPart, CollectionScheduleSelection selection, CancellationToken ct,
+        IReadOnlySet<string>? disabled = null)
+    {
+        try { return await runs.GetExistingRunByKeyAsync(command, ct); }
+        catch (CollectorStoreException exception) when (exception.Code == "RUN_IDEMPOTENCY_CONFLICT")
+        {
+            var visible = ModelVisibilityRules.WithoutDisabled(selection, disabled);
+            var seen = new HashSet<string>(StringComparer.Ordinal) { CollectionIdentity.SelectionHash(selection) };
+            var candidates = new[] { visible, MonitoringMatrix.WithoutTargets(selection, IsCloroTarget), MonitoringMatrix.WithoutTargets(visible, IsCloroTarget) }
+                .Where(candidate => seen.Add(CollectionIdentity.SelectionHash(candidate))).ToArray();
+            if (candidates.Length == 0) throw;
+            foreach (var candidate in candidates)
+            {
+                try { return await runs.GetExistingRunByKeyAsync(SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, candidate), ct); }
+                catch (CollectorStoreException retry) when (retry.Code == "RUN_IDEMPOTENCY_CONFLICT") { }
+            }
+            throw;
+        }
+    }
+
     // Advisory only: an unreadable or unmigrated pool must not block schedules; the task path still handles it.
     // A pool that is only cooling down after 429s does not skip the slot either.
-    // Per-provider pre-flight for a slot: the Cloro pool rule applies only when the selection contains a Cloro target;
-    // every settings-backed target (NotConfiguredCode set: doubao_api, deepseek_api) requires an enabled settings row
-    // with a credential (an unmigrated 025 counts as unconfigured). Providers are checked in registry order.
-    // The instant collection (PromptMonitoringService) reuses this pre-flight with its own subject in the message.
+    // Settings-backed pre-flight: every settings-backed target (NotConfiguredCode set: doubao_api, deepseek_api, packy_*)
+    // requires an enabled settings row with a credential (an unmigrated 025 counts as unconfigured); one missing provider skips
+    // the whole selection. Providers are checked in registry order. The Cloro pool rule lives in PreflightAsync (slots) and in
+    // the instant collection's own pair filter (PromptMonitoringService), which also reuses this check with its own subject.
     internal static async Task<(string Code, string Message)?> EvaluateProviderAvailabilityAsync(IReadOnlyList<CloroVisibilityTarget> targets,
-        ICloroKeyPool? keyPool, IAnswerProviderSettingsStore? providerSettings, CancellationToken ct, string subject = "本时隙")
+        IAnswerProviderSettingsStore? providerSettings, CancellationToken ct, string subject = "本时隙")
     {
-        var cloro = AnswerProviderDefinition.Cloro.Provider;
-        if (targets.Any(t => string.Equals(t.Provider, cloro, StringComparison.OrdinalIgnoreCase)) && await IsKeyPoolExhaustedAsync(keyPool, ct))
-            return ("CLORO_KEY_POOL_EXHAUSTED", $"Cloro 积分池已耗尽，{subject}未提交，也未预留积分。");
         foreach (var definition in AnswerProviderDefinition.All.Where(d => d.NotConfiguredCode is not null))
         {
             if (targets.Any(t => string.Equals(t.Provider, definition.Provider, StringComparison.OrdinalIgnoreCase))
@@ -754,8 +860,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
     {
         name = name?.Trim() ?? "";
         if (name.Length is < 1 or > 200) throw Bad("INVALID_SCHEDULE_NAME", "计划名称长度必须在 1 到 200 之间。");
-        // The App plan is created and maintained by AppMonitoringPlan only; no plan can be created as, or renamed to, its name.
-        if (PromptMonitoringIdentity.IsAppSchedule(name)) throw Bad("INVALID_SCHEDULE_NAME", "该计划名称为 App 采集计划保留，不能使用。");
+        // The App plans are created and maintained by AppMonitoringPlan only; no plan can be created as, or renamed to, their names.
+        if (PromptMonitoringIdentity.AppSlotKind(name) is not null) throw Bad("INVALID_SCHEDULE_NAME", "该计划名称为 App 采集计划保留，不能使用。");
         cadence = cadence?.Trim().ToLowerInvariant() ?? "";
         var time = CollectionScheduleCalendar.ParseLocalTime(localTime ?? "");
         var zone = CollectionScheduleCalendar.ParseTimeZone(timeZone ?? "");
@@ -899,7 +1005,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         await using var sql = Command(connection, tx, """
             SELECT COUNT(*) FROM collection_schedules
             WHERE id=UUID_TO_BIN(@id) AND tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site)
-              AND name IN (@main, @night, @app);
+              AND name IN (@main, @night, @app, @appEvening);
             """);
         sql.Parameters.AddWithValue("@id", scheduleId.ToString());
         sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -907,22 +1013,24 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         sql.Parameters.AddWithValue("@main", PromptMonitoringIdentity.ScheduleName);
         sql.Parameters.AddWithValue("@night", PromptMonitoringIdentity.NightScheduleName);
         sql.Parameters.AddWithValue("@app", PromptMonitoringIdentity.AppScheduleName);
+        sql.Parameters.AddWithValue("@appEvening", PromptMonitoringIdentity.AppEveningScheduleName);
         return Convert.ToInt32(await sql.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) != 0;
     }
 
-    // Custom plans of the site: every plan whose name is not one of the three system-maintained names, enabled or not.
+    // Custom plans of the site: every plan whose name is not one of the four system-maintained names, enabled or not.
     private static async Task<int> CountCustomSchedulesAsync(MySqlConnection connection, MySqlTransaction tx,
         Guid tenantId, Guid siteId, CancellationToken ct)
     {
         await using var sql = Command(connection, tx, """
             SELECT COUNT(*) FROM collection_schedules
-            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name NOT IN (@main, @night, @app);
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name NOT IN (@main, @night, @app, @appEvening);
             """);
         sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
         sql.Parameters.AddWithValue("@site", siteId.ToString());
         sql.Parameters.AddWithValue("@main", PromptMonitoringIdentity.ScheduleName);
         sql.Parameters.AddWithValue("@night", PromptMonitoringIdentity.NightScheduleName);
         sql.Parameters.AddWithValue("@app", PromptMonitoringIdentity.AppScheduleName);
+        sql.Parameters.AddWithValue("@appEvening", PromptMonitoringIdentity.AppEveningScheduleName);
         return Convert.ToInt32(await sql.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
     }
 

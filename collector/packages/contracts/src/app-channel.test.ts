@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
+  appBindingReportRequestSchema,
   appBindingReportResponseSchema,
   appFailureRequestSchema,
   appLeaseRequestSchema,
@@ -48,6 +49,26 @@ const validResult = {
 };
 
 describe("App-channel control-plane contract (contract.md §9)", () => {
+  it("accepts old reports and bounded device observations while keeping the payload allowlist", () => {
+    const base = { nodeId: "n", collectorBuildRevision: "r", bindings: [] };
+    const device = { deviceId: "test-avd", state: "ready", observedAgeSeconds: 86_400 };
+    const terminal = { runId: "00000000-0000-4000-8000-000000000001", uptimeSeconds: 31_536_000 };
+    expect(appBindingReportRequestSchema.parse(base)).toEqual(base);
+    for (const state of ["ready", "booting", "not_running", "ambiguous", "adb_unavailable"]) {
+      const report = { ...base, devices: [{ ...device, state }], terminal };
+      expect(appBindingReportRequestSchema.parse(report)).toEqual(report);
+    }
+    for (const extra of [
+      { devices: [{ ...device, observedAgeSeconds: 86_401 }] },
+      { devices: Array(65).fill(device) },
+      { devices: [{ ...device, state: "other" }] },
+      { devices: [{ ...device, url: "https://example.invalid" }] },
+      { terminal: { ...terminal, uptimeSeconds: 31_536_001 } },
+      { terminal: { ...terminal, runId: "short" } },
+      { terminal: { ...terminal, secret: "forbidden" } },
+    ])
+      expect(appBindingReportRequestSchema.safeParse({ ...base, ...extra }).success).toBe(false);
+  });
   it("decodes a lease with a task and an empty lease, but not both or neither", () => {
     expect(
       appLeaseResponseSchema.parse({ task: leasedTask, reason: null, retryAfterSeconds: null }).task

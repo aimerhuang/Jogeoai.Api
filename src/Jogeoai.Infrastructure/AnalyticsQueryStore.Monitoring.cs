@@ -64,10 +64,18 @@ public sealed partial class AnalyticsQueryStore
     private static bool MatchesMonitoringMention(string state, string? normalizedMention)
         => normalizedMention is null || state == normalizedMention;
 
+    /// <summary>
+    /// 回答记录列表永不出现的采集状态：采集失败（failed）与未采集/已取消（cancelled）。
+    /// 只作用于列表成员（含 totalCount、分页与提及筛选）；按 id 读取详情不受影响（App 规范 7.2）。
+    /// </summary>
+    internal static readonly IReadOnlySet<string> HiddenRecordStatuses =
+        new HashSet<string>(StringComparer.Ordinal) { "failed", "cancelled" };
+
     internal static IEnumerable<AnalyticsCheckFact> FilterMonitoringRecords(
         IEnumerable<AnalyticsCheckFact> facts, string? normalizedSearch,
         string? normalizedMention = null, Guid brandId = default)
-        => facts.Where(f => MatchesMonitoringSearch(f.PromptSnapshot, normalizedSearch)
+        => facts.Where(f => !HiddenRecordStatuses.Contains(f.Status)
+                && MatchesMonitoringSearch(f.PromptSnapshot, normalizedSearch)
                 && MatchesMonitoringMention(MonitoringMentionState(f, brandId), normalizedMention))
             .OrderByDescending(f => f.CapturedAt).ThenByDescending(f => f.CheckId);
 

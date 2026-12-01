@@ -337,13 +337,51 @@ public sealed class MonitoringAnswerDetailTests
             var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(row, [], analysis, Filter, null, mention);
             Assert.Equal(expected, detail.MentionState);
             Assert.Equal(matches, detail.MatchesListFilters);
-            Assert.Equal(matches, AnalyticsQueryStore.FilterMonitoringRecords([row.Fact], null, mention, brand).Any());
+            // 详情的 matchesListFilters 不看状态；列表恒排除 failed / cancelled，所以两者只在可列出的状态上一致。
+            Assert.Equal(matches && !AnalyticsQueryStore.HiddenRecordStatuses.Contains(status),
+                AnalyticsQueryStore.FilterMonitoringRecords([row.Fact], null, mention, brand).Any());
             Assert.Same(analysis, detail.Analysis);
             if (expected == "mentioned")
                 Assert.Equal(2, detail.Analysis!.Mentions.Count(m => m.SubjectType == "brand"));
             if (expected == "not_mentioned")
                 Assert.DoesNotContain(detail.Analysis!.Mentions, m => m.SubjectType == "brand");
         }
+    }
+
+    [Fact]
+    public void RecordListNeverContainsFailedOrCancelledChecks()
+    {
+        Assert.Equal(new[] { "cancelled", "failed" }, AnalyticsQueryStore.HiddenRecordStatuses.Order(StringComparer.Ordinal));
+        var brand = Guid.NewGuid();
+        var baseFact = Stored().Fact with { AnalysisStatus = "completed", MentionedSubjects = [brand] };
+        AnalyticsCheckFact Make(string status, bool answerPresent, int minutes)
+            => baseFact with { CheckId = Guid.NewGuid(), Status = status, AnswerPresent = answerPresent, CapturedAt = AsOf.AddMinutes(-minutes) };
+        var succeeded = Make("succeeded", true, 1);
+        var succeededWithoutAnswer = Make("succeeded", false, 2);
+        var pending = Make("pending", false, 3);
+        var running = Make("running", false, 4);
+        var failed = Make("failed", true, 5);
+        var failedWithoutAnswer = Make("failed", false, 6);
+        var cancelled = Make("cancelled", false, 7);
+        AnalyticsCheckFact[] facts = [succeeded, succeededWithoutAnswer, pending, running, failed, failedWithoutAnswer, cancelled];
+
+        // 全部、搜索、提及筛选下都在排除后计算；总数即排除后的条数。
+        Assert.Equal(new[] { succeeded, succeededWithoutAnswer, pending, running },
+            AnalyticsQueryStore.FilterMonitoringRecords(facts, null, null, brand));
+        Assert.Equal(4, AnalyticsQueryStore.FilterMonitoringRecords(facts,
+            AnalyticsQueryStore.NormalizeMonitoringSearch("historical question"), null, brand).Count());
+        Assert.Equal(new[] { succeeded }, AnalyticsQueryStore.FilterMonitoringRecords(facts, null, "mentioned", brand));
+        // 只剩隐藏状态时为空而不是报错（对应显式 status=failed / status=cancelled 的统一筛选结果）。
+        Assert.Empty(AnalyticsQueryStore.FilterMonitoringRecords([failed, failedWithoutAnswer, cancelled], null, null, brand));
+        Assert.Empty(AnalyticsQueryStore.FilterMonitoringRecords([failed, failedWithoutAnswer, cancelled],
+            AnalyticsQueryStore.NormalizeMonitoringSearch("historical"), null, brand));
+
+        // 详情按 id 仍可读，matchesListFilters 的口径不变。
+        var cancelledRow = Stored() with { Answer = null, Fact = cancelled, ErrorCode = "APP_NOT_COLLECTED_CAPACITY" };
+        var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(cancelledRow, [], null, Filter, null);
+        Assert.Equal("cancelled", detail.Status);
+        Assert.Equal("APP_NOT_COLLECTED_CAPACITY", detail.ErrorCode);
+        Assert.True(detail.MatchesListFilters);
     }
 
     [Fact]

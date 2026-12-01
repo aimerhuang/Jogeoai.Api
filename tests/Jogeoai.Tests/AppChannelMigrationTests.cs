@@ -15,7 +15,7 @@ public sealed class AppChannelMySqlFactAttribute : FactAttribute
     public AppChannelMySqlFactAttribute()
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionVariable)))
-            Skip = "需提供已执行 001–052 迁移、库名含 _test 的独立测试库 JOGEOAI_APP_CHANNEL_TEST_CONNECTION（迁移用例会在库上回滚并重放 049 与 052）；不能使用业务库 jogeoai。";
+            Skip = "需提供已执行 001–054 迁移、库名含 _test 的独立测试库 JOGEOAI_APP_CHANNEL_TEST_CONNECTION（迁移用例会在库上回滚并重放 049、052、053、054）；不能使用业务库 jogeoai。";
     }
 }
 
@@ -34,12 +34,37 @@ public sealed class AppChannelSqlCollection
 /// 同一集合里其他 App 用例才能继续运行；050 只改列默认值，这里不重放。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
-public sealed class AppChannelMigrationTests
+public sealed partial class AppChannelMigrationTests : IClassFixture<AppChannelMigrationTests.EnrollmentSchemaFixture>
 {
     private const string Migration = "049_app_channel.sql";
     private const string Rollback = "rollback/049_app_channel_rollback.sql";
     private const string ApprovalMigration = "052_app_binding_approval.sql";
     private const string ApprovalRollback = "rollback/052_app_binding_approval_rollback.sql";
+    private const string EnrollmentMigration = "053_app_node_enrollment.sql";
+    private const string EnrollmentRollback = "rollback/053_app_node_enrollment_rollback.sql";
+
+    private const string DeviceStatusMigration = "054_app_device_status.sql";
+    private const string DeviceStatusRollback = "rollback/054_app_device_status_rollback.sql";
+
+    // Historical migration assertions exercise their original schemas. Restore the current schema afterwards.
+    public sealed class EnrollmentSchemaFixture : IAsyncLifetime
+    {
+        private readonly IsolatedDb? db = string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(AppChannelMySqlFactAttribute.ConnectionVariable))
+            ? null : IsolatedDb.Open();
+        public async Task InitializeAsync()
+        {
+            if (db is null) return;
+            await db.RunFileAsync(DeviceStatusRollback);
+            await db.RunFileAsync(EnrollmentRollback);
+        }
+        public async Task DisposeAsync()
+        {
+            if (db is null) return;
+            await db.RunFileAsync(EnrollmentMigration);
+            await db.RunFileAsync(DeviceStatusMigration);
+        }
+    }
+
     private const string AffectedTables = "'visibility_checks','collector_platform_entries','collector_tasks','collector_attempts'";
     private static readonly string[] NewTables =
     [
@@ -697,6 +722,83 @@ public sealed class AppChannelMigrationTests
         }
     }
 
+    [AppChannelMySqlFact]
+    public async Task Enrollment053BackfillsLegacyNodesAndDevicesOnceAndRollsBack()
+    {
+        var db = IsolatedDb.Open();
+        var legacy = Guid.NewGuid().ToString("N");
+        var pending = Guid.NewGuid().ToString("N");
+        (string Name, object? Value)[] ids = [("@node", legacy), ("@pending", pending)];
+        try
+        {
+            var before = await db.SchemaAsync();
+            await db.ExecAsync("""
+                INSERT INTO collector_app_nodes (node_id,token_hash,created_at,updated_at) VALUES (@node,SHA2(@node,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_app_bindings (id,node_id,device_id,platform_code,account_label,app_package,created_at,updated_at)
+                    VALUES (UUID_TO_BIN(UUID()),@node,'A','doubao',@node,'pkg',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)),
+                           (UUID_TO_BIN(UUID()),@node,'A','kimi',@node,'pkg',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                """, ids);
+            await db.RunFileAsync(EnrollmentMigration);
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_nodes WHERE node_id=@node AND activated_at=created_at;", ids));
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_devices WHERE node_id=@node AND online;", ids));
+            await db.ExecAsync("INSERT INTO collector_app_nodes (node_id,created_at,updated_at) VALUES (@pending,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));", ids);
+            await db.ExecAsync("UPDATE collector_app_devices SET online=FALSE WHERE node_id=@node;", ids);
+            await db.RunFileAsync(EnrollmentMigration);
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_nodes WHERE node_id=@pending AND activated_at IS NULL AND token_hash IS NULL;", ids));
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_devices WHERE node_id=@node AND NOT online;", ids));
+            await db.RunFileAsync(EnrollmentRollback);
+            Assert.Equal(before, await db.SchemaAsync());
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_nodes WHERE node_id=@pending AND LENGTH(token_hash)=64;", ids));
+            await db.RunFileAsync(EnrollmentRollback);
+            Assert.Equal(before, await db.SchemaAsync());
+        }
+        finally
+        {
+            await db.RunFileAsync(EnrollmentRollback);
+            await db.ExecAsync("DELETE FROM collector_app_bindings WHERE node_id=@node; DELETE FROM collector_app_nodes WHERE node_id IN (@node,@pending);", ids);
+        }
+    }
+
+    [AppChannelMySqlFact]
+    public async Task DeviceStatus054OnlyAddsColumnsAndRollbackRestores053()
+    {
+        var db = IsolatedDb.Open();
+        var node = Guid.NewGuid().ToString("N");
+        (string Name, object? Value)[] args = [("@node", node)];
+        try
+        {
+            await db.ExecAsync("""
+                INSERT INTO collector_app_nodes (node_id,token_hash,created_at,updated_at) VALUES (@node,SHA2(@node,256),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_app_bindings (id,node_id,device_id,platform_code,account_label,app_package,created_at,updated_at)
+                    VALUES (UUID_TO_BIN(UUID()),@node,'A','doubao',@node,'pkg',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                """, args);
+            await db.RunFileAsync(EnrollmentMigration);
+            var before = await db.SchemaAsync();
+            const string snapshot = """
+                SELECT CONCAT(n.node_id, '/', n.token_hash, '/', b.account_label, '/', BIN_TO_UUID(b.id), '/', d.device_id, '/', d.online,
+                    '/', d.status_changed_at, '/', d.last_reported_at) FROM collector_app_nodes n JOIN collector_app_bindings b USING (node_id)
+                    JOIN collector_app_devices d ON d.node_id=b.node_id AND d.device_id=b.device_id WHERE n.node_id=@node;
+                """;
+            var existing = await db.TextAsync(snapshot, args);
+            await db.RunFileAsync(DeviceStatusMigration);
+            Assert.Equal(existing, await db.TextAsync(snapshot, args));
+            Assert.Equal(1, await db.CountAsync("SELECT COUNT(*) FROM collector_app_devices WHERE node_id=@node AND detail_state IS NULL;", args));
+            await db.ExecAsync("UPDATE collector_app_devices SET detail_state='ready' WHERE node_id=@node;", args);
+            await db.RunFileAsync(DeviceStatusMigration);
+            Assert.Equal("ready", await db.TextAsync("SELECT detail_state FROM collector_app_devices WHERE node_id=@node;", args));
+            await db.RunFileAsync(DeviceStatusRollback);
+            await db.RunFileAsync(DeviceStatusRollback);
+            Assert.Equal(before, await db.SchemaAsync());
+            Assert.Equal(existing, await db.TextAsync(snapshot, args));
+        }
+        finally
+        {
+            await db.RunFileAsync(DeviceStatusRollback);
+            await db.RunFileAsync(EnrollmentRollback);
+            await db.ExecAsync("DELETE FROM collector_app_bindings WHERE node_id=@node; DELETE FROM collector_app_nodes WHERE node_id=@node;", args);
+        }
+    }
+
     private static string Sha256(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
 
     private static async Task<MySqlException> AssertRejectedAsync(int number, string constraint, Func<Task> action)
@@ -748,7 +850,7 @@ public sealed class AppChannelMigrationTests
         }
 
         /// <summary>按 mysql 客户端的方式逐条执行迁移文件（识别 DELIMITER）；失败时清掉脚本留下的辅助存储过程。</summary>
-        private async Task RunFileAsync(string relative)
+        internal async Task RunFileAsync(string relative)
         {
             var lines = await File.ReadAllLinesAsync(MigrationPath(relative));
             try

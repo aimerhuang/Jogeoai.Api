@@ -37,14 +37,20 @@ builder.Services.AddSingleton<ICloroKeyPool>(serviceProvider => serviceProvider.
 builder.Services.AddSingleton<IAnswerProviderSettingsStore, AnswerProviderSettingsStore>();
 builder.Services.AddSingleton<IResearchStore, ResearchStore>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
+// 采集模型的全系统可见性（迁移 057）：Worker 的时隙与 App 计划在事务内直接读表剔除已禁用的模型；与 API 必须同批发布。
+builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 builder.Services.AddSingleton<IResearchProvider, OpenAiCompatibleResearchProvider>();
 builder.Services.AddKnowledgeServices(builder.Configuration);
 builder.Services.AddSingleton<ICreditStore, CreditStore>();
 builder.Services.AddSingleton<IArticleSourceReader, ArticleSourceReader>();
 builder.Services.AddSingleton<IArticleGenerationProvider, ArticleGenerationProvider>();
+// 文章写作模型列表（迁移 058）：写作、结构提取与智能微调按优先级回退；未迁移时退回 deepseek-article 单一配置，后台列表接口返回 503。
+// API 与 Worker 必须同批发布（Worker 负责生成时的回退，API 负责提交与微调前的可用性检查）。
+builder.Services.AddSingleton<IArticleModelStore, ArticleModelStore>();
 builder.Services.AddSingleton<IContentStore, ContentStore>();
 builder.Services.AddSingleton<IArticleMaterialSelectionService, ArticleMaterialSelectionService>();
 // 文章创作六阶段管线（迁移 040）：阶段 1 读引用分析，阶段 3 结构提取，阶段 4 联网搜索（deepseek-article 行开启 web_search_enabled 才调用）。
+builder.Services.AddSingleton<ICitationDomainTypeStore, CitationDomainTypeStore>();
 builder.Services.AddSingleton<IAnalyticsQueryStore, AnalyticsQueryStore>();
 builder.Services.AddSingleton<IArticleStudioStore>(serviceProvider => (ContentStore)serviceProvider.GetRequiredService<IContentStore>());
 builder.Services.AddSingleton<IArticleStructureExtractor, ArticleStructureExtractor>();

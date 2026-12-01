@@ -8,7 +8,8 @@ using Jogeoai.Domain;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 文章创作阶段 3：用 deepseek-article 的 Chat Completions JSON 模式，从已抓取的不可信网页正文中提取共性结构、
+/// 文章创作阶段 3：用文章模型列表中单个模型的 Chat Completions JSON 模式（模型间回退由管线经 <see cref="ArticleModelFallback"/> 编排），
+/// 从已抓取的不可信网页正文中提取共性结构、
 /// 对比维度与数据支撑类型。只提取结构，不提取或转述任何事实；结果只作为 STRUCTURE_INSIGHTS 数据段进入生成。
 /// </summary>
 public sealed class ArticleStructureExtractor(IHttpClientFactory clients) : IArticleStructureExtractor
@@ -31,26 +32,20 @@ public sealed class ArticleStructureExtractor(IHttpClientFactory clients) : IArt
         """;
 
     /// <inheritdoc />
-    public async Task<string> ExtractAsync(ResearchProviderConfiguration configuration, ArticleStructureRequest request,
+    public async Task<string> ExtractAsync(ArticleModelConfiguration configuration, ArticleStructureRequest request,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(configuration);
         ArgumentNullException.ThrowIfNull(request);
-        if (string.IsNullOrWhiteSpace(configuration.Credential)
+        if (string.IsNullOrWhiteSpace(configuration.Credential) || string.IsNullOrWhiteSpace(configuration.Model)
             || !Uri.TryCreate(configuration.ApiUrl, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(MaxDuration);
         using var message = new HttpRequestMessage(HttpMethod.Post, configuration.ApiUrl);
         message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", configuration.Credential);
-        message.Content = JsonContent.Create(new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["model"] = ArticleGenerationProvider.ModelName,
-            ["messages"] = new[] { new { role = "system", content = SystemPrompt }, new { role = "user", content = BuildUserPrompt(request) } },
-            ["response_format"] = new { type = "json_object" },
-            ["max_tokens"] = MaxOutputTokens,
-            ["thinking"] = new { type = "disabled" },
-        });
+        message.Content = JsonContent.Create(ArticleGenerationProvider.BuildRequestBody(configuration, SystemPrompt, BuildUserPrompt(request),
+            MaxOutputTokens));
         string body;
         try
         {

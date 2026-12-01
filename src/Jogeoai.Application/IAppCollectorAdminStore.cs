@@ -11,9 +11,33 @@ namespace Jogeoai.Application;
 /// </summary>
 public interface IAppCollectorAdminStore
 {
+    /// <summary>创建待激活终端并生成第一条授权码。</summary>
+    Task<AppEnrollmentReveal> EnrollNodeAsync(AppEnrollRequest request, Guid? operatorUserId, CancellationToken cancellationToken = default);
+
+    /// <summary>为已有终端生成新的授权码，并撤销它原有未使用的码。</summary>
+    Task<AppEnrollmentReveal> ReauthorizeNodeAsync(string nodeId, AppReauthorizeRequest request, Guid? operatorUserId, CancellationToken cancellationToken = default);
+
+    /// <summary>按终端及状态查询授权码记录，不返回明文或摘要。</summary>
+    Task<IReadOnlyList<AppEnrollmentCodeView>> ListEnrollmentCodesAsync(string? nodeId, AppEnrollmentCodeStatus? status, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>撤销一条未过期且未使用的授权码。</summary>
+    Task<AppEnrollmentMutation> RevokeEnrollmentCodeAsync(Guid id, Guid? operatorUserId, CancellationToken cancellationToken = default);
+
+    /// <summary>修改终端名称，返回是否发生变化。</summary>
+    Task<bool> RenameNodeAsync(string nodeId, string? name, Guid? operatorUserId, CancellationToken cancellationToken = default);
+
+    /// <summary>吊销终端凭证，同时关闭对应授权码的同安装重试权限。</summary>
+    Task<bool> RevokeCredentialAsync(string nodeId, Guid? operatorUserId, CancellationToken cancellationToken = default);
+
     /// <summary>列出全部节点（按节点标识排序），含最近出现时间、是否失联与绑定数。不含令牌或令牌哈希。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<IReadOnlyList<AppNodeView>> ListNodesAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>按终端与当前状态筛选模拟器，返回其上报时间、绑定统计、最近成功和发题间隔。</summary>
+    /// <param name="nodeId">所属终端标识，空值表示全部终端。</param>
+    /// <param name="state">模拟器当前状态，空值表示全部。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<IReadOnlyList<AppDeviceView>> ListDevicesAsync(string? nodeId, AppDeviceState? state, CancellationToken cancellationToken = default);
 
     /// <summary>读取一个节点；不存在时返回 404 APP_NODE_NOT_FOUND。</summary>
     /// <param name="nodeId">节点标识。</param>

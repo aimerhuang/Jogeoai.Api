@@ -8,7 +8,8 @@ public sealed record AppChannelPlatform(string Code, string DisplayName);
 /// <summary>
 /// App 采集渠道的静态定义：由自研安卓模拟器采集器在手机 App 里提问得到的回答。
 /// 它与 <see cref="AnswerProviderDefinition"/> 并列，<b>不加入</b> <see cref="AnswerProviderDefinition.All"/>：
-/// App 目标不进入 API 的 Run、不占每轮 20 个目标的名额、不参与立即采集和手动采集，只由每周的 App 计划展开。
+/// App 目标不进入 API 的 Run、不占每轮 20 个目标的名额、不参与立即采集和手动采集，只由 App 计划（09:11，2次/天 另有 21:11 的
+/// App 晚间计划）按各目标的采集频率展开。
 /// 平台是否可用（入口是否启用、不可用原因）来自数据库的 consumer_app 入口，不在这里。
 /// </summary>
 public static class AppChannelDefinition
@@ -19,11 +20,11 @@ public static class AppChannelDefinition
     /// <summary>App 渠道面向用户的显示名（错误信息中代替 Provider 标识）。</summary>
     public const string DisplayName = "App 采集";
 
-    /// <summary>手动采集、立即采集、采集预览中显式指定 App 目标时返回的错误码（400）：App 目标只由每周计划展开。</summary>
+    /// <summary>手动采集、立即采集、采集预览中显式指定 App 目标时返回的错误码（400）：App 目标只由 App 采集计划展开。</summary>
     public const string TargetNotAllowedCode = "APP_TARGET_NOT_ALLOWED";
 
     /// <summary><see cref="TargetNotAllowedCode"/> 的说明文字。</summary>
-    public const string TargetNotAllowedMessage = "App 目标只按每周计划采集，不支持手动采集、立即采集或采集预览；请从所选目标中移除 App 目标。";
+    public const string TargetNotAllowedMessage = "App 目标只按 App 采集计划定时采集，不支持手动采集、立即采集或采集预览；请从所选目标中移除 App 目标。";
 
     /// <summary>App 目标、Run 目标与回答三处统一使用的采集模式。</summary>
     public const string CaptureMode = "app";
@@ -43,8 +44,11 @@ public static class AppChannelDefinition
     /// </summary>
     public const AnswerMode DefaultAnswerMode = AnswerMode.Fast;
 
-    /// <summary>App 目标唯一接受的采集频率（首期固定 1次/周）。</summary>
-    public const MonitoringFrequency Frequency = MonitoringFrequency.Weekly;
+    /// <summary>
+    /// 读取时的回退频率：存储的频率缺失或无法解析时（只出现在历史数据上）按 1次/周 处理，与 App 渠道首期的固定频率一致。
+    /// App 目标可以使用全部五档频率（<see cref="SupportsFrequency"/>），这不是写入时的固定值。
+    /// </summary>
+    public const MonitoringFrequency DefaultFrequency = MonitoringFrequency.Weekly;
 
     /// <summary>Collector 一侧（collector_platform_entries / collector_tasks 的 channel 列与内部协议）的渠道值，与 <see cref="CaptureMode"/> 固定一一对应。</summary>
     public const string CollectorChannel = "consumer_app";
@@ -89,9 +93,12 @@ public static class AppChannelDefinition
     /// <param name="mode">回答模式。</param>
     public static bool SupportsAnswerMode(AnswerMode mode) => mode == DefaultAnswerMode;
 
-    /// <summary>App 目标是否接受指定采集频率（只接受 1次/周）。</summary>
+    /// <summary>
+    /// App 目标是否接受指定采集频率：全部五档（2次/天、1次/天、每2天1次、每3天1次、1次/周）都接受，未定义的取值不接受。
+    /// App 周期随频率变化：2次/天为半天（09:11 与 21:11），其余为 1 / 2 / 3 / 7 天（09:11）。
+    /// </summary>
     /// <param name="frequency">采集频率。</param>
-    public static bool SupportsFrequency(MonitoringFrequency frequency) => frequency == Frequency;
+    public static bool SupportsFrequency(MonitoringFrequency frequency) => MonitoringFrequencyRules.All.Contains(frequency);
 
     /// <summary>平台的 App 入口代码 <c>&lt;platform&gt;.consumer_app</c>（collector_platform_entries.entry_code）。</summary>
     /// <param name="platform">平台代码（忽略首尾空白与大小写）。</param>

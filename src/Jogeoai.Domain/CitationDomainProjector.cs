@@ -20,13 +20,13 @@ public sealed record CitationDomainProjection(CitationDomainMetrics Metrics,
     IReadOnlyList<CitationCategoryDistribution> Categories, IReadOnlyList<CitationDomainSummaryRow> Domains,
     CitationDomainQuality Quality, IReadOnlyList<CitationUrlSummaryRow> Urls);
 
-/// <summary>新汇总与原引用归属共用的不可变 v1 规则；变更必须新增版本。</summary>
+/// <summary>引用域名汇总与原引用归属共用的规则，各维度独立版本化。</summary>
 public static class CitationDomainRules
 {
     /// <summary>投影版本。</summary>
     public const string ProjectionVersion = "domain-summary-v1";
     /// <summary>域名级网站类别规则版本。</summary>
-    public const string CategoryVersion = "website-category-v1";
+    public const string CategoryVersion = "website-category-v2";
     /// <summary>包含前导 www 合并的归属版本。</summary>
     public const string OwnershipVersion = "canonical-host-ownership-v1";
     /// <summary>仅有限三个示例根域的排除规则版本。</summary>
@@ -46,13 +46,13 @@ public static class CitationDomainRules
         new("linkedin.com", CitationWebsiteCategory.SocialMedia),
         new("youtube.com", CitationWebsiteCategory.Video),
         new("github.com", CitationWebsiteCategory.Other),
-        new("amazon.com", CitationWebsiteCategory.Other),
-        new("amazon.co.uk", CitationWebsiteCategory.Other),
-        new("amazon.de", CitationWebsiteCategory.Other),
-        new("amazon.co.jp", CitationWebsiteCategory.Other),
-        new("ebay.com", CitationWebsiteCategory.Other),
-        new("ebay.co.uk", CitationWebsiteCategory.Other),
-        new("ebay.de", CitationWebsiteCategory.Other),
+        new("amazon.com", CitationWebsiteCategory.Ecommerce),
+        new("amazon.co.uk", CitationWebsiteCategory.Ecommerce),
+        new("amazon.de", CitationWebsiteCategory.Ecommerce),
+        new("amazon.co.jp", CitationWebsiteCategory.Ecommerce),
+        new("ebay.com", CitationWebsiteCategory.Ecommerce),
+        new("ebay.co.uk", CitationWebsiteCategory.Ecommerce),
+        new("ebay.de", CitationWebsiteCategory.Ecommerce),
         new("trustpilot.com", CitationWebsiteCategory.Other),
         new("g2.com", CitationWebsiteCategory.Other),
         new("prnewswire.com", CitationWebsiteCategory.NewsMedia),
@@ -64,6 +64,19 @@ public static class CitationDomainRules
         new("theguardian.com", CitationWebsiteCategory.NewsMedia),
         new("techcrunch.com", CitationWebsiteCategory.NewsMedia)
     ];
+
+    private static readonly (string Suffix, CitationWebsiteCategory Category)[] SuffixRules =
+    [
+        (".edu", CitationWebsiteCategory.Education),
+        (".edu.cn", CitationWebsiteCategory.Education),
+        (".ac.cn", CitationWebsiteCategory.Education),
+        (".gov", CitationWebsiteCategory.GovernmentNonprofit),
+        (".gov.cn", CitationWebsiteCategory.GovernmentNonprofit)
+    ];
+
+    /// <summary>绑定分类算法及该快照所用字典的版本标识。</summary>
+    public static string CategoryRulesVersion(CitationDomainTypeIndex index)
+        => $"{CategoryVersion}+d:{index.Digest[..16]}";
 
     /// <summary>统一引用和配置域名的 ASCII 主机键；不合并普通子域名。</summary>
     public static string? CanonicalHost(string? host, bool alreadyCanonical = false)
@@ -123,9 +136,9 @@ public static class CitationDomainRules
                 match.Term.Kind, configuration.IncludeSubdomains, configuration.Version), null);
     }
 
-    /// <summary>每个域名一次分类；主机规则优先，官网声明仅作用于精确主域。</summary>
+    /// <summary>依次按主机规则、冻结品牌主域、域名字典和专用后缀分类，返回本次命中依据。</summary>
     public static (CitationWebsiteCategory Category, CitationCategoryBasis Basis) Category(
-        string host, SubjectConfiguration configuration)
+        string host, SubjectConfiguration configuration, CitationDomainTypeIndex? index = null)
     {
         var matches = HostRules.Where(r => host == r.Host || r.Children && host.EndsWith('.' + r.Host, StringComparison.Ordinal))
             .OrderByDescending(r => r.Host.Length).ToArray();
@@ -136,13 +149,17 @@ public static class CitationDomainRules
                 return (CitationWebsiteCategory.Unclassified, new("conflicting-host-rules", "主机规则存在冲突，保守保留未分类。"));
             return (matches[0].Category, new("host:" + matches[0].Host, "维护的主机类型规则，非人工认证。"));
         }
-        if (host.EndsWith(".edu", StringComparison.Ordinal))
-            return (CitationWebsiteCategory.Education, new("type:.edu", "教育专用域类型规则。"));
-        if (host.EndsWith(".gov", StringComparison.Ordinal))
-            return (CitationWebsiteCategory.GovernmentNonprofit, new("type:.gov", "政府专用域类型规则。"));
         if (configuration.IsComplete && configuration.Terms.Any(t => t.SubjectId == configuration.BrandId
             && t.SubjectType == "brand" && t.Kind == "primary_domain" && CanonicalHost(t.Key) == host))
             return (CitationWebsiteCategory.Corporate, new("frozen-primary-domain", "冻结品牌配置明确声明的官方主域。"));
+        if (index?.Match(host) is { EffectiveWebsiteCategory: { } category } rule)
+        {
+            var domain = CitationDomainTypeIndex.Normalize(rule.Domain);
+            return (category, new($"dictionary:{domain}", $"命中域名字典中的 {domain} 规则。"));
+        }
+        foreach (var (suffix, suffixCategory) in SuffixRules)
+            if (host.EndsWith(suffix, StringComparison.Ordinal))
+                return (suffixCategory, new($"type:{suffix}", $"域名使用 {suffix} 专用后缀。"));
         return (CitationWebsiteCategory.Unclassified, new("insufficient-evidence", "当前冻结规则没有可靠网站类型依据。"));
     }
 
@@ -229,6 +246,7 @@ public sealed class CitationDomainAccumulator
     private sealed class UrlCount(string host) { public string Host { get; } = host; public long Events; public long Answers; public Guid? LastCheck; }
     private readonly SubjectConfiguration configuration;
     private readonly IReadOnlyList<AnalyticsCheckFact> candidates;
+    private readonly CitationDomainTypeIndex index;
     private readonly Dictionary<Guid, AnalyticsCheckFact> eligible;
     private readonly CitationDomainEventGate gate;
     private readonly Action<CitationDomainCountedEvent>? onCounted;
@@ -241,14 +259,17 @@ public sealed class CitationDomainAccumulator
     /// <param name="configuration">冻结品牌配置。</param>
     /// <param name="urlVersion">发布 URL 规范化版本。</param>
     /// <param name="onCounted">可选：每个计入有效外部事件的事件回调（域名详情、按平台排名复用同一判定）。</param>
+    /// <param name="index">本次投影绑定的域名字典。</param>
     public CitationDomainAccumulator(IReadOnlyList<AnalyticsCheckFact> candidates,
-        SubjectConfiguration configuration, string urlVersion, Action<CitationDomainCountedEvent>? onCounted = null)
+        SubjectConfiguration configuration, string urlVersion, Action<CitationDomainCountedEvent>? onCounted = null,
+        CitationDomainTypeIndex? index = null)
     {
         if (urlVersion is not (DetailedAnalyticsRules.UrlV1 or DetailedAnalyticsRules.UrlV2))
             throw new ArgumentException("不支持的 URL 规范化版本。", nameof(urlVersion));
         this.candidates = candidates;
         this.configuration = configuration;
         this.onCounted = onCounted;
+        this.index = index ?? CitationDomainTypeIndex.Empty;
         eligible = CitationDomainEventGate.Eligible(candidates, configuration);
         gate = new CitationDomainEventGate(eligible, configuration);
     }
@@ -278,7 +299,7 @@ public sealed class CitationDomainAccumulator
         var total = domains.Values.Sum(d => d.Events);
         var rows = domains.Select(pair =>
         {
-            var category = CitationDomainRules.Category(pair.Key, configuration);
+            var category = CitationDomainRules.Category(pair.Key, configuration, index);
             var ownership = CitationDomainRules.Ownership(pair.Key, configuration, alreadyCanonical: true);
             return new CitationDomainSummaryRow(pair.Key, category.Category, category.Basis,
                 ownership.Ownership, ownership.Basis, pair.Value.Events, CitationDomainRatio.Of(pair.Value.Events, total),

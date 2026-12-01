@@ -123,11 +123,11 @@ public sealed partial class AppSiteTargetsSqlTests
             .Single(b => b.SiteId == follower);
         Assert.Equal(new SiteTargetWrite("app_collector", "kimi", "app", "CN", "zh-CN", true, AnswerMode.Fast, MonitoringFrequency.Weekly), Assert.Single(materialized.Targets));
 
-        // Rejected saves keep the stored default: unavailable platform (with the reason), non-weekly frequency, 21 API cells.
+        // Rejected saves keep the stored default: unavailable platform (with the reason), an undefined frequency, 21 API cells.
         (TeamMonitoringCellWrite[] Cells, string Code)[] invalid =
         [
             ([new("cloro", "chatgpt"), new("app_collector", "ernie", null, MonitoringFrequency.Weekly)], "TARGET_NOT_ALLOWED"),
-            ([new("app_collector", "doubao")], MonitoringFrequencyRules.FrequencyInvalid),
+            ([new("app_collector", "doubao", null, (MonitoringFrequency)9)], MonitoringFrequencyRules.FrequencyInvalid),
             ([.. Enumerable.Repeat(new TeamMonitoringCellWrite("cloro", "chatgpt"), 21), .. apps], "MONITORING_TOO_LARGE"),
         ];
         foreach (var (cells, code) in invalid)

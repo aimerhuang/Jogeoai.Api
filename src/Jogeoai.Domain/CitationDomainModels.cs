@@ -3,6 +3,7 @@ using System.Text.Json.Serialization;
 namespace Jogeoai.Domain;
 
 /// <summary>网站类型，与当前品牌归属相互独立。</summary>
+[JsonConverter(typeof(JsonStringEnumConverter<CitationWebsiteCategory>))]
 public enum CitationWebsiteCategory
 {
     /// <summary>企业或品牌官网。</summary>
@@ -23,6 +24,8 @@ public enum CitationWebsiteCategory
     [JsonStringEnumMemberName("video")] Video,
     /// <summary>社交媒体。</summary>
     [JsonStringEnumMemberName("social_media")] SocialMedia,
+    /// <summary>电商/B2B 平台。</summary>
+    [JsonStringEnumMemberName("ecommerce")] Ecommerce,
     /// <summary>已识别的其他类型。</summary>
     [JsonStringEnumMemberName("other")] Other,
     /// <summary>依据不足，未分类。</summary>
@@ -64,7 +67,7 @@ public sealed record CitationDomainRatio(long Numerator, long Denominator, doubl
 /// <param name="SubjectConfigVersion">冻结品牌配置版本。</param>
 /// <param name="ConfigurationOutdated">当前配置是否已不同于冻结配置。</param>
 /// <param name="ProjectionVersion">汇总投影版本。</param>
-/// <param name="WebsiteCategoryRulesVersion">网站分类规则版本。</param>
+/// <param name="WebsiteCategoryRulesVersion">网站分类规则版本及本快照使用的域名字典摘要。</param>
 /// <param name="OwnershipRulesVersion">归属与主机规范化版本。</param>
 /// <param name="PlaceholderRulesVersion">有限占位排除规则版本。</param>
 /// <param name="UrlNormalizationVersion">发布使用的 URL 规范化版本。</param>
@@ -91,7 +94,7 @@ public sealed record CitationOwnershipBasis(Guid BrandId, string BrandName, stri
     string DomainKind, bool IncludeSubdomains, int SubjectConfigVersion);
 
 /// <summary>可追溯的网站类别依据。</summary>
-/// <param name="RuleId">当前版本中稳定的规则标识。</param>
+/// <param name="RuleId">当前版本中稳定的规则标识，注明主机、品牌主域、字典域名、专用后缀或依据不足。</param>
 /// <param name="Description">中文规则说明，不代表人工认证。</param>
 public sealed record CitationCategoryBasis(string RuleId, string Description);
 
@@ -106,7 +109,7 @@ public sealed record CitationCategoryBasis(string RuleId, string Description);
 public sealed record CitationDomainMetrics(long EligibleAnswers, long CitationEvents, long DistinctDomains,
     long OwnedCitationEvents, long UnknownOwnershipEvents, CitationDomainRatio OwnedEventShare, long DistinctUrls);
 
-/// <summary>完整十一类别中的一项，零值也返回。</summary>
+/// <summary>完整网站类型分布中的一项，零值也返回。</summary>
 /// <param name="WebsiteCategory">网站类别。</param>
 /// <param name="CitationEvents">该类别有效事件数。</param>
 /// <param name="EventShare">占全部有效事件的比例。</param>
@@ -132,7 +135,7 @@ public sealed record CitationDomainQuality(long CandidateAnswers, long Collectio
 /// <summary>首页域名汇总，不受域名表筛选影响。</summary>
 /// <param name="Meta">快照与规则版本。</param>
 /// <param name="Metrics">完整母集指标。</param>
-/// <param name="CategoryDistribution">完整十一类分布。</param>
+/// <param name="CategoryDistribution">全部网站类型的分布，含电商/B2B 平台和未分类。</param>
 /// <param name="Quality">排除计数及限制。</param>
 public sealed record CitationDomainSummaryView(CitationDomainMeta Meta, CitationDomainMetrics Metrics,
     IReadOnlyList<CitationCategoryDistribution> CategoryDistribution, CitationDomainQuality Quality);

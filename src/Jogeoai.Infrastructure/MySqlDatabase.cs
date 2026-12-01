@@ -34,4 +34,18 @@ public sealed class MySqlDatabase(string connectionString)
     }
 
     internal MySqlConnection CreateConnection() => new(connectionString);
+
+    /// <summary>Process-local cache key of this database (server, port and schema; never the credentials).</summary>
+    internal string CacheKey { get; } = BuildCacheKey(connectionString);
+
+    private static string BuildCacheKey(string connectionString)
+    {
+        try
+        {
+            var builder = new MySqlConnectionStringBuilder(connectionString);
+            return $"{builder.Server}:{builder.Port}/{builder.Database}";
+        }
+        catch (Exception exception) when (exception is ArgumentException or FormatException or InvalidOperationException)
+        { return "invalid"; }
+    }
 }

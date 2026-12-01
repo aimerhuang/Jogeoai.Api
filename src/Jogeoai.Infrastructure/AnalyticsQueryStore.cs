@@ -9,14 +9,20 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>统一时间、来源、发布版本及水位的核心指标查询。</summary>
-public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysisStore analysisStore) : IAnalyticsQueryStore
+public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysisStore analysisStore,
+    ICitationDomainTypeStore? domainTypes = null) : IAnalyticsQueryStore
 {
+    private readonly ICitationDomainTypeStore citationTypes = domainTypes ?? new CitationDomainTypeStore(database);
+
     private sealed record Snapshot(string Token, Guid TenantId, Guid SiteId, Guid ReleaseId,
         int AnalysisVersion, int SubjectConfigVersion, int CurrentConfigVersion, string SubjectSnapshot,
         AnalyticsFilter Filter, long ArrivalWatermark, long AnalysisWatermark,
         DateTimeOffset AsOf, DateTimeOffset ExpiresAt);
+    // Facts are the metric population: the snapshot filter without the models it froze as disabled (ExcludedEngines, 057).
+    // RecordFacts are the answer-record population: the same filter including those models (records list and detail keep them).
+    // Both are the same list instance when the snapshot excludes nothing.
     private sealed record Prepared(Snapshot Snapshot, SubjectConfiguration Configuration,
-        IReadOnlyList<AnalyticsCheckFact> Facts, TimeZoneInfo Zone, AnalyticsMeta Meta);
+        IReadOnlyList<AnalyticsCheckFact> Facts, TimeZoneInfo Zone, AnalyticsMeta Meta, IReadOnlyList<AnalyticsCheckFact> RecordFacts);
     private sealed record PageCursor(string SnapshotHash, string Kind, string Scope, int Offset);
 
     // 可以显式筛选的 Provider：八个默认来源加 App 渠道。App 只在请求明确指定时出现，不在任何默认集合里（DefaultProviders 不含它）。
@@ -439,7 +445,8 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var configuration = SubjectConfiguration.Parse(siteId, snapshot.SubjectConfigVersion, snapshot.SubjectSnapshot);
         if (snapshot.Filter.SubjectIds.Any(id => configuration.Subjects.All(subject => subject.Id != id)))
             throw Error("RESOURCE_NOT_FOUND", "主体不存在。", 404);
-        var facts = await LoadFactsAsync(snapshot, configuration, cancellationToken);
+        var recordFacts = await LoadFactsAsync(snapshot, configuration, cancellationToken, includeExcluded: true);
+        var facts = ExcludeEngines(recordFacts, snapshot.Filter);
         var zone = TimeZoneInfo.FindSystemTimeZoneById(snapshot.Filter.TimeZone);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -471,7 +478,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             snapshot.SubjectConfigVersion < snapshot.CurrentConfigVersion,
             snapshot.AsOf, snapshot.ExpiresAt, facts.Select(f => f.CapturedAt).Max(),
             updated, snapshot.ArrivalWatermark, snapshot.AnalysisWatermark, pending, failed, missingTime);
-        var prepared = new Prepared(snapshot, configuration, facts, zone, meta);
+        var prepared = new Prepared(snapshot, configuration, facts, zone, meta, recordFacts);
         RememberPrepared(prepared);
         return prepared;
     }
@@ -520,6 +527,8 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                 reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetString(4),
                 filter, reader.GetInt64(6), reader.GetInt64(7), Utc(reader.GetDateTime(8)), Utc(reader.GetDateTime(9)));
         }
+        // 057: models disabled system-wide (process cache, 30 s) are frozen into the new snapshot; read before any lock is taken.
+        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         // Prompt 写入也先锁 sites；共享这把锁后，版本提交与快照 asOf 有确定顺序。
         await using (var siteFence = new MySqlCommand("""
@@ -568,7 +577,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             analysis = reader.GetInt64(1);
             asOf = Utc(reader.GetDateTime(2));
         }
-        var filterNew = NormalizeFilter(request, defaultZone, asOf);
+        var filterNew = WithExcludedEngines(NormalizeFilter(request, defaultZone, asOf), disabled);
         var filterJson = JsonSerializer.Serialize(filterNew);
         var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
         var expiry = asOf.AddMinutes(15);
@@ -597,8 +606,9 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             configVersion, currentConfigVersion, subjectSnapshot, filterNew, arrival, analysis, asOf, expiry);
     }
 
+    // includeExcluded = false (every metric caller) also drops the models frozen in the snapshot's ExcludedEngines.
     private async Task<IReadOnlyList<AnalyticsCheckFact>> LoadFactsAsync(Snapshot snapshot,
-        SubjectConfiguration configuration, CancellationToken cancellationToken)
+        SubjectConfiguration configuration, CancellationToken cancellationToken, bool includeExcluded = false)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -644,7 +654,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                     ParseArray(NullString(reader, 19)), NullString(reader, 20), NullString(reader, 21) ?? "",
                     NullString(reader, 22) ?? "unknown", NullString(reader, 23),
                     reader.IsDBNull(24) ? null : reader.GetInt32(24));
-                if (MatchesFilter(row, snapshot.Filter)) rows.Add(row);
+                if (MatchesFilter(row, snapshot.Filter) && (includeExcluded || !IsExcludedEngine(row, snapshot.Filter))) rows.Add(row);
             }
         }
         if (rows.Count == 0) return rows;
@@ -724,6 +734,23 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             || includeSubdomains && domain.EndsWith('.' + d, StringComparison.Ordinal));
     }
 
+    /// <summary>
+    /// 冻结停用模型（057）：没有停用的模型时原样返回同一个筛选（ExcludedEngines 为空，JSON 中不出现，快照形状与之前逐字节一致）。
+    /// </summary>
+    internal static AnalyticsFilter WithExcludedEngines(AnalyticsFilter filter, IReadOnlySet<string> disabled)
+        => disabled.Count == 0 ? filter : filter with { ExcludedEngines = disabled.Order(StringComparer.Ordinal).ToArray() };
+
+    /// <summary>事实的模型是否被快照冻结为停用（只用于指标；回答记录列表与详情不看它）。</summary>
+    internal static bool IsExcludedEngine(AnalyticsCheckFact fact, AnalyticsFilter filter)
+        => filter.ExcludedEngines is { Count: > 0 } excluded && excluded.Contains(fact.Engine, StringComparer.Ordinal);
+
+    /// <summary>指标口径：去掉快照冻结为停用的模型的事实；没有可去掉的事实时原样返回同一个列表。</summary>
+    internal static IReadOnlyList<AnalyticsCheckFact> ExcludeEngines(IReadOnlyList<AnalyticsCheckFact> facts, AnalyticsFilter filter)
+        => filter.ExcludedEngines is not { Count: > 0 } || !facts.Any(f => IsExcludedEngine(f, filter))
+            ? facts : facts.Where(f => !IsExcludedEngine(f, filter)).ToArray();
+
+    // Answer-record membership (records list, record and check detail). ExcludedEngines is deliberately not part of it: a model
+    // disabled system-wide keeps its historical answers in the records list (057, D1); every metric drops them (IsExcludedEngine).
     private static bool MatchesFilter(AnalyticsCheckFact fact, AnalyticsFilter filter)
         => (filter.Providers.Count == 0 || filter.Providers.Contains(fact.Provider))
         && (filter.Engines.Count == 0 || filter.Engines.Contains(fact.Engine))

@@ -9,7 +9,8 @@ namespace Jogeoai.Infrastructure;
 public sealed partial class AnalyticsQueryStore
 {
     private const string CitationProjectionKind = "citation-domain-summary";
-    private sealed record CitationPrepared(Prepared Base, CitationDomainMeta Meta, CitationDomainProjection Projection);
+    private sealed record CitationPrepared(Prepared Base, CitationDomainMeta Meta, CitationDomainProjection Projection,
+        CitationDomainTypeIndex Dictionary);
     private static readonly JsonSerializerOptions CitationEnumJson = new()
     { Converters = { new JsonStringEnumConverter() } };
 
@@ -47,14 +48,24 @@ public sealed partial class AnalyticsQueryStore
     {
         var sources = CitationChannelSources.Parse(channel);
         // Explicitly independent from the legacy cloro-only analytics defaults.
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, request with
-        {
-            Providers = sources.Providers,
-            CaptureModes = sources.CaptureModes,
-            EvidenceClasses = ["api_response", "observed_surface", "unknown"],
-            AggregationMode = "observed"
-        }, snapshotToken, sources, cancellationToken);
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, CitationSummaryRequest(request, sources),
+            snapshotToken, sources, cancellationToken);
         return new(data.Meta, data.Projection.Metrics, data.Projection.Categories, data.Projection.Quality);
+    }
+
+    private static AnalyticsFilterRequest CitationSummaryRequest(AnalyticsFilterRequest request, CitationChannelSources sources)
+        => request with { Providers = sources.Providers, CaptureModes = sources.CaptureModes,
+            EvidenceClasses = ["api_response", "observed_surface", "unknown"], AggregationMode = "observed" };
+
+    /// <inheritdoc />
+    public async Task<(CitationDomainMeta Meta, IReadOnlyList<CitationDomainSummaryRow> Domains, CitationDomainTypeIndex Dictionary)>
+        CitationDomainsForRecommendationsAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
+            CancellationToken cancellationToken = default)
+    {
+        var sources = CitationChannelSources.Parse(null);
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, CitationSummaryRequest(request, sources),
+            null, sources, cancellationToken, allowCoarseDictionary: true);
+        return (data.Meta, data.Projection.Domains, data.Dictionary);
     }
 
     /// <inheritdoc />
@@ -173,7 +184,7 @@ public sealed partial class AnalyticsQueryStore
     /// <param name="onCounted">可选：同一次流式投影中每个计入有效外部事件的回调，与域名榜共用同一判定。</param>
     private async Task<CitationPrepared> PrepareCitationDomainsAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? token, CitationChannelSources sources, CancellationToken cancellationToken,
-        Action<CitationDomainCountedEvent>? onCounted = null)
+        Action<CitationDomainCountedEvent>? onCounted = null, bool allowCoarseDictionary = false)
     {
         var data = await PrepareDetailedAsync(tenantId, siteId, request, token, cancellationToken);
         var filter = data.Snapshot.Filter;
@@ -187,9 +198,10 @@ public sealed partial class AnalyticsQueryStore
             throw Error("INVALID_FILTER", sources.Channel == CollectionChannel.App
                 ? "域名汇总快照只接受 App 渠道下的时间与模型范围；快照的渠道与 channel 参数必须一致。"
                 : "域名汇总快照只接受全来源下的时间与模型范围。", 400);
-        var meta = await BindCitationProjectionAsync(data.Snapshot, data.Meta.DataUpdatedAt, cancellationToken);
+        var (meta, dictionary) = await BindCitationProjectionAsync(data.Snapshot, data.Meta.DataUpdatedAt,
+            cancellationToken, newSnapshot: token is null, allowCoarseDictionary: allowCoarseDictionary);
         var (facts, projection, integrityUnproven) = await ProjectCitationDomainsAsync(data.Snapshot, data.Facts,
-            data.Configuration, meta.UrlNormalizationVersion, cancellationToken, onCounted);
+            data.Configuration, meta.UrlNormalizationVersion, dictionary, cancellationToken, onCounted);
         data = data with { Facts = facts };
         if (integrityUnproven > 0)
             projection = projection with
@@ -200,20 +212,20 @@ public sealed partial class AnalyticsQueryStore
                     $"{integrityUnproven} 条历史 detail-v1 回答的引用事件键与已存规范化 URL 不一致，无法证明域名口径；整条回答计入分析未完成，不按零引用统计，原始回答仍可阅读。"]
                 }
             };
-        return new(data, meta, projection);
+        return new(data, meta, projection, dictionary);
     }
 
     /// <summary>One window's population S projection; current and previous windows share it verbatim.</summary>
     private async Task<(IReadOnlyList<AnalyticsCheckFact> Facts, CitationDomainProjection Projection, long IntegrityUnproven)>
         ProjectCitationDomainsAsync(Snapshot snapshot, IReadOnlyList<AnalyticsCheckFact> coreFacts,
-            SubjectConfiguration configuration, string urlVersion, CancellationToken cancellationToken,
+            SubjectConfiguration configuration, string urlVersion, CitationDomainTypeIndex dictionary, CancellationToken cancellationToken,
             Action<CitationDomainCountedEvent>? onCounted = null)
     {
         var completed = await LoadDetailedCompletionChecksAsync(snapshot, null, cancellationToken);
         var integrityUnproven = coreFacts.LongCount(f => CitationDomainRules.IsEligible(f, configuration)
             && completed.IntegrityUnproven.Contains(f.CheckId));
         var facts = MarkUnprovenDetailedPending(coreFacts, completed);
-        var accumulator = new CitationDomainAccumulator(facts, configuration, urlVersion, onCounted);
+        var accumulator = new CitationDomainAccumulator(facts, configuration, urlVersion, onCounted, dictionary);
         // ORDER BY e.check_id below is part of the accumulator's bounded-memory contract.
         await foreach (var item in ReadCitationDomainEventsAsync(snapshot, false, cancellationToken))
             accumulator.Add(item);
@@ -243,7 +255,7 @@ public sealed partial class AnalyticsQueryStore
         var previousFilter = data.Base.Snapshot.Filter with { From = data.Meta.PreviousFrom, To = data.Meta.PreviousTo };
         var previousFacts = await CachedPreviousFactsAsync(data.Base, previousFilter, CancellationToken.None);
         var (_, projection, _) = await ProjectCitationDomainsAsync(data.Base.Snapshot with { Filter = previousFilter },
-            previousFacts, data.Base.Configuration, data.Meta.UrlNormalizationVersion, CancellationToken.None);
+            previousFacts, data.Base.Configuration, data.Meta.UrlNormalizationVersion, data.Dictionary, CancellationToken.None);
         return projection.Domains.ToDictionary(d => d.Domain, d => d.Rank, StringComparer.Ordinal);
     }
 
@@ -312,8 +324,35 @@ public sealed partial class AnalyticsQueryStore
             yield return new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetInt32(2));
     }
 
-    private async Task<CitationDomainMeta> BindCitationProjectionAsync(Snapshot snapshot,
-        DateTimeOffset? updatedAt, CancellationToken cancellationToken)
+    private async Task<(CitationDomainMeta Meta, CitationDomainTypeIndex Dictionary)> BindCitationProjectionAsync(
+        Snapshot snapshot, DateTimeOffset? updatedAt, CancellationToken cancellationToken,
+        bool newSnapshot = false, bool allowCoarseDictionary = false)
+    {
+        CitationDomainTypeIndex dictionary;
+        try
+        {
+            // 新令牌用库中当前规则，避免整体刷新回到旧缓存实例后再次拿到过期摘要。
+            dictionary = await citationTypes.LoadWebsiteCategoriesAsync(newSnapshot, cancellationToken);
+        }
+        catch (CollectorStoreException error) when (allowCoarseDictionary && error.Code == "CITATION_PROJECTION_SCHEMA_NOT_MIGRATED")
+        {
+            // 推荐只用 034 粗类和平台信息；旧库仍可在同一母集上排名。
+            dictionary = await citationTypes.LoadAsync(cancellationToken);
+        }
+        var version = CitationDomainRules.CategoryRulesVersion(dictionary);
+        var meta = await ReadCitationProjectionMetaAsync(snapshot, updatedAt, version, cancellationToken);
+        if (meta.WebsiteCategoryRulesVersion != version)
+        {
+            // 另一个实例可能用更新的字典绑定了令牌。本次投影必须只使用与持久化摘要匹配的索引。
+            dictionary = await citationTypes.LoadWebsiteCategoriesAsync(true, cancellationToken);
+            if (meta.WebsiteCategoryRulesVersion != CitationDomainRules.CategoryRulesVersion(dictionary))
+                throw Error("SNAPSHOT_REFRESH_REQUIRED", "引用域名分类字典已更新，请整体刷新。", 409);
+        }
+        return (meta, dictionary);
+    }
+
+    private async Task<CitationDomainMeta> ReadCitationProjectionMetaAsync(Snapshot snapshot,
+        DateTimeOffset? updatedAt, string categoryVersion, CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -352,7 +391,7 @@ public sealed partial class AnalyticsQueryStore
             insert.Parameters.AddWithValue("@hash", Hash(snapshot.Token));
             insert.Parameters.AddWithValue("@kind", CitationProjectionKind);
             insert.Parameters.AddWithValue("@projection", CitationDomainRules.ProjectionVersion);
-            insert.Parameters.AddWithValue("@category", CitationDomainRules.CategoryVersion);
+            insert.Parameters.AddWithValue("@category", categoryVersion);
             insert.Parameters.AddWithValue("@ownership", CitationDomainRules.OwnershipVersion);
             insert.Parameters.AddWithValue("@placeholder", CitationDomainRules.PlaceholderVersion);
             insert.Parameters.AddWithValue("@url", urlVersion);
@@ -371,7 +410,7 @@ public sealed partial class AnalyticsQueryStore
             if (!await reader.ReadAsync(cancellationToken))
                 throw Error("SNAPSHOT_EXPIRED", "快照已过期，请整体刷新。", 409);
             if (reader.GetString(0) != CitationDomainRules.ProjectionVersion
-                || reader.GetString(1) != CitationDomainRules.CategoryVersion
+                || !reader.GetString(1).StartsWith(CitationDomainRules.CategoryVersion + "+d:", StringComparison.Ordinal)
                 || reader.GetString(2) != CitationDomainRules.OwnershipVersion
                 || reader.GetString(3) != CitationDomainRules.PlaceholderVersion || reader.GetString(4) != urlVersion)
                 throw Error("SNAPSHOT_REFRESH_REQUIRED", "当前部署不支持此快照绑定的引用规则，请整体刷新。", 409);
@@ -458,7 +497,7 @@ public sealed partial class AnalyticsQueryStore
         var configuration = SubjectConfiguration.Parse(siteId, snapshot.SubjectConfigVersion, snapshot.SubjectSnapshot);
         try
         {
-            var meta = await BindCitationProjectionAsync(snapshot, null, cancellationToken);
+            var (meta, _) = await BindCitationProjectionAsync(snapshot, null, cancellationToken);
             var complete = await LoadDetailedCompletionChecksAsync(snapshot, checkId, cancellationToken);
             var available = detail.Status == "succeeded" && detail.AnswerPresent
                 && detail.Analysis is { Status: "completed", ConfigurationMissing: false } && configuration.IsComplete

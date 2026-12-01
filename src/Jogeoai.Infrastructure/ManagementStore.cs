@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Jogeoai.Providers.Abstractions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
@@ -15,8 +16,10 @@ namespace Jogeoai.Infrastructure;
 /// <param name="providerSettings">可选的 API 回答 Provider 设置店；提供时目录中的豆包与 DeepSeek API 可用性由各自设置行决定，否则为不可用。</param>
 /// <param name="logger">可选日志；站点目标保存后凌晨监控计划同步失败时记录警告。</param>
 /// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放。</param>
+/// <param name="cloroKeyPool">可选的 Cloro key 池配置（Cloro:KeyPool），目录按其余额阈值判定 key 是否可选；不提供时阈值为 0。</param>
 public sealed partial class ManagementStore(MySqlDatabase database, IAnswerProviderSettingsStore? providerSettings = null,
-    ILogger<ManagementStore>? logger = null, IOptions<AppChannelOptions>? appChannel = null) : IManagementStore
+    ILogger<ManagementStore>? logger = null, IOptions<AppChannelOptions>? appChannel = null,
+    IOptions<CloroKeyPoolOptions>? cloroKeyPool = null) : IManagementStore
 {
     // design 6.1: closed for everyone unless the tenant is listed in Collector:AppTenantIds.
     private bool AppOpen(Guid tenantId) => appChannel?.Value.IsOpen(tenantId) == true;

@@ -182,11 +182,13 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
             options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
         // 与 Program.cs 相同的解析、拒绝响应与策略注册；另加一个 1 小时窗口的测试策略，用来核对其他策略共用同一个拒绝响应。
         var permitPerMinute = CollectorRateLimit.ParsePermitPerMinute(builder.Configuration);
+        var activationPermitPerMinute = CollectorRateLimit.ParseActivationPermitPerMinute(builder.Configuration);
         builder.Services.AddRateLimiter(options =>
         {
             options.OnRejected = RateLimitRejection.WriteAsync;
             options.AddMcpTokenPolicy();
             options.AddCollectorInternalPolicy(permitPerMinute);
+            options.AddCollectorActivationPolicy(activationPermitPerMinute);
             options.AddPolicy(HourlyPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
                 context.Connection.RemoteIpAddress?.ToString() ?? "unknown", _ => new FixedWindowRateLimiterOptions
                 { PermitLimit = 1, Window = TimeSpan.FromHours(1), QueueLimit = 0 }));

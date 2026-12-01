@@ -71,8 +71,13 @@ public sealed record CloroKeyView(Guid Id, string AccountLabel, string KeyHint, 
 /// <param name="EarliestCycleResetsAt">启用账号中最早的未来周期重置时间。</param>
 /// <param name="NextAvailableAt">不可用账号中最早恢复的 UTC 时间。</param>
 /// <param name="Status">池状态：正常、余额偏低或已耗尽。</param>
+/// <param name="UnavailableReason">
+/// 国外模型因 key 池不可用的原因（CLORO_KEYS_EXHAUSTED：额度已用完；CLORO_KEYS_INVALID：key 全部无效）。没有启用的 key、
+/// 有可选 key，或有仅在冷却期内的 key 时为空。与服务目录对国外模型的判定相同。
+/// </param>
 public sealed record CloroKeyPoolSummary(int TotalKeys, int AvailableKeys, int ExhaustedKeys, int CoolingKeys, int InvalidKeys,
-    decimal? KnownCreditsRemaining, DateTimeOffset? EarliestCycleResetsAt, DateTimeOffset? NextAvailableAt, CloroKeyPoolStatus Status);
+    decimal? KnownCreditsRemaining, DateTimeOffset? EarliestCycleResetsAt, DateTimeOffset? NextAvailableAt, CloroKeyPoolStatus Status,
+    CollectionTargetUnavailableReason? UnavailableReason = null);
 
 /// <summary>录入一个 Cloro 账号的命令。</summary>
 /// <param name="AccountLabel">账号名称，唯一，最长 64 字符。</param>

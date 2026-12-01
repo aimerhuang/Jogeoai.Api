@@ -88,6 +88,31 @@ public static class MonitoringMatrix
         return new(promptIds, union, sampleCount, promptTargets.Length == 0 ? null : promptTargets);
     }
 
+    /// <summary>从冻结选择中去掉某个 Provider 的全部目标；规则同 <see cref="WithoutTargets"/>。</summary>
+    /// <param name="selection">冻结选择。</param>
+    /// <param name="provider">Provider 标识（不区分大小写）。</param>
+    public static CollectionScheduleSelection WithoutProvider(CollectionScheduleSelection selection, string provider)
+        => WithoutTargets(selection, t => string.Equals(t.Provider, provider, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 从冻结选择中去掉满足条件的目标（例如 Cloro 积分池耗尽时的全部 Cloro 目标）。all 提问仍为 all，custom 提问的范围只去掉这些目标键，
+    /// 再按 <see cref="BuildSelection"/> 重建；范围被清空的提问不再产生检测。没有命中任何目标时原样返回同一个选择。
+    /// 剩余检测数可能为 0，由调用方判定。
+    /// </summary>
+    /// <param name="selection">冻结选择。</param>
+    /// <param name="remove">要去掉的目标。</param>
+    public static CollectionScheduleSelection WithoutTargets(CollectionScheduleSelection selection, Func<CloroVisibilityTarget, bool> remove)
+    {
+        var kept = selection.Targets.Where(t => !remove(t)).ToArray();
+        if (kept.Length == selection.Targets.Count) return selection;
+        if (selection.PromptTargets is not { Count: > 0 }) return selection with { Targets = kept };
+        var keptKeys = kept.Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
+        var scopes = ScopeMap(selection.PromptTargets);
+        var prompts = selection.PromptIds.Select(id => new MonitoringPromptScope(id,
+            scopes?.GetValueOrDefault(id)?.Where(keptKeys.Contains).ToArray())).ToArray();
+        return BuildSelection(prompts, kept, selection.SampleCount);
+    }
+
     /// <summary>
     /// 从冻结选择中去掉指定的「提问 × 目标键」（例如当天已立即采集过的组合）。只有被去掉目标的提问改为剩余目标的自定义范围，
     /// 其余提问保持原范围（all 仍为 all）；没有剩余目标的提问被剔除，再按 <see cref="BuildSelection"/> 重建。

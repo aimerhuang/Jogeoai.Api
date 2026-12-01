@@ -1,8 +1,10 @@
 namespace Jogeoai.Domain;
 
 /// <summary>一个 App 周期的采集统计（GET /sites/{siteId}/app-collection/status）。</summary>
-/// <param name="StartsAt">周期开始（UTC）：该周期起始日计划时区 09:11 的时隙。</param>
-/// <param name="EndsAt">周期截止（UTC）：开始后 7 天，即下一个周期的开始；到点仍未成功的检测记为未采集。</param>
+/// <param name="StartsAt">周期开始（UTC）：该目标按其采集频率到期的 App 时隙（计划时区 09:11，2次/天 还有 21:11）；
+/// 由即时采集开始的周期为即时采集的时刻。</param>
+/// <param name="EndsAt">周期截止（UTC）：该目标按其采集频率的下一个到期时隙，即下一个周期的开始（2次/天 为半天后，1次/天、每2天1次、
+/// 每3天1次、1次/周 分别为 1、2、3、7 天后）；到点仍未成功的检测记为未采集。</param>
 /// <param name="RunCreated">该周期是否已为这个目标展开了周期 Run。为 false 时下面的检测数都是 0，被排除的提问是按当前的提问在读取时现算的。</param>
 /// <param name="SkipCode">该周期的时隙被跳过时的原因码（例如 APP_CHANNEL_NOT_OPEN、SCHEDULE_DISABLED、MONITORING_SELECTION_EMPTY、
 /// APP_PLATFORM_UNAVAILABLE）；时隙未跳过或尚未生成时为空。</param>
@@ -23,7 +25,7 @@ public sealed record AppCollectionCycleStatus(DateTimeOffset StartsAt, DateTimeO
 /// <param name="DisplayName">平台显示名。</param>
 /// <param name="TargetKey">目标键。</param>
 /// <param name="Availability">平台的 App 入口当前是否可用：available 或 unavailable（不可用时不再展开任务）。</param>
-/// <param name="FrequencyAnchor">周期锚点（第一个周期的起始日，计划时区的本地日期）。</param>
+/// <param name="FrequencyAnchor">周期锚点（第一个周期的起始日，计划时区的本地日期）；周期按目标当前的采集频率从锚点日起排列。</param>
 /// <param name="CurrentCycle">当前周期（包含现在的那个周期）；第一个周期还没有开始时为空。</param>
 /// <param name="LastCompletedCycle">最近一个已结束的周期（当前周期的前一个）；还没有结束过的周期时为空。</param>
 /// <param name="ExpectedFirstResultAt">预计首次结果时间（UTC）：该目标自启用以来还没有采到回答时，当前周期仍有进行中的检测则为当前周期的开始，
@@ -33,6 +35,6 @@ public sealed record AppTargetCollectionStatus(Guid TargetId, string Engine, str
     DateTimeOffset? ExpectedFirstResultAt);
 
 /// <summary>品牌的 App 渠道采集状态。团队未开放 App 渠道、或迁移 049 未部署时，<see cref="Targets"/> 为空列表。</summary>
-/// <param name="PlanActive">品牌的 App 每周计划是否存在且启用（只启用 App 目标的品牌，监控已开启即为 true）。</param>
+/// <param name="PlanActive">品牌的 App 采集计划（09:11）是否存在且启用（只启用 App 目标的品牌，监控已开启即为 true）。</param>
 /// <param name="Targets">每个已启用的 App 目标，按目录顺序排列。</param>
 public sealed record AppCollectionStatusView(bool PlanActive, IReadOnlyList<AppTargetCollectionStatus> Targets);

@@ -1,0 +1,209 @@
+using System.Reflection;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using Jogeoai.Api;
+using Jogeoai.Api.Controllers;
+using Jogeoai.Application;
+using Jogeoai.Domain;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using Microsoft.OpenApi;
+
+namespace Jogeoai.Tests;
+
+/// <summary>模型可见性管理接口：系统管理员校验先于任何存储调用；未知模型 404；存储错误按稳定错误码返回。</summary>
+public sealed class ModelVisibilityApiTests
+{
+    [Theory]
+    [InlineData(false, 401, "AUTHENTICATION_REQUIRED")]
+    [InlineData(true, 403, "ADMIN_REQUIRED")]
+    public async Task EveryEndpointRequiresASystemAdministratorBeforeAnyStoreCall(bool authenticated, int status, string code)
+    {
+        var f = new Fixture(authenticated, admin: false);
+        AssertError((await f.Controller.List(default)).Result!, status, code);
+        AssertError((await f.Controller.Update("ernie", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
+        AssertError((await f.Controller.Update("unknown", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
+        Assert.Empty(f.Store.Calls);
+    }
+
+    [Fact]
+    public async Task UnknownModelIsNotFoundWithoutAStoreCall()
+    {
+        var f = new Fixture();
+        AssertError((await f.Controller.Update("wenxin", new ModelVisibilityUpdateRequest(false), default)).Result!, 404,
+            ModelVisibilityRules.ModelNotFoundCode);
+        Assert.Empty(f.Store.Calls);
+    }
+
+    [Fact]
+    public async Task AdministratorListsAndSwitchesAModelAsThemselves()
+    {
+        var f = new Fixture();
+        var list = Assert.IsType<OkObjectResult>((await f.Controller.List(default)).Result);
+        Assert.Equal(13, Assert.IsType<ModelVisibilityListView>(list.Value).Items.Count);
+        var expected = DateTimeOffset.Parse("2026-12-01T01:02:03.456789Z", System.Globalization.CultureInfo.InvariantCulture);
+        var updated = Assert.IsType<OkObjectResult>((await f.Controller.Update("ERNIE", new ModelVisibilityUpdateRequest(false, expected), default)).Result);
+        var view = Assert.IsType<ModelVisibilityView>(updated.Value);
+        Assert.False(view.Enabled);
+        Assert.Equal(("ERNIE", false, expected, f.UserId), f.Store.LastSet);
+        Assert.Equal([nameof(IModelVisibilityStore.ListAsync), nameof(IModelVisibilityStore.SetAsync)], f.Store.Calls);
+        // The JSON contract the admin page reads: group as a lower-case string.
+        var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
+        });
+        Assert.Contains("\"group\":\"domestic\"", json);
+    }
+
+    [Theory]
+    [InlineData(ModelVisibilityRules.SchemaNotMigratedCode, 503)]
+    [InlineData(ModelVisibilityRules.VersionConflictCode, 409)]
+    public async Task StoreErrorsKeepTheirStableCode(string code, int status)
+    {
+        var f = new Fixture();
+        f.Store.Failure = new CollectorStoreException(code, "failure", status);
+        AssertError((await f.Controller.List(default)).Result!, status, code);
+        AssertError((await f.Controller.Update("doubao", new ModelVisibilityUpdateRequest(true), default)).Result!, status, code);
+    }
+
+    [Fact]
+    public async Task RoutesAndSchemasAreDocumentedInChinese()
+    {
+        var builder = WebApplication.CreateBuilder(new WebApplicationOptions
+        {
+            ApplicationName = typeof(ModelVisibilityController).Assembly.GetName().Name,
+            ContentRootPath = AppContext.BaseDirectory,
+            EnvironmentName = Environments.Production,
+        });
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        builder.Logging.SetMinimumLevel(LogLevel.Warning);
+        builder.Services.AddControllers().AddApplicationPart(typeof(ModelVisibilityController).Assembly)
+            .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+        builder.Services.AddEndpointsApiExplorer();
+        builder.Services.AddSwaggerGen(options =>
+        {
+            options.OperationFilter<AnalyticsOpenApiOperationFilter>();
+            options.UseAllOfToExtendReferenceSchemas();
+            options.SwaggerDoc("v1", new OpenApiInfo { Title = "Jogeoai API", Version = "v1" });
+            foreach (var assembly in new[] { "Jogeoai.Api", "Jogeoai.Domain", "Jogeoai.Application", "Jogeoai.Providers.Abstractions" })
+                options.IncludeXmlComments(Path.Combine(AppContext.BaseDirectory, assembly + ".xml"),
+                    includeControllerXmlComments: assembly == "Jogeoai.Api");
+        });
+        await using var app = builder.Build();
+        app.UseSwagger();
+        app.MapControllers();
+        await app.StartAsync();
+        try
+        {
+            using var client = new HttpClient { BaseAddress = new Uri(app.Urls.Single()) };
+            using var swagger = JsonDocument.Parse(await client.GetStringAsync("/swagger/v1/swagger.json"));
+            var paths = swagger.RootElement.GetProperty("paths");
+            Assert.True(HasChinese(paths.GetProperty("/api/v1/admin/model-visibility").GetProperty("get").GetProperty("summary").GetString()));
+            var put = paths.GetProperty("/api/v1/admin/model-visibility/{engine}").GetProperty("put");
+            Assert.True(HasChinese(put.GetProperty("summary").GetString()));
+            Assert.True(HasChinese(put.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "engine")
+                .GetProperty("description").GetString()));
+            var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
+            foreach (var (schema, property) in new[]
+            {
+                ("ModelVisibilityListView", "items"), ("ModelVisibilityView", "engine"), ("ModelVisibilityView", "displayName"),
+                ("ModelVisibilityView", "group"), ("ModelVisibilityView", "order"), ("ModelVisibilityView", "enabled"),
+                ("ModelVisibilityView", "updatedAt"), ("ModelVisibilityView", "updatedBy"), ("ModelVisibilityView", "updatedByName"),
+                ("ModelVisibilityView", "affectedBrands"), ("ModelVisibilityUpdateRequest", "enabled"),
+                ("ModelVisibilityUpdateRequest", "expectedUpdatedAt"), ("AnalyticsFilter", "excludedEngines"),
+            })
+            {
+                var properties = schemas.GetProperty(schema).GetProperty("properties");
+                Assert.True(properties.TryGetProperty(property, out var description), $"{schema}.{property} 缺失");
+                Assert.True(HasChinese(FindDescription(description)), $"{schema}.{property} 缺少中文说明");
+            }
+            Assert.Equal(["domestic", "international"],
+                schemas.GetProperty("ModelGroup").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+            Assert.True(HasChinese(schemas.GetProperty("ModelGroup").GetProperty("description").GetString()));
+        }
+        finally { await app.StopAsync(); }
+    }
+
+    private static string? FindDescription(JsonElement property)
+    {
+        if (property.TryGetProperty("description", out var description)) return description.GetString();
+        if (property.TryGetProperty("allOf", out var allOf))
+            foreach (var item in allOf.EnumerateArray())
+                if (item.TryGetProperty("description", out var nested)) return nested.GetString();
+        return null;
+    }
+
+    private static bool HasChinese(string? value) => value?.Any(character => character is >= '一' and <= '鿿') == true;
+
+    private static void AssertError(IActionResult result, int status, string code)
+    {
+        var objectResult = Assert.IsAssignableFrom<ObjectResult>(result);
+        Assert.Equal(status, objectResult.StatusCode);
+        Assert.Equal(code, JsonSerializer.SerializeToElement(objectResult.Value).GetProperty("error").GetProperty("code").GetString());
+    }
+
+    private sealed class Fixture
+    {
+        internal FakeStore Store { get; } = new();
+        internal Guid UserId { get; } = Guid.NewGuid();
+        internal ModelVisibilityController Controller { get; }
+
+        internal Fixture(bool authenticated = true, bool admin = true)
+        {
+            var context = new DefaultHttpContext();
+            if (authenticated)
+                context.Items[SessionAuthenticationMiddleware.ContextItemKey] = new AuthenticatedRequestContext(
+                    new(UserId, "admin@example.test", "Admin", "active", []), Guid.NewGuid(), "session");
+            var research = DispatchProxy.Create<IResearchStore, AdminProxy>();
+            ((AdminProxy)(object)research).Admin = admin;
+            Controller = new ModelVisibilityController(Store, research) { ControllerContext = new() { HttpContext = context } };
+        }
+    }
+
+    private sealed class FakeStore : IModelVisibilityStore
+    {
+        internal List<string> Calls { get; } = [];
+        internal Exception? Failure { get; set; }
+        internal (string Engine, bool Enabled, DateTimeOffset? Expected, Guid Actor)? LastSet { get; private set; }
+
+        public Task<ModelVisibilityListView> ListAsync(CancellationToken cancellationToken = default)
+        {
+            Calls.Add(nameof(ListAsync));
+            if (Failure is not null) throw Failure;
+            return Task.FromResult(new ModelVisibilityListView(ModelCatalog.All.Select(m => View(m, true)).ToArray()));
+        }
+
+        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
+            CancellationToken cancellationToken = default)
+        {
+            Calls.Add(nameof(SetAsync));
+            if (Failure is not null) throw Failure;
+            LastSet = (engine, enabled, expectedUpdatedAt, actor);
+            return Task.FromResult(View(ModelCatalog.TryGet(engine)!, enabled));
+        }
+
+        public Task<IReadOnlySet<string>> GetDisabledEnginesAsync(CancellationToken cancellationToken = default)
+        {
+            Calls.Add(nameof(GetDisabledEnginesAsync));
+            return Task.FromResult(ModelVisibilityRules.NoneDisabled);
+        }
+
+        private static ModelVisibilityView View(ModelCatalogEntry entry, bool enabled)
+            => new(entry.Engine, entry.DisplayName, entry.Group, entry.Order, enabled, null, null, null, 0);
+    }
+
+    public class AdminProxy : DispatchProxy
+    {
+        public bool Admin { get; set; }
+        protected override object? Invoke(MethodInfo? targetMethod, object?[]? args) => targetMethod?.Name switch
+        {
+            nameof(IResearchStore.IsSystemAdministratorAsync) => Task.FromResult(Admin),
+            _ => throw new InvalidOperationException($"Unexpected research store call: {targetMethod?.Name}"),
+        };
+    }
+}

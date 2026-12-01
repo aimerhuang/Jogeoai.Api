@@ -120,7 +120,7 @@ public sealed partial class AppSiteTargetsTests
         Assert.Equal(stored with
         {
             DisplayName = "千问", SearchQueryCapability = "conditional", MonitoringEligible = true, Channel = CollectionChannel.App,
-            FixedFrequency = MonitoringFrequency.Weekly,
+            FixedFrequency = null,
         }, usable);
         Assert.Equal((MonitoringFrequency.Weekly, anchor, "available"), (usable.Frequency!.Value, usable.FrequencyAnchor!.Value, usable.Availability));
         Assert.Null(usable.UnavailableReason);
@@ -151,7 +151,7 @@ public sealed partial class AppSiteTargetsTests
             Assert.Equal("APP_TARGET_NOT_ALLOWED", error.GetProperty("code").GetString());
             Assert.Equal(AppChannelDefinition.TargetNotAllowedMessage, error.GetProperty("message").GetString());
         }
-        Assert.Contains("每周计划", AppChannelDefinition.TargetNotAllowedMessage, StringComparison.Ordinal);
+        Assert.Contains("App 采集计划", AppChannelDefinition.TargetNotAllowedMessage, StringComparison.Ordinal);
     }
 
     // 3.9 A: GET /collection-targets has the caller's tenant (session membership) and hands it to the store, which decides

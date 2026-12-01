@@ -20,8 +20,10 @@ internal static class PromptMonitoringScale
     /// <param name="EnabledPromptCount">品牌启用且未归档的提问数。</param>
     /// <param name="Targets">启用且可参与每日监控的目标，按目标键排序（与计划冻结顺序一致）。</param>
     /// <param name="SampleCount">自动监控计划的采样数；尚无计划时为首轮默认值 1。</param>
+    /// <param name="CapacityTargets">规模上限（20 个目标 / 每轮 1000 次检测）使用的目标：含已在全系统停用、暂时隐藏但仍在计划中的目标
+    /// （计划的规模校验也算它们）；为空时同 <paramref name="Targets"/>。检测数与积分只用 <paramref name="Targets"/>。</param>
     internal sealed record Snapshot(IReadOnlyList<MonitoringPromptScope> Prompts, int EnabledPromptCount,
-        IReadOnlyList<CloroVisibilityTarget> Targets, int SampleCount);
+        IReadOnlyList<CloroVisibilityTarget> Targets, int SampleCount, IReadOnlyList<CloroVisibilityTarget>? CapacityTargets = null);
 
     internal static async Task<IReadOnlyList<CloroVisibilityTarget>> EligibleTargetsAsync(MySqlConnection connection,
         MySqlTransaction transaction, Guid tenantId, Guid siteId, CancellationToken ct)
@@ -35,9 +37,41 @@ internal static class PromptMonitoringScale
     /// App 目标键只被存下来，每日监控的计划、预估和计费按目标键取交集时不会用到它们。
     /// </summary>
     internal static async Task<IReadOnlyList<string>> ValidateTargetKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
-        Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen = false)
+        Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen = false,
+        IReadOnlyCollection<string>? stored = null)
     {
         CheckShape(keys);
+        // 057: keys of a model disabled system-wide (read in the caller's transaction, uncached). A hidden key already in the
+        // stored scope is kept (it may be omitted or replayed); a hidden key that is not stored is refused (400 MODEL_DISABLED).
+        // The visible keys are validated as before; the stored hidden keys are merged back into the result.
+        var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, ct);
+        var hidden = await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, disabled, ct);
+        if (hidden.Count > 0)
+        {
+            if (ModelVisibilityRules.NewlyEnabledHidden(keys, stored, hidden).Count > 0)
+                throw new CollectorStoreException(ModelVisibilityRules.DisabledCode, "所选 AI 平台中有模型已在全系统停用，不能新加入平台范围。", 400);
+            var visible = keys.Where(key => !hidden.Contains(key)).ToArray();
+            var validated = visible.Length == 0 ? [] : await ValidateVisibleKeysAsync(connection, transaction, tenantId, siteId, visible, ct, appOpen);
+            return MergeHiddenKeys(validated, stored, hidden);
+        }
+        return await ValidateVisibleKeysAsync(connection, transaction, tenantId, siteId, keys, ct, appOpen);
+    }
+
+    /// <summary>
+    /// 把已存的隐藏键并回校验后的可见键（<see cref="ModelVisibilityRules.MergeHidden"/>），再按合并后的集合重新检查范围大小：
+    /// 请求本身不超过 <see cref="MaxScopeTargetKeys"/>，但加上保留的隐藏键后超过时，返回与请求超限相同的 400 PROMPT_TARGET_INVALID。
+    /// </summary>
+    internal static IReadOnlyList<string> MergeHiddenKeys(IReadOnlyList<string> validatedVisible, IReadOnlyCollection<string>? stored,
+        IReadOnlySet<string> hidden)
+    {
+        var merged = ModelVisibilityRules.MergeHidden(validatedVisible, stored, hidden);
+        CheckShape(merged);
+        return merged;
+    }
+
+    private static async Task<IReadOnlyList<string>> ValidateVisibleKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
+        Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen)
+    {
         var eligible = (await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct))
             .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
         // App target keys are only read when a key is not an API target, so a scope made of API keys runs no extra query.
@@ -94,7 +128,11 @@ internal static class PromptMonitoringScale
         count.Parameters.AddWithValue("@tenant", tenantId.ToString());
         count.Parameters.AddWithValue("@site", siteId.ToString());
         var enabled = Convert.ToInt32(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        var targets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
+        // 057: checks and credits never count a model disabled system-wide (same set as the slot exclusion); the size limits still
+        // do, because its targets stay in the daily plan whose own size check counts them.
+        var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, ct);
+        var allTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
+        var targets = ModelVisibilityRules.Visible(allTargets, t => t.Engine, disabled);
         await using var plan = new MySqlCommand("""
             SELECT selection_snapshot FROM collection_schedules
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name;
@@ -105,7 +143,7 @@ internal static class PromptMonitoringScale
         var snapshot = await plan.ExecuteScalarAsync(ct) as string;
         // PromptMonitoringService creates the plan with one sample; reconcile keeps the plan's own sample count afterwards.
         var sampleCount = snapshot is null ? 1 : JsonSerializer.Deserialize<CollectionScheduleSelection>(snapshot, Json)?.SampleCount ?? 1;
-        return new(prompts, enabled, targets, sampleCount);
+        return new(prompts, enabled, targets, sampleCount, ReferenceEquals(targets, allTargets) ? null : allTargets);
     }
 
     /// <summary>当前提问加上 <paramref name="added"/> 条使用 <paramref name="scope"/>（null 为 all）的假想新提问。</summary>
@@ -117,8 +155,9 @@ internal static class PromptMonitoringScale
     {
         if (snapshot.EnabledPromptCount + added > MonitoringMatrix.MaxPrompts) return true;
         var prompts = WithAdded(snapshot, added, scope);
-        if (MonitoringMatrix.CountChecks(prompts, snapshot.Targets, snapshot.SampleCount) > MonitoringMatrix.MaxChecks) return true;
-        return MonitoringMatrix.BuildSelection(prompts, snapshot.Targets, snapshot.SampleCount).Targets.Count > MonitoringMatrix.MaxTargets;
+        var targets = snapshot.CapacityTargets ?? snapshot.Targets;
+        if (MonitoringMatrix.CountChecks(prompts, targets, snapshot.SampleCount) > MonitoringMatrix.MaxChecks) return true;
+        return MonitoringMatrix.BuildSelection(prompts, targets, snapshot.SampleCount).Targets.Count > MonitoringMatrix.MaxTargets;
     }
 
     /// <summary>批量创建前调用：新增 <paramref name="added"/> 条启用提问后超过每日监控规模时抛 400 MONITORING_TOO_LARGE。</summary>
@@ -163,7 +202,7 @@ internal static class PromptMonitoringScale
 
     /// <summary>
     /// 把草稿中已启用、可监控的目标投影为单元格，并按 PUT 的锚点规则推算锚点：目标原本未启用（或不存在）时为今天；
-    /// 已启用且频率改为每2天1次 / 1次/周时为今天；否则保留现有锚点。
+    /// 已启用且频率改为有锚点的频率（每2天1次 / 每3天1次 / 1次/周，<see cref="MonitoringFrequencyRules.IsAnchored"/>）时为今天；否则保留现有锚点。
     /// </summary>
     internal static IReadOnlyList<EstimateCell> ProjectCells(IReadOnlyList<ManagementStore.NormalizedSiteTarget> drafts,
         IReadOnlyList<AutomaticMonitoringSelection.Target> enabledTargets, DateOnly today)
@@ -179,7 +218,7 @@ internal static class PromptMonitoringScale
             var key = CollectionIdentity.TargetKey(target);
             DateOnly? anchor = today;
             if (existing.TryGetValue(key, out var current)
-                && !(write.Frequency is MonitoringFrequency.EveryOtherDay or MonitoringFrequency.Weekly && write.Frequency != current.Frequency))
+                && !(MonitoringFrequencyRules.IsAnchored(write.Frequency) && write.Frequency != current.Frequency))
                 anchor = current.Anchor;
             cells.Add(new(target, key, write.Engine, write.AnswerMode ?? definition.DefaultAnswerMode, write.Frequency, anchor));
         }
@@ -203,7 +242,10 @@ internal static class PromptMonitoringScale
         var perKey = pairs.GroupBy(p => p.TargetKey, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var cellViews = cells.Select(c => new MonitoringTargetCellEstimate(c.Key, c.Engine, c.Mode, c.Frequency,
             MonitoringFrequencyRules.WeeklyRuns(c.Frequency), perKey.GetValueOrDefault(c.Key))).ToArray();
-        var weeklyChecks = cellViews.Sum(c => c.PromptCount * (decimal)Math.Max(0, sample) * c.WeeklyRuns);
+        // every_three_days runs 7/3 times a week: keep two decimals so 3 × 7/3 reads 7 and not 6.999…; every other frequency
+        // yields multiples of 0.5 and is unchanged by the rounding.
+        var weeklyChecks = Math.Round(cellViews.Sum(c => c.PromptCount * (decimal)Math.Max(0, sample) * c.WeeklyRuns), 2,
+            MidpointRounding.AwayFromZero);
         var main = CollectionScheduleCalendar.NextAfter("daily", null,
             CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.MainLocalTime), zone, nowUtc);
         var (kind, slotAt) = (MonitoringSlotKind.Main, main);

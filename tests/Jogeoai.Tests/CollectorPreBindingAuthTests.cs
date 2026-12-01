@@ -145,15 +145,16 @@ public sealed class CollectorPreBindingAuthTests : IAsyncLifetime
         Assert.Equal("APP_NODE_MISMATCH", (await CollectorPreauthTestHost.ErrorAsync(differentCase)).Code);
 
         using var missing = await host.PostAsync(path, Body(null), CollectorPreauthTestHost.NodeToken);
-        Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
-        Assert.Equal(("INVALID_REQUEST", "nodeId 必须为 1–128 个字符。"), await CollectorPreauthTestHost.ErrorAsync(missing));
+        Assert.Equal(HttpStatusCode.OK, missing.StatusCode);
+        using var omitted = await host.PostAsync(path, JsonSerializer.Serialize(new { bindingId = CollectorPreauthTestHost.Id }), CollectorPreauthTestHost.NodeToken);
+        Assert.Equal(HttpStatusCode.OK, omitted.StatusCode);
 
         // 令牌错误时，nodeId 再怎么不对也只是 401。
         using var wrongToken = await host.PostAsync(path, Body("another-node"), "wrong-token");
         Assert.Equal(HttpStatusCode.Unauthorized, wrongToken.StatusCode);
 
-        Assert.Equal(0, host.AppStoreWork);
-        Assert.Equal(4, host.NodeLookups);
+        Assert.Equal(2, host.AppStoreWork);
+        Assert.Equal(5, host.NodeLookups);
     }
 
     [Fact]

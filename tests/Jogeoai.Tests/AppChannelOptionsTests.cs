@@ -13,6 +13,21 @@ public sealed class AppChannelOptionsTests
     private static readonly Guid B = Guid.Parse("d74e0cf2-7095-41ac-978b-870bcb4b80a5");
     private static readonly Guid C = Guid.Parse("16a7e7fd-b225-457d-9632-46f072ac0532");
 
+    [Fact]
+    public void DeviceManagementDefaultsToQuotaApprovalAndThreeMinutes()
+    {
+        Assert.True(new AppChannelOptions().AutoApproveBindings);
+        Assert.True(AppChannelOptions.ParseAutoApproveBindings(null));
+        Assert.True(AppChannelOptions.ParseAutoApproveBindings("true"));
+        Assert.False(AppChannelOptions.ParseAutoApproveBindings("False"));
+        foreach (var bad in new[] { "", "1", "yes" })
+            Assert.Contains(AppChannelOptions.AutoApproveBindingsKey, Assert.Throws<InvalidOperationException>(() => AppChannelOptions.ParseAutoApproveBindings(bad)).Message);
+        Assert.Equal(180, AppChannelOptions.ParseTerminalStaleSeconds(null));
+        Assert.Equal([60, 660, 3600], new[] { "60", "660", "3600" }.Select(AppChannelOptions.ParseTerminalStaleSeconds));
+        foreach (var bad in new[] { "", "59", "3601", "180.5", "5m" })
+            Assert.Contains(AppChannelOptions.TerminalStaleSecondsKey, Assert.Throws<InvalidOperationException>(() => AppChannelOptions.ParseTerminalStaleSeconds(bad)).Message);
+    }
+
     // Same binding as src/Jogeoai.Api/Program.cs and src/Jogeoai.Worker/Program.cs.
     private static AppChannelOptions Bind(Dictionary<string, string?> values)
         => new() { AppTenantIds = new ConfigurationBuilder().AddInMemoryCollection(values).Build()

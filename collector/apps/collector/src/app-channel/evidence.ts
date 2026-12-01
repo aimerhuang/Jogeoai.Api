@@ -468,6 +468,15 @@ export const taskStateSchema = z
     sendState: z.enum(["not_sent", "sent", "unknown"]).optional(),
     sentAt: z.iso.datetime().optional(),
     pendingSent: z.boolean().optional(),
+    // Permanent HTTP conflicts stop retransmission while preserving the original evidence.
+    deliveryConflicts: z
+      .object({
+        sent: z.string().max(64).optional(),
+        result: z.string().max(64).optional(),
+        failure: z.string().max(64).optional(),
+      })
+      .strict()
+      .optional(),
     // Optional for v1 files from before failures were spooled. Retain phase after delivery:
     // a preflight failure may have no record, but can safely be retried on a new lease.
     failure: z

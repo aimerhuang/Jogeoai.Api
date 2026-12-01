@@ -1,4 +1,5 @@
 using Jogeoai.Api.Controllers;
+using Jogeoai.Domain;
 using Microsoft.OpenApi;
 using System.Text.Json.Nodes;
 using Swashbuckle.AspNetCore.SwaggerGen;
@@ -35,6 +36,10 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         ["captureMode"] = "采集模式筛选；可重复或用逗号分隔，默认 api 与 scraped。App 口径须显式传 app（同时 provider=app_collector）；app 不能与其他采集模式一起传，否则返回 INVALID_FILTER。",
         ["evidenceClass"] = "证据类别筛选；可重复或用逗号分隔，默认 api_response、observed_surface 与 unknown。"
     };
+
+    // 回答记录列表恒排除 failed / cancelled；其他分析接口继续使用 Common 中的通用状态说明。
+    private const string MonitoringRecordsStatusDescription =
+        "Check 状态筛选；可重复或用逗号分隔。回答记录列表永不包含采集失败（failed）与未采集/已取消（cancelled）的检测，只筛这两种状态时返回空列表，总数也不计入；按 id 读取详情不受影响。";
 
     private static readonly (string Name, string Description, JsonSchemaType Type, string? Format)[] Common =
     [
@@ -171,8 +176,8 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
                 else if (action == nameof(AnalyticsController.CitationDomainSummaryDomains))
                 {
                     Add(operation, "q", "规范化域名的字面子串，去首尾空白并忽略大小写；最多二百 UTF-16 字符，百分号和下划线不是通配符。", JsonSchemaType.String);
-                    Add(operation, "websiteCategory", "十一类网站类型筛选；不改变摘要分母。非法值返回 INVALID_FILTER。", JsonSchemaType.String);
-                    SetEnum(operation, "websiteCategory", ["corporate", "news_media", "community_forum", "reference", "government_nonprofit", "blog_personal", "education", "video", "social_media", "other", "unclassified"]);
+                    Add(operation, "websiteCategory", "网站类型筛选，包含电商/B2B 平台。筛选后的事件占比沿用摘要分母。非法值返回 INVALID_FILTER。", JsonSchemaType.String);
+                    SetEnum(operation, "websiteCategory", [.. AppContractNames.All<CitationWebsiteCategory>()]);
                     Add(operation, "ownership", "独立的当前品牌归属筛选；非法值返回 INVALID_FILTER。", JsonSchemaType.String);
                     SetEnum(operation, "ownership", ["owned", "non_owned", "unknown"]);
                 }
@@ -183,7 +188,9 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
 
         var allSources = AllSourceActions.Contains(action);
         foreach (var (name, description, type, format) in Common)
-            Add(operation, name, allSources && AllSourceDescriptions.TryGetValue(name, out var defaults)
+            Add(operation, name, action == nameof(AnalyticsController.MonitoringRecords) && name == "status"
+                ? MonitoringRecordsStatusDescription
+                : allSources && AllSourceDescriptions.TryGetValue(name, out var defaults)
                 ? defaults : description, type, format);
         if (action == nameof(AnalyticsController.FanOut))
             SetSuccessExample(operation, FanOutExample(), "成功：四个有效回答的搜索词固定算例。", "搜索词指标示例");

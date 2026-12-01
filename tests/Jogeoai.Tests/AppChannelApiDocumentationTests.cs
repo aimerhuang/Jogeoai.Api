@@ -26,7 +26,7 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
 
     private static readonly (string Path, string Method)[] CollectorOperations =
     [
-        (CollectorPrefix + "bindings/report", "post"), (CollectorPrefix + "leases", "post"), (CollectorPrefix + "heartbeats", "post"),
+        (CollectorPrefix + "activate", "post"), (CollectorPrefix + "bindings/report", "post"), (CollectorPrefix + "leases", "post"), (CollectorPrefix + "heartbeats", "post"),
         (CollectorPrefix + "sent", "post"), (CollectorPrefix + "failures", "post"), (CollectorPrefix + "results", "post")
     ];
 
@@ -34,7 +34,10 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
     [
         (AdminPrefix + "nodes", "get"), (AdminPrefix + "nodes", "post"), (AdminPrefix + "nodes/{nodeId}/token", "post"),
         (AdminPrefix + "nodes/{nodeId}/disable", "post"), (AdminPrefix + "nodes/{nodeId}/resume", "post"),
-        (AdminPrefix + "nodes/{nodeId}/max-devices", "put"),
+        (AdminPrefix + "nodes/{nodeId}/max-devices", "put"), (AdminPrefix + "nodes/{nodeId}/name", "put"),
+        (AdminPrefix + "nodes/{nodeId}/revoke-credential", "post"), (AdminPrefix + "nodes/{nodeId}/enrollment-codes", "post"),
+        (AdminPrefix + "devices", "get"), (AdminPrefix + "enrollment-codes", "get"), (AdminPrefix + "enrollment-codes", "post"),
+        (AdminPrefix + "enrollment-codes/{id}/revoke", "post"),
         (AdminPrefix + "bindings", "get"), (AdminPrefix + "bindings/{bindingId}/disable", "post"),
         (AdminPrefix + "bindings/{bindingId}/resume", "post"), (AdminPrefix + "bindings/{bindingId}/limits", "put"),
         (AdminPrefix + "platforms", "get"), (AdminPrefix + "platforms/{platformCode}/pause", "post"),
@@ -55,6 +58,25 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         var swaggerPaths = swagger.RootElement.GetProperty("paths");
         var openApiPaths = openApi.RootElement.GetProperty("paths");
         var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
+        var nativeSchemas = openApi.RootElement.GetProperty("components").GetProperty("schemas");
+        var nodeSchema = nativeSchemas.GetProperty("AppNodeView").GetProperty("properties");
+        Assert.Equal("string", nodeSchema.GetProperty("createdAt").GetProperty("type").GetString());
+        var nullableTime = nodeSchema.GetProperty("lastSeenAt").GetProperty("type").EnumerateArray().Select(item => item.GetString()).ToArray();
+        Assert.Contains("string", nullableTime);
+        Assert.Contains("null", nullableTime);
+        foreach (var documentSchemas in new[] { nativeSchemas, schemas })
+        {
+            Assert.Equal(["online", "offline", "unknown"], EnumValues(documentSchemas, "AppDeviceState"));
+            Assert.Equal(["ready", "booting", "not_running", "ambiguous", "adb_unavailable"], EnumValues(documentSchemas, "AppDeviceDetailState"));
+            Assert.Equal(["collecting", "idle"], EnumValues(documentSchemas, "AppDeviceActivity"));
+            Assert.Equal(["pending_activation", "online", "offline", "disabled", "revoked"], EnumValues(documentSchemas, "AppTerminalState"));
+        }
+        foreach (var (type, field) in new[] { ("AppTerminalReport", "uptimeSeconds"), ("AppDeviceReport", "observedAgeSeconds") })
+        {
+            var duration = nativeSchemas.GetProperty(type).GetProperty("properties").GetProperty(field);
+            Assert.Equal(["integer", "null"], duration.GetProperty("type").EnumerateArray().Select(item => item.GetString()).Order());
+            Assert.Equal("int64", duration.GetProperty("format").GetString());
+        }
         var missing = new List<string>();
 
         // 1. 新增路由：两份文档里都存在；Swashbuckle 文档里有中文摘要、中文参数说明、中文请求体与 200/201 响应的成员说明。
@@ -91,6 +113,11 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
             foreach (var reference in References(value)) CheckSchema(schemas, reference, visited, missing);
         }
 
+        foreach (var property in new[] { "terminal", "devices" }) Property("AppBindingReportRequest", property);
+        foreach (var property in new[] { "terminalAccepted", "ignoredDevices" }) Property("AppBindingReportResponse", property);
+        foreach (var property in new[] { "processStartedAt", "secondsSinceLastActivity", "deviceDetailSupported" }) Property("AppNodeView", property);
+        foreach (var property in new[] { "terminalState", "detailState", "detailChangedAt", "activity", "activityPlatformCode", "activitySince" })
+            Property("AppDeviceView", property);
         Property("MonitoringTargetsEstimateView", "channels");   // POST /sites/{siteId}/targets/estimate
         Property("TeamMonitoringBrandEstimate", "channels");     // POST /team/monitoring-config/estimate（每个品牌行）
         foreach (var property in new[] { "captureMode", "channel", "errorCode" }) Property("MonitoringRecordView", property);
@@ -186,8 +213,9 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         => paths.GetProperty(path).GetProperty(method).GetProperty("responses").GetProperty("200").GetProperty("content")
             .EnumerateObject().First().Value.GetProperty("schema").GetProperty("$ref").GetString()!;
 
-    private static string?[] EnumValues(JsonElement schemas, string name)
-        => schemas.GetProperty(name).GetProperty("enum").EnumerateArray().Select(value => value.GetString()).ToArray();
+    private static string[] EnumValues(JsonElement schemas, string name)
+        => schemas.GetProperty(name).GetProperty("enum").EnumerateArray()
+            .Where(value => value.ValueKind != JsonValueKind.Null).Select(value => value.GetString()!).ToArray();
 
     private static bool IsChinese(string? text) => text is not null && text.Any(character => character is >= '一' and <= '鿿');
 
@@ -204,7 +232,7 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         builder.Services.AddControllers().AddApplicationPart(typeof(AppCollectorController).Assembly)
             .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
         builder.Services.AddEndpointsApiExplorer();
-        builder.Services.AddOpenApi();
+        builder.Services.AddOpenApi(options => options.AddSchemaTransformer<AppUtcTimestampSchemaTransformer>());
         builder.Services.AddSwaggerGen(options =>
         {
             options.OperationFilter<AnalyticsOpenApiOperationFilter>();

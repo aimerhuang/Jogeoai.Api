@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Jogeoai.Domain;
+using Jogeoai.Application;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
 
@@ -31,23 +32,47 @@ public sealed partial class AppCollectorPoolStore
                n.status = 'active' AND ({AppAdminSql.NodeLastActivity} IS NULL
                    OR {AppAdminSql.NodeLastActivity} <= UTC_TIMESTAMP(6) - INTERVAL {AppDailyReportRules.NodeOfflineMinutes} MINUTE),
                n.collector_build_revision, COALESCE(b.total, 0), COALESCE(b.active, 0), {Iso("n.created_at")}, {Iso("n.updated_at")},
-               n.max_devices
+               n.max_devices, n.display_name, {AppAdminSql.TerminalState}, n.hostname, n.last_seen_ip, {Iso("n.activated_at")},
+               COALESCE(b.devices, 0), COALESCE(d.online_count, 0), ROUND(n.clock_skew_ms / 1000),
+               BIN_TO_UUID(e.id), e.purpose, {Iso("e.expires_at")}, {Iso("n.process_started_at")},
+               GREATEST(0, TIMESTAMPDIFF(SECOND, {AppAdminSql.NodeLastActivity}, UTC_TIMESTAMP(6))), n.device_detail_supported
         FROM collector_app_nodes n
         {AppAdminSql.NodeBindingsJoin}
+        LEFT JOIN (SELECT node_id, SUM(online) AS online_count FROM collector_app_devices GROUP BY node_id) d ON d.node_id = n.node_id
+        LEFT JOIN collector_app_enrollment_codes e ON e.id = (
+            SELECT id FROM collector_app_enrollment_codes WHERE node_id = n.node_id AND consumed_at IS NULL
+              AND revoked_at IS NULL AND expires_at > UTC_TIMESTAMP(6) ORDER BY created_at DESC, id DESC LIMIT 1)
         {where}
         ORDER BY n.node_id;
         """;
 
     private static AppNodeView NodeView(string[] row)
-        => new(row[0], row[1] == "active" ? AppNodeStatus.Active : AppNodeStatus.Disabled, ParseIsoOrNull(row[2]), ParseIsoOrNull(row[3]),
-            Flag(row[4]), AppAdminSql.Text(row[5]), Int(row[6]), Int(row[7]), ParseIso(row[8]), ParseIso(row[9])) { MaxDevices = Int(row[10]) };
+    {
+        if (!AppContractNames.TryParse<AppTerminalState>(row[12], out var state))
+            throw new InvalidOperationException("无法识别终端状态。");
+        var pending = Guid.TryParse(row[19], out var codeId) && AppContractNames.TryParse<AppEnrollmentPurpose>(row[20], out var purpose)
+            ? new AppPendingCodeView(codeId, purpose, ParseIso(row[21])) : null;
+        return new(row[0], row[1] == "active" ? AppNodeStatus.Active : AppNodeStatus.Disabled, ParseIsoOrNull(row[2]), ParseIsoOrNull(row[3]),
+            Flag(row[4]), AppAdminSql.Text(row[5]), Int(row[6]), Int(row[7]), ParseIso(row[8]), ParseIso(row[9]))
+        {
+            MaxDevices = Int(row[10]), Name = AppAdminSql.Text(row[11]), State = state, Hostname = AppAdminSql.Text(row[13]),
+            LastSeenIp = AppAdminSql.Text(row[14]), ActivatedAt = ParseIsoOrNull(row[15]), Devices = Int(row[16]),
+            OnlineDevices = state == AppTerminalState.Online ? Int(row[17]) : 0,
+            ClockSkewSeconds = row[18].Length == 0 ? null : AppAdminSql.Long(row[18]), PendingCode = pending,
+            ProcessStartedAt = ParseIsoOrNull(row[22]), SecondsSinceLastActivity = row[23].Length == 0 ? null : AppAdminSql.Long(row[23]),
+            DeviceDetailSupported = Flag(row[24]),
+        };
+    }
+
+    private int TerminalStaleSeconds => appChannel?.Value.TerminalStaleSeconds ?? AppChannelOptions.DefaultTerminalStaleSeconds;
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<AppNodeView>> ListNodesAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = await OpenMigratedAsync(cancellationToken);
-        await AppChannelSchema.RequireBindingApprovalAsync(connection, null, cancellationToken);
-        return (await QueryRowsAsync(connection, null, NodeSelect(""), cancellationToken)).Select(NodeView).ToArray();
+        await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
+        await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
+        return (await QueryRowsAsync(connection, null, NodeSelect(""), cancellationToken, ("@stale", TerminalStaleSeconds))).Select(NodeView).ToArray();
     }
 
     /// <inheritdoc />
@@ -55,8 +80,9 @@ public sealed partial class AppCollectorPoolStore
     {
         nodeId = RequireNodeId(nodeId);
         await using var connection = await OpenMigratedAsync(cancellationToken);
-        await AppChannelSchema.RequireBindingApprovalAsync(connection, null, cancellationToken);
-        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node"), cancellationToken, ("@node", nodeId))
+        await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
+        await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
+        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node"), cancellationToken, ("@node", nodeId), ("@stale", TerminalStaleSeconds))
             ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集节点不存在。", 404);
         return NodeView(row);
     }
@@ -70,10 +96,7 @@ public sealed partial class AppCollectorPoolStore
                {Iso("last_seen_at")}, {Iso("last_leased_at")}, {Iso("last_success_at")}, {AppPoolRules.DeviceCooldownSeconds}, NULL,
                {Iso("created_at")}, {Iso("updated_at")}, approved_at IS NULL, {Iso("approved_at")}
         FROM collector_app_bindings
-        LEFT JOIN (SELECT node_id AS fence_node, device_id AS fence_device, MAX({LastPossibleSend}) + INTERVAL {AppPoolRules.DeviceCooldownSeconds} SECOND AS until_at
-                   FROM collector_app_device_attempts
-                   WHERE lease_until > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.DeviceCooldownSeconds} SECOND
-                   GROUP BY node_id, device_id) fence
+        {DeviceFenceJoin}
           ON fence.fence_node = node_id AND fence.fence_device = device_id
         {where}
         ORDER BY platform_code, node_id, device_id;

@@ -98,33 +98,59 @@ public sealed partial class AppSiteTargetsTests
         Assert.StartsWith(AppChannelDefinition.DisplayName, exception.Message, StringComparison.Ordinal);
     }
 
-    // Matrix row 3: an explicit non-weekly frequency is rejected, never rewritten — for enabled and disabled targets alike.
+    // Matrix row 3 (11-30-monitoring-unified-frequency): every frequency is accepted and kept as written, for enabled and
+    // disabled targets alike; an undefined value is still invalid.
     [Theory]
     [InlineData(MonitoringFrequency.Daily)]
     [InlineData(MonitoringFrequency.TwiceDaily)]
     [InlineData(MonitoringFrequency.EveryOtherDay)]
-    [InlineData((MonitoringFrequency)9)]
-    public void OtherFrequenciesAreInvalid(MonitoringFrequency frequency)
+    [InlineData(MonitoringFrequency.EveryThreeDays)]
+    [InlineData(MonitoringFrequency.Weekly)]
+    public void EveryFrequencyIsAcceptedAndKept(MonitoringFrequency frequency)
     {
         foreach (var enabled in new[] { true, false })
         {
-            var exception = Rejects(App(frequency: frequency, enabled: enabled));
-            Assert.Equal((MonitoringFrequencyRules.FrequencyInvalid, 400), Code(exception));
-            Assert.Contains("weekly", exception.Message, StringComparison.Ordinal);
+            var normalized = ManagementStore.NormalizeTarget(App(frequency: frequency, enabled: enabled));
+            Assert.Equal((frequency, enabled, (string?)null), (normalized.Write.Frequency, normalized.Write.Enabled, normalized.StoredMode));
+            Assert.Equal(CollectionIdentity.AppTargetKey("doubao"), normalized.Key);
         }
     }
 
-    // Matrix row 4 as implemented: SiteTargetWrite.Frequency defaults to daily, so an omitted frequency cannot be told from an
-    // explicit daily. Both are rejected (nothing is rewritten); the client sends weekly, as the catalog's fixedFrequency says.
     [Fact]
-    public void AnOmittedFrequencyReadsAsDailyAndIsRejectedLikeAnExplicitDaily()
+    public void AnUndefinedFrequencyIsInvalid()
+    {
+        foreach (var enabled in new[] { true, false })
+        {
+            var exception = Rejects(App(frequency: (MonitoringFrequency)9, enabled: enabled));
+            Assert.Equal((MonitoringFrequencyRules.FrequencyInvalid, 400), Code(exception));
+            Assert.Contains("every_three_days", exception.Message, StringComparison.Ordinal);
+        }
+    }
+
+    // AC7: before 055 only every_three_days and App frequencies other than weekly need the migration (and the Worker released with it).
+    [Fact]
+    public void AppFrequenciesOtherThanWeeklyNeedMigration055()
+    {
+        foreach (var frequency in MonitoringFrequencyRules.All)
+        {
+            Assert.Equal(frequency != MonitoringFrequency.Weekly, FrequencySchema.RequiresMigration("app_collector", frequency));
+            Assert.Equal(frequency == MonitoringFrequency.EveryThreeDays, FrequencySchema.RequiresMigration("cloro", frequency));
+            Assert.Equal(frequency == MonitoringFrequency.EveryThreeDays, FrequencySchema.RequiresMigration(null, frequency));
+        }
+        Assert.True(FrequencySchema.RequiresMigration(" APP_COLLECTOR ", MonitoringFrequency.Daily));
+        Assert.Equal((FrequencySchema.NotMigratedCode, 503), Code(FrequencySchema.Missing()));
+    }
+
+    // Matrix row 4: SiteTargetWrite.Frequency defaults to daily, so an omitted frequency reads as daily, like an API target.
+    [Fact]
+    public void AnOmittedFrequencyReadsAsDailyLikeAnExplicitDaily()
     {
         static SiteTargetWrite Parse(string extra) => JsonSerializer.Deserialize<SiteTargetWrite>(
             "{\"provider\":\"app_collector\",\"engine\":\"doubao\",\"captureMode\":\"app\",\"country\":\"CN\",\"locale\":\"zh-CN\"" + extra + "}", Api)!;
         var omitted = Parse("");
         var daily = Parse(",\"frequency\":\"daily\"");
         Assert.Equal(daily, omitted);
-        Assert.Equal((MonitoringFrequencyRules.FrequencyInvalid, 400), Code(Rejects(omitted)));
+        Assert.Equal(MonitoringFrequency.Daily, ManagementStore.NormalizeTarget(omitted).Write.Frequency);
         var weekly = Parse(",\"frequency\":\"weekly\",\"answerMode\":\"fast\"");
         Assert.Equal(MonitoringFrequency.Weekly, ManagementStore.NormalizeTarget(weekly).Write.Frequency);
     }
@@ -250,7 +276,7 @@ public sealed partial class AppSiteTargetsTests
             Assert.True(row.MonitoringEligible);
             Assert.Equal([AnswerMode.Fast], row.SupportedAnswerModes);
             Assert.Equal(AnswerMode.Fast, row.DefaultAnswerMode);
-            Assert.Equal((CollectionChannel.App, MonitoringFrequency.Weekly), (row.Channel, row.FixedFrequency));
+            Assert.Equal((CollectionChannel.App, (MonitoringFrequency?)null), (row.Channel, row.FixedFrequency));
             Assert.Null(row.AnswerMode);
             Assert.Null(row.Frequency);
         }
@@ -267,7 +293,8 @@ public sealed partial class AppSiteTargetsTests
 
         var json = JsonSerializer.SerializeToElement(ernie, Api);
         Assert.Equal("app", json.GetProperty("channel").GetString());
-        Assert.Equal("weekly", json.GetProperty("fixedFrequency").GetString());
+        // App rows accept every frequency (11-30-monitoring-unified-frequency): nothing is fixed.
+        Assert.False(json.TryGetProperty("fixedFrequency", out var fixedFrequency) && fixedFrequency.ValueKind != JsonValueKind.Null);
         Assert.Equal("APP_CONTENT_UNREADABLE", json.GetProperty("unavailableReason").GetProperty("code").GetString());
         Assert.Equal("App 内容无法读取", json.GetProperty("unavailableReason").GetProperty("message").GetString());
         // A consumer that predates the three fields still reads a row, and a row written without them still parses.

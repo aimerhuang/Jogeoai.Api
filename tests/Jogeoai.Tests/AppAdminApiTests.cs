@@ -74,6 +74,27 @@ public sealed class AppAdminApiTests
         // Every route of the controller is in the list above: a new route without the check cannot slip past this test.
         Assert.Equal(RouteActions(), results.Select(result => result.Action).Order().ToArray());
         foreach (var (action, result) in results) AssertError(result, status, code, action);
+        AssertError((await f.Devices.ListDevices(null, "invalid", default)).Result!, status, code, "ListDevices");
+        Assert.Empty(f.AllStoreCalls());
+    }
+
+    [Theory]
+    [InlineData(false, 401, "AUTHENTICATION_REQUIRED")]
+    [InlineData(true, 403, "ADMIN_REQUIRED")]
+    public async Task TerminalOperationsAuthorizeBeforeAllStoreCalls(bool authenticated, int status, string code)
+    {
+        var f = new Fixture(authenticated, admin: false);
+        var c = f.Terminal;
+        var results = new ActionResult?[]
+        {
+            (await c.Enroll(new("终端"), default)).Result,
+            (await c.Reauthorize("n", new(), default)).Result,
+            (await c.ListCodes(null, null, null, default)).Result,
+            (await c.RevokeCode(Guid.NewGuid(), default)).Result,
+            (await c.Rename("n", new("改名"), default)).Result,
+            (await c.RevokeCredential("n", default)).Result,
+        };
+        foreach (var result in results) AssertError(result!, status, code);
         Assert.Empty(f.AllStoreCalls());
     }
 
@@ -365,6 +386,8 @@ public sealed class AppAdminApiTests
         internal List<string> Logs { get; } = [];
         internal Guid UserId { get; } = Guid.NewGuid();
         internal AppCollectorAdminController Controller { get; }
+        internal AppCollectorTerminalAdminController Terminal { get; }
+        internal AppCollectorDeviceAdminController Devices { get; }
 
         internal Fixture(bool authenticated = true, bool admin = true)
         {
@@ -382,7 +405,9 @@ public sealed class AppAdminApiTests
             (capacity, Capacity) = McpStoreProxy.Create<IAppCapacityQuery>();
             (alerts, Alerts) = McpStoreProxy.Create<IAppAlertQuery>();
             (reports, Reports) = McpStoreProxy.Create<IAppDailyReportStore>();
+            Terminal = new AppCollectorTerminalAdminController(adminStore, research) { ControllerContext = new() { HttpContext = context } };
             Seed();
+            Devices = new AppCollectorDeviceAdminController(adminStore, research) { ControllerContext = new() { HttpContext = context } };
             Controller = new AppCollectorAdminController(pool, adminStore, collection, capacity, alerts, reports, research,
                 new ListLogger<AppCollectorAdminController>(Logs)) { ControllerContext = new() { HttpContext = context } };
         }

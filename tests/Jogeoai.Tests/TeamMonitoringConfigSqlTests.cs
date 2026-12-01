@@ -51,8 +51,9 @@ public sealed class TeamMonitoringConfigSqlTests
         var versions = await VersionsAsync(cs, tenant);
 
         var initial = await store.GetTeamMonitoringConfigAsync(tenant);
-        Assert.Equal(0u, initial.ConfigVersion);
-        Assert.Equal("cloro|chatgpt|fast|daily", string.Join(";", initial.Cells.Select(Cell)));
+        // Never saved: the main brand's (earliest active brand, 跟随A) enabled cells, not the ChatGPT baseline.
+        Assert.Equal((0u, TeamMonitoringDefaultSource.MainBrand, (Guid?)follower), (initial.ConfigVersion, initial.DefaultSource, initial.MainBrandSiteId));
+        Assert.Equal(["cloro|chatgpt|fast|daily", "cloro|perplexity|fast|daily", "cloro|gemini|fast|daily"], initial.Cells.Select(Cell));
         Assert.Equal(["跟随A", "跟随B", "单独C"], initial.Brands.Select(b => b.DisplayName));
         Assert.Equal([true, true, false], initial.Brands.Select(b => b.FollowsTeamDefault));
         // Catalog order of the Cloro engines: chatgpt, perplexity, copilot, gemini, …
@@ -121,7 +122,7 @@ public sealed class TeamMonitoringConfigSqlTests
         await SeedTargetAsync(cs, tenant, brand, "domestic_collector", "doubao", "CN", "zh-CN", enabled: true);
         var store = new ManagementStore(new MySqlDatabase(cs));
 
-        // Follow-default before any saved default materializes the baseline.
+        // Follow-default before any saved default materializes the baseline (the main brand — this brand — has no monitoring cell).
         var targets = await store.GetSiteTargetsAsync(tenant, brand);
         Assert.True(targets.FollowsTeamDefault);
         targets = await store.FollowTeamDefaultAsync(tenant, brand, new FollowTeamDefaultRequest(targets.ConfigVersion));

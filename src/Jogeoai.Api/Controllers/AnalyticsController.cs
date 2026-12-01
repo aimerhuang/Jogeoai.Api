@@ -143,7 +143,8 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         => Execute(async () => await queries.MonitoringModelsAsync(Tenant(), siteId,
             AllSourcesFilter(), One("snapshotToken"), cancellationToken));
 
-    /// <summary>最近检测记录，历史问题搜索、品牌提及、被引域名、口碑状态、印象词和词极性筛选在分页前执行，按采集时间稳定游标分页；每行附口碑判定。</summary>
+    /// <summary>最近检测记录，历史问题搜索、品牌提及、被引域名、口碑状态、印象词和词极性筛选在分页前执行，按采集时间稳定游标分页；每行附口碑判定。
+    /// 列表永不包含采集失败（failed）与未采集/已取消（cancelled）的检测，无论是否传 status 筛选，总数与提及筛选均在排除后计算；按 id 读取详情不受影响。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("monitoring/records")]

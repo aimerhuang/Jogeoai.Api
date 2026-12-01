@@ -45,6 +45,23 @@ export const appBindingHealthSchema = z.enum([
 ]);
 export type AppBindingHealth = z.infer<typeof appBindingHealthSchema>;
 
+// Terminal activation is anonymous. The installation identity is retained across retries.
+export const appActivationRequestSchema = z
+  .object({
+    code: z.string().min(1).max(256),
+    installationId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u),
+    hostname: z.string().max(128).nullable().optional(),
+    collectorBuildRevision: z.string().max(128).nullable().optional(),
+  })
+  .strict();
+export const appActivationResponseSchema = z.object({
+  nodeId,
+  name: z.string().min(1).max(128),
+  token: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
+  maxDevices: z.number().int().nonnegative(),
+  serverTime: instant,
+});
+
 // ---- §9.2 POST bindings/report
 
 export const appBindingReportItemSchema = z
@@ -59,11 +76,44 @@ export const appBindingReportItemSchema = z
     health: appBindingHealthSchema,
   })
   .strict();
+export const appDeviceDetailStateSchema = z.enum([
+  "ready",
+  "booting",
+  "not_running",
+  "ambiguous",
+  "adb_unavailable",
+]);
+export type AppDeviceDetailState = z.infer<typeof appDeviceDetailStateSchema>;
+export const appDeviceReportRejectionCodeSchema = z.enum([
+  "INVALID_DEVICE",
+  "UNKNOWN_DEVICE_STATE",
+  "DUPLICATE_DEVICE",
+  "DEVICE_NOT_REGISTERED",
+]);
 export const appBindingReportRequestSchema = z
   .object({
     nodeId,
     collectorBuildRevision: z.string().trim().min(1).max(128),
     bindings: z.array(appBindingReportItemSchema).max(200),
+    terminal: z
+      .object({
+        runId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u),
+        uptimeSeconds: z.number().int().min(0).max(31_536_000),
+      })
+      .strict()
+      .optional(),
+    devices: z
+      .array(
+        z
+          .object({
+            deviceId: z.string().min(1).max(128),
+            state: appDeviceDetailStateSchema,
+            observedAgeSeconds: z.number().int().min(0).max(86_400),
+          })
+          .strict(),
+      )
+      .max(64)
+      .optional(),
   })
   .strict();
 export const appRegisteredBindingSchema = z.object({
@@ -87,6 +137,10 @@ export const appBindingReportResponseSchema = z.object({
   dispatchProtocol,
   bindings: z.array(appRegisteredBindingSchema),
   rejected: z.array(appBindingRejectionSchema),
+  terminalAccepted: z.boolean().optional(),
+  ignoredDevices: z
+    .array(z.object({ deviceId: z.string().nullable(), code: z.string() }))
+    .optional(),
 });
 
 // ---- §9.3 POST leases

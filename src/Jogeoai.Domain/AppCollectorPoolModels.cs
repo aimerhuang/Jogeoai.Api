@@ -74,18 +74,18 @@ public static class AppPoolRules
     public const int MaxLeaseTotalSecondsLimit = 86_400;
 
     /// <summary>
-    /// 一次绑定上报之后这条绑定的停止原因（空值 = active）。新登记的绑定和还没有被运营批准的绑定一律是被运营停用，
-    /// 上报的健康状态不起作用：采集节点上报的任何内容都不能让未批准的绑定生效。已批准的绑定按健康状态转换：
+    /// 一次绑定上报之后这条绑定的停止原因（空值 = active）。新登记的绑定按自动批准开关处理；已有的待批准绑定保持运营停用。已批准的绑定按健康状态转换：
     /// 上报停止原因时取 <see cref="NextStopReason"/>，上报 ok 时只解除 <see cref="ClearsOnOkReport"/> 的原因。
     /// </summary>
     /// <param name="registered">这条绑定（节点、设备、平台）是否已经登记。</param>
     /// <param name="approved">已登记的绑定是否已被运营批准。</param>
     /// <param name="current">绑定当前的停止原因；未停止或未登记时为空。</param>
     /// <param name="reportedHealth">上报的停止原因；上报 ok 时为空。</param>
+    /// <param name="autoApprove">仅影响首次登记且通过配额检查的绑定。</param>
     public static AppBindingStopReason? StopReasonAfterReport(bool registered, bool approved, AppBindingStopReason? current,
-        AppBindingStopReason? reportedHealth)
+        AppBindingStopReason? reportedHealth, bool autoApprove)
     {
-        if (!registered || !approved) return AppBindingStopReason.DisabledByOperator;
+        if (registered ? !approved : !autoApprove) return AppBindingStopReason.DisabledByOperator;
         if (reportedHealth is { } reason) return NextStopReason(current, reason);
         return current is { } stopped && ClearsOnOkReport(stopped) ? null : current;
     }
@@ -160,13 +160,17 @@ public sealed record AppBindingReport(string? DeviceId, string? PlatformCode, st
 /// <param name="NodeId">令牌对应的节点。</param>
 /// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符。</param>
 /// <param name="Bindings">该节点的绑定；没有出现在这里的已登记绑定保持不变。</param>
-public sealed record AppBindingReportCommand(string NodeId, string CollectorBuildRevision, IReadOnlyList<AppBindingReport> Bindings);
+/// <param name="RemoteIp">服务器观测到的请求来源地址，无法确定时为空。</param>
+/// <param name="Terminal">本次采集进程的信息，可省略。</param>
+/// <param name="Devices">声明模拟器的状态快照，可省略。</param>
+public sealed record AppBindingReportCommand(string NodeId, string CollectorBuildRevision, IReadOnlyList<AppBindingReport> Bindings, string? RemoteIp = null,
+    AppTerminalReport? Terminal = null, IReadOnlyList<AppDeviceReport?>? Devices = null);
 
 /// <summary>一条被接受的绑定在控制面里的状态。限速值和停用以控制面为准，采集器不能放宽。</summary>
 /// <param name="DeviceId">请求里的设备标识（原样返回，用于对应）。</param>
 /// <param name="PlatformCode">请求里的平台代码（原样返回，用于对应）。</param>
 /// <param name="BindingId">控制面生成的绑定标识。</param>
-/// <param name="Status">绑定状态。新登记的绑定在运营批准之前是 stopped。</param>
+/// <param name="Status">绑定状态。配额内的新绑定默认按上报健康状态生效，待批准的绑定为 stopped。</param>
 /// <param name="StopReason">停止原因；未停止时为空。待运营批准的绑定是 disabled_by_operator。</param>
 /// <param name="CooldownUntil">仍在生效的冷却截止时间；不在冷却中时为空。</param>
 /// <param name="MinIntervalSeconds">该绑定两次领取的最小间隔秒数。</param>
@@ -184,7 +188,13 @@ public sealed record AppBindingRejection(string? DeviceId, string? PlatformCode,
 /// <summary>绑定上报的结果：被接受的绑定与被拒绝的绑定分开列出，两者合起来与请求里的绑定一一对应。</summary>
 /// <param name="Bindings">被接受的绑定的当前状态。</param>
 /// <param name="Rejected">被拒绝的绑定及原因；没有时为空数组。</param>
-public sealed record AppBindingReportResult(IReadOnlyList<AppBindingState> Bindings, IReadOnlyList<AppBindingRejection> Rejected);
+public sealed record AppBindingReportResult(IReadOnlyList<AppBindingState> Bindings, IReadOnlyList<AppBindingRejection> Rejected)
+{
+    /// <summary>终端运行信息通过校验。</summary>
+    public bool TerminalAccepted { get; init; }
+    /// <summary>本次忽略的模拟器观察及原因。</summary>
+    public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
+}
 
 /// <summary>App 绑定领取任务的请求。</summary>
 /// <param name="NodeId">令牌对应的节点。</param>

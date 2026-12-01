@@ -110,14 +110,17 @@ public sealed class AppPlanTests
         // Main plan paused (the App plan has not been reconciled yet): skipped as disabled.
         Assert.Equal("SCHEDULE_DISABLED", AppMonitoringPlan.PlanSlot(true, false, prompts, targets, Monday).SkipCode);
 
-        // Nothing due: another weekday, before the anchor, no target at all, no anchor, or a frequency other than weekly.
+        // Nothing due: another weekday, before the anchor, no target at all, or no anchor.
         Assert.Equal("MONITORING_NOT_DUE", AppMonitoringPlan.PlanSlot(true, null, prompts, targets, Monday.AddDays(2)).SkipCode);
         Assert.Equal("MONITORING_NOT_DUE", AppMonitoringPlan.PlanSlot(true, null, prompts, [later], Monday).SkipCode);
         Assert.Equal("MONITORING_NOT_DUE", AppMonitoringPlan.PlanSlot(true, true, prompts, [], Monday).SkipCode);
         Assert.Equal("MONITORING_NOT_DUE", AppMonitoringPlan.PlanSlot(true, null, prompts, [AppTarget("doubao")], Monday).SkipCode);
         Assert.Equal("MONITORING_NOT_DUE",
-            AppMonitoringPlan.PlanSlot(true, null, prompts, [AppTarget("doubao", Monday, MonitoringFrequency.Daily)], Monday).SkipCode);
+            AppMonitoringPlan.PlanSlot(true, null, prompts, [AppTarget("doubao", null, MonitoringFrequency.Daily)], Monday).SkipCode);
         Assert.Empty(AppMonitoringPlan.PlanSlot(true, null, prompts, targets, Monday.AddDays(2)).Selected.Targets);
+        // Every frequency is due by its own rule since 11-30-monitoring-unified-frequency: a daily target every day from its anchor.
+        Assert.Null(AppMonitoringPlan.PlanSlot(true, null, prompts, [AppTarget("doubao", Monday, MonitoringFrequency.Daily)], Monday).SkipCode);
+        Assert.Null(AppMonitoringPlan.PlanSlot(true, null, prompts, [AppTarget("doubao", Monday, MonitoringFrequency.Daily)], Monday.AddDays(2)).SkipCode);
 
         // A due target without a prompt to collect on it: no prompt at all, or every prompt scoped elsewhere (never widened).
         Assert.Equal("MONITORING_SELECTION_EMPTY", AppMonitoringPlan.PlanSlot(true, null, [], targets, Monday).SkipCode);
@@ -139,6 +142,35 @@ public sealed class AppPlanTests
         Assert.Equal("APP_PLATFORM_UNAVAILABLE", AppMonitoringPlan.PlatformUnavailableCode);
         Assert.Equal(codes.Length, codes.Select(AppMonitoringPlan.SkipMessage).Distinct(StringComparer.Ordinal).Count());
         Assert.All(codes, code => Assert.False(string.IsNullOrWhiteSpace(AppMonitoringPlan.SkipMessage(code))));
+    }
+
+    [Fact]
+    public void EachFrequencyIsDueAtItsOwnAppSlotsAndOnlyTwiceDailyAtTheEveningSlot()
+    {
+        var prompts = Prompts(1);
+        AutomaticMonitoringSelection.Target[] targets =
+        [
+            AppTarget("doubao", Monday, MonitoringFrequency.TwiceDaily),
+            AppTarget("deepseek", Monday, MonitoringFrequency.Daily),
+            AppTarget("tencent_yuanbao", Monday, MonitoringFrequency.EveryOtherDay),
+            AppTarget("qwen", Monday, MonitoringFrequency.EveryThreeDays),
+            AppTarget("kimi", Monday, MonitoringFrequency.Weekly),
+        ];
+        string[] Due(int day, MonitoringSlotKind kind) => AppMonitoringPlan.PlanSlot(true, null, prompts, targets, Monday.AddDays(day), kind)
+            .Selected.Targets.Select(t => t.Engine).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(["deepseek", "doubao", "kimi", "qwen", "tencent_yuanbao"], Due(0, MonitoringSlotKind.App));
+        Assert.Equal(["deepseek", "doubao"], Due(1, MonitoringSlotKind.App));
+        Assert.Equal(["deepseek", "doubao", "tencent_yuanbao"], Due(2, MonitoringSlotKind.App));
+        Assert.Equal(["deepseek", "doubao", "qwen"], Due(3, MonitoringSlotKind.App));
+        Assert.Equal(["deepseek", "doubao", "qwen", "tencent_yuanbao"], Due(6, MonitoringSlotKind.App));
+        Assert.Equal(["deepseek", "doubao", "kimi"], Due(7, MonitoringSlotKind.App));
+        // The 21:11 slot only takes the twice_daily target, from its anchor on; nothing else due → MONITORING_NOT_DUE.
+        foreach (var day in new[] { 0, 1, 3, 7 }) Assert.Equal(["doubao"], Due(day, MonitoringSlotKind.AppEvening));
+        Assert.Equal("MONITORING_NOT_DUE",
+            AppMonitoringPlan.PlanSlot(true, null, prompts, targets[1..], Monday, MonitoringSlotKind.AppEvening).SkipCode);
+        Assert.Equal("MONITORING_NOT_DUE",
+            AppMonitoringPlan.PlanSlot(true, null, prompts, targets, Monday.AddDays(-1), MonitoringSlotKind.AppEvening).SkipCode);
+        Assert.Throws<ArgumentOutOfRangeException>(() => AppMonitoringPlan.PlanSlot(true, null, prompts, targets, Monday, MonitoringSlotKind.Main));
     }
 
     [Fact]

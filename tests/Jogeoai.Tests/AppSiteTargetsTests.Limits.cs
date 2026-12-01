@@ -89,8 +89,7 @@ public sealed partial class AppSiteTargetsTests
         }
         (TeamMonitoringCellWrite Cell, string Code)[] invalid =
         [
-            (new("app_collector", "doubao"), MonitoringFrequencyRules.FrequencyInvalid),
-            (new("app_collector", "doubao", null, MonitoringFrequency.TwiceDaily), MonitoringFrequencyRules.FrequencyInvalid),
+            (new("app_collector", "doubao", null, (MonitoringFrequency)9), MonitoringFrequencyRules.FrequencyInvalid),
             (new("app_collector", "doubao", AnswerMode.Deep, MonitoringFrequency.Weekly), AnswerModeRules.AnswerModeUnsupported),
             (new("app_collector", "chatgpt", null, MonitoringFrequency.Weekly), "TARGET_NOT_ALLOWED"),
             (new("domestic_collector", "doubao"), "TARGET_NOT_ALLOWED"),
@@ -98,6 +97,12 @@ public sealed partial class AppSiteTargetsTests
         foreach (var (cell, code) in invalid)
             Assert.Equal((code, 400), Code(Assert.Throws<CollectorStoreException>(() => ManagementStore.ValidateTeamCells([cell]))));
         Assert.Equal(("DUPLICATE_TARGET", 400), Code(Assert.Throws<CollectorStoreException>(() => ManagementStore.ValidateTeamCells([apps[0], apps[0]]))));
+        // Every frequency is a valid App cell (an omitted one reads as daily); one platform with two frequencies is still a duplicate.
+        foreach (var frequency in MonitoringFrequencyRules.All)
+            Assert.Equal(frequency, Assert.Single(ManagementStore.ValidateTeamCells([new("app_collector", "doubao", null, frequency)])).Frequency);
+        Assert.Equal(MonitoringFrequency.Daily, Assert.Single(ManagementStore.ValidateTeamCells([new("app_collector", "doubao")])).Frequency);
+        Assert.Equal(("DUPLICATE_TARGET", 400), Code(Assert.Throws<CollectorStoreException>(() => ManagementStore.ValidateTeamCells(
+            [new("app_collector", "doubao", null, MonitoringFrequency.Daily), new("app_collector", "doubao", null, MonitoringFrequency.Weekly)]))));
         Assert.Equal(("INVALID_TARGETS", 400), Code(Assert.Throws<CollectorStoreException>(() =>
             ManagementStore.ValidateTeamCells(Enumerable.Repeat(apps[0], 8).ToArray()))));
     }

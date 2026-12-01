@@ -4,6 +4,13 @@ namespace Jogeoai.Application;
 
 public partial interface IAnalyticsQueryStore
 {
+    /// <summary>为内容页推荐发布渠道读取单个快照的域名排行，以及用于平台合并的 034 字典字段。</summary>
+    /// <param name="tenantId">授权租户。</param><param name="siteId">当前品牌。</param>
+    /// <param name="request">时间、时区与模型筛选。</param><param name="cancellationToken">取消令牌。</param>
+    Task<(CitationDomainMeta Meta, IReadOnlyList<CitationDomainSummaryRow> Domains, CitationDomainTypeIndex Dictionary)>
+        CitationDomainsForRecommendationsAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
+            CancellationToken cancellationToken = default);
+
     /// <summary>读取全来源统一合格母集的引用域名汇总。</summary>
     /// <param name="tenantId">授权租户。</param><param name="siteId">当前品牌。</param>
     /// <param name="request">时间、模型筛选；缺省来源包括国内与 Cloro。</param>
@@ -14,7 +21,7 @@ public partial interface IAnalyticsQueryStore
     /// <summary>在全量域名中筛选、稳定排序后分页，不改变摘要分母。</summary>
     /// <param name="tenantId">授权租户。</param><param name="siteId">当前品牌。</param>
     /// <param name="snapshotToken">必填的摘要快照。</param><param name="q">最多二百字符的字面搜索。</param>
-    /// <param name="websiteCategory">十一种类别之一或空。</param><param name="ownership">自有、非自有、待确认或空。</param>
+    /// <param name="websiteCategory">网站类型（含电商/B2B 平台），空表示全部。</param><param name="ownership">自有、非自有、待确认或空。</param>
     /// <param name="cursor">绑定筛选的游标。</param><param name="limit">一到一百条，默认二十。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<CitationDomainSummaryPage> CitationDomainSummaryDomainsAsync(Guid tenantId, Guid siteId,
@@ -92,7 +99,7 @@ public partial interface IAnalyticsQueryStore
     /// <param name="tenantId">授权租户。</param><param name="siteId">当前品牌。</param>
     /// <param name="snapshotToken">必填的摘要快照；它的渠道必须与 channel 一致，否则返回 INVALID_FILTER。</param>
     /// <param name="q">最多二百字符的字面搜索。</param>
-    /// <param name="websiteCategory">十一种类别之一或空。</param><param name="ownership">自有、非自有、待确认或空。</param>
+    /// <param name="websiteCategory">网站类型（含电商/B2B 平台），空表示全部。</param><param name="ownership">自有、非自有、待确认或空。</param>
     /// <param name="cursor">绑定筛选的游标。</param><param name="limit">一到一百条，默认二十。</param>
     /// <param name="channel">api 或 app，忽略大小写；空值按 api；其他取值返回 INVALID_FILTER。</param>
     /// <param name="cancellationToken">取消令牌。</param>

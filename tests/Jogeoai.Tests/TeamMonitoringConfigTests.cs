@@ -58,6 +58,46 @@ public sealed class TeamMonitoringConfigTests
     }
 
     [Fact]
+    public void EveryThreeDaysIsAcceptedAndSignedWithItsStorageName()
+    {
+        var cell = Assert.Single(ManagementStore.ValidateTeamCells([new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays)]));
+        Assert.Equal(MonitoringFrequency.EveryThreeDays, cell.Frequency);
+        Assert.Equal("deepseek_api|deepseek|deep|every_three_days", cell.Signature);
+        // Every frequency is a valid team cell frequency for API cells.
+        foreach (var frequency in MonitoringFrequencyRules.All)
+            Assert.Equal(frequency, Assert.Single(ManagementStore.ValidateTeamCells([new("cloro", "chatgpt", null, frequency)])).Frequency);
+    }
+
+    // Unsaved team default = the main brand's enabled cells, normalized like the brand rows of the team view.
+    [Fact]
+    public void MainBrandCellsAreNormalizedDeduplicatedAndInCatalogOrder()
+    {
+        (string, string, string?, string)[] rows =
+        [
+            ("packy_kimi", "kimi", "", "weekly"),
+            ("doubao_api", "doubao", "fast", "daily"),
+            ("doubao_api", "doubao", "", "every_three_days"),     // default mode (deep) is stored as NULL / empty
+            ("cloro", "chatgpt", "", "daily"),                    // US
+            ("cloro", "chatgpt", "", "daily"),                    // JP: same signature, collapses
+            ("cloro", "chatgpt", "", "weekly"),                   // GB: same model and mode, another frequency → dropped
+            ("domestic_collector", "doubao", "", "daily"),        // not a monitoring provider
+            ("retired_provider", "x", "", "daily"),               // no longer registered
+            ("app_collector", "doubao", "", "weekly"),
+        ];
+        var open = ManagementStore.MainBrandCells(rows, appOpen: true);
+        Assert.Equal(["cloro|chatgpt||daily", "doubao_api|doubao|fast|daily", "doubao_api|doubao||every_three_days", "packy_kimi|kimi||weekly",
+            "app_collector|doubao||weekly"], open.Select(c => c.Signature));
+        Assert.Equal([AnswerMode.Fast, AnswerMode.Fast, AnswerMode.Deep, AnswerMode.Fast, AnswerMode.Fast], open.Select(c => c.Mode));
+        // A tenant the App channel is not open for never gets App cells; nothing usable → empty (the caller falls back to the baseline).
+        Assert.DoesNotContain(ManagementStore.MainBrandCells(rows, appOpen: false), c => c.Provider == "app_collector");
+        Assert.Empty(ManagementStore.MainBrandCells([("domestic_collector", "doubao", null, "daily")], appOpen: true));
+        Assert.Empty(ManagementStore.MainBrandCells([("app_collector", "kimi", null, "weekly")], appOpen: false));
+        // The result is a valid team default: it passes the save validation unchanged and materializes without duplicates.
+        var writes = open.Select(c => new TeamMonitoringCellWrite(c.Provider, c.Engine, c.Mode, c.Frequency)).ToArray();
+        Assert.Equal(open.Select(c => c.Signature), ManagementStore.ValidateTeamCells(writes).Select(c => c.Signature));
+    }
+
+    [Fact]
     public void EveryCatalogCellIsAcceptedAndTheWholeCatalogFitsTheLimit()
     {
         var all = AnswerProviderDefinition.All.SelectMany(d => d.Engines.SelectMany(e => d.SupportedAnswerModes.Select(m => new TeamMonitoringCellWrite(d.Provider, e, m))))
@@ -144,6 +184,20 @@ public sealed class TeamMonitoringConfigTests
         Assert.Contains("\"followsTeamDefault\":false", json);
         Assert.Contains("\"monitoringStarted\":true", json);
         Assert.Contains("\"targetConfigVersion\":12", json);
+        // A saved default: defaultSource = saved, no main brand.
+        Assert.Contains("\"defaultSource\":\"saved\"", json);
+        Assert.Contains("\"mainBrandSiteId\":null", json);
+        Assert.Contains("\"mainBrandDisplayName\":null", json);
+        var site = Guid.NewGuid();
+        var unsaved = JsonSerializer.Serialize(new TeamMonitoringConfigView(0, false,
+            [new("doubao_api", "doubao", "豆包", AnswerMode.Fast, MonitoringFrequency.EveryThreeDays)], [],
+            TeamMonitoringDefaultSource.MainBrand, site, "Main brand"), Api);
+        Assert.Contains("\"defaultSource\":\"main_brand\"", unsaved);
+        Assert.Contains($"\"mainBrandSiteId\":\"{site}\"", unsaved);
+        Assert.Contains("\"mainBrandDisplayName\":\"Main brand\"", unsaved);
+        Assert.Contains("\"frequency\":\"every_three_days\"", unsaved);
+        Assert.Contains("\"defaultSource\":\"baseline\"",
+            JsonSerializer.Serialize(new TeamMonitoringConfigView(0, false, [], [], TeamMonitoringDefaultSource.Baseline), Api));
         Assert.Contains("\"followsTeamDefault\":true", JsonSerializer.Serialize(new SiteTargetsView(1, [], true), Api));
         Assert.Contains("\"followsTeamDefault\":false", JsonSerializer.Serialize(new SiteTargetsView(1, []), Api));
     }

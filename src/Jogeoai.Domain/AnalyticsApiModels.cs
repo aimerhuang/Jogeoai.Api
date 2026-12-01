@@ -12,13 +12,37 @@ public sealed record AnalyticsFilterRequest(DateTimeOffset? From = null, DateTim
     IReadOnlyList<string>? Statuses = null);
 
 /// <summary>已规范化并冻结到快照的所有筛选条件。</summary>
+/// <param name="From">时间窗口起点（含，UTC）。</param>
+/// <param name="To">时间窗口终点（不含，UTC）。</param>
+/// <param name="TimeZone">按日聚合使用的 IANA 时区。</param>
+/// <param name="Providers">来源 Provider。</param>
+/// <param name="Engines">模型（引擎）筛选；为空表示不限。</param>
+/// <param name="Countries">国家筛选。</param>
+/// <param name="Locales">语言筛选。</param>
+/// <param name="CaptureModes">采集模式。</param>
+/// <param name="EvidenceClasses">证据类别。</param>
+/// <param name="PromptIds">提问筛选。</param>
+/// <param name="PromptVersionIds">提问版本筛选。</param>
+/// <param name="Tags">标签筛选。</param>
+/// <param name="TagMode">标签匹配模式：any 或 all。</param>
+/// <param name="BrandedStatus">品牌词分类筛选。</param>
+/// <param name="AggregationMode">聚合模式：observed 或 latest_observation。</param>
+/// <param name="ModelVersions">模型版本筛选。</param>
+/// <param name="ModelVersionUnavailable">是否只看缺少模型版本的回答。</param>
+/// <param name="SubjectIds">主体筛选。</param>
+/// <param name="Statuses">采集状态筛选。</param>
+/// <param name="ExcludedEngines">签发快照时已在全系统停用的模型（引擎代码，按序数排序），由服务端冻结、请求不能指定：所有指标类查询
+/// （概览、可见性、声量、提问表现、搜索词、引用与引用域名、口碑、团队概览、MCP 等）不计这些模型的回答；回答记录列表与回答详情不受影响。
+/// 没有停用的模型时为空且不出现在 JSON 中，快照形状与之前逐字节一致。</param>
 public sealed record AnalyticsFilter(DateTimeOffset From, DateTimeOffset To, string TimeZone,
     IReadOnlyList<string> Providers, IReadOnlyList<string> Engines, IReadOnlyList<string> Countries,
     IReadOnlyList<string> Locales, IReadOnlyList<string> CaptureModes, IReadOnlyList<string> EvidenceClasses,
     IReadOnlyList<Guid> PromptIds, IReadOnlyList<Guid> PromptVersionIds, IReadOnlyList<string> Tags,
     string TagMode, string? BrandedStatus, string AggregationMode,
     IReadOnlyList<string> ModelVersions, bool? ModelVersionUnavailable,
-    IReadOnlyList<Guid> SubjectIds, IReadOnlyList<string> Statuses);
+    IReadOnlyList<Guid> SubjectIds, IReadOnlyList<string> Statuses,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<string>? ExcludedEngines = null);
 
 /// <summary>每个分析响应共享的版本、筛选、时效和质量水位。</summary>
 public sealed record AnalyticsMeta(string SnapshotToken, AnalyticsFilter Filters, string MetricVersion,

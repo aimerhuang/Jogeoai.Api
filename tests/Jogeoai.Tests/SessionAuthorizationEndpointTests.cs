@@ -42,6 +42,9 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AuthController", "Login"),
         ("AuthController", "Logout"),
         ("HealthController", "Live"),
+        ("FreeCheckController", "Availability"),
+        ("FreeCheckController", "Create"),
+        ("FreeCheckController", "Get"),
         ("CollectorController", "Lease"),
         ("CollectorController", "Heartbeat"),
         ("CollectorController", "Result"),
@@ -49,6 +52,8 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("CollectorController", "Failure"),
         ("CollectorController", "SessionEvent"),
         ("CollectorController", "Health"),
+        // 首次激活没有节点令牌，由一次性授权码认证并单独限流。
+        ("AppCollectorActivationController", "Activate"),
         // App 采集节点的内部接口：由每个节点自己的令牌认证（collector_app_nodes），不走用户会话。
         ("AppCollectorController", "ReportBindings"),
         ("AppCollectorController", "Lease"),

@@ -13,6 +13,77 @@ namespace Jogeoai.Tests;
 /// <summary>必须显式连接一次性隔离库；绝不回退业务库或缺设置时假通过。</summary>
 public sealed class CitationDomainSqlTests(ITestOutputHelper output)
 {
+    [CitationPre056Fact]
+    public async Task BeforeWebsiteCategoryMigrationSummaryReports503ButPublishingRecommendationsUse034()
+    {
+        var f = await Fixture.CreateAsync();
+        Assert.Equal(0, await f.ScalarLongAsync("""
+            SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE()
+                AND table_name='citation_domain_types' AND column_name='website_category'
+            """));
+        var domain = $"portal-{Guid.NewGuid():N}.test";
+        await f.ExecAsync("""
+            INSERT INTO citation_domain_types(domain,include_subdomains,site_type,platform_key,platform_name,source,updated_at)
+            VALUES (@domain,1,'media_platform','fixture-portal','测试发布平台','manual',UTC_TIMESTAMP(6))
+            """, ("@domain", domain));
+        var check = await f.CheckAsync(urls: [$"https://m.{domain}/post"]);
+        await f.CompleteAsync(check);
+
+        var error = await Assert.ThrowsAsync<CollectorStoreException>(() => f.SummaryAsync());
+        Assert.Equal(("CITATION_PROJECTION_SCHEMA_NOT_MIGRATED", 503), (error.Code, error.StatusCode));
+        var recommendations = await new ArticleMonitoringQuery(f.Store, f.Database)
+            .RecommendedChannelsAsync(f.Tenant, f.Site, f.Filter, 5);
+        var item = Assert.Single(recommendations.Items);
+        Assert.Equal(("fixture-portal", "测试发布平台", domain, 1L), (item.PlatformKey, item.Name, item.IconDomain, item.CitationEvents));
+    }
+
+    [Fact]
+    public async Task DictionaryChangesKeepOldPageStableOrRequireRefreshAndAllowAnotherInstanceToServeNewToken()
+    {
+        var f = await Fixture.CreateAsync();
+        var domain = $"shop-{Guid.NewGuid():N}.test";
+        var subdomain = "m." + domain;
+        await f.ExecAsync("""
+            INSERT INTO citation_domain_types(domain,include_subdomains,site_type,website_category,source,updated_at)
+            VALUES (@domain,1,'other','ecommerce','manual',UTC_TIMESTAMP(6))
+            """, ("@domain", domain));
+        var check = await f.CheckAsync(urls: ["https://a.test/x", $"https://{subdomain}/a"]);
+        await f.CompleteAsync(check);
+        var old = await f.SummaryAsync();
+        var token = old.Meta.SnapshotToken;
+        Assert.Matches("^website-category-v2\\+d:[0-9a-f]{16}$", old.Meta.WebsiteCategoryRulesVersion);
+        Task<CitationDomainSummaryPage> Page(AnalyticsQueryStore store, string scope, string? cursor = null, string? category = null)
+            => store.CitationDomainSummaryDomainsAsync(f.Tenant, f.Site, scope, null, category, null, cursor, 1);
+        var pageOne = await Page(f.Store, token);
+        Assert.Equal("a.test", Assert.Single(pageOne.Items).Domain);
+        Assert.NotNull(pageOne.NextCursor);
+        var other = new AnalyticsQueryStore(f.Database, f.Analyzer);
+        Assert.Equal(pageOne.Items, (await Page(other, token)).Items);
+
+        await f.ExecAsync("UPDATE citation_domain_types SET website_category='reference' WHERE domain=@domain", ("@domain", domain));
+        var pageTwo = await Page(f.Store, token, pageOne.NextCursor);
+        var oldRow = Assert.Single(pageTwo.Items);
+        Assert.Equal((subdomain, CitationWebsiteCategory.Ecommerce, "dictionary:" + domain),
+            (oldRow.Domain, oldRow.WebsiteCategory, oldRow.CategoryBasis.RuleId));
+        Assert.Equal(oldRow, Assert.Single((await Page(f.Store, token, category: "ecommerce")).Items));
+        var oldEvidence = await f.Store.CitationDomainSummaryEvidenceAsync(f.Tenant, f.Site, token, subdomain, null, 1);
+        Assert.Equal(oldRow, oldEvidence.DomainTotals);
+
+        var cold = new AnalyticsQueryStore(f.Database, f.Analyzer);
+        var stale = await Assert.ThrowsAsync<CollectorStoreException>(() => Page(cold, token, pageOne.NextCursor));
+        Assert.Equal(("SNAPSHOT_REFRESH_REQUIRED", 409), (stale.Code, stale.StatusCode));
+        var fresh = await f.SummaryAsync();
+        Assert.NotEqual(old.Meta.WebsiteCategoryRulesVersion, fresh.Meta.WebsiteCategoryRulesVersion);
+        var freshToken = fresh.Meta.SnapshotToken;
+        // This instance still has its old dictionary cached. A bound newer token forces one reload.
+        var newPage = await Page(other, freshToken, category: "reference");
+        var newRow = Assert.Single(newPage.Items);
+        Assert.Equal((subdomain, CitationWebsiteCategory.Reference), (newRow.Domain, newRow.WebsiteCategory));
+        Assert.Equal(fresh.Meta.WebsiteCategoryRulesVersion, newPage.Meta.WebsiteCategoryRulesVersion);
+        Assert.Empty((await Page(f.Store, freshToken, category: "ecommerce")).Items);
+        await ErrorAsync(() => f.Store.CitationDomainDetailAsync(f.Tenant, f.Site, token, subdomain, null), "SNAPSHOT_REFRESH_REQUIRED");
+    }
+
     [Fact]
     public async Task BoundedProjectionCostRecordsActualColdAndWarmQueriesWithoutCapacityClaims()
     {
@@ -227,9 +298,9 @@ public sealed class CitationDomainSqlTests(ITestOutputHelper output)
         Assert.Equal(1, summary.Quality.NoAnswer);
         Assert.Equal(2, summary.Quality.AnalysisPending);
         Assert.Equal(1, summary.Quality.ExcludedPlaceholderEvents);
-        Assert.Equal(11, summary.CategoryDistribution.Count);
+        Assert.Equal(12, summary.CategoryDistribution.Count);
         Assert.Equal(6, summary.CategoryDistribution.Sum(c => c.CitationEvents));
-        Assert.Equal(new[] { "cloro", "domestic_collector" }, summary.Meta.Filters.Providers);
+        Assert.Equal(f.AllSourcesFilter.Providers!.Order(StringComparer.Ordinal), summary.Meta.Filters.Providers);
         Assert.Equal(4, await f.CountAsync("check_detailed_completions"));
         Assert.Equal(1, await f.ScalarLongAsync("SELECT COUNT(*) FROM check_detailed_completions WHERE check_id=UUID_TO_BIN(@id)", ("@id", zero)));
 
@@ -339,8 +410,11 @@ public sealed class CitationDomainSqlTests(ITestOutputHelper output)
 
         // All repeated requests bound exactly one version record, including raw-detail use.
         Assert.Equal(1, await f.ScalarLongAsync("SELECT COUNT(*) FROM analytics_snapshot_projections WHERE token_hash=@hash", ("@hash", Hash(token))));
-        await f.ExecAsync("UPDATE analytics_snapshot_projections SET category_rules_version='unsupported-fixture' WHERE token_hash=@hash", ("@hash", Hash(token)));
+        await f.ExecAsync("UPDATE analytics_snapshot_projections SET category_rules_version='website-category-v1' WHERE token_hash=@hash", ("@hash", Hash(token)));
         await ErrorAsync(() => f.Store.CitationDomainSummaryDomainsAsync(f.Tenant, f.Site, token, null, null, null, null, 20), "SNAPSHOT_REFRESH_REQUIRED");
+        var oldRules = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+            f.Store.CitationDomainDetailAsync(f.Tenant, f.Site, token, "brand.test", null));
+        Assert.Equal(("SNAPSHOT_REFRESH_REQUIRED", 409), (oldRules.Code, oldRules.StatusCode));
         await f.ExecAsync("UPDATE analytics_snapshots SET expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE token_hash=@hash", ("@hash", Hash(fresh.Meta.SnapshotToken)));
         f.Store = new AnalyticsQueryStore(f.Database, f.Analyzer);
         await ErrorAsync(() => f.SummaryAsync(fresh.Meta.SnapshotToken), "SNAPSHOT_EXPIRED");
@@ -773,5 +847,15 @@ public sealed class CitationDomainSqlTests(ITestOutputHelper output)
         }
         private static void Add(MySqlCommand command, params (string Key, object? Value)[] args)
         { foreach (var (key, value) in args) command.Parameters.AddWithValue(key, value is Guid id ? id.ToString() : value); }
+    }
+}
+
+/// <summary>显式指定隔离库尚处于 034 字典结构时，运行升级前的兼容性验证。</summary>
+public sealed class CitationPre056FactAttribute : FactAttribute
+{
+    public CitationPre056FactAttribute()
+    {
+        if (Environment.GetEnvironmentVariable("JOGEOAI_CITATION_TEST_PRE056") != "1")
+            Skip = "需在运行 056 前设置 JOGEOAI_CITATION_TEST_PRE056=1。";
     }
 }

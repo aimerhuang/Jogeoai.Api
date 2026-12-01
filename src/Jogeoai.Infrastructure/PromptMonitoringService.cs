@@ -82,7 +82,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
                     targets.ConfigVersion, teamDefault, SiteTargetsScope.Monitoring), cancellationToken);
             }
-            else if (appPlan is null && targets.Items.Count == 0)
+            // 057: rows of a model disabled system-wide are hidden from Items but still stored; such a brand is not "without
+            // targets" and never gets the baseline target added while its own models are hidden.
+            else if (appPlan is null && targets.Items.Count == 0 && !await HasHiddenTargetsAsync(connection, tenantId, siteId, cancellationToken))
             {
                 // 首次引导没有目标选择步骤；地区采用 Provider 目录，中文问题仍保持原文。
                 targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
@@ -215,7 +217,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var available = value is null || value is DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
         // KD-24: a brand that only has App targets is not "without a monitoring platform". Only read when it has no API target.
         var appTargetCount = snapshot.Targets.Count == 0 && AppOpen(tenantId)
-            ? (await AppMonitoringPlan.TargetsAsync(connection, transaction, tenantId, siteId, cancellationToken)).Count : 0;
+            ? ModelVisibilityRules.Visible(await AppMonitoringPlan.TargetsAsync(connection, transaction, tenantId, siteId, cancellationToken),
+                target => target.Value.Engine, await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, cancellationToken)).Count : 0;
         await transaction.CommitAsync(cancellationToken);
         return PromptMonitoringScale.Estimate(snapshot, request.NewPromptCount, scope, available, limit, current, appTargetCount);
     }
@@ -225,7 +228,11 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         CancellationToken cancellationToken = default)
     {
         // Same validation as PUT /targets except that the 20-target limit is a blocker, not a 400.
-        var normalized = ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0, request?.Targets!), enforceMonitoringLimit: false);
+        var validated = ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0, request?.Targets!), enforceMonitoringLimit: false);
+        // 057: draft cells of a model disabled system-wide are ignored (never counted, never refused): the save keeps such stored
+        // rows as they are and the slots exclude them, so the estimate matches what will be reserved.
+        var normalized = ModelVisibilityRules.Visible(validated, t => t.Write.Engine,
+            await ModelVisibilityStore.DisabledAsync(database, cancellationToken)).ToArray();
         var brand = await RequireBrand(tenantId, siteId, cancellationToken);
         var appOpen = AppOpen(tenantId);
         var catalog = await management.GetTargetCatalogAsync(cancellationToken, tenantId);
@@ -257,39 +264,51 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var planZone = await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(connection, transaction, tenantId, siteId, cancellationToken);
         // implement 8.1: the App part is only read for a draft with an enabled App cell (an open tenant after 049, see the
         // check above); every other draft runs exactly the reads it ran before and gets the API estimate unchanged.
-        var appEngines = normalized.Where(t => t.App && t.Write.Enabled).Select(t => t.Write.Engine).ToArray();
+        var appDraftCells = normalized.Where(t => t.App && t.Write.Enabled)
+            .Select(t => (t.Write.Engine, t.Write.Frequency)).ToArray();
+        var appEngines = appDraftCells.Select(cell => cell.Engine).ToArray();
         AppMonitoringEstimate.BrandPrompts? appPrompts = null;
         AppCapacityQuery.Snapshot? appCapacity = null;
         IReadOnlyList<AutomaticMonitoringSelection.Target> appStored = [];
         HashSet<string> appCovered = [];
+        var zone = BrandZone(planZone ?? brand.TimeZone);
+        var now = DateTimeOffset.UtcNow;
+        var nowLocal = TimeZoneInfo.ConvertTime(now, zone).DateTime;
+        var today = DateOnly.FromDateTime(nowLocal);
+        // Anchors as PUT writes them: an App target that is already enabled keeps its anchor unless its frequency changes to an
+        // anchored one (MonitoringFrequencyRules.IsAnchored); a newly enabled one is anchored to today.
+        var appAnchors = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
         if (appEngines.Length > 0)
         {
             appPrompts = await AppMonitoringEstimate.BrandPromptsAsync(connection, transaction, tenantId, siteId, cancellationToken);
             appStored = await AppMonitoringPlan.TargetsAsync(connection, transaction, tenantId, siteId, cancellationToken);
-            // Platforms on which the current App cycle already queued something; the others start with an instant slot.
-            appCovered = (await AppCollectionStore.CoveredPairsAsync(connection, transaction, tenantId, siteId, DateTimeOffset.UtcNow,
-                cancellationToken)).Select(pair => pair.Platform).ToHashSet(StringComparer.Ordinal);
+            foreach (var (engine, frequency) in appDraftCells)
+                appAnchors[engine] = appStored.FirstOrDefault(target => target.Value.Engine == engine) is { Anchor: { } stored } kept
+                    && (kept.Frequency == frequency || !MonitoringFrequencyRules.IsAnchored(frequency)) ? stored : today;
+            // Platforms on which the current App cycle already queued something that its draft frequency still counts (for a
+            // frequency other than weekly, a task ending after the platform's next due slot under that frequency does not; see
+            // AppCollectionStore.CoverBoundFunc); the others start with an instant slot.
+            var draftFrequency = appDraftCells.GroupBy(cell => cell.Engine, StringComparer.Ordinal)
+                .ToDictionary(group => group.Key, group => group.First().Frequency, StringComparer.Ordinal);
+            appCovered = (await AppCollectionStore.CoveredPairsAsync(connection, transaction, tenantId, siteId, now, cancellationToken,
+                    engine => draftFrequency.TryGetValue(engine, out var frequency) && frequency != MonitoringFrequency.Weekly
+                        ? AppCycleRules.InstantDeadlineUtc(nowLocal, appAnchors.TryGetValue(engine, out var anchor) ? anchor : today, zone, frequency)
+                        : null))
+                .Select(pair => pair.Platform).ToHashSet(StringComparer.Ordinal);
             appCapacity = await AppCapacityQuery.ReadAsync(connection, transaction, appChannel?.Value.OpenTenantIds() ?? [], cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        var zone = BrandZone(planZone ?? brand.TimeZone);
-        var now = DateTimeOffset.UtcNow;
-        var today = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(now, zone).DateTime);
         var cells = PromptMonitoringScale.ProjectCells(drafts, existing, today);
         // KD-24: enabled App drafts decide whether MONITORING_TARGETS_REQUIRED is reported; every API figure stays API-only.
         var appDrafts = normalized.Where(t => t.App && t.Write.Enabled)
             .Select(t => AutomaticMonitoringSelection.StoredTarget(t.Write.Provider, t.Write.Engine, t.Write.Locale, t.Write.Country, null)).ToArray();
         var estimate = PromptMonitoringScale.EstimateTargets(snapshot, cells, unsupported, now, zone, available, appDrafts);
         if (appPrompts is null || appCapacity is null) return estimate;
-        // Anchors as PUT writes them: an App target that is already enabled keeps its anchor, a newly enabled one is anchored
-        // to today. A newly enabled cell, or a stored one that no current cycle covers yet, starts at once through an instant
-        // slot of the App plan (11-27-app-first-cycle-now).
-        var anchors = new Dictionary<string, DateOnly>(StringComparer.Ordinal);
-        foreach (var target in appStored)
-            if (target.Anchor is { } anchor) anchors.TryAdd(target.Value.Engine, anchor);
-        var appCells = appEngines.Select(engine => new AppMonitoringEstimate.AppCell(engine,
-            anchors.TryGetValue(engine, out var anchor) ? anchor : today,
-            !anchors.ContainsKey(engine) || !appCovered.Contains(engine))).ToArray();
+        // A newly enabled cell, or a stored one that no current cycle covers yet, starts at once through an instant slot of the
+        // App plan (11-27-app-first-cycle-now).
+        var appCells = appDraftCells.Select(cell => new AppMonitoringEstimate.AppCell(cell.Engine, appAnchors[cell.Engine],
+            !appStored.Any(target => target.Value.Engine == cell.Engine && target.Anchor is not null) || !appCovered.Contains(cell.Engine),
+            cell.Frequency)).ToArray();
         return AppMonitoringEstimate.Combine(estimate, appPrompts, appCells,
             (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone);
     }
@@ -307,13 +326,20 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             var estimate = await EstimateTargetsAsync(tenantId, brand.SiteId, new MonitoringTargetsEstimateRequest(brand.Targets), cancellationToken);
             // The brand's channel breakdown is carried over as it is; it is null (and not written) without App cells.
             rows.Add(new(brand.SiteId, brand.DisplayName, estimate.PromptCount, estimate.WeeklyChecks, estimate.WeeklyCredits,
-                estimate.NextSlotChecks, estimate.NextSlotCredits, estimate.Blockers, estimate.Channels));
+                estimate.NextSlotChecks, estimate.NextSlotCredits, WithTeamLimit(estimate.Blockers, brand.TeamTooLarge), estimate.Channels));
         }
         var balance = await AvailableCredits(tenantId, cancellationToken);
         var nextSlotCredits = rows.Sum(r => r.NextSlotCredits);
         return new TeamMonitoringEstimateView(PromptMonitoringPricing.UnitPrice, balance, rows.Sum(r => r.WeeklyChecks),
             rows.Sum(r => r.WeeklyCredits), nextSlotCredits, Math.Max(0m, nextSlotCredits - balance), rows);
     }
+
+    /// <summary>
+    /// 团队保存会因保留的隐藏单元格超过 20 个而拒绝时（<paramref name="teamTooLarge"/>），品牌阻断项里补上 MONITORING_TOO_LARGE（已有时不重复，放在最前，
+    /// 与品牌目标预估的阻断项顺序一致）；否则原样返回。
+    /// </summary>
+    internal static IReadOnlyList<string> WithTeamLimit(IReadOnlyList<string> blockers, bool teamTooLarge)
+        => !teamTooLarge || blockers.Contains("MONITORING_TOO_LARGE") ? blockers : ["MONITORING_TOO_LARGE", .. blockers];
 
     /// <inheritdoc />
     public Task<InstantCollectionView?> CollectNewPromptsAsync(Guid tenantId, Guid siteId, IReadOnlyList<Guid> promptIds,
@@ -338,7 +364,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // Both sides use the same current set of enabled monitoring cells.
             await using var connection = database.CreateConnection();
             await connection.OpenAsync(cancellationToken);
+            var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, null, cancellationToken);
             var cells = (await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, cancellationToken))
+                .Where(t => !ModelVisibilityRules.IsDisabled(disabled, t.Value.Engine))
                 .Select(t => CollectionIdentity.TargetKey(t.Value)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             added = InstantCollectionPlanner.AddedTargetKeys(before, after, cells);
         }
@@ -399,7 +427,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (!schedule.Enabled) return InstantPaused();
             // Enabled prompts with their scope and every enabled monitoring cell; no frequency filter (instant ignores due dates).
             var prompts = await AutomaticMonitoringSelection.Prompts(connection, null, tenantId, siteId, ct);
+            // 057: models disabled system-wide are never collected instantly (uncached read, like the slot).
+            var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, null, ct);
             var targets = (await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, ct))
+                .Where(t => !ModelVisibilityRules.IsDisabled(disabled, t.Value.Engine))
                 .Select(t => t.Value).OrderBy(CollectionIdentity.TargetKey, StringComparer.Ordinal).ToArray();
             var wanted = InstantCollectionPlanner.Plan(requests, prompts, targets);
             if (wanted.Count == 0)
@@ -419,14 +450,27 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 return new InstantCollectionView(InstantCollectionStatus.AlreadyCollected, null, 0, 0m,
                     Message: "所选提问与模型今天已采集，未重复采集。");
 
+            // Same Cloro rule as the slots: an exhausted pool drops only the Cloro pairs, before the run key, count and
+            // reservation are derived; the instant run is skipped only when nothing else is left.
+            string? cloroNote = null;
+            var cloroKeys = targets.Where(CollectionScheduleStore.IsCloroTarget).Select(CollectionIdentity.TargetKey)
+                .ToHashSet(StringComparer.Ordinal);
+            if (remaining.Any(p => cloroKeys.Contains(p.TargetKey)) && await CollectionScheduleStore.IsKeyPoolExhaustedAsync(keyPool, ct))
+            {
+                remaining = remaining.Where(p => !cloroKeys.Contains(p.TargetKey)).ToArray();
+                if (remaining.Count == 0)
+                    return InstantSkipped("CLORO_KEY_POOL_EXHAUSTED", "Cloro 积分池已耗尽，本次立即采集未提交，也未预留积分。");
+                cloroNote = "Cloro 积分池已耗尽，已跳过 Cloro 模型；";
+            }
+
             var sampleCount = Math.Clamp(schedule.Selection.SampleCount, 1, 10);
             var checks = (long)remaining.Count * sampleCount;
             var estimated = PromptMonitoringPricing.Estimate(checks);
             if (checks > MonitoringMatrix.MaxChecks)
                 return InstantSkipped("MONITORING_TOO_LARGE", "本次立即采集超过每轮 1000 次检测的上限，未立即采集。", checks, estimated);
             var selection = InstantCollectionPlanner.BuildRun(remaining, targets, sampleCount);
-            // Same pre-flight as the slots: an exhausted Cloro pool or an unconfigured API provider skips before any reservation.
-            if (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync(selection.Targets, keyPool, providerSettings, ct,
+            // Same settings pre-flight as the slots: an unconfigured API provider skips before any reservation.
+            if (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync(selection.Targets, providerSettings, ct,
                     "本次立即采集") is { } unavailable)
                 return InstantSkipped(unavailable.Code, unavailable.Message, checks, estimated);
 
@@ -454,7 +498,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             try
             {
                 var created = await runs.CreateRunAsync(command, ct);
-                return InstantStarted(created.RunId, created.TotalChecks);
+                var started = InstantStarted(created.RunId, created.TotalChecks);
+                return cloroNote is null ? started : started with { Message = cloroNote + started.Message };
             }
             catch (CollectorStoreException exception) when (exception.StatusCode == 402)
             {
@@ -471,6 +516,23 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             release.Parameters.AddWithValue("@name", lockName);
             await release.ExecuteScalarAsync(CancellationToken.None);
         }
+    }
+
+    // Whether the brand stores a site target (enabled or not) of a model disabled system-wide: such rows are hidden from
+    // GetSiteTargetsAsync (same cached set), so an empty Items list does not mean "no targets". With nothing disabled (or 057
+    // not applied) no query runs and the baseline rule is exactly the pre-057 one (Items.Count == 0).
+    private async Task<bool> HasHiddenTargetsAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
+    {
+        var disabled = (await ModelVisibilityStore.DisabledAsync(database, ct)).ToArray();
+        if (disabled.Length == 0) return false;
+        await using var query = new MySqlCommand($"""
+            SELECT EXISTS(SELECT 1 FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)
+              AND engine IN ({string.Join(", ", disabled.Select((_, i) => $"@e{i}"))}));
+            """, connection);
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        query.Parameters.AddWithValue("@site", siteId.ToString());
+        for (var i = 0; i < disabled.Length; i++) query.Parameters.AddWithValue($"@e{i}", disabled[i]);
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) == 1;
     }
 
     private static async Task<Guid?> NightScheduleIdAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
@@ -656,6 +718,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, ct),
                 DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(nextSlot, zone).DateTime), MonitoringSlotKind.Main);
         }
+        // 057: the next round never reserves models disabled system-wide (the slot removes them the same way).
+        planned = ModelVisibilityRules.WithoutDisabled(planned, await ModelVisibilityStore.ReadDisabledAsync(connection, null, ct));
         var targetCount = planned.Targets.Count;
         var sampleCount = planned.SampleCount;
         // A custom-scoped plan stays on the matrix count even when the frequency filter leaves no custom prompt in the slot.

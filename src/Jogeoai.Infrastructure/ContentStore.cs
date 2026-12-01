@@ -9,6 +9,10 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>文章、生成快照和发布链接的 MySQL 实现。</summary>
+/// <remarks>
+/// 文章 Provider 可用性：注入 <see cref="IArticleModelStore"/> 时以「有启用且有 Key 的文章模型」为准；未注入时（旧宿主与测试）
+/// 退回检查 deepseek-article 研究配置。
+/// </remarks>
 public sealed partial class ContentStore(
     MySqlDatabase database,
     IManagementStore management,
@@ -17,7 +21,8 @@ public sealed partial class ContentStore(
     IArticleSourceReader sourceReader,
     IKnowledgeStore knowledge,
     IKnowledgeRetrievalService knowledgeRetrieval,
-    IArticleProductResolver? products = null) : IContentStore
+    IArticleProductResolver? products = null,
+    IArticleModelStore? articleModels = null) : IContentStore
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 

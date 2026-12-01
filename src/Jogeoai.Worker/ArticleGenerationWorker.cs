@@ -5,15 +5,21 @@ using Jogeoai.Infrastructure;
 
 namespace Jogeoai.Worker;
 
-/// <summary>领取文章生成任务，固定调用 DeepSeek 文章 Provider，并在成功/失败时结算积分；pipeline = studio_v1 的任务交给文章创作六阶段管线。</summary>
+/// <summary>
+/// 领取文章生成任务，按文章模型列表（迁移 058，优先级从小到大）调用并自动回退，在成功/失败时结算积分；pipeline = studio_v1 的任务交给
+/// 文章创作六阶段管线（阶段 4 联网搜索继续使用 deepseek-article 研究配置）。全部模型失败时：任一模型为临时性失败则任务待重试，
+/// 否则直接失败并释放积分。
+/// </summary>
 public sealed class ArticleGenerationWorker(
     IContentStore store,
     IResearchStore research,
     IKnowledgeRetrievalService? knowledge,
     IArticleGenerationProvider provider,
+    IArticleModelStore articleModels,
     ILogger<ArticleGenerationWorker> logger,
     ArticleStudioPipeline? studioPipeline = null) : BackgroundService
 {
+    private ArticleModelFallback Fallback => new(logger);
     private readonly string workerId = $"article-generation-{Environment.MachineName}-{Guid.NewGuid():N}";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -52,8 +58,8 @@ public sealed class ArticleGenerationWorker(
         var heartbeat = MaintainLeaseAsync(task, execution, () => leaseLost = true, stoppingToken);
         try
         {
-            var configuration = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, execution.Token);
-            if (configuration is null || string.IsNullOrWhiteSpace(configuration.Credential))
+            var models = await articleModels.ListUsableAsync(execution.Token);
+            if (models.Count == 0)
                 throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
 
             // A task must contain the immutable context captured at preview/
@@ -71,12 +77,15 @@ public sealed class ArticleGenerationWorker(
             {
                 if (studioPipeline is null)
                     throw new CollectorStoreException("ARTICLE_STUDIO_UNAVAILABLE", "文章创作管线未在当前 Worker 中启用。", 503);
-                result = await studioPipeline.RunAsync(task, configuration, evidence, execution.Token);
+                // Stage 4 (web search) keeps using the deepseek-article research row; null skips the stage.
+                var webSearch = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, execution.Token);
+                result = await studioPipeline.RunAsync(task, models, webSearch, evidence, execution.Token);
             }
             else
             {
-                // Legacy wizard path: unchanged single Provider call with no references.
-                result = await provider.GenerateAsync(task, configuration, evidence, [], execution.Token);
+                // Legacy wizard path: no references; models are tried in priority order.
+                result = (await Fallback.RunAsync(models, (model, token) => provider.GenerateAsync(task, model, evidence, [], token),
+                    null, ArticleModelFallback.GenerationOperation, task.TaskId, execution.Token)).Value;
             }
             await store.CompleteGenerationTaskAsync(task, result, stoppingToken);
         }
@@ -99,6 +108,14 @@ public sealed class ArticleGenerationWorker(
         {
             // A stage/source write found another owner: same fencing rule as a lost heartbeat.
             logger.LogWarning("Article generation task {TaskId} lease was fenced during a studio stage", task.TaskId);
+        }
+        catch (ArticleModelsExhaustedException exception)
+        {
+            // Every model failed: retry the whole task only when at least one failure was transient (network, timeout, 408/429/5xx);
+            // validation and configuration failures alone fail the task and release the credits.
+            logger.LogWarning("Article generation task {TaskId}: all {Count} article models failed ({Code}), retryable {Retryable}",
+                task.TaskId, exception.Attempts, exception.Code, exception.Retryable);
+            await TryFailAsync(task, exception.Code, exception.Message, exception.Retryable, stoppingToken);
         }
         catch (CollectorStoreException exception)
         {

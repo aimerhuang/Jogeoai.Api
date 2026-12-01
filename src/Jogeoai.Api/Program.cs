@@ -28,12 +28,27 @@ builder.Services.AddSingleton<IVisibilityRunQueryStore, VisibilityRunQueryStore>
 // App 渠道的开放范围：Collector:AppTenantIds 的形态与解析同 Collector:ChinaTenantIds，但为空或缺失表示不对任何租户开放。
 // AppChannel:MaxLeaseTotalSeconds：一次 App 租约从领取起最多续到多少秒（900–86400，默认 1800）；取值无效时在这里启动失败。
 var appMaxLeaseTotalSeconds = AppChannelOptions.ParseMaxLeaseTotalSeconds(builder.Configuration[AppChannelOptions.MaxLeaseTotalSecondsKey]);
+var appAutoApproveBindings = AppChannelOptions.ParseAutoApproveBindings(builder.Configuration[AppChannelOptions.AutoApproveBindingsKey]);
+var appTerminalStaleSeconds = AppChannelOptions.ParseTerminalStaleSeconds(builder.Configuration[AppChannelOptions.TerminalStaleSecondsKey]);
 builder.Services.Configure<AppChannelOptions>(options =>
 {
     options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? [];
     options.MaxLeaseTotalSeconds = appMaxLeaseTotalSeconds;
+    options.AutoApproveBindings = appAutoApproveBindings;
+    options.TerminalStaleSeconds = appTerminalStaleSeconds;
 });
+builder.Services.AddOptions<FreeCheckOptions>()
+    .Bind(builder.Configuration.GetSection("FreeCheck"))
+    .Validate(options => options.IsValid(), "FreeCheck 配额、时效或时区配置无效。")
+    .Validate<Microsoft.Extensions.Options.IOptions<AppChannelOptions>>((options, appChannel) =>
+        !options.Enabled || appChannel.Value.IsOpen(Jogeoai.Domain.FreeCheckDefinition.TenantId),
+        "启用 FreeCheck 时必须将体检内部租户加入 Collector:AppTenantIds。")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IFreeCheckStore, FreeCheckStore>();
+builder.Services.AddSingleton<IFreeCheckReportService, FreeCheckReportService>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
+// 采集模型的全系统可见性开关（迁移 057）：后台 /api/v1/admin/model-visibility 读写；未迁移时读取视同全部启用、管理接口返回 503。
+builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集计划参数：Collection:Schedules:MaxCustomPerSite（每个站点的自定义计划数量上限，默认 20）。
 builder.Services.Configure<CollectionScheduleOptions>(builder.Configuration.GetSection(CollectionScheduleOptions.SectionName));
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
@@ -78,6 +93,7 @@ builder.Services.Configure<RegistrationEmailOptions>(builder.Configuration.GetSe
 builder.Services.AddSingleton<IRegistrationEmailSender, RegistrationEmailSender>();
 // 采集接口限流阈值（Collector:RateLimit:PermitPerMinute，缺省 600）：不是不小于 1 的整数时在这里抛出，应用不启动。
 var collectorPermitPerMinute = CollectorRateLimit.ParsePermitPerMinute(builder.Configuration);
+var activationPermitPerMinute = CollectorRateLimit.ParseActivationPermitPerMinute(builder.Configuration);
 builder.Services.AddRateLimiter(options =>
 {
     // 所有策略共用：429、Retry-After 与 RATE_LIMITED 错误体。
@@ -91,9 +107,11 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy(BrandRecognitionRateLimit.Policy, BrandRecognitionRateLimit.Partition);
     options.AddPolicy(PromptSuggestionsRateLimit.Policy, PromptSuggestionsRateLimit.Partition);
     options.AddMcpTokenPolicy();
+    options.AddFreeCheckPolicies();
     // /internal/collector 下的全部接口（含 health）按客户端 IP 限流；分区键是转发头中间件处理后的 Connection.RemoteIpAddress。
     // 没有启用受信转发头，或处理后的地址仍是受信代理（网关没有给出客户端地址）时不限流，见 CollectorRateLimit.LimitedClient。
     options.AddCollectorInternalPolicy(collectorPermitPerMinute);
+    options.AddCollectorActivationPolicy(activationPermitPerMinute);
 });
 builder.Services.AddSingleton<TenantContextResolver>();
 // 品牌研究入队额度（Research:Quota:MaxActivePerSite 默认 1、DailyPerTenant 默认 20）：任一数值小于 1 时应用不启动。
@@ -110,6 +128,9 @@ builder.Services.AddKnowledgeServices(builder.Configuration);
 builder.Services.AddSingleton<ICreditStore, CreditStore>();
 builder.Services.AddSingleton<IArticleSourceReader, ArticleSourceReader>();
 builder.Services.AddSingleton<IArticleGenerationProvider, ArticleGenerationProvider>();
+// 文章写作模型列表（迁移 058）：写作、结构提取与智能微调按优先级回退；未迁移时退回 deepseek-article 单一配置，后台列表接口返回 503。
+// API 与 Worker 必须同批发布（Worker 负责生成时的回退，API 负责提交与微调前的可用性检查）。
+builder.Services.AddSingleton<IArticleModelStore, ArticleModelStore>();
 builder.Services.AddSingleton<IContentStore, ContentStore>();
 builder.Services.AddSingleton<IArticleMaterialSelectionService, ArticleMaterialSelectionService>();
 // 文章创作（article-studio）：依赖迁移 040；未执行时提交与轮询返回 503 ARTICLE_STUDIO_SCHEMA_NOT_MIGRATED，旧向导不受影响。
@@ -235,7 +256,8 @@ builder.Services.AddCors(options =>
 
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 // [Obsolete] 接口在 /openapi/v1.json 中标记为 deprecated（Swashbuckle 文档自带该行为）。
-builder.Services.AddOpenApi(options => options.AddOperationTransformer<ObsoleteOpenApiOperationTransformer>());
+builder.Services.AddOpenApi(options => options.AddOperationTransformer<ObsoleteOpenApiOperationTransformer>()
+    .AddSchemaTransformer<AppUtcTimestampSchemaTransformer>());
 
 var swaggerEnabled = builder.Configuration.GetValue("Swagger:Enabled", builder.Environment.IsDevelopment());
 
@@ -253,6 +275,16 @@ await database.EnsureSchemaAsync();
 // Configure the HTTP request pipeline.
 // 必须是第一个中间件：之后的 CORS、会话、限流分区、HTTPS 重定向和 Controller 读到的都是处理后的客户端 IP 与协议。
 app.UseJogeoaiForwardedHeaders();
+app.UseWhen(context => context.Request.Path.StartsWithSegments("/api/v1/public/visibility-checks"), branch =>
+    branch.Use((context, next) =>
+    {
+        context.Response.OnStarting(() =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return Task.CompletedTask;
+        });
+        return next(context);
+    }));
 // 没有启用受信转发头时采集接口的应用内限流不生效：记录一行日志（Development 为 Information，其他环境为 Warning）。
 CollectorRateLimit.LogStartupState(app.Services, app.Environment);
 app.UseCors("Frontend");

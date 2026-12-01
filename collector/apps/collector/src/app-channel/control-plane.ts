@@ -1,4 +1,6 @@
 import {
+  appActivationRequestSchema,
+  appActivationResponseSchema,
   appBindingReportRequestSchema,
   appBindingReportResponseSchema,
   appControlPlaneErrorSchema,
@@ -33,14 +35,21 @@ export type SentResponse = z.infer<typeof appSentResponseSchema>;
 
 export interface AppControlPlane {
   reportBindings(body: BindingReportRequest, signal: AbortSignal): Promise<BindingReportResponse>;
-  lease(body: LeaseRequest, signal: AbortSignal): Promise<AppLeaseResponse>;
-  heartbeat(body: HeartbeatRequest, signal: AbortSignal): Promise<{ leaseExpiresAt: string }>;
+  lease(
+    body: LeaseRequest,
+    signal: AbortSignal,
+  ): Promise<AppLeaseResponse & { deadlineMs?: number }>;
+  heartbeat(
+    body: HeartbeatRequest,
+    signal: AbortSignal,
+  ): Promise<{ leaseExpiresAt: string; deadlineMs?: number }>;
   reportSent(body: SentRequest, signal: AbortSignal): Promise<SentResponse>;
   reportFailure(body: AppFailureRequest, signal: AbortSignal): Promise<AppFailureResponse>;
   submitResult(body: AppResultSubmission, signal: AbortSignal): Promise<AppResultResponse>;
 }
 
 // `unavailable`: network error, timeout, 5xx, or a body that is not the agreed shape — retry later.
+// The last case alone carries a 2xx `status`: the server acted on the request.
 // `stale`: 409 (STALE_LEASE, or RESULT_IDEMPOTENCY_CONFLICT on results) — the lease is not ours.
 // `rejected`: any other 4xx; `code` is the control plane's error code when the body has one.
 // `invalid_request`: the collector's own body failed the contract before it was sent.
@@ -50,6 +59,7 @@ export class AppControlPlaneError extends Error {
     readonly kind: ControlPlaneErrorKind,
     readonly status: number | null = null,
     readonly code: string | null = null,
+    readonly retryAfterMs: number | null = null,
   ) {
     super(code ? `${kind}:${code}` : kind);
     this.name = "AppControlPlaneError";
@@ -63,6 +73,8 @@ export interface AppControlPlaneConfig {
 }
 
 const MAX_RESPONSE_BYTES = 2_000_000;
+// Covers Date's truncation to seconds, a server Date lagging by about a second, and the send tap.
+const LEASE_DEADLINE_MARGIN_MS = 3_000;
 
 export class AppControlPlaneClient implements AppControlPlane {
   constructor(
@@ -79,17 +91,25 @@ export class AppControlPlaneClient implements AppControlPlane {
       signal,
     );
   }
-  lease(body: LeaseRequest, signal: AbortSignal) {
-    return this.post("leases", appLeaseRequestSchema, body, appLeaseResponseSchema, signal);
+  async lease(body: LeaseRequest, signal: AbortSignal) {
+    const { data, deadline } = await this.exchange(
+      "leases",
+      appLeaseRequestSchema,
+      body,
+      appLeaseResponseSchema,
+      signal,
+    );
+    return data.task ? { ...data, deadlineMs: deadline(data.task.leaseExpiresAt) } : data;
   }
-  heartbeat(body: HeartbeatRequest, signal: AbortSignal) {
-    return this.post(
+  async heartbeat(body: HeartbeatRequest, signal: AbortSignal) {
+    const { data, deadline } = await this.exchange(
       "heartbeats",
       appHeartbeatRequestSchema,
       body,
       appHeartbeatResponseSchema,
       signal,
     );
+    return { ...data, deadlineMs: deadline(data.leaseExpiresAt) };
   }
   reportFailure(body: AppFailureRequest, signal: AbortSignal) {
     return this.post("failures", appFailureRequestSchema, body, appFailureResponseSchema, signal);
@@ -108,44 +128,107 @@ export class AppControlPlaneClient implements AppControlPlane {
     responseSchema: z.ZodType<O>,
     parent: AbortSignal,
   ): Promise<O> {
-    const checked = requestSchema.safeParse(body);
-    if (!checked.success) throw new AppControlPlaneError("invalid_request");
-    const signal = AbortSignal.any([parent, AbortSignal.timeout(this.config.timeoutMs)]);
-    let response: Response;
-    try {
-      response = await this.request(
-        new URL(`/internal/collector/app/${route}`, this.config.apiUrl),
-        {
-          method: "POST",
-          redirect: "error",
-          signal,
-          headers: {
-            authorization: `Bearer ${this.config.nodeToken}`,
-            "content-type": "application/json",
-          },
-          body: JSON.stringify(checked.data),
-        },
-      );
-    } catch {
-      throw new AppControlPlaneError("unavailable");
-    }
-    let json: unknown;
-    try {
-      json = JSON.parse(await readBounded(response));
-    } catch {
-      json = undefined;
-    }
-    if (response.ok) {
-      const decoded = responseSchema.safeParse(json);
-      if (!decoded.success) throw new AppControlPlaneError("unavailable", response.status);
-      return decoded.data;
-    }
-    const code = appControlPlaneErrorSchema.safeParse(json).data?.error.code ?? null;
-    if (response.status === 409) throw new AppControlPlaneError("stale", 409, code);
-    if (response.status >= 400 && response.status < 500)
-      throw new AppControlPlaneError("rejected", response.status, code);
-    throw new AppControlPlaneError("unavailable", response.status, code);
+    return (await this.exchange(route, requestSchema, body, responseSchema, parent)).data;
   }
+
+  private exchange<I, O>(
+    route: string,
+    requestSchema: z.ZodType<I>,
+    body: unknown,
+    responseSchema: z.ZodType<O>,
+    parent: AbortSignal,
+  ) {
+    return postAppRoute(
+      this.config,
+      this.request,
+      route,
+      requestSchema,
+      body,
+      responseSchema,
+      parent,
+    );
+  }
+}
+
+export async function activateTerminal(
+  apiUrl: string,
+  body: z.input<typeof appActivationRequestSchema>,
+  timeoutMs: number,
+  parent: AbortSignal,
+  request: typeof fetch = fetch,
+) {
+  return (
+    await postAppRoute(
+      { apiUrl, timeoutMs },
+      request,
+      "activate",
+      appActivationRequestSchema,
+      body,
+      appActivationResponseSchema,
+      parent,
+    )
+  ).data;
+}
+
+async function postAppRoute<I, O>(
+  config: Omit<AppControlPlaneConfig, "nodeToken"> & { nodeToken?: string },
+  request: typeof fetch,
+  route: string,
+  requestSchema: z.ZodType<I>,
+  body: unknown,
+  responseSchema: z.ZodType<O>,
+  parent: AbortSignal,
+) {
+  const start = performance.now();
+  const checked = requestSchema.safeParse(body);
+  if (!checked.success) throw new AppControlPlaneError("invalid_request");
+  const signal = AbortSignal.any([parent, AbortSignal.timeout(config.timeoutMs)]);
+  let response: Response;
+  try {
+    response = await request(new URL(`/internal/collector/app/${route}`, config.apiUrl), {
+      method: "POST",
+      redirect: "error",
+      signal,
+      headers: {
+        ...(config.nodeToken ? { authorization: `Bearer ${config.nodeToken}` } : {}),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(checked.data),
+    });
+  } catch {
+    throw new AppControlPlaneError("unavailable");
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(await readBounded(response));
+  } catch {
+    json = undefined;
+  }
+  if (response.ok) {
+    const decoded = responseSchema.safeParse(json);
+    if (!decoded.success) throw new AppControlPlaneError("unavailable", response.status);
+    // Date is rounded down to seconds. Use the start of this request as the anchor so
+    // time spent in transit and decoding can never extend the send window.
+    const serverTime = Date.parse(response.headers.get("date") ?? "");
+    const deadline = (expiresAt: string) =>
+      Number.isFinite(serverTime)
+        ? start + Date.parse(expiresAt) - serverTime - LEASE_DEADLINE_MARGIN_MS
+        : -Infinity;
+    return { data: decoded.data, deadline };
+  }
+  const code = appControlPlaneErrorSchema.safeParse(json).data?.error.code ?? null;
+  if (response.status === 409) throw new AppControlPlaneError("stale", 409, code);
+  if (response.status >= 400 && response.status < 500)
+    throw new AppControlPlaneError("rejected", response.status, code, retryAfter(response.headers));
+  throw new AppControlPlaneError("unavailable", response.status, code);
+}
+
+function retryAfter(headers: Headers): number | null {
+  const value = headers.get("retry-after");
+  if (value === null) return null;
+  if (/^\d+$/u.test(value)) return Number(value) * 1000;
+  const interval = Date.parse(value) - Date.parse(headers.get("date") ?? "");
+  return Number.isFinite(interval) ? Math.max(0, interval) : null;
 }
 
 async function readBounded(response: Response): Promise<string> {

@@ -16,7 +16,7 @@ public sealed partial class AnalyticsController
     private bool HasCitationChannel() => Request.Query.ContainsKey("channel");
 
     /// <summary>
-    /// 引用域名汇总：统一合格回答分母、十一类别和冻结品牌归属。channel 省略或为 api 时是全来源口径（与增加该参数之前相同）；
+    /// 引用域名汇总：统一合格回答分母、完整网站类型分布和冻结品牌归属。channel 省略或为 api 时是全来源口径（与增加该参数之前相同）；
     /// 为 app 时只统计 App 渠道的回答。同族其余入口须带与摘要快照相同的 channel，否则返回 INVALID_FILTER。
     /// </summary>
     /// <param name="siteId">当前品牌标识。</param><param name="cancellationToken">取消令牌。</param>

@@ -21,6 +21,8 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
     public const string HttpClientName = "article-web-research";
     /// <summary>Anthropic 兼容接口版本头。</summary>
     public const string AnthropicVersion = "2023-06-01";
+    /// <summary>联网搜索固定使用的 DeepSeek 模型名（DeepSeek 自身搜索；不使用文章写作模型列表）。</summary>
+    public const string ModelName = "deepseek-flash";
     /// <summary>服务端联网搜索工具类型。</summary>
     public const string WebSearchToolType = "web_search_20250305";
     private const int MaxOutputTokens = 8_000;
@@ -48,7 +50,7 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
     public static string BuildRequestBody(ArticleWebResearchRequest request)
         => new JsonObject
         {
-            ["model"] = ArticleGenerationProvider.ModelName,
+            ["model"] = ModelName,
             ["max_tokens"] = MaxOutputTokens,
             ["thinking"] = new JsonObject { ["type"] = "disabled" },
             ["messages"] = new JsonArray(new JsonObject { ["role"] = "user", ["content"] = BuildPrompt(request) }),

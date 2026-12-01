@@ -1,3 +1,4 @@
+import type { AppDeviceDetailState } from "@aivc/contracts";
 import type { DeviceDeclaration } from "./bindings.ts";
 import type { CommandResult, CommandRunner } from "./command.ts";
 import { AppChannelError, AppSetupError, type AppFailureCode } from "./failure.ts";
@@ -79,6 +80,10 @@ export class DeviceInspector {
   private readonly adbPath: string;
   private readonly timeoutMs: number;
   private serials = new Map<string, string>();
+  private ambiguous = new Set<string>();
+  private unidentified = false;
+  private lookupSequence = 0;
+  private latestLookup = 0;
 
   constructor(options: DeviceInspectorOptions) {
     this.runner = options.runner;
@@ -87,7 +92,7 @@ export class DeviceInspector {
     this.timeoutMs = options.timeoutMs ?? 15_000;
   }
 
-  // Serial of a declared device as found by the last `inspectAll`.
+  // Serial of a declared device from the latest completed online check or inspection.
   serialOf(deviceId: string): string | undefined {
     return this.serials.get(deviceId);
   }
@@ -95,31 +100,77 @@ export class DeviceInspector {
   // Lists running emulators, asks each for its AVD name (an emulator-console query that does not
   // enter the guest) and from then on talks only to those whose name is declared. Physical
   // devices and undeclared emulators never receive a shell command.
-  private async resolveSerials(): Promise<Map<string, string>> {
+  private async resolveSerials() {
+    const lookup = ++this.lookupSequence;
     const listed = await this.adb(["devices"]);
     if (listed.code !== 0) throw new AppSetupError("adb_unavailable");
     const found = new Map<string, string[]>();
+    let unidentified = false;
     await Promise.all(
       parseAdbDevices(listed.stdout).map(async (serial) => {
         const named = await this.adb(["-s", serial, "emu", "avd", "name"]);
         const name = named.code === 0 ? parseAvdName(named.stdout) : undefined;
-        if (name !== undefined && this.declared.has(name))
-          found.set(name, [...(found.get(name) ?? []), serial]);
+        // An emulator that cannot name itself may be any declaration that was not found.
+        if (name === undefined) unidentified = true;
+        else if (this.declared.has(name)) found.set(name, [...(found.get(name) ?? []), serial]);
       }),
     );
-    this.serials = new Map(
-      [...found].flatMap(([name, serials]) =>
-        // Two emulators claiming one AVD name cannot be told apart: treat the device as offline.
-        serials.length === 1 ? [[name, serials[0]!] as const] : [],
-      ),
+    // A slower background scan must not replace a newer mapping used by an active capture.
+    if (lookup > this.latestLookup) {
+      this.latestLookup = lookup;
+      this.unidentified = unidentified;
+      this.ambiguous = new Set(
+        [...found].filter(([, serials]) => serials.length > 1).map(([id]) => id),
+      );
+      this.serials = new Map(
+        [...found].flatMap(([name, serials]) =>
+          // Two emulators claiming one AVD name cannot be told apart: treat the device as offline.
+          serials.length === 1 ? [[name, serials[0]!] as const] : [],
+        ),
+      );
+    }
+    return { serials: this.serials, ambiguous: this.ambiguous, unidentified: this.unidentified };
+  }
+
+  // The monitor covers every declaration, including devices without enabled bindings. Only a
+  // failed `adb devices` makes every declaration `adb_unavailable`; a console or boot query that
+  // fails affects the declarations it could concern, so one stuck emulator never takes a healthy
+  // one out of dispatch.
+  async scanDevices(): Promise<Map<string, AppDeviceDetailState>> {
+    let resolved: Awaited<ReturnType<DeviceInspector["resolveSerials"]>>;
+    try {
+      resolved = await this.resolveSerials();
+    } catch (error) {
+      if (!(error instanceof AppSetupError) || error.code !== "adb_unavailable") throw error;
+      return new Map([...this.declared.keys()].map((id) => [id, "adb_unavailable"]));
+    }
+    const { serials, ambiguous, unidentified } = resolved;
+    const states = new Map<string, AppDeviceDetailState>();
+    await Promise.all(
+      [...this.declared.keys()].map(async (id) => {
+        const serial = serials.get(id);
+        if (!serial) {
+          states.set(
+            id,
+            ambiguous.has(id) ? "ambiguous" : unidentified ? "adb_unavailable" : "not_running",
+          );
+          return;
+        }
+        const boot = await this.adb(["-s", serial, "shell", "getprop", "sys.boot_completed"]);
+        states.set(
+          id,
+          boot.code !== 0 ? "adb_unavailable" : boot.stdout.trim() === "1" ? "ready" : "booting",
+        );
+      }),
     );
-    return this.serials;
+    // Declaration order, whatever order the queries finished in.
+    return new Map([...this.declared.keys()].map((id) => [id, states.get(id)!]));
   }
 
   // device-v1 admission: only resolve the declared identity and confirm that Android is online.
   // Never read an App/version, account, UI, locale, or the trial's configuration/limit files.
   async onlineDevices(deviceId?: string): Promise<Map<string, string>> {
-    const resolved = await this.resolveSerials();
+    const { serials: resolved } = await this.resolveSerials();
     const online = await Promise.all(
       [...resolved]
         .filter(([id]) => !deviceId || id === deviceId)
@@ -132,7 +183,7 @@ export class DeviceInspector {
   }
 
   async inspectAll(deviceId?: string): Promise<Map<string, DeviceState>> {
-    const resolved = await this.resolveSerials();
+    const { serials: resolved } = await this.resolveSerials();
     const states = await Promise.all(
       [...this.declared.values()]
         .filter((device) => !deviceId || device.id === deviceId)

@@ -8,6 +8,7 @@
     "node": ">=24 <25"
   },
   "scripts": {
+    "collector:app:activate": "tsx apps/collector/src/app-collect.ts activate",
     "collector:app:check": "tsx apps/collector/src/app-collect.ts check",
     "collector:app:prune": "tsx apps/collector/src/app-collect.ts prune",
     "collector:app:report": "tsx apps/collector/src/app-collect.ts report",

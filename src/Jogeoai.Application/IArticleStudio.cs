@@ -151,8 +151,8 @@ public sealed record ArticleStudioSourceRecord(ArticleStudioSourceKind Kind, str
 /// <summary>阶段 3：从已抓取的不可信网页正文中提取共性结构（只提取结构，不提取事实）。</summary>
 public interface IArticleStructureExtractor
 {
-    /// <summary>调用一次文章模型 JSON 模式，返回结构洞察文本。</summary>
-    Task<string> ExtractAsync(ResearchProviderConfiguration configuration, ArticleStructureRequest request,
+    /// <summary>用指定的文章模型调用一次 JSON 模式，返回结构洞察文本。</summary>
+    Task<string> ExtractAsync(ArticleModelConfiguration configuration, ArticleStructureRequest request,
         CancellationToken cancellationToken = default);
 }
 

@@ -125,9 +125,11 @@ public sealed partial class ContentStore
     }
 
     /// <inheritdoc />
-    public async Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown,
+    public async Task<ArticleRefineResult> CompleteRefineAsync(Guid tenantId, Guid operationId, string title, string bodyMarkdown, string model,
         CancellationToken cancellationToken = default)
     {
+        var modelName = string.IsNullOrWhiteSpace(model) ? ArticleModelRules.LegacyModel : model.Trim();
+        if (modelName.Length > ArticleModelRules.ModelMaxLength) modelName = modelName[..ArticleModelRules.ModelMaxLength];
         var tenant = tenantId.ToString();
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -190,7 +192,7 @@ public sealed partial class ContentStore
             SELECT UUID_TO_BIN(UUID()),tenant_id,'capture',0,available_credits,UUID_TO_BIN(@op),UUID_TO_BIN(@user),CONCAT('refine-capture:',@op),'智能微调结算',UTC_TIMESTAMP(6)
             FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);
             """, cancellationToken, ("@version", versionId.ToString()), ("@number", next), ("@title", title), ("@body", bodyMarkdown),
-            ("@provider", ArticleGenerationProvider.ProviderName), ("@model", ArticleGenerationProvider.ModelName), ("@user", operation[6]),
+            ("@provider", ArticleModelRules.LegacyProvider), ("@model", modelName), ("@user", operation[6]),
             ("@tenant", tenant), ("@article", operation[3]), ("@base", operation[4]), ("@op", operationId.ToString()), ("@credits", credits));
         await transaction.CommitAsync(cancellationToken);
         var result = (await GetRefineResultAsync(tenantId, operationId, cancellationToken))!;

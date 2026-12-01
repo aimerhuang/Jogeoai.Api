@@ -9,19 +9,21 @@ using Jogeoai.Domain;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>调用 DeepSeek 官方 OpenAI 兼容 Chat Completions，以固定 DeepSeek-V4.1-Flash（API 模型名 deepseek-flash，关闭思考）生成安全 JSON 文章。</summary>
+/// <summary>
+/// 调用文章模型列表中单个模型的 OpenAI 兼容 Chat Completions（JSON 模式）生成安全 JSON 文章：请求的 model 取配置的模型名，
+/// 只有开启「关闭思考」的模型才发送 thinking: {type: disabled}。每个模型首发 + 最多 2 次修复；模型之间的回退由
+/// <see cref="ArticleModelFallback"/> 编排。
+/// </summary>
 public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManagementStore? management = null) : IArticleGenerationProvider
 {
-    /// <summary>文章 Provider 标识，对应 research_provider_settings 中的独立配置行（迁移 033）。</summary>
-    public const string ProviderName = "deepseek-article";
-    /// <summary>本产品固定的实际调用模型：DeepSeek-V4.1-Flash 的 API 模型名。</summary>
-    public const string ModelName = "deepseek-flash";
+    /// <summary>research_provider_settings 中的 deepseek-article 配置行（迁移 033）：阶段 4 联网搜索使用，未迁移 058 时也是文章模型的退回配置。</summary>
+    public const string ProviderName = ArticleModelRules.LegacyResearchProvider;
     /// <summary>提示词契约语义版本。</summary>
     public const string StrategyVersion = ArticleWritingTemplates.Version;
 
     private const int MaxResponseBytes = 2 * 1024 * 1024;
-    // Headroom for long Chinese articles plus the JSON envelope; thinking is disabled so
-    // reasoning tokens cannot consume this budget.
+    // Headroom for long Chinese articles plus the JSON envelope; models configured with
+    // "disable thinking" cannot spend this budget on reasoning tokens.
     private const int MaxOutputTokens = 16_000;
     private const int MaxEvidenceCharacters = 24_000;
     private const int MaxReferenceCharacters = 60_000;
@@ -47,17 +49,17 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
         RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <inheritdoc />
-    public string Provider => ProviderName;
+    public string Provider => ArticleModelRules.LegacyProvider;
 
     /// <inheritdoc />
     public Task<ArticleGenerationResult> GenerateAsync(ArticleGenerationWorkItem workItem,
-        ResearchProviderConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
+        ArticleModelConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
         IReadOnlyList<ArticlePublicationLinkView> references, CancellationToken cancellationToken = default)
         => GenerateCoreAsync(workItem, configuration, evidence, references, null, cancellationToken);
 
     /// <inheritdoc />
     public Task<ArticleGenerationResult> GenerateStudioAsync(ArticleGenerationWorkItem workItem,
-        ResearchProviderConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
+        ArticleModelConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
         ArticleStudioComposeInput studio, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(studio);
@@ -65,7 +67,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
     }
 
     private async Task<ArticleGenerationResult> GenerateCoreAsync(ArticleGenerationWorkItem workItem,
-        ResearchProviderConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
+        ArticleModelConfiguration configuration, IReadOnlyList<KnowledgeEvidenceView> evidence,
         IReadOnlyList<ArticlePublicationLinkView> references, ArticleStudioComposeInput? studio,
         CancellationToken cancellationToken)
     {
@@ -95,7 +97,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             {
                 rawBody = await SendAsync(configuration, systemPrompt, userPrompt, timeout.Token);
                 var payload = ParsePayload(rawBody, out schemaIssue);
-                return Normalize(payload, workItem, evidence, rawBody);
+                return Normalize(payload, workItem, evidence, rawBody, configuration.Model);
             }
             catch (CollectorStoreException exception) when (IsRepairable(exception) && attempt < 2)
             {
@@ -129,10 +131,11 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
 
     /// <summary>校验模型输出的 Markdown、证据 ID 和无 RAG 披露。</summary>
     public static ArticleGenerationResult Validate(ArticleGenerationResultPayload payload,
-        ArticleGenerationWorkItem workItem, IReadOnlySet<string> evidenceIds, string rawResponse)
+        ArticleGenerationWorkItem workItem, IReadOnlySet<string> evidenceIds, string rawResponse,
+        string model = ArticleModelRules.LegacyModel)
         => Normalize(payload, workItem,
             evidenceIds.Select(id => new KnowledgeEvidenceView(id, Guid.Empty, Guid.Empty, Guid.Empty, "", "", "", "", null, 0, null, null)).ToArray(),
-            rawResponse);
+            rawResponse, model);
 
     private async Task<string> ResolvePromptTextAsync(ArticleGenerationWorkItem workItem, CancellationToken cancellationToken)
     {
@@ -357,19 +360,12 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
         return false;
     }
 
-    private async Task<string> SendAsync(ResearchProviderConfiguration configuration, string systemPrompt, string userPrompt,
+    private async Task<string> SendAsync(ArticleModelConfiguration configuration, string systemPrompt, string userPrompt,
         CancellationToken cancellationToken)
     {
         using var message = new HttpRequestMessage(HttpMethod.Post, configuration.ApiUrl);
         message.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", configuration.Credential);
-        message.Content = JsonContent.Create(new Dictionary<string, object?>(StringComparer.Ordinal)
-        {
-            ["model"] = ModelName,
-            ["messages"] = new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } },
-            ["response_format"] = new { type = "json_object" },
-            ["max_tokens"] = MaxOutputTokens,
-            ["thinking"] = new { type = "disabled" },
-        });
+        message.Content = JsonContent.Create(BuildRequestBody(configuration, systemPrompt, userPrompt, MaxOutputTokens));
         using var response = await clients.CreateClient("research").SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
             throw MapProviderError(response.StatusCode);
@@ -447,7 +443,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
     }
 
     private static ArticleGenerationResult Normalize(ArticleGenerationResultPayload payload,
-        ArticleGenerationWorkItem workItem, IReadOnlyList<KnowledgeEvidenceView> evidence, string rawResponse)
+        ArticleGenerationWorkItem workItem, IReadOnlyList<KnowledgeEvidenceView> evidence, string rawResponse, string model)
     {
         var title = payload.Title?.Trim() ?? string.Empty;
         var body = payload.BodyMarkdown?.Trim() ?? string.Empty;
@@ -484,7 +480,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             LimitNullable(payload.SeoTitle, 200), LimitNullable(payload.SeoDescription, 500),
             (payload.Keywords ?? []).Where(item => !string.IsNullOrWhiteSpace(item)).Select(item => Limit(item.Trim(), 50))
                 .Distinct(StringComparer.OrdinalIgnoreCase).Take(10).ToArray(), payload.AnsweredQuestion.Value, ids,
-            uncertainties, disclosure, ProviderName, ModelName, StrategyVersion, hash,
+            uncertainties, disclosure, ArticleModelRules.LegacyProvider, model, StrategyVersion, hash,
             workItem.PromptSnapshot.Length, rawResponse.Length);
     }
 
@@ -516,14 +512,36 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             previousOutput = schemaIssue is null ? SecretShape.Replace(Sanitize(previousOutput, 100_000), "[redacted]") : null,
         }, JsonOptions);
 
-    private static void ValidateConfiguration(ResearchProviderConfiguration configuration)
+    private static void ValidateConfiguration(ArticleModelConfiguration configuration)
     {
-        if (string.IsNullOrWhiteSpace(configuration.Credential)
+        ArgumentNullException.ThrowIfNull(configuration);
+        if (string.IsNullOrWhiteSpace(configuration.Credential) || string.IsNullOrWhiteSpace(configuration.Model)
             || !Uri.TryCreate(configuration.ApiUrl, UriKind.Absolute, out var uri)
             || uri.Scheme is not ("http" or "https"))
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
-        if (!string.Equals(configuration.Provider, ProviderName, StringComparison.OrdinalIgnoreCase))
-            throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
+    }
+
+    /// <summary>
+    /// 构造文章模型的 Chat Completions 请求体：model 取配置的模型名，始终使用 JSON 模式；只有开启「关闭思考」时才包含
+    /// thinking: {type: disabled}。写作、结构提取与智能微调共用。
+    /// </summary>
+    /// <param name="configuration">文章模型配置。</param>
+    /// <param name="systemPrompt">系统消息。</param>
+    /// <param name="userPrompt">用户消息。</param>
+    /// <param name="maxTokens">输出 token 上限。</param>
+    public static Dictionary<string, object?> BuildRequestBody(ArticleModelConfiguration configuration, string systemPrompt, string userPrompt,
+        int maxTokens)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        var body = new Dictionary<string, object?>(StringComparer.Ordinal)
+        {
+            ["model"] = configuration.Model,
+            ["messages"] = new[] { new { role = "system", content = systemPrompt }, new { role = "user", content = userPrompt } },
+            ["response_format"] = new { type = "json_object" },
+            ["max_tokens"] = maxTokens,
+        };
+        if (configuration.DisableThinking) body["thinking"] = new { type = "disabled" };
+        return body;
     }
 
     private static void ValidateWorkItem(ArticleGenerationWorkItem workItem)

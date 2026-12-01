@@ -26,7 +26,10 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
         return AppChannelDefinition.Engines.Select(engine => AppCapacityRules.Compute(snapshot.Platforms[engine])).ToArray();
     }
 
-    /// <summary>One brand's demand on one platform: its enabled prompts that pass the App check and are in scope of the platform.</summary>
+    /// <summary>
+    /// One brand's weekly demand on one platform: its enabled prompts that pass the App check and are in scope of the platform,
+    /// times the weekly runs of the brand's App target frequency (<see cref="AppMonitoringEstimate.WeeklyDemand"/>).
+    /// </summary>
     internal sealed record BrandDemand(Guid TenantId, Guid SiteId, long Demand);
 
     /// <summary>
@@ -51,7 +54,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     /// 14 Asia/Shanghai days including today, the time from the 'leased' row of the same task and lease version to the
     /// 'accepted' row; results without such a leased row are not samples. Demand: brands of the open tenants with an enabled
     /// App target on the platform (active brands only), their enabled prompts that pass the App check, are not excluded by an
-    /// operator and whose scope covers the platform.
+    /// operator and whose scope covers the platform, times the weekly runs of that target's frequency (weekly: × 1).
     /// </summary>
     internal static async Task<Snapshot> ReadAsync(MySqlConnection c, MySqlTransaction? t, IReadOnlyList<Guid> openTenants, CancellationToken ct)
     {
@@ -101,7 +104,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
         var tenants = string.Join(",", openTenants.Select((_, i) => $"UUID_TO_BIN(@tenant{i})"));
         object[] parameters = [.. openTenants.Select((tenant, i) => (object)($"@tenant{i}", tenant.ToString())), ("@provider", AppChannelDefinition.Provider)];
         var targets = await QueryRowsAsync(c, t, $"""
-            SELECT BIN_TO_UUID(st.tenant_id), BIN_TO_UUID(st.site_id), st.engine FROM site_targets st
+            SELECT BIN_TO_UUID(st.tenant_id), BIN_TO_UUID(st.site_id), st.engine, st.frequency FROM site_targets st
             JOIN sites s ON s.id = st.site_id AND s.tenant_id = st.tenant_id
             WHERE st.tenant_id IN ({tenants}) AND st.provider = @provider AND st.enabled = TRUE AND s.status = 'active'
             ORDER BY st.tenant_id, st.site_id, st.engine;
@@ -110,10 +113,13 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
                      .GroupBy(row => (Tenant: Guid.Parse(row[0]), Site: Guid.Parse(row[1]))))
         {
             var prompts = await AppMonitoringEstimate.BrandPromptsAsync(c, t, brand.Key.Tenant, brand.Key.Site, ct);
-            foreach (var engine in brand.Select(row => row[2]).Distinct(StringComparer.Ordinal))
+            foreach (var row in brand.DistinctBy(row => row[2], StringComparer.Ordinal))
             {
+                var engine = row[2];
+                var frequency = MonitoringFrequencyRules.TryParse(row[3], out var parsed) ? parsed : AppChannelDefinition.DefaultFrequency;
                 if (!result.TryGetValue(engine, out var list)) result[engine] = list = [];
-                list.Add(new BrandDemand(brand.Key.Tenant, brand.Key.Site, AppMonitoringEstimate.Demand(prompts, engine)));
+                list.Add(new BrandDemand(brand.Key.Tenant, brand.Key.Site,
+                    AppMonitoringEstimate.WeeklyDemand(AppMonitoringEstimate.Demand(prompts, engine), frequency)));
             }
         }
         return result;

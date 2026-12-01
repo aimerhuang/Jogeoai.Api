@@ -76,6 +76,14 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                 Guid.Parse(existing[0]), existing[1], int.Parse(existing[2]), ToUtc(existing[3]));
         }
 
+        // 057: platforms of models disabled system-wide are not collected (uncached read in this transaction); a request that only
+        // names such platforms is refused with 400 MODEL_DISABLED. The stored request hashes stay those of the full request.
+        var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, cancellationToken);
+        var platforms = ModelVisibilityRules.Visible(command.Platforms, p => p.PlatformCode, disabled);
+        if (platforms.Count == 0)
+            throw new CollectorStoreException(ModelVisibilityRules.DisabledCode,
+                $"所选平台（{ModelVisibilityRules.DisplayNames(command.Platforms.Select(p => p.PlatformCode))}）已在全系统停用，未创建运行。", 400);
+
         var promptParameters = new List<object>
         {
             ("@tenant_id", command.TenantId.ToString()),
@@ -97,7 +105,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             throw new CollectorStoreException("PROMPT_NOT_FOUND", "One or more prompts do not belong to the site.", 404);
 
         var platformRows = new Dictionary<string, (string EntryCode, Guid EntryId, int Version)>();
-        foreach (var platform in command.Platforms)
+        foreach (var platform in platforms)
         {
             var row = await QuerySingleAsync(connection, transaction, """
                 SELECT e.entry_code, BIN_TO_UUID(e.id), e.version
@@ -129,11 +137,11 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             ("@id", runId.ToString()), ("@tenant_id", command.TenantId.ToString()),
             ("@site_id", command.SiteId.ToString()), ("@idempotency_key", command.IdempotencyKey),
             ("@requested_by", (object?)command.RequestedBy ?? DBNull.Value),
-            ("@total_checks", command.PromptIds.Count * command.Platforms.Count),
+            ("@total_checks", command.PromptIds.Count * platforms.Count),
             ("@request_hash", ComputeRunRequestHash(command)), ("@http_hash", command.HttpRequestHash));
 
         var runTargets = new Dictionary<string, Guid>(StringComparer.Ordinal);
-        foreach (var platform in command.Platforms)
+        foreach (var platform in platforms)
         {
             var targetId = Guid.NewGuid();
             var targetKey = CollectionIdentity.TargetKey("domestic_collector", platform.PlatformCode, platform.Channel, "CN", platform.Language);
@@ -153,7 +161,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
         foreach (var prompt in promptRows)
         {
             var promptId = Guid.Parse(prompt[0]);
-            foreach (var platform in command.Platforms)
+            foreach (var platform in platforms)
             {
                 var entry = platformRows[platform.EntryCode];
                 var checkId = Guid.NewGuid();

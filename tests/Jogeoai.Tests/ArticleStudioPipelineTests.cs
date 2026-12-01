@@ -12,6 +12,11 @@ public sealed class ArticleStudioPipelineTests
 {
     private static readonly ResearchProviderConfiguration Configuration =
         new(ArticleGenerationProvider.ProviderName, "deepseek-flash", "https://api.deepseek.com/chat/completions", "synthetic-key", false, 600, 100);
+    private static readonly ArticleModelConfiguration Primary =
+        new(Guid.NewGuid(), "主模型", "https://primary.example/v1/chat/completions", "primary-model", "primary-key", 600, false);
+    private static readonly ArticleModelConfiguration Backup =
+        new(Guid.NewGuid(), "备用模型", "https://backup.example/v1/chat/completions", "backup-model", "backup-key", 300, true);
+    private static readonly IReadOnlyList<ArticleModelConfiguration> Models = [Primary];
 
     [Fact]
     public async Task SixStagesRunInOrderWithTimingsAndPersistSourcesWhileWebResearchSkipsWhenUnconfigured()
@@ -19,7 +24,7 @@ public sealed class ArticleStudioPipelineTests
         var store = new InMemoryStudioStore();
         var deps = new Dependencies();
         var task = StudioFakes.WorkItem(requirements: "要求");
-        var result = await deps.Pipeline(store).RunAsync(task, Configuration, [], CancellationToken.None);
+        var result = await deps.Pipeline(store).RunAsync(task, Models, Configuration, [], CancellationToken.None);
 
         Assert.Equal("合成标题", result.Title);
         Assert.Equal(ArticleStudioRules.Stages, store.StageWrites.Where(write => write.Status == ArticleStudioStageStatus.Running).Select(write => write.Key));
@@ -69,8 +74,8 @@ public sealed class ArticleStudioPipelineTests
         var deps = new Dependencies { ComposeFailure = new CollectorStoreException("ARTICLE_PROVIDER_RETRYABLE", "繁忙", 503) };
         var task = StudioFakes.WorkItem();
 
-        var failure = await Assert.ThrowsAsync<CollectorStoreException>(() => deps.Pipeline(store).RunAsync(task, Configuration, [], CancellationToken.None));
-        Assert.Equal("ARTICLE_PROVIDER_RETRYABLE", failure.Code);
+        var failure = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() => deps.Pipeline(store).RunAsync(task, Models, Configuration, [], CancellationToken.None));
+        Assert.Equal(("ARTICLE_PROVIDER_RETRYABLE", true), (failure.Code, failure.Retryable));
         var compose = store.Final()[ArticleStudioStageKey.Compose];
         Assert.Equal(ArticleStudioStageStatus.Failed, compose.Status);
         Assert.Equal("ARTICLE_PROVIDER_RETRYABLE", compose.Detail!.ErrorCode);
@@ -78,7 +83,7 @@ public sealed class ArticleStudioPipelineTests
 
         deps.ComposeFailure = null;
         var retry = task with { AttemptCount = 2 };
-        var result = await deps.Pipeline(store).RunAsync(retry, Configuration, [], CancellationToken.None);
+        var result = await deps.Pipeline(store).RunAsync(retry, Models, Configuration, [], CancellationToken.None);
         Assert.Equal("合成标题", result.Title);
         Assert.Equal(calls, (deps.AnalyticsCalls, deps.ReaderCalls, deps.StructureCalls, deps.WebCalls));
         Assert.Equal(2, deps.ComposeInputs.Count);
@@ -93,7 +98,7 @@ public sealed class ArticleStudioPipelineTests
     {
         var store = new InMemoryStudioStore();
         var deps = new Dependencies { ReaderThrowsFor = "blocked" };
-        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), Configuration, [], CancellationToken.None);
+        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), Models, Configuration, [], CancellationToken.None);
         var fetch = store.Final()[ArticleStudioStageKey.Fetch];
         Assert.Equal(ArticleStudioStageStatus.Succeeded, fetch.Status);
         Assert.Equal((1, 1), (fetch.Detail!.FetchedCount, fetch.Detail!.FailedCount));
@@ -104,8 +109,45 @@ public sealed class ArticleStudioPipelineTests
         var fenced = new InMemoryStudioStore { Owned = false };
         var lost = new Dependencies();
         await Assert.ThrowsAsync<ArticleStudioLeaseLostException>(() =>
-            lost.Pipeline(fenced).RunAsync(StudioFakes.WorkItem(), Configuration, [], CancellationToken.None));
+            lost.Pipeline(fenced).RunAsync(StudioFakes.WorkItem(), Models, Configuration, [], CancellationToken.None));
         Assert.Equal((0, 0, 0, 0, 0), (lost.AnalyticsCalls, lost.ReaderCalls, lost.StructureCalls, lost.WebCalls, lost.ComposeInputs.Count));
+    }
+
+    [Fact]
+    public async Task StructureAndComposeFallBackToTheNextModelAndWebResearchSkipsWithoutItsConfiguration()
+    {
+        var store = new InMemoryStudioStore();
+        var deps = new Dependencies { WebResult = ArticleWebResearchResult.Skip("unused") };
+        deps.StructureFailuresByModel["primary-model"] = new CollectorStoreException("STRUCTURE_REQUEST_FAILED", "结构提取请求失败（HTTP 502）。", 503);
+        deps.ComposeFailuresByModel["primary-model"] = new CollectorStoreException("ARTICLE_GENERATION_LENGTH_INVALID", "长度不符", 502);
+
+        var result = await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), [Primary, Backup], null, [], CancellationToken.None);
+
+        Assert.Equal("合成标题", result.Title);
+        Assert.Equal(["primary-model", "backup-model"], deps.StructureModels);
+        Assert.Equal(["primary-model", "backup-model"], deps.ComposeModels);
+        var final = store.Final();
+        Assert.Equal(ArticleStudioStageStatus.Succeeded, final[ArticleStudioStageKey.Structure].Status);
+        Assert.Equal(ArticleStudioStageStatus.Succeeded, final[ArticleStudioStageKey.Compose].Status);
+        // No deepseek-article row: stage 4 is skipped without calling the search service.
+        Assert.Equal(("provider_not_configured", ArticleStudioStageStatus.Skipped),
+            (final[ArticleStudioStageKey.WebResearch].Detail!.Reason, final[ArticleStudioStageKey.WebResearch].Status));
+        Assert.Equal(0, deps.WebCalls);
+    }
+
+    [Fact]
+    public async Task ComposeFailingOnEveryModelRecordsTheLastErrorAndReportsWhetherARetryHelps()
+    {
+        var store = new InMemoryStudioStore();
+        var deps = new Dependencies();
+        deps.ComposeFailuresByModel["primary-model"] = new CollectorStoreException("ARTICLE_PROVIDER_RETRYABLE", "繁忙", 503);
+        deps.ComposeFailuresByModel["backup-model"] = new CollectorStoreException("ARTICLE_GENERATION_LENGTH_INVALID", "长度不符", 502);
+
+        var failure = await Assert.ThrowsAsync<ArticleModelsExhaustedException>(() =>
+            deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), [Primary, Backup], Configuration, [], CancellationToken.None));
+
+        Assert.Equal(("ARTICLE_GENERATION_LENGTH_INVALID", 502, true), (failure.Code, failure.StatusCode, failure.Retryable));
+        Assert.Equal("ARTICLE_GENERATION_LENGTH_INVALID", store.Final()[ArticleStudioStageKey.Compose].Detail!.ErrorCode);
     }
 
     [Fact]
@@ -135,7 +177,7 @@ public sealed class ArticleStudioPipelineTests
             WebResult = null,
             WebFailure = new CollectorStoreException("WEB_RESEARCH_RATE_LIMITED", "繁忙", 503)
         };
-        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), Configuration, [], CancellationToken.None);
+        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(), Models, Configuration, [], CancellationToken.None);
         var final = store.Final();
         Assert.Equal(("analysis_not_ready", ArticleStudioStageStatus.Skipped), (final[ArticleStudioStageKey.Citations].Detail!.Reason, final[ArticleStudioStageKey.Citations].Status));
         Assert.Equal(("no_sources", ArticleStudioStageStatus.Skipped), (final[ArticleStudioStageKey.Fetch].Detail!.Reason, final[ArticleStudioStageKey.Fetch].Status));
@@ -158,7 +200,7 @@ public sealed class ArticleStudioPipelineTests
             WebResult = new ArticleWebResearchResult(false, null, "行业标准摘要（来源 https://std.example/a）",
                 [new ArticleWebResearchSource("https://std.example/a", "std.example", "标准"), new ArticleWebResearchSource("https://www.rival.example/p", "www.rival.example", "竞品官网")], 2)
         };
-        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(includeCompetitors: true), Configuration, [], CancellationToken.None);
+        await deps.Pipeline(store).RunAsync(StudioFakes.WorkItem(includeCompetitors: true), Models, Configuration, [], CancellationToken.None);
         var web = store.Sources[ArticleStudioSourceKind.WebSearch];
         Assert.Equal(2, web.Count);
         Assert.True(Assert.Single(web, source => source.Domain.Contains("rival")).IsCompetitor);
@@ -297,6 +339,10 @@ public sealed class ArticleStudioPipelineTests
         public List<ArticleStudioComposeInput> ComposeInputs { get; } = [];
         public List<ArticleWebResearchRequest> WebRequests { get; } = [];
         public List<ArticleStructureRequest> StructureRequests { get; } = [];
+        public Dictionary<string, Exception> StructureFailuresByModel { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, Exception> ComposeFailuresByModel { get; } = new(StringComparer.Ordinal);
+        public List<string> StructureModels { get; } = [];
+        public List<string> ComposeModels { get; } = [];
 
         public ArticleStudioPipeline Pipeline(InMemoryStudioStore store)
         {
@@ -324,7 +370,10 @@ public sealed class ArticleStudioPipelineTests
             var structure = StudioFakes.Of<IArticleStructureExtractor>((_, args) =>
             {
                 StructureCalls++;
+                var model = (ArticleModelConfiguration)args![0]!;
+                StructureModels.Add(model.Model);
                 StructureRequests.Add((ArticleStructureRequest)args![1]!);
+                if (StructureFailuresByModel.TryGetValue(model.Model, out var failure)) throw failure;
                 return Task.FromResult("SECTIONS: 痛点 | 选型标准");
             });
             var web = StudioFakes.Of<IArticleWebResearchService>((_, args) =>
@@ -337,7 +386,10 @@ public sealed class ArticleStudioPipelineTests
             var provider = StudioFakes.Of<IArticleGenerationProvider>((method, args) =>
             {
                 Assert.Equal(nameof(IArticleGenerationProvider.GenerateStudioAsync), method);
+                var model = (ArticleModelConfiguration)args![1]!;
+                ComposeModels.Add(model.Model);
                 ComposeInputs.Add((ArticleStudioComposeInput)args![3]!);
+                if (ComposeFailuresByModel.TryGetValue(model.Model, out var failure)) throw failure;
                 if (ComposeFailure is not null) throw ComposeFailure;
                 return Task.FromResult(StudioFakes.Result());
             });

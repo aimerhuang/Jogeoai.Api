@@ -10,7 +10,7 @@ namespace Jogeoai.Api.Controllers;
 
 /// <summary>
 /// 供 App 采集节点（安卓模拟器采集器）使用的内部控制面接口。不走用户会话（匿名白名单），每个动作由节点自己的令牌
-/// （Authorization: Bearer）认证：节点身份由令牌确定，请求里的 nodeId 必须与之一致。网页采集器的共享令牌在这里无效。
+/// （Authorization: Bearer）认证：节点身份由令牌确定，省略 nodeId 时使用令牌对应的节点，显式传入时必须一致。网页采集器的共享令牌在这里无效。
 /// 新增 action 必须同步白名单测试。
 /// </summary>
 /// <remarks>
@@ -28,7 +28,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// <summary>
     /// 上报本节点的绑定（设备 × App × 账号）及其健康状态。返回每条被接受的绑定在控制面里的状态（限速值以控制面为准），
     /// 以及被拒绝的绑定和原因；一条被拒绝不影响其余各条。
-    /// 新登记的绑定要等运营批准：批准之前它的状态是 stopped、停止原因是 disabled_by_operator，上报的健康状态不能让它生效。
+    /// 新登记的绑定默认在配额内自动批准。关闭自动批准时和已有的待批准绑定一样，需要运营恢复。
     /// 节点已登记的不同设备数达到上限（默认 4 台）时，新设备的绑定出现在 rejected 里，code 为 device_limit_exceeded，不会被登记。
     /// </summary>
     [HttpPost("bindings/report")]
@@ -41,10 +41,12 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
         {
             var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             var result = await store.ReportBindingsAsync(
-                new AppBindingReportCommand(nodeId, request.CollectorBuildRevision ?? "", request.Bindings ?? []), cancellationToken);
+                new AppBindingReportCommand(nodeId, request.CollectorBuildRevision ?? "", request.Bindings ?? [], HttpContext.Connection.RemoteIpAddress?.ToString(),
+                    request.Terminal, request.Devices), cancellationToken);
             return Ok(new AppBindingReportResponse(result.Bindings.Select(binding => new AppBindingResponse(binding.DeviceId, binding.PlatformCode,
                 binding.BindingId, binding.Status, binding.StopReason, binding.CooldownUntil is { } until ? IsoUtc(until) : null,
-                binding.MinIntervalSeconds, binding.DailyQuota)).ToArray(), result.Rejected));
+                binding.MinIntervalSeconds, binding.DailyQuota)).ToArray(), result.Rejected)
+                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices });
         }
         catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
     }
@@ -59,9 +61,9 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
         {
             var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             var binding = ParseBinding(request.BindingId);
-            if (request.DispatchProtocol != AppPoolRules.DispatchProtocol || request.DeviceOnline is null)
+            if (request.DispatchProtocol is not null && request.DispatchProtocol != AppPoolRules.DispatchProtocol)
                 throw new CollectorStoreException("DISPATCH_PROTOCOL_REQUIRED", "请使用支持设备级派单的采集端。", 409);
-            if (request.DeviceOnline != true)
+            if (request.DeviceOnline == false)
                 return Ok(new AppLeaseResponse(null, AppLeaseEmptyReason.DeviceOffline, AppPoolRules.NoTaskRetrySeconds));
             var result = await store.LeaseAsync(new AppLeaseCommand(nodeId, binding, request.LeaseSeconds), cancellationToken);
             return Ok(new AppLeaseResponse(result.Task is { } task ? ToResponse(task) : null, result.Reason, result.RetryAfterSeconds));
@@ -198,6 +200,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     private async Task<string> AuthenticateAsync(string? claimedNodeId, CancellationToken cancellationToken)
     {
         var node = AppNodeAuthenticationFilter.GetNode(HttpContext) ?? await AuthenticateNodeAsync(Request, store, cancellationToken);
+        if (claimedNodeId is null) return node.NodeId;
         if (claimedNodeId is not { Length: >= 1 and <= 128 })
             throw new CollectorStoreException("INVALID_REQUEST", "nodeId 必须为 1–128 个字符。", 400);
         if (!string.Equals(claimedNodeId, node.NodeId, StringComparison.Ordinal))
@@ -247,23 +250,32 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 }
 
 /// <summary>App 采集节点的绑定上报。</summary>
-/// <param name="NodeId">节点标识，必须与令牌对应的节点一致。</param>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符。</param>
 /// <param name="Bindings">本节点的绑定，最多 200 条；没有出现在这里的已登记绑定保持不变。</param>
-public sealed record AppBindingReportRequest(string? NodeId, string? CollectorBuildRevision, IReadOnlyList<AppBindingReport>? Bindings);
+/// <param name="Terminal">采集程序本次运行标识和已运行的秒数，可省略。</param>
+/// <param name="Devices">最多 64 条模拟器观察，可省略。</param>
+public sealed record AppBindingReportRequest(string? NodeId, string? CollectorBuildRevision, IReadOnlyList<AppBindingReport>? Bindings,
+    AppTerminalReport? Terminal = null, IReadOnlyList<AppDeviceReport?>? Devices = null);
 
 /// <summary>绑定上报的响应。bindings 与 rejected 合起来与请求里的绑定一一对应，用 deviceId 和 platformCode 对应。</summary>
 /// <param name="Bindings">被接受的绑定在控制面里的状态。</param>
 /// <param name="Rejected">被拒绝的绑定及原因；没有时为空数组。超出节点设备上限的绑定的 code 为 device_limit_exceeded。</param>
 /// <param name="DispatchProtocol">设备级派单协议；采集器须核对此值后才领取。</param>
 public sealed record AppBindingReportResponse(IReadOnlyList<AppBindingResponse> Bindings, IReadOnlyList<AppBindingRejection> Rejected,
-    string DispatchProtocol = AppPoolRules.DispatchProtocol);
+    string DispatchProtocol = AppPoolRules.DispatchProtocol)
+{
+    /// <summary>本次上报的进程信息通过校验。</summary>
+    public bool TerminalAccepted { get; init; }
+    /// <summary>被忽略的模拟器观察和原因，未忽略时为空数组。</summary>
+    public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
+}
 
 /// <summary>一条绑定在控制面里的状态。限速值和停用以控制面为准，采集器不能放宽。</summary>
 /// <param name="DeviceId">设备标识（请求值去掉首尾空白后的值）。</param>
 /// <param name="PlatformCode">平台代码（规范的小写代码）。</param>
 /// <param name="BindingId">控制面生成的绑定标识，领取和失败上报时使用。</param>
-/// <param name="Status">绑定状态：active 或 stopped。新登记、等待运营批准的绑定是 stopped。</param>
+/// <param name="Status">绑定状态为 active 或 stopped。配额内的新绑定默认自动批准，待运营批准的绑定为 stopped。</param>
 /// <param name="StopReason">停止原因；未停止时为 null。等待运营批准的绑定是 disabled_by_operator。</param>
 /// <param name="CooldownUntil">仍在生效的冷却截止时间（ISO 8601 UTC，以 Z 结尾）；不在冷却中时为 null。</param>
 /// <param name="MinIntervalSeconds">兼容字段：返回设备级两次发送的最小间隔，不作为绑定闸门。</param>
@@ -272,15 +284,15 @@ public sealed record AppBindingResponse(string DeviceId, string PlatformCode, Gu
     AppBindingStopReason? StopReason, string? CooldownUntil, int MinIntervalSeconds, int? DailyQuota);
 
 /// <summary>App 任务的领取请求。</summary>
-/// <param name="NodeId">节点标识，必须与令牌对应的节点一致。</param>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">领取任务的绑定（绑定上报返回的 bindingId），必须属于该节点。</param>
 /// <param name="LeaseSeconds">租约秒数（5–900）。</param>
-/// <param name="DispatchProtocol">必须为 device-v1；旧协议不发租约。</param>
-/// <param name="DeviceOnline">本次领取前探测该虚机在线。</param>
+/// <param name="DispatchProtocol">设备派单协议，缺省 device-v1；其他值返回 409。</param>
+/// <param name="DeviceOnline">设备在线状态，缺省为 true；false 时返回 device_offline。</param>
 public sealed record AppLeaseRequest(string? NodeId, string? BindingId, int LeaseSeconds = 60, string? DispatchProtocol = null, bool? DeviceOnline = null);
 
 /// <summary>发题事实：绑定、任务版本和 UTC 发送时间。</summary>
-/// <param name="NodeId">已认证的采集节点标识。</param>
+/// <param name="NodeId">采集节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">持有租约的设备绑定标识。</param>
 /// <param name="TaskId">采集任务标识。</param>
 /// <param name="LeaseVersion">所持租约版本。</param>
@@ -319,14 +331,14 @@ public sealed record AppTaskResponse(Guid Id, Guid TenantId, Guid RunId, Guid Ch
     int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId);
 
 /// <summary>App 任务的续租请求。</summary>
-/// <param name="NodeId">节点标识，必须与令牌对应的节点一致。</param>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="TaskId">采集任务标识。</param>
 /// <param name="LeaseVersion">持有的租约版本（正整数）。</param>
 /// <param name="ExtendSeconds">从现在起延长的秒数（5–900）；实际截止时间不超过租约的总时长上限和任务的截止时点。</param>
 public sealed record AppHeartbeatRequest(string? NodeId, string? TaskId, int LeaseVersion, int ExtendSeconds = 60);
 
 /// <summary>App 采集器的分类失败上报。probe 阶段不带 task；pre_send / post_send 必须带 task。</summary>
-/// <param name="NodeId">节点标识，必须与令牌对应的节点一致。</param>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">发生失败的绑定，必须属于该节点。</param>
 /// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout。</param>
 /// <param name="Phase">阶段：probe、pre_send、post_send。</param>
@@ -347,7 +359,7 @@ public sealed record AppFailureResponse(AppBindingStatus BindingStatus, AppBindi
     CollectorTaskDisposition? TaskDisposition, bool PlatformPaused, bool PlatformUnavailable);
 
 /// <summary>App 采集结果的提交。绑定和账号代号不在请求里：控制面从任务的租约取。</summary>
-/// <param name="NodeId">节点标识，必须与令牌对应的节点一致。</param>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="TaskId">采集任务标识。</param>
 /// <param name="LeaseVersion">提交时持有的租约版本（正整数）。</param>
 /// <param name="IdempotencyKey">幂等键，8–191 个字符。</param>

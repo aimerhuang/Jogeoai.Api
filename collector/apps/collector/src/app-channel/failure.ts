@@ -41,6 +41,11 @@ export class AppChannelError extends Error {
 export type AppSetupCode =
   | "invalid_command"
   | "environment_invalid"
+  | "activation_unavailable"
+  | "activation_storage_unavailable"
+  | "activation_code_invalid"
+  // The code belongs to another terminal than the one already activated on this computer.
+  | "activation_terminal_mismatch"
   | "bindings_invalid"
   | "adb_unavailable"
   | "evidence_unavailable"

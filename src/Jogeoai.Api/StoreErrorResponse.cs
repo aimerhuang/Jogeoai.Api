@@ -13,6 +13,7 @@ internal static class StoreErrorResponse
     /// </summary>
     internal static object Body(CollectorStoreException exception) => exception switch
     {
+        FreeCheckInputException input => new { error = new { code = input.Code, message = input.Message, details = new { field = input.Field } } },
         PlanLimitExceededException limit => new
         {
             error = new

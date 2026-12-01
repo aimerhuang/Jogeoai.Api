@@ -14,6 +14,34 @@ public sealed class AppChannelOptions
     /// <summary>配置键：一次 App 租约从领取起最多可以续到多少秒（900–86400，默认 1800）。只有 API 进程读取它。</summary>
     public const string MaxLeaseTotalSecondsKey = "AppChannel:MaxLeaseTotalSeconds";
 
+    /// <summary>配置键：配额内新登记的绑定是否按健康状态自动批准，默认开启。</summary>
+    public const string AutoApproveBindingsKey = "AppChannel:AutoApproveBindings";
+
+    /// <summary>配置键：终端多久未出现即在设备管理中显示为失联。</summary>
+    public const string TerminalStaleSecondsKey = "AppChannel:TerminalStaleSeconds";
+
+    /// <summary>终端失联的默认时限，单位为秒。</summary>
+    public const int DefaultTerminalStaleSeconds = 180;
+
+    /// <summary>配额内新登记的绑定是否自动批准；已登记且待批准的绑定继续等待人工批准。</summary>
+    public bool AutoApproveBindings { get; set; } = true;
+
+    /// <summary>终端未出现超过此秒数后显示为失联，范围 60–3600。</summary>
+    public int TerminalStaleSeconds { get; set; } = DefaultTerminalStaleSeconds;
+
+    /// <summary>解析自动批准开关，缺省为 true，其他非布尔配置值在启动时拒绝。</summary>
+    public static bool ParseAutoApproveBindings(string? raw) => raw is null ||
+        (bool.TryParse(raw, out var value) ? value : throw new InvalidOperationException($"{AutoApproveBindingsKey} 必须是 true 或 false。"));
+
+    /// <summary>解析终端失联时限，缺省为 180 秒，超出 60–3600 的配置在启动时拒绝。</summary>
+    public static int ParseTerminalStaleSeconds(string? raw)
+    {
+        if (raw is null) return DefaultTerminalStaleSeconds;
+        if (int.TryParse(raw.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var seconds)
+            && seconds is >= 60 and <= 3600) return seconds;
+        throw new InvalidOperationException($"{TerminalStaleSecondsKey} 必须是 60–3600 之间的整数。");
+    }
+
     private static readonly char[] Separators = [',', ';', ' ', '\t', '\r', '\n'];
 
     /// <summary>

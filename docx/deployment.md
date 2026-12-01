@@ -75,7 +75,7 @@ curl -fsS http://127.0.0.1:5260/health/live
 curl -fsS http://127.0.0.1:5260/health/ready
 ```
 
-- **全新数据库**：MySQL 镜像由 `deploy/Dockerfile.mysql` 构建，把 `db/migrations/*.sql`（001–052，不含 `rollback/`）打进镜像。`mysql_data` 数据卷为空时，首次启动按文件名顺序全部执行，客户端字符集固定为 utf8mb4。全部成功后写入完成标记 `/var/lib/mysql/.jogeoai-initdb-complete`，健康检查要求这个标记存在，所以 api / worker 只会在迁移全部成功后启动。首次启动约需半分钟到几分钟。
+- **全新数据库**：MySQL 镜像由 `deploy/Dockerfile.mysql` 构建，把 `db/migrations/*.sql`（001–053，不含 `rollback/`）打进镜像。`mysql_data` 数据卷为空时，首次启动按文件名顺序全部执行，客户端字符集固定为 utf8mb4。全部成功后写入完成标记 `/var/lib/mysql/.jogeoai-initdb-complete`，健康检查要求这个标记存在，所以 api / worker 只会在迁移全部成功后启动。首次启动约需半分钟到几分钟。
 - **初始化失败**：任何一个迁移失败，标记不会写入，MySQL 永远不会变成 healthy，api / worker 不会启动。用 `docker compose ... logs mysql` 查看是哪个迁移报错。修复后删除这个**空库**的数据卷重来：`docker compose -f deploy/compose.yml --env-file deploy/.env down -v`（会删除该项目的全部数据卷，只能用在还没有业务数据的新库上）。
 - **数据卷已有数据**：迁移**不会**再自动执行。后续新增的迁移要按 2.5 节人工执行。
 - API 以 `Production` 环境运行：Swagger 关闭；非开发环境启用 HTTPS 重定向，因为容器内只有 HTTP，网关负责 TLS。
@@ -87,7 +87,7 @@ API 只监听 `127.0.0.1`，需要在宿主机上放一个 TLS 网关转发到�
 
 | 路径 | 网关放行 | 应用层鉴权 |
 |---|---|---|
-| `/internal/collector/app/*`（App 采集节点） | **不限来源 IP**。采集电脑多、出口 IP 不固定，不做白名单 | 每个节点自己的令牌，可单独轮换和停用（见 3.1 节） |
+| `/internal/collector/app/*`（App 采集节点） | **不限来源 IP**。采集电脑多、出口 IP 不固定，不做白名单 | `activate` 凭短期授权码激活，其他六个端点使用节点自己的令牌，可单独吊销或停用（见 3.1 节） |
 | `/internal/collector/*` 的其余路径（网页采集端） | 只放行网页采集电脑的出口 IP | 所有网页采集端共用的 `COLLECTOR_CHINA_SERVICE_TOKEN`，泄露后不能只吊销某一台，所以保留 IP 限制 |
 | `/api/*`、`/health/*` | 只放行前端服务器的 IP | 用户会话 |
 
@@ -125,17 +125,17 @@ api.example.com {
 
 这只是示例，未在真实服务器上验证。`/swagger`、`/openapi` 不要对外开放。如果要开放 `/mcp`，单独加规则（应用层用 MCP 令牌鉴权）。
 
-- **采集接口：应用内已有请求体上限和先鉴权后读请求体；按 IP 的限流只在转发头配好之后才生效；网关限流仍建议保留。**（2026-11-27 实现，有进程内测试；开发机的 5260 上用 HTTP 核对过先鉴权后读请求体和 413，限流在开发机上按设计不生效、没有验证，真实网关后面都没有验证过，详见 README“采集接口的鉴权前开销限制”）
+- **采集接口分别限制请求体和访问频率。** 下述带令牌接口先鉴权再读取请求体。匿名 `POST /internal/collector/app/activate` 单独限制为 4 KiB，每个可信客户端地址每分钟默认 10 次（`COLLECTOR_ACTIVATION_PERMIT_PER_MINUTE`）；未知来源共用一个桶，包括本机开发环境。超限时返回 429 和 `Retry-After`。
   - **请求体上限**：App 的 `leases`、`sent`、`heartbeats`、`failures` 为 16 KiB，`bindings/report` 1 MiB，`results` 4 MiB；网页通道的 `results` 6 MiB，其余 16 KiB。超限返回 413，不反序列化。网关上的请求体上限不要小于这些值，否则合法的结果提交会被网关拒绝。
   - **先鉴权后读请求体**：令牌缺失、错误或节点被停用时直接返回 401 / 403，应用不读取也不解析请求体。带令牌的 App 请求仍然会查一次节点表；`/internal/*` 和 `/mcp` 的请求不再查用户会话表。
-  - **按客户端 IP 限流**：`/internal/collector/*`（含 `health`）每个客户端 IP 每分钟 600 次，超出返回 429 和 `Retry-After`，被拒的请求不查库。
-    - **没有配置受信转发头时，采集接口没有任何应用内限流**（请求体上限和先鉴权后读请求体照常生效）。这时 API 启动日志里有一行 Warning：`Collector rate limit inactive: …`。只能靠网关限流。
+  - **按客户端 IP 限流**：带令牌的 `/internal/collector/*`（含 `health`）每个可信客户端 IP 每分钟 600 次，超出返回 429 和 `Retry-After`，被拒的请求不查库。
+    - **没有配置受信转发头时，带令牌接口跳过按 IP 的应用内限流**（请求体上限和先鉴权后读请求体照常生效）。这时 API 启动日志里有一行 Warning：`Collector rate limit inactive: …`。只能靠网关限流。
     - **转发头配好之后，只对“网关给出了客户端地址”的请求限流。** API 处理转发头之后得到的地址如果仍是受信代理自己（compose 网段里的地址或 `FRONTEND_PROXY_IP`），说明网关没有写 `X-Forwarded-For`，这个请求不限流。从前端服务器、宿主机本机或 compose 网络里其他容器自己发出的请求也因此不受限流。
     - 为什么这样设计（2026-11-27 评审后修订）：限流先于鉴权，不带令牌的请求同样计数，而 App 采集路径在网关上不限来源 IP。如果在不知道客户端地址时按网关地址限流，所有采集电脑共用一个桶，任何人每秒发约 10 个请求就能让它一直处于用完的状态，全部采集电脑收到 429 后各自退避 10 分钟。所以这种情况下不限流，而不是把所有人一起锁住。
     - 客户端不能靠伪造 `X-Forwarded-For` 退出限流，前提是网关按下面“转发头”的第 1 条覆盖（或至少追加）这个头：API 采用的是网关写的对端地址，客户端自己写的值不会被采用（进程内测试覆盖了覆盖、追加和 `FORWARDED_LIMIT` 为 1、2、5 的情况）。网关原样透传时客户端可以任意选择地址，限流对它无效，这正是第 1 条禁止透传的原因。
     - 600 的依据：一个网页采集进程空闲时每秒轮询一次，加上心跳约 100 次 / 分钟；App 节点每个绑定约 1–5 次 / 分钟。同一出口 IP 后面的采集进程很多时需要调高：在 `deploy/compose.yml` 的 api 服务 `environment` 里增加 `Collector__RateLimit__PermitPerMinute: "<次数>"` 后重新 `up`。必须是不小于 1 的整数，否则 API 拒绝启动。这个写法没有在服务器上验证过。
-    - 现行采集端把任何 4xx（包括 413 和 429）都当作“被拒绝”，退避 10 分钟，所以阈值宁高勿低。
-  - **网关限流仍然建议配置**：没有配置转发头时它是采集接口唯一的限流；配置之后，分布在很多 IP 上的来源每个 IP 仍能以 600 次 / 分钟触发节点表查询，这部分也只能靠网关。限流按完整的 IP 地址分桶，IPv6 来源在自己的前缀里换一个地址就是一个新桶。Caddy 限流需要额外插件，Nginx 自带 `limit_req`。没有验证过。
+    - 新版 App 节点对 429 遵守 `Retry-After`，401 会停止请求并提示重新授权。旧版仍以约 10 分钟退避处理拒绝。
+  - **网关限流仍然建议配置**：没有配置转发头时，带令牌接口依赖网关限流；配置之后，分布在很多 IP 上的来源每个 IP 仍能以 600 次 / 分钟触发节点表查询，这部分也只能靠网关。限流按完整的 IP 地址分桶，IPv6 来源在自己的前缀里换一个地址就是一个新桶。Caddy 限流需要额外插件，Nginx 自带 `limit_req`。没有验证过。
 - 不使用网页采集时，把 `COLLECTOR_CHINA_SERVICE_TOKEN` 留空，网页通道的领取和提交接口一律返回 401，网关上那一段可以直接改成 `respond 403`。
 - 网页采集电脑的出口 IP 也不固定时，可以把那一段同样改成直接转发，风险高于 App 通道，原因见上表。
 
@@ -239,13 +239,13 @@ docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker
 
 ### 3.1 App 通道：加一台采集电脑
 
-每台采集电脑运行**一个**节点，节点下可以挂多台模拟器。后端按设备派单：每台模拟器串行，不同模拟器并行；每台模拟器两次提问至少间隔 100 秒（从实际发送算起）；发送前失败的任务可以转给其他电脑的模拟器。加电脑、加模拟器都不需要改代码。
+每台采集电脑运行**一个**节点，节点下可以挂多台模拟器。后端按设备派单：每台模拟器串行，不同模拟器并行；每台模拟器受到 100 秒间隔约束（确定已发送时，从服务器登记发送的时刻算起）；发送前失败的任务可以转给其他电脑的模拟器。加电脑、加模拟器都不需要改代码。
 
 **1）后端准备（一次性）**
 
-- 数据库已执行迁移 049–052（全新库已包含；已有数据的库按 2.5 节人工执行，052 要先于新版 API / Worker 执行）。
+- 目标库先执行 049–053（已有数据卷按 2.5 节迁移），随后发布 API 和 Worker，再发布管理页面及采集端。含旧版采集端时先设置 `APP_CHANNEL_TERMINAL_STALE_SECONDS=660`，待全部节点稳定按 60 秒上报后再改为 `180` 并重建 API 容器。
 - `deploy/.env` 设置了 `COLLECTOR_APP_TENANT_ID_0`，并为目标品牌开启了 App 目标。
-- 以系统管理员身份为这台电脑注册节点：`POST /api/v1/admin/collector-app/nodes`，请求体 `{"nodeId":"<节点名>"}`。201 响应里直接带有 `nodeId` 和 `token`，**只保存在这台电脑上**，不要打印、不要提交。丢失或泄露时用 `POST /api/v1/admin/collector-app/nodes/{nodeId}/token` 轮换（旧令牌立即失效）。
+- 系统管理员在「设备管理」生成新终端授权码，填写名称、设备配额和有效期（默认 30 分钟）。将页面显示的激活命令交给该电脑的授权操作人。旧脚本可以继续调用 `POST /api/v1/admin/collector-app/nodes` 登记并单独轮换令牌。
 - 一个节点默认最多登记 4 台不同的模拟器。这台电脑要接更多模拟器时，先调高上限：`PUT /api/v1/admin/collector-app/nodes/{nodeId}/max-devices`，请求体 `{"maxDevices": 8}`（1–64，不能低于已登记的台数）。超出上限的模拟器，它的绑定不会被登记。
 
 **2）电脑环境**
@@ -255,20 +255,24 @@ docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker
 - Android SDK：`adb` 在 `PATH` 上，设置 `ANDROID_HOME`（或 `ANDROID_SDK_ROOT`）与 `JAVA_HOME`。
 - 模拟器：Android 15、arm64-v8a、4k 页、系统语言 `zh-Hans-CN`、时区 `Asia/Shanghai`。每次启动模拟器后都要重设时区（`adb -s <serial> shell cmd alarm set-timezone Asia/Shanghai`），节点只检查、不修改。
 - 每个 App 由人手动安装并登录。
-- 时钟同步（NTP）；后端会校验发送时间。
+- API 用服务器时间登记发送，采集端从响应的服务器时间和单调时钟判定租约。激活时两端时钟差超过 30 秒会提示，可继续使用。
 
-**3）代码**
+**3）安装并激活采集端**
+
+在具备 `collector:app:activate` 命令的 `Ai-visiblility-collector` 仓库目录安装依赖，再执行管理员提供的命令。远程 API 使用 HTTPS。
 
 ```bash
-git clone https://github.com/aimerhuang/Jogeoai.Api.git
-cd Jogeoai.Api/collector
 pnpm install --frozen-lockfile
+pnpm --silent collector:app:activate --api https://api.example.com <授权码>
 ```
+
+首次激活前会保存安装标识，超时后在原电脑用同一码原样重试。`ACTIVATION_CODE_INVALID` 需要管理员重新签发。命令输出终端名称和配额，凭证保存在本机。
 
 **4）这台电脑的私有文件（都放在 Git 之外，路径里要有 `aivc/`）**
 
 | 文件 / 目录 | 内容 |
 |---|---|
+| `~/.config/aivc/app-terminal/credentials.json` | 激活命令写入的凭证；目录 0700，文件 0600。可用 `APP_COLLECTOR_CREDENTIALS_FILE` 指定私有位置。 |
 | `~/.config/aivc/app-node.env`（权限 600） | 环境变量，见下 |
 | `~/aivc/app-bindings.json` | 这台电脑的设备与绑定，格式同 `collector/apps/collector/app-bindings.json` |
 | `~/aivc/app-contracts/` | 审核过的 App 界面合同，每个平台一个 `<platformCode>.json`（600），7 天内审核过；每台电脑都要有一份 |
@@ -283,20 +287,17 @@ pnpm install --frozen-lockfile
 `app-node.env`：
 
 ```bash
-APP_COLLECTOR_API_URL=https://api.example.com
-APP_COLLECTOR_NODE_ID=<节点名>
-APP_COLLECTOR_NODE_TOKEN=<注册时拿到的令牌>
 APP_COLLECTOR_BINDINGS_FILE=/Users/<你>/aivc/app-bindings.json
 APP_COLLECTOR_CONTRACT_DIR=/Users/<你>/aivc/app-contracts
 APP_COLLECTOR_EVIDENCE_DIR=/Users/<你>/aivc/app-evidence
 ```
 
-`APP_COLLECTOR_API_URL` 指向后端网关（http/https 均可；4311、4312 端口会被拒绝，那是 Mock 和测试队列）。其他可选变量见 `collector/apps/collector/src/app-channel/env.ts`。
+激活文件提供 API 地址、终端标识和令牌。兼容配置 `APP_COLLECTOR_API_URL`、`APP_COLLECTOR_NODE_ID`、`APP_COLLECTOR_NODE_TOKEN` 各自优先于文件里的对应值。4311 和 4312 是 Mock / 测试队列端口，会被拒绝。
 
 **5）自检（可选）与首次运行**
 
 ```bash
-cd Jogeoai.Api/collector
+# 在上述采集端仓库目录执行
 set -a; source ~/.config/aivc/app-node.env; set +a
 pnpm collector:app:check     # 只读：设备、App 版本、登录状态
 pnpm collector:app:serve     # 第一次请在有人值守时前台运行
@@ -304,19 +305,15 @@ pnpm collector:app:serve     # 第一次请在有人值守时前台运行
 
 `check` 只是诊断，不是启动条件，不要把它包成“全部通过才启动”的脚本。
 
-**5.1）在后台批准新绑定（必须，否则领不到任务）**
+**5.1）查看设备和审批状态**
 
-节点第一次运行时会把 `app-bindings.json` 里的绑定上报给后端。**新上报的绑定都是“待批准”，批准之前领不到任何任务**（后端返回给节点的状态是 `stopped`、原因 `disabled_by_operator`，与被运营停用的绑定相同）。之后每新增一台模拟器，或者给已有模拟器新增一个平台的绑定，都要再批准一次；已经批准过的绑定不需要重复批准。
+节点每 15 秒只读探测 AVD 与启动状态，设备变化时立即上报，每 60 秒上报全部启用的绑定。全部模拟器离线也会持续上报。系统管理员在「设备管理」查看终端、模拟器和平台绑定，以及最近上报时间。
 
-1. 列出这个节点待批准的绑定：`GET /api/v1/admin/collector-app/bindings?nodeId=<节点名>`，看 `approvalPending` 为 `true` 的那些；`GET /api/v1/admin/collector-app/alerts` 的 `pendingApprovalBindings` 列出全部节点的。
-2. 逐条核对节点、设备（AVD 名称）、平台和账号标签，确认是自己刚加的。
-3. 逐条批准：`POST /api/v1/admin/collector-app/bindings/{bindingId}/resume`。节点在下一次上报绑定时得到新的状态，之后开始领取任务。
-
-出现不认识的待批准绑定，或者上报响应里出现 `device_limit_exceeded` 而自己并没有加模拟器，说明这个节点的令牌可能已经泄露：**不要批准**，先轮换令牌（或停用节点），再排查。
+配额内的新绑定默认根据健康状态自动批准。配额只限制可登记的不同设备数，同一设备可增加平台。希望人工核验的部署设置 `APP_CHANNEL_AUTO_APPROVE_BINDINGS=false` 并重建 API 容器；已有待批准、运营停用的绑定维持原状。对 `approvalPending=true` 的条目核对节点、AVD、平台和账号，然后调用 `POST /api/v1/admin/collector-app/bindings/{bindingId}/resume` 批准。超出配额的设备返回 `device_limit_exceeded`。发现未知设备先吊销终端凭证并核对绑定与审计记录，再为原终端重新授权。
 
 **6）常驻运行（macOS）**
 
-按 `collector/docs/runbooks/app-channel-node.md` 的 launchd 示例创建 `~/Library/LaunchAgents/com.aivc.app-node.plist`（把仓库路径改成 `.../Jogeoai.Api/collector`），然后：
+按采集端仓库 `docs/runbooks/app-channel-node.md` 的 launchd 示例创建 `~/Library/LaunchAgents/com.aivc.app-node.plist`（把工作目录设为本机的采集端仓库），然后：
 
 ```bash
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.aivc.app-node.plist
@@ -341,11 +338,11 @@ launchctl bootout gui/$(id -u)/com.aivc.app-node   # 停止
 
 1. **应用安全问题**：2026-11 的内部安全审计列出了上线前必须处理的五项问题（审计报告不在公开仓库中）。这五项在 2026-11-27 已有代码修复，验证只做到开发机（隔离测试库、本机开发库、本机运行的 API / Worker），上线前还要完成下面几件事。网络白名单和网关不能替代这些修复。
    - **已有的证据**（都来自 2026-11-27 的开发机）：源码与不需要数据库的进程内测试（845 个用例通过）。需要数据库的测试已在六个隔离测试库（Compose MySQL 8.4，执行了 001–052）上运行并通过，例外有两个：`GeminiAnswerPersistenceSqlTests` 没有运行（它只接受 33318 端口的专用实例），一个需要专用库的既有品牌研究用例被跳过。迁移 052 已在这六个隔离库（root）和本机开发库（应用账号，执行前有备份）上执行，回填结果符合预期。本机 API / Worker 已用新构建重启，健康检查为 200；用 HTTP 核对过：匿名 `GET /api/v1/auth/me` 返回 401；App 采集接口不带令牌时，请求体合法、损坏或超限（1.1 MB）都返回 401，带错误令牌加损坏的 JSON 也返回 401；带网页采集令牌时，损坏的 JSON 返回 400，超过上限的请求体返回 413。
-   - **还没有的证据**：没有任何一项在真实服务器、真实网关后面或用真实采集端验证过。开发机上后台接口的读取与设备上限接口的反例已用临时管理员会话验证过；开发机上也没有验证的：设备上限接口的成功写入；用真实节点令牌走 App 接口的 413；429 限流（开发环境按设计不生效）；手动采集和自定义计划时隙的积分预占与结算；品牌研究的 409 / 429；真实 PDF 下的解析上限；真实采集端遇到待批准绑定、`device_limit_exceeded`、413、429 时的表现。迁移 052 没有在其他库上执行过。
-   - **发布顺序**：先在目标库执行迁移 052，再同时发布 API 和 Worker。没有执行 052 的库上，新版 API 的 App 采集上报、领取、发送、失败接口返回 503。
+   - **截至 2026-11-27 的验证边界**（053 的更新见[本次记录](../.trellis/tasks/11-28-collector-device-auth-api/verification.md)）：当日没有任何一项在真实服务器、真实网关后面或用真实采集端验证过。开发机上后台接口的读取与设备上限接口的反例已用临时管理员会话验证过；开发机上也没有验证的：设备上限接口的成功写入；用真实节点令牌走 App 接口的 413；429 限流（开发环境按设计不生效）；手动采集和自定义计划时隙的积分预占与结算；品牌研究的 409 / 429；真实 PDF 下的解析上限；真实采集端遇到待批准绑定、`device_limit_exceeded`、413、429 时的表现。迁移 052 没有在其他库上执行过。
+   - **发布顺序**：当前版本先在目标库执行 052、053，再发布 API / Worker，最后更新管理页面和采集端。
    - **发布前盘点**：自定义采集计划从发布后的下一个时隙开始扣积分，余额不足的时隙会被跳过；发布前在目标库盘点现有的自定义计划。
    - **前端配套**：品牌研究改为每个品牌同时只能有一个任务，前端需要先改两处（等取消完成再提交；收到 409 时接上响应里给出的现有任务），否则提问弹窗会停在冲突提示上。见 [注册引导说明](registration-onboarding.md)。
-   - **新增的运营步骤**：每新增一台模拟器或一个平台绑定，都要在后台批准后才会领取任务（3.1 节）。
+   - **终端接入**：系统管理员签发短期授权码，操作人激活采集电脑。053 的配额和人工审批切换见 3.1 节。
    - **仍未处理**：审计中优先级较低的其余事项没有在这一轮修复。
 2. **反向代理链**：API 已支持受信转发头（2026-11-27，只有进程内测试，真实网关链路没有验证过）。上线前必须做完三件事：
    - 在 `deploy/.env` 里填 `FRONTEND_PROXY_IP`，并核对 `JOGEOAI_SUBNET`、`FORWARDED_LIMIT`（2.2 节）。
@@ -353,7 +350,7 @@ launchctl bootout gui/$(id -u)/com.aivc.app-node   # 停止
    - 按 2.4 节的核对步骤确认 API 看到的是浏览器 IP，并且伪造的 `X-Forwarded-For` 不被采用。
 
    不配置时 API 不采用任何转发头，按 IP 的限流会把所有用户算作同一个地址。配置了受信网段但网关原样透传客户端的 `X-Forwarded-For` 时，客户端 IP 可以被伪造，这比不配置更糟。
-3. **网关与 TLS**：按 2.4 节配置并实测：`/api/*` 与网页采集路径的白名单生效；App 采集路径不带令牌或带错误令牌时返回 401（请求体是否合法都一样），超过请求体上限返回 413；`/swagger`、`/openapi` 不对外。应用内已经有请求体上限、先鉴权后读请求体和按客户端 IP 的限流（2026-11-27，有进程内测试；请求体上限和先鉴权后读请求体在开发机的 5260 上用 HTTP 核对过，限流没有在运行态验证，真实网关后面都没有验证）。其中限流依赖第 2 条的转发头：没有配置受信转发头，或网关没有写 `X-Forwarded-For` 时，采集接口**没有任何应用内限流**（请求体上限和先鉴权后读请求体仍然生效），只能靠网关。网关限流仍建议配置并实测，目前没有验证过。
+3. **网关与 TLS**：按 2.4 节配置并实测：`/api/*` 与网页采集路径的白名单生效；App 的带令牌采集接口缺少或使用错误令牌时返回 401（请求体是否合法都一样），使用有效令牌超过请求体上限返回 413，激活接口无令牌、受独立 4 KiB 上限和每分钟激活限额保护；`/swagger`、`/openapi` 不对外。应用内已经有请求体上限、先鉴权后读请求体和按客户端 IP 的限流（2026-11-27，有进程内测试；请求体上限和先鉴权后读请求体在开发机的 5260 上用 HTTP 核对过，限流没有在运行态验证，真实网关后面都没有验证）。其中限流依赖第 2 条的转发头：没有配置受信转发头，或网关没有写 `X-Forwarded-For` 时，采集接口**没有任何应用内限流**（请求体上限和先鉴权后读请求体仍然生效），只能靠网关。网关限流仍建议配置并实测，目前没有验证过。
 4. **备份**：MySQL 与知识库数据卷的每日备份和异地保存。
 5. **采集电脑联调**：多台电脑、多台模拟器同时连生产后端还没有实测过；先接一台电脑有人值守试跑，再逐台增加。
 
@@ -373,7 +370,7 @@ launchctl bootout gui/$(id -u)/com.aivc.app-node   # 停止
 
 实测中发现并已修复：镜像内 mysql 客户端默认 latin1，043 迁移在初始化时失败；失败后容器自动重启，又对**只迁移了一半的库**报告 healthy。现在客户端字符集固定为 utf8mb4，并用完成标记阻止这种情况。
 
-上表是 2026-11-20 的记录，当时最新的迁移是 051。之后新增的 052（App 绑定审批，2026-11-27）按文件名自动进入镜像，并且仍然排在完成标记脚本 `999-jogeoai-initdb-complete.sh` 之前；带 052 的空库首次启动**还没有重新实测**。
+上表是 2026-11-20 的记录，当时最新的迁移是 051。之后新增的 052（App 绑定审批，2026-11-27）按文件名自动进入镜像，并且仍然排在完成标记脚本 `999-jogeoai-initdb-complete.sh` 之前；当日未重新实测带 052 的空库首次启动。当前镜像迁移目录还包含 053，既有数据卷仍须手动迁移。
 
 **没有验证的**：x86_64 服务器上的构建、真实生产服务器、网关与 HTTPS、从旧库导入数据（2.5 节）、真实采集任务端到端、多台采集电脑联合运行。
 

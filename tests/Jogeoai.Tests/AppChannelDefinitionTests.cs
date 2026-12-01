@@ -16,7 +16,8 @@ public sealed partial class AppChannelDefinitionTests
         Assert.Equal("consumer_app", AppChannelDefinition.CollectorChannel);
         Assert.Equal(AnswerMode.Fast, AppChannelDefinition.DefaultAnswerMode);
         Assert.Equal([AnswerMode.Fast], AppChannelDefinition.SupportedAnswerModes);
-        Assert.Equal(MonitoringFrequency.Weekly, AppChannelDefinition.Frequency);
+        // Only the read-side fallback for an unreadable stored frequency; App targets accept every frequency.
+        Assert.Equal(MonitoringFrequency.Weekly, AppChannelDefinition.DefaultFrequency);
     }
 
     [Fact]
@@ -66,14 +67,15 @@ public sealed partial class AppChannelDefinitionTests
     }
 
     [Fact]
-    public void OnlyFastAndWeeklyAreSupported()
+    public void OnlyFastButEveryFrequencyIsSupported()
     {
         foreach (var mode in Enum.GetValues<AnswerMode>())
             Assert.Equal(mode == AnswerMode.Fast, AppChannelDefinition.SupportsAnswerMode(mode));
-        foreach (var frequency in MonitoringFrequencyRules.All)
-            Assert.Equal(frequency == MonitoringFrequency.Weekly, AppChannelDefinition.SupportsFrequency(frequency));
-        // One App target per platform, once a week.
-        Assert.Equal(1m, MonitoringFrequencyRules.WeeklyRuns(AppChannelDefinition.Frequency));
+        // 11-30-monitoring-unified-frequency: all five frequencies, nothing undefined.
+        Assert.All(MonitoringFrequencyRules.All, frequency => Assert.True(AppChannelDefinition.SupportsFrequency(frequency)));
+        Assert.Equal(5, MonitoringFrequencyRules.All.Count);
+        Assert.False(AppChannelDefinition.SupportsFrequency((MonitoringFrequency)99));
+        Assert.Equal(1m, MonitoringFrequencyRules.WeeklyRuns(AppChannelDefinition.DefaultFrequency));
     }
 
     [Fact]

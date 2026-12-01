@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
-import type { AppLeasedTask, AppResultSubmission } from "@aivc/contracts";
-import { afterEach, describe, expect, it } from "vitest";
+import type { AppDeviceDetailState, AppLeasedTask, AppResultSubmission } from "@aivc/contracts";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AttemptOutcome, AttemptRequest } from "./adapter.ts";
 import { parseBindings, resolveBindings, type ResolvedBinding } from "./bindings.ts";
 import { AppControlPlaneError, type AppControlPlane } from "./control-plane.ts";
-import { EvidenceStore } from "./evidence.ts";
+import { EvidenceStore, type TaskState } from "./evidence.ts";
 import { AppChannelError } from "./failure.ts";
 import { controlPlaneFailureCode, resultSubmission, runNode, type NodeOptions } from "./node.ts";
 import {
@@ -91,11 +91,20 @@ class FakeControlPlane implements AppControlPlane {
     this.calls.push({ route: "leases", body });
     const index = this.queue.findIndex((task) => task.bindingId === body.bindingId);
     if (index < 0) return { task: null, reason: "no_task", retryAfterSeconds: 1 };
-    return { task: this.queue.splice(index, 1)[0]!, reason: null, retryAfterSeconds: null };
+    const task = this.queue.splice(index, 1)[0]!;
+    return {
+      task,
+      deadlineMs: performance.now() + Date.parse(task.leaseExpiresAt) - Date.now(),
+      reason: null,
+      retryAfterSeconds: null,
+    };
   };
   heartbeat: AppControlPlane["heartbeat"] = async (body) => {
     this.calls.push({ route: "heartbeats", body });
-    return { leaseExpiresAt: new Date(Date.now() + 180_000).toISOString() };
+    return {
+      leaseExpiresAt: new Date(Date.now() + 180_000).toISOString(),
+      deadlineMs: performance.now() + 180_000,
+    };
   };
   reportSent: AppControlPlane["reportSent"] = async (body) => {
     this.calls.push({ route: "sent", body });
@@ -127,6 +136,11 @@ class FakeControlPlane implements AppControlPlane {
 }
 
 const onlineInspector = (bindings: ResolvedBinding[], offline: string[] = []) => ({
+  async scanDevices(): Promise<Map<string, AppDeviceDetailState>> {
+    return new Map(
+      bindings.map((b) => [b.device.id, offline.includes(b.device.id) ? "not_running" : "ready"]),
+    );
+  },
   async onlineDevices(deviceId?: string) {
     return new Map(
       bindings
@@ -135,6 +149,33 @@ const onlineInspector = (bindings: ResolvedBinding[], offline: string[] = []) =>
     );
   },
 });
+
+// Task states in memory, for tests on fake timers: those cannot wait for the real store's files.
+function memoryStore(): NodeOptions["store"] {
+  const states = new Map<string, TaskState>();
+  return {
+    readRecord: async () => undefined,
+    readLedger: async () => [],
+    readTaskState: async (taskId, leaseVersion) =>
+      [...states.values()].find(
+        (state) =>
+          state.taskId === taskId &&
+          (leaseVersion === undefined || state.leaseVersion === leaseVersion),
+      ),
+    writeTaskState: async (state) => {
+      states.set(`${state.taskId}.${state.leaseVersion}`, state);
+    },
+    pendingTaskStates: async () =>
+      [...states.values()].filter(
+        (state) =>
+          state.state === "started" ||
+          state.pendingSubmit ||
+          state.pendingSent ||
+          state.failure?.pending,
+      ),
+    taskAttempts: async (taskId) => [...states.values()].filter((state) => state.taskId === taskId),
+  };
+}
 
 // An attempt that writes the record the real adapter would write.
 function recordingAttempt(
@@ -200,6 +241,172 @@ async function node(
 }
 
 describe("App collector node (serve)", () => {
+  it.each([-67000, 67000])(
+    "uses a live monotonic lease even with a %i ms machine clock offset",
+    async (offset) => {
+      const binding = resolved()[0]!;
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane([binding]);
+        const task = taskFor(binding, {
+          leaseExpiresAt: new Date(Date.now() + 25000).toISOString(),
+        });
+        cp.queue.push(task);
+        const sentAt = timestampPair(new Date(Date.now() + offset));
+        await node(
+          {
+            bindings: [binding],
+            store,
+            controlPlane: cp,
+            now: () => new Date(Date.now() + offset),
+            attempt: recordingAttempt(store, () => ({ sentAt })),
+          },
+          () => cp.results.length > 0,
+        );
+        expect(cp.results[0]?.sentAt).toBe(sentAt.utc);
+        expect(cp.routes("sent")[0]).toMatchObject({ sentAt: sentAt.utc });
+      } finally {
+        await store.close();
+      }
+    },
+  );
+  it.each(["APP_NODE_DISABLED", "APP_BINDING_FORBIDDEN", "binding_stopped"])(
+    "admits the binding again after the next full report following %s",
+    async (refusal) => {
+      const binding = resolved()[0]!;
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane([binding]);
+        cp.queue.push(taskFor(binding));
+        const lease = cp.lease;
+        let rejected = false;
+        let reportsAtRetry = 0;
+        cp.lease = async (...args) => {
+          if (!rejected) {
+            rejected = true;
+            if (refusal === "binding_stopped")
+              return { task: null, reason: "binding_stopped", retryAfterSeconds: 600 };
+            throw new AppControlPlaneError("rejected", 403, refusal);
+          }
+          reportsAtRetry = cp.routes("bindings/report").length;
+          return lease(...args);
+        };
+        await node(
+          {
+            bindings: [binding],
+            store,
+            controlPlane: cp,
+            reportIntervalMs: 30,
+            attempt: recordingAttempt(store, () => ({})),
+          },
+          () => cp.results.length > 0,
+        );
+        expect(cp.results).toHaveLength(1);
+        expect(reportsAtRetry).toBeGreaterThanOrEqual(2);
+      } finally {
+        await store.close();
+      }
+    },
+  );
+  // 0 stands for a body the collector's own contract refuses before any request is sent.
+  const settled: Record<number, string> = {
+    409: "INVALID_SENT_AT",
+    400: "INVALID_RESULT",
+    404: "TASK_NOT_FOUND",
+    413: "HTTP_413",
+    0: "INVALID_REQUEST",
+  };
+  it.each([401, 403, 429, 409, 400, 404, 413, 0])(
+    "persists captured answers until definitive receipt, HTTP %i",
+    async (status) => {
+      const binding = resolved()[0]!;
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane([binding]);
+        const task = taskFor(binding);
+        cp.queue.push(task);
+        cp.submitFailure =
+          status === 0
+            ? new AppControlPlaneError("invalid_request")
+            : new AppControlPlaneError(
+                status === 409 ? "stale" : "rejected",
+                status,
+                status === 403
+                  ? "APP_NODE_DISABLED"
+                  : status === 413
+                    ? null
+                    : (settled[status] ?? "TEST"),
+                10000,
+              );
+        const logs: Record<string, unknown>[] = [];
+        const opts = {
+          bindings: [binding],
+          store,
+          controlPlane: cp,
+          credentialSource: "environment" as const,
+          log: (line: Record<string, unknown>) => logs.push(line),
+          attempt: recordingAttempt(store, () => ({})),
+        };
+        await node(opts, () => cp.routes("results").length > 0);
+        const state = await store.readTaskState(task.id, 1);
+        const definitive = status in settled;
+        expect(state?.pendingSubmit).toBe(!definitive);
+        expect(state?.deliveryConflicts?.result).toBe(settled[status]);
+        expect(await store.readRecord(state!.batchId, state!.answerId)).toBeDefined();
+        // A refusal of the body itself is abandoned once, with its reason; a conflict is not.
+        expect(logs.filter((e) => e.event === "app_result_submit_abandoned")).toEqual(
+          definitive && status !== 409
+            ? [expect.objectContaining({ task: task.id, reason: settled[status] })]
+            : [],
+        );
+        if (status === 401) {
+          const hints = logs.filter((e) => e.event === "app_terminal_reauthorization_required");
+          expect(hints).toHaveLength(1);
+          expect(hints[0]).toMatchObject({ credentialSource: "environment" });
+          expect(String(hints[0]!.message)).toContain("remove both variables");
+        }
+        if (status === 429 || status === 401) expect(cp.routes("results")).toHaveLength(1);
+        if (!definitive) {
+          cp.submitFailure = undefined;
+          await node(opts, () => cp.results.length > 0);
+          expect((await store.readTaskState(task.id, 1))?.state).toBe("submitted");
+        }
+      } finally {
+        await store.close();
+      }
+    },
+  );
+  it("stops retrying a definitive sent-time conflict and keeps its confirmed timestamp", async () => {
+    const binding = resolved()[0]!;
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      cp.queue.push(task);
+      const report = cp.reportSent;
+      cp.reportSent = async (...args) => {
+        await report(...args);
+        throw new AppControlPlaneError("stale", 409, "INVALID_SENT_AT");
+      };
+      await node(
+        {
+          bindings: [binding],
+          store,
+          controlPlane: cp,
+          attempt: recordingAttempt(store, () => ({})),
+        },
+        () => cp.results.length > 0,
+      );
+      expect(cp.routes("sent")).toHaveLength(1);
+      expect(await store.readTaskState(task.id, 1)).toMatchObject({
+        sendState: "sent",
+        pendingSent: false,
+        sentAt: cp.results[0]!.sentAt,
+      });
+    } finally {
+      await store.close();
+    }
+  });
   it("does not lose a failure outbox when the server already granted another device the next lease", async () => {
     const bindings = resolved(),
       a = bindings[0]!;
@@ -404,40 +611,51 @@ describe("App collector node (serve)", () => {
       }
     },
   );
-  it("does not tap when an acknowledged lease expires while the App is opening", async () => {
-    const [binding] = resolved();
-    const store = await EvidenceStore.open(await evidenceDirectory(created));
-    try {
-      const cp = new FakeControlPlane([binding!]);
-      const start = Date.now();
-      let clock = start;
-      cp.queue.push(taskFor(binding!, { leaseExpiresAt: new Date(start + 2000).toISOString() }));
-      let taps = 0;
-      const attempt = async (r: AttemptRequest): Promise<AttemptOutcome> => {
-        clock += 2001;
-        try {
-          await r.onSendIntent!();
-          taps++;
-        } catch (error) {
-          expect(error).toBeInstanceOf(AppChannelError);
-        }
-        return {
-          answerId: null,
-          status: "failed",
-          failureCode: "collection_timeout",
-          phase: "pre_send",
+  it.each([-67000, 67000])(
+    "does not tap when the lease expires while the App opens with a %i ms wall offset",
+    async (offset) => {
+      const [binding] = resolved();
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane([binding!]);
+        const start = Date.now();
+        const startTicks = performance.now();
+        let clock = start;
+        cp.queue.push(taskFor(binding!, { leaseExpiresAt: new Date(start + 2000).toISOString() }));
+        let taps = 0;
+        const attempt = async (r: AttemptRequest): Promise<AttemptOutcome> => {
+          clock += 2001;
+          try {
+            await r.onSendIntent!();
+            taps++;
+          } catch (error) {
+            expect(error).toBeInstanceOf(AppChannelError);
+          }
+          return {
+            answerId: null,
+            status: "failed",
+            failureCode: "collection_timeout",
+            phase: "pre_send",
+          };
         };
-      };
-      await node(
-        { bindings: [binding!], store, controlPlane: cp, now: () => new Date(clock), attempt },
-        () => cp.routes("failures").length > 0,
-      );
-      expect(taps).toBe(0);
-      expect(cp.routes("failures")[0]).toMatchObject({ sendState: "not_sent" });
-    } finally {
-      await store.close();
-    }
-  });
+        await node(
+          {
+            bindings: [binding!],
+            store,
+            controlPlane: cp,
+            now: () => new Date(clock + offset),
+            monotonicNow: () => startTicks + clock - start,
+            attempt,
+          },
+          () => cp.routes("failures").length > 0,
+        );
+        expect(taps).toBe(0);
+        expect(cp.routes("failures")[0]).toMatchObject({ sendState: "not_sent" });
+      } finally {
+        await store.close();
+      }
+    },
+  );
   it("retains the confirmed send through a lost receipt and replays it without tapping", async () => {
     const binding = resolved()[0]!;
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -476,6 +694,465 @@ describe("App collector node (serve)", () => {
       await store.close();
     }
   });
+  it("reports transitions during a capture, coalesces in-flight reports and keeps reporting all offline", async () => {
+    vi.useFakeTimers();
+    const bindings = resolved();
+    const cp = new FakeControlPlane(bindings);
+    cp.queue.push(
+      taskFor(bindings.find((binding) => binding.device.id === DEVICE_A)!),
+      taskFor(bindings.find((binding) => binding.device.id === DEVICE_B)!),
+    );
+    const offline: string[] = [];
+    const stop = new AbortController();
+    const releaseCapture = Promise.withResolvers<void>();
+    const releaseReport = Promise.withResolvers<void>();
+    const report = cp.reportBindings;
+    let inFlight = 0;
+    let peakInFlight = 0;
+    type Report = Parameters<AppControlPlane["reportBindings"]>[0];
+    const reports = () => cp.routes<Report>("bindings/report");
+    cp.reportBindings = async (...args) => {
+      peakInFlight = Math.max(peakInFlight, ++inFlight);
+      const result = await report(...args);
+      if (reports().length === 2) await releaseReport.promise;
+      inFlight--;
+      return result;
+    };
+    const logs: Record<string, unknown>[] = [];
+    let capturing = false;
+    const running = runNode({
+      nodeId: NODE,
+      bindings,
+      revision: "test-revision",
+      controlPlane: cp,
+      stop: stop.signal,
+      inspector: onlineInspector(bindings, offline),
+      store: {
+        readRecord: async () => undefined,
+        readTaskState: async () => undefined,
+        writeTaskState: async () => {},
+        pendingTaskStates: async () => [],
+        readLedger: async () => [],
+        taskAttempts: async () => [],
+      },
+      attempt: async () => {
+        capturing = true;
+        await releaseCapture.promise;
+        capturing = false;
+        return {
+          answerId: null,
+          status: "failed",
+          failureCode: "device_offline",
+          phase: "pre_send",
+        };
+      },
+      log: (entry) => logs.push(entry),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(capturing).toBe(true);
+      expect(reports()).toHaveLength(1);
+      // An emulator goes offline with the second monitor sample that misses it.
+      offline.push(DEVICE_A, DEVICE_B);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(reports()).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(reports()).toHaveLength(2);
+      expect(reports()[1]?.bindings.map((item) => item.health)).toEqual(
+        Array(4).fill("device_offline"),
+      );
+
+      offline.splice(0);
+      await vi.advanceTimersByTimeAsync(15_000);
+      offline.push(DEVICE_A);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports()).toHaveLength(2);
+      releaseReport.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports()).toHaveLength(3);
+      for (const item of reports()[2]!.bindings)
+        expect(item.health).toBe(item.deviceId === DEVICE_A ? "device_offline" : "ok");
+      expect(peakInFlight).toBe(1);
+      expect(logs.filter((entry) => entry.event === "app_device_online_changed")).toHaveLength(5);
+
+      offline.push(DEVICE_B);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports()).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reports()).toHaveLength(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reports()).toHaveLength(5);
+      expect(reports()[4]?.bindings).toEqual(reports()[1]?.bindings);
+      expect(capturing).toBe(true);
+    } finally {
+      releaseReport.resolve();
+      releaseCapture.resolve();
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+    }
+  });
+  // The monitor under fake timers. The control plane has no task and asks every binding to come
+  // back in an hour, so after the first instant only the monitor samples the devices.
+  async function monitored(work: (world: MonitorWorld) => Promise<void>) {
+    vi.useFakeTimers();
+    const bindings = resolved();
+    const cp = new FakeControlPlane(bindings);
+    cp.lease = async (body) => {
+      cp.calls.push({ route: "leases", body });
+      return { task: null, reason: "no_task", retryAfterSeconds: 3_600 };
+    };
+    const logs: Record<string, unknown>[] = [];
+    const world: MonitorWorld = {
+      sample: "seen",
+      events: (event) => logs.filter((entry) => entry.event === event),
+      health: () =>
+        cp
+          .routes<Parameters<AppControlPlane["reportBindings"]>[0]>("bindings/report")
+          .map((report) => report.bindings.map((item) => item.health)),
+      poll: async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      },
+    };
+    const stop = new AbortController();
+    const running = runNode({
+      nodeId: NODE,
+      bindings,
+      revision: "test-revision",
+      controlPlane: cp,
+      stop: stop.signal,
+      // Far apart: every report in these tests follows a change.
+      reportIntervalMs: 3_600_000,
+      inspector: {
+        ...onlineInspector(bindings),
+        async scanDevices() {
+          return new Map(
+            bindings.map((b) => [
+              b.device.id,
+              world.sample === "seen"
+                ? "ready"
+                : world.sample === "missing"
+                  ? "not_running"
+                  : "adb_unavailable",
+            ]),
+          );
+        },
+      },
+      store: memoryStore(),
+      attempt: async () => {
+        throw new Error("no task is ever leased");
+      },
+      log: (entry) => logs.push(entry),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      // Every binding had its check before a lease and its empty lease while the devices were seen.
+      expect(cp.routes("leases")).toHaveLength(bindings.length);
+      expect(world.health()).toEqual([Array(bindings.length).fill("ok")]);
+      await work(world);
+      expect(cp.routes("leases")).toHaveLength(bindings.length);
+    } finally {
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+    }
+  }
+  interface MonitorWorld {
+    // What the next `adb devices` samples answer.
+    sample: "seen" | "missing" | "failed";
+    events(event: string): Record<string, unknown>[];
+    // `health` of every binding, per report.
+    health(): string[][];
+    poll(): Promise<void>;
+  }
+  it("keeps every emulator online through a single missing or failed monitor sample", async () => {
+    await monitored(async (world) => {
+      for (const sample of ["missing", "failed"] as const) {
+        world.sample = sample;
+        await world.poll();
+        world.sample = "seen";
+        await world.poll();
+      }
+      expect(world.events("app_device_online_changed")).toEqual([]);
+      expect(world.health()).toHaveLength(1);
+    });
+  });
+  it("takes an emulator offline after two consecutive missing monitor samples, once, and back online with the first sample that sees it", async () => {
+    await monitored(async (world) => {
+      const offline = [DEVICE_A, DEVICE_B].map((device) => ({
+        event: "app_device_online_changed",
+        device,
+        online: false,
+      }));
+      world.sample = "missing";
+      await world.poll();
+      expect(world.events("app_device_online_changed")).toEqual([]);
+      await world.poll();
+      expect(world.events("app_device_online_changed")).toEqual(offline);
+      expect(world.health()).toEqual([Array(4).fill("ok"), Array(4).fill("device_offline")]);
+      // A third missing sample changes nothing more.
+      await world.poll();
+      expect(world.events("app_device_online_changed")).toEqual(offline);
+      expect(world.health()).toHaveLength(2);
+      world.sample = "seen";
+      await world.poll();
+      expect(world.events("app_device_online_changed")).toEqual([
+        ...offline,
+        ...offline.map((line) => ({ ...line, online: true })),
+      ]);
+      expect(world.health()).toEqual([
+        Array(4).fill("ok"),
+        Array(4).fill("device_offline"),
+        Array(4).fill("ok"),
+      ]);
+    });
+  });
+  it("logs a failing online check once per streak and again after a sample that worked", async () => {
+    await monitored(async (world) => {
+      const failed = {
+        event: "app_online_check_failed",
+        device: undefined,
+        code: "adb_unavailable",
+      };
+      world.sample = "failed";
+      for (let polls = 0; polls < 3; polls++) await world.poll();
+      expect(world.events("app_online_check_failed")).toEqual([failed]);
+      // Two failed samples in a row count like two missing ones.
+      expect(world.events("app_device_online_changed")).toHaveLength(2);
+      world.sample = "seen";
+      await world.poll();
+      world.sample = "failed";
+      await world.poll();
+      expect(world.events("app_online_check_failed")).toEqual([failed, failed]);
+      expect(world.events("app_device_online_changed")).toHaveLength(4);
+    });
+  });
+  it.each(["heartbeat", "report"] as const)(
+    "aborts the attempt in flight when the %s route learns that the node is disabled and reports its failure once the node is enabled again",
+    async (route) => {
+      vi.useFakeTimers();
+      const binding = resolved()[0]!;
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      cp.queue.push(task);
+      let disabled = false;
+      const refuse = (refused: typeof route) => {
+        if (disabled && refused === route)
+          throw new AppControlPlaneError("rejected", 403, "APP_NODE_DISABLED");
+      };
+      const { heartbeat, reportBindings } = cp;
+      cp.heartbeat = async (...args) => {
+        const response = await heartbeat(...args);
+        refuse("heartbeat");
+        return response;
+      };
+      cp.reportBindings = async (...args) => {
+        const response = await reportBindings(...args);
+        refuse("report");
+        return response;
+      };
+      const store = memoryStore();
+      const requests: AttemptRequest[] = [];
+      const stop = new AbortController();
+      const running = runNode({
+        nodeId: NODE,
+        bindings: [binding],
+        inspector: onlineInspector([binding]),
+        revision: "test-revision",
+        controlPlane: cp,
+        store,
+        stop: stop.signal,
+        reportIntervalMs: 25_000,
+        graceMs: 1_000,
+        // In flight until it is aborted.
+        attempt: (request) =>
+          new Promise((resolve) => {
+            requests.push(request);
+            request.signal.addEventListener(
+              "abort",
+              () =>
+                resolve({
+                  answerId: null,
+                  status: "failed",
+                  failureCode: "collection_timeout",
+                  phase: "pre_send",
+                }),
+              { once: true },
+            );
+          }),
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(requests).toHaveLength(1);
+        disabled = true;
+        // Reports at 25 s and 50 s; the first heartbeat is due a third into the 180 s lease.
+        await vi.advanceTimersByTimeAsync(59_999);
+        expect(requests[0]!.signal.aborted).toBe(false);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(requests[0]!.signal.aborted).toBe(true);
+        // The report route was the first, and the only one, to be refused.
+        expect(cp.routes("heartbeats")).toHaveLength(route === "heartbeat" ? 1 : 0);
+        // Kept while the node is disabled: the failure of this lease, not yet delivered.
+        expect(cp.routes("failures")).toHaveLength(0);
+        expect(await store.readTaskState(task.id, 1)).toMatchObject({
+          state: "started",
+          sendState: "not_sent",
+          failure: { failureCode: "collection_timeout", phase: "pre_send", pending: true },
+        });
+        disabled = false;
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(cp.routes("failures")).toEqual([
+          {
+            nodeId: NODE,
+            bindingId: task.bindingId,
+            failureCode: "collection_timeout",
+            phase: "pre_send",
+            sendState: "not_sent",
+            task: { taskId: task.id, leaseVersion: 1 },
+          },
+        ]);
+        expect(await store.readTaskState(task.id, 1)).toMatchObject({
+          state: "reported",
+          failure: { pending: false },
+        });
+        expect(requests).toHaveLength(1);
+        expect(cp.results).toHaveLength(0);
+      } finally {
+        stop.abort();
+        // Ends an attempt that an unexpected failure above left in flight.
+        await vi.advanceTimersByTimeAsync(1_000);
+        await running;
+        vi.useRealTimers();
+      }
+    },
+  );
+  it("starts with every emulator offline and resumes leasing when one boots", async () => {
+    const binding = resolved()[0]!;
+    const cp = new FakeControlPlane([binding]);
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const offline = [binding.device.id];
+      const report = cp.reportBindings;
+      cp.reportBindings = async (...args) => {
+        const response = await report(...args);
+        offline.length = 0;
+        return response;
+      };
+      cp.queue.push(taskFor(binding));
+      const logs: Record<string, unknown>[] = [];
+      await node(
+        {
+          bindings: [binding],
+          store,
+          controlPlane: cp,
+          inspector: onlineInspector([binding], offline),
+          devicePollIntervalMs: 15,
+          attempt: recordingAttempt(store, () => ({})),
+          log: (entry) => logs.push(entry),
+        },
+        () => cp.results.length > 0,
+      );
+      type Report = Parameters<AppControlPlane["reportBindings"]>[0];
+      expect(cp.routes<Report>("bindings/report").map((req) => req.bindings[0]?.health)).toEqual([
+        "device_offline",
+        "ok",
+      ]);
+      expect(logs.filter((entry) => entry.event === "app_device_online_changed")).toEqual([
+        { event: "app_device_online_changed", device: binding.device.id, online: true },
+      ]);
+      expect(cp.results).toHaveLength(1);
+    } finally {
+      await store.close();
+    }
+  });
+  it("reports each declared device even without an enabled binding, debounces detail changes and uses monotonic scan ages", async () => {
+    vi.useFakeTimers();
+    type Report = Parameters<AppControlPlane["reportBindings"]>[0];
+    const cp = new FakeControlPlane([]);
+    const reports = () => cp.routes<Report>("bindings/report");
+    let state: AppDeviceDetailState = "ready";
+    let ignored = true;
+    const log: Record<string, unknown>[] = [];
+    const originalReport = cp.reportBindings;
+    cp.reportBindings = async (body, signal) => ({
+      ...(await originalReport(body, signal)),
+      ignoredDevices: ignored ? [{ deviceId: DEVICE_A, code: "DEVICE_NOT_REGISTERED" }] : [],
+    });
+    const launch = (stop: AbortController) =>
+      runNode({
+        nodeId: NODE,
+        revision: "test",
+        stop: stop.signal,
+        bindings: [],
+        controlPlane: cp,
+        inspector: {
+          scanDevices: async () => new Map([[DEVICE_A, state]]),
+          onlineDevices: async () => new Map(),
+        },
+        store: memoryStore(),
+        attempt: async () => {
+          throw new Error("unexpected attempt");
+        },
+        log: (entry) => log.push(entry),
+        reportIntervalMs: 20_000,
+      });
+    let stop = new AbortController();
+    let running = launch(stop);
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      const runId = reports()[0]?.terminal?.runId;
+      expect(runId).toMatch(/^[A-Za-z0-9_-]{16,64}$/u);
+      expect(reports()[0]?.bindings).toEqual([]);
+      vi.setSystemTime(Date.now() + 67_000);
+      state = "booting";
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(reports()[1]?.terminal).toEqual({ runId, uptimeSeconds: 20 });
+      expect(reports()[1]?.devices).toEqual([
+        { deviceId: DEVICE_A, state: "ready", observedAgeSeconds: 20 },
+      ]);
+      vi.setSystemTime(Date.now() - 67_000);
+      state = "ambiguous";
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(reports()[2]?.devices).toEqual([
+        { deviceId: DEVICE_A, state: "ambiguous", observedAgeSeconds: 0 },
+      ]);
+      expect(reports()[2]?.terminal).toEqual({ runId, uptimeSeconds: 30 });
+      ignored = false;
+      state = "booting";
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports().at(-1)?.devices?.[0]?.state).toBe("booting");
+      ignored = true;
+      state = "ready";
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(reports().at(-1)?.devices?.[0]?.state).toBe("ready");
+      expect(log.filter((x) => x.event === "app_device_report_ignored")).toEqual(
+        Array(2).fill({
+          event: "app_device_report_ignored",
+          device: DEVICE_A,
+          code: "DEVICE_NOT_REGISTERED",
+        }),
+      );
+      expect(log.filter((x) => x.event === "app_device_state_changed")).toEqual(
+        ["ambiguous", "booting", "ready"].map((state) => ({
+          event: "app_device_state_changed",
+          device: DEVICE_A,
+          state,
+        })),
+      );
+      expect(cp.routes("leases")).toEqual([]);
+      stop.abort();
+      await running;
+      stop = new AbortController();
+      running = launch(stop);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports().at(-1)?.terminal?.runId).not.toBe(runId);
+      expect(reports().at(-1)?.terminal?.uptimeSeconds).toBe(0);
+    } finally {
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+    }
+  });
   it("requires a fresh target-only online check immediately before leasing", async () => {
     const binding = resolved()[0]!;
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -489,6 +1166,10 @@ describe("App collector node (serve)", () => {
           controlPlane: cp,
           store,
           inspector: {
+            async scanDevices() {
+              checked.push(undefined);
+              return new Map([[binding.device.id, "ready"]]);
+            },
             async onlineDevices(id) {
               checked.push(id);
               return id ? new Map() : new Map([[binding.device.id, "serial"]]);
@@ -512,11 +1193,30 @@ describe("App collector node (serve)", () => {
       const task = taskFor(bindings[0]!);
       cp.queue.push(task);
       const requests: AttemptRequest[] = [];
+      const lines: Record<string, unknown>[] = [];
       const result = await node(
-        { controlPlane: cp, store, attempt: recordingAttempt(store, () => ({}), requests) },
+        {
+          controlPlane: cp,
+          store,
+          attempt: recordingAttempt(store, () => ({}), requests),
+          log: (line) => lines.push(line),
+        },
         () => cp.results.length > 0,
       );
       expect(result.submitted).toBe(1);
+      // Both acknowledgements are visible in the log, the send before the result.
+      const sent = lines.findIndex((line) => line.event === "app_sent_reported");
+      const accepted = lines.findIndex((line) => line.event === "app_result_submitted");
+      expect(lines[sent]).toEqual({
+        event: "app_sent_reported",
+        task: task.id,
+        leaseVersion: 1,
+        disposition: "accepted",
+      });
+      expect(lines[accepted]).toMatchObject({ disposition: "accepted", task: task.id });
+      expect(lines[accepted]!.sampleId).toMatch(/^[0-9a-f-]{36}$/u);
+      expect(sent).toBeGreaterThanOrEqual(0);
+      expect(accepted).toBeGreaterThan(sent);
       const report = cp.routes<{ bindings: { health: string }[] }>("bindings/report")[0]!;
       expect(report.bindings).toHaveLength(4);
       expect(report.bindings.every((item) => item.health === "ok")).toBe(true);

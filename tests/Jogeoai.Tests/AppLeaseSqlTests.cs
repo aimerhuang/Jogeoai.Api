@@ -25,8 +25,13 @@ public sealed partial class AppLeaseSqlTests
         public string Cs => cs;
         public MySqlDatabase Database { get; } = new(cs);
 
-        /// <summary>The pool store with Collector:AppTenantIds set to the given tenants.</summary>
-        public AppCollectorPoolStore Store(params Guid[] openTenants) => new(Database, AppSiteTargetsSqlTests.OpenFor(openTenants));
+        /// <summary>The existing operator-approval scenarios exercise the supported manual-approval configuration.</summary>
+        public AppCollectorPoolStore Store(params Guid[] openTenants)
+        {
+            var options = AppSiteTargetsSqlTests.OpenFor(openTenants);
+            options.Value.AutoApproveBindings = false;
+            return new AppCollectorPoolStore(Database, options);
+        }
 
         /// <summary>
         /// Registers a node. Since migration 052 a node may register 4 devices by default; most cases are not about that cap
@@ -129,6 +134,8 @@ public sealed partial class AppLeaseSqlTests
             {
                 await ExecAsync("DELETE FROM collector_app_device_attempts WHERE node_id = @node;", ("@node", node));
                 await ExecAsync("DELETE FROM collector_app_bindings WHERE node_id = @node;", ("@node", node));
+                await ExecAsync("DELETE FROM collector_app_devices WHERE node_id = @node;", ("@node", node));
+                await ExecAsync("DELETE FROM collector_app_enrollment_codes WHERE node_id = @node;", ("@node", node));
                 await ExecAsync("DELETE FROM collector_app_nodes WHERE node_id = @node;", ("@node", node));
             }
             foreach (var row in platforms)

@@ -73,6 +73,124 @@ describe("device inspection", () => {
       ),
     ).toEqual(new Map());
   });
+  it("classifies all declared AVDs with only the console query and the boot property", async () => {
+    const emulators = [
+      emulatorA(),
+      emulatorB({ state: "offline" }),
+      { serial: "emulator-5570", avd: "Personal_Pixel" },
+    ];
+    const { inspector: devices, runner } = inspector(emulators, ["R58M123ABC"]);
+    expect(await devices.scanDevices()).toEqual(
+      new Map([
+        [DEVICE_A, "ready"],
+        [DEVICE_B, "not_running"],
+      ]),
+    );
+    emulators.push(emulatorA({ serial: "emulator-5562" }));
+    emulators[1] = emulatorB({ bootCompleted: "0" });
+    expect(await devices.scanDevices()).toEqual(
+      new Map([
+        [DEVICE_A, "ambiguous"],
+        [DEVICE_B, "booting"],
+      ]),
+    );
+    expect(runner.calls.filter((args) => args.includes("shell"))).toEqual([
+      ["-s", "emulator-5556", "shell", "getprop", "sys.boot_completed"],
+      ["-s", "emulator-5558", "shell", "getprop", "sys.boot_completed"],
+    ]);
+    expect(runner.calls.filter((args) => args[1] === "R58M123ABC")).toEqual([]);
+  });
+  it("keeps a healthy emulator ready when another one's console or boot query fails", async () => {
+    const failing = (runner: ReturnType<typeof fakeAdb>, serial: string, command: string) =>
+      new DeviceInspector({
+        devices: declared,
+        runner: {
+          ...runner,
+          run: async (file, args, opts) =>
+            args[1] === serial && args.includes(command)
+              ? { code: null, stdout: "", stderr: "" }
+              : runner.run(file, args, opts),
+        },
+      });
+    // A stuck emulator times out on its boot query: only that declaration cannot be checked.
+    expect(
+      await failing(fakeAdb([emulatorA(), emulatorB()]), "emulator-5558", "shell").scanDevices(),
+    ).toEqual(
+      new Map([
+        [DEVICE_A, "ready"],
+        [DEVICE_B, "adb_unavailable"],
+      ]),
+    );
+    // An emulator that cannot name itself may be the missing declaration, never the found one.
+    const unnamed = { serial: "emulator-5570", avd: "Personal_Pixel" };
+    expect(
+      await failing(fakeAdb([emulatorA(), unnamed]), "emulator-5570", "emu").scanDevices(),
+    ).toEqual(
+      new Map([
+        [DEVICE_A, "ready"],
+        [DEVICE_B, "adb_unavailable"],
+      ]),
+    );
+    expect(await inspector([emulatorA(), unnamed]).inspector.scanDevices()).toEqual(
+      new Map([
+        [DEVICE_A, "ready"],
+        [DEVICE_B, "not_running"],
+      ]),
+    );
+  });
+  it.each(["devices", "emu", "shell"])(
+    "maps a %s command failing on every emulator to adb_unavailable for every declaration",
+    async (command) => {
+      const runner = fakeAdb([emulatorA(), emulatorB()]);
+      const devices = new DeviceInspector({
+        devices: declared,
+        runner: {
+          ...runner,
+          run: async (file, args, opts) =>
+            args.includes(command)
+              ? { code: 1, stdout: "", stderr: "private diagnostic" }
+              : runner.run(file, args, opts),
+        },
+      });
+      expect(await devices.scanDevices()).toEqual(
+        new Map([
+          [DEVICE_A, "adb_unavailable"],
+          [DEVICE_B, "adb_unavailable"],
+        ]),
+      );
+    },
+  );
+  it("keeps a newer inspected serial when a background lookup finishes late", async () => {
+    const emulators = [emulatorA()];
+    const runner = fakeAdb(emulators);
+    const paused = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const devices = new DeviceInspector({
+      devices: declared,
+      runner: {
+        ...runner,
+        async run(file, args, options) {
+          const result = await runner.run(file, args, options);
+          if (args[1] === "emulator-5556" && args[2] === "emu") {
+            paused.resolve();
+            await resume.promise;
+          }
+          return result;
+        },
+      },
+    });
+    const monitoring = devices.onlineDevices();
+    await paused.promise;
+    emulators[0] = emulatorA({ serial: "emulator-5562" });
+    const capture = await devices.inspectAll(DEVICE_A);
+    resume.resolve();
+    await monitoring;
+    expect(capture.get(DEVICE_A)?.serial).toBe("emulator-5562");
+    expect(devices.serialOf(DEVICE_A)).toBe("emulator-5562");
+    await expect(
+      devices.installedAppVersion(DEVICE_A, "com.larus.nova", "emulator-5556"),
+    ).rejects.toMatchObject({ code: "device_offline" });
+  });
   it("resolves AVD names to serials and reports matching devices as healthy", async () => {
     const { inspector: devices } = inspector([emulatorA(), emulatorB()]);
     const states = await devices.inspectAll();

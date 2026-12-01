@@ -391,7 +391,17 @@ public sealed class CloroKeyPoolStore(MySqlDatabase database, IOptions<CloroKeyP
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await CloroKeyPoolSchema.RequireAsync(connection, null, cancellationToken);
-        var row = (await SingleAsync(connection, null, $"""
+        return (await ReadSummaryAsync(connection, null, Threshold, options.Value.PoolLowBalanceWarning, cancellationToken)).Summary;
+    }
+
+    /// <summary>
+    /// 读取池概览，并返回启用且未归档的 key 数。服务目录用同一结果判定国外模型是否可用（<see cref="CloroAvailabilityRules"/>），
+    /// 所以目录与 <c>GET /providers/cloro/keys/pool</c> 不会出现不同结论。调用方须先确认 022 已执行。
+    /// </summary>
+    internal static async Task<(CloroKeyPoolSummary Summary, int EnabledKeys)> ReadSummaryAsync(MySqlConnection connection,
+        MySqlTransaction? transaction, decimal threshold, decimal lowBalanceWarning, CancellationToken cancellationToken)
+    {
+        var row = (await SingleAsync(connection, transaction, $"""
             SELECT COUNT(*),
                    COALESCE(SUM(x.sel), 0),
                    COALESCE(SUM(x.enabled = TRUE AND x.sel = 0 AND x.status = 'exhausted'), 0),
@@ -401,19 +411,22 @@ public sealed class CloroKeyPoolStore(MySqlDatabase database, IOptions<CloroKeyP
                    SUM(IF(x.sel = 1, x.credits_remaining, NULL)),
                    COALESCE(SUM(x.sel = 1 AND x.credits_remaining IS NULL), 0),
                    MIN(IF(x.enabled = TRUE AND x.cycle_resets_at > UTC_TIMESTAMP(6), x.cycle_resets_at, NULL)),
-                   MIN(IF(x.enabled = TRUE AND x.sel = 0, {RecoverAt("x")}, NULL))
+                   MIN(IF(x.enabled = TRUE AND x.sel = 0, {RecoverAt("x")}, NULL)),
+                   COALESCE(SUM(x.enabled = TRUE), 0)
             FROM (SELECT k.enabled, k.status, k.cooldown_until, k.credits_remaining, k.cycle_resets_at,
                          IF({Selectable("k")}, 1, 0) sel
                   FROM cloro_api_keys k WHERE k.archived_at IS NULL) x;
-            """, cancellationToken, ("@threshold", Threshold)))!;
+            """, cancellationToken, ("@threshold", threshold)))!;
         var available = Int(row[1]);
         var known = NullableDecimal(row[5]);
+        var enabled = Int(row[9]);
         // A pool with unknown balances is not reported as low until every available account has been checked.
         var status = available == 0 ? CloroKeyPoolStatus.Exhausted
-            : Int(row[6]) == 0 && (known ?? 0) < options.Value.PoolLowBalanceWarning ? CloroKeyPoolStatus.Low
+            : Int(row[6]) == 0 && (known ?? 0) < lowBalanceWarning ? CloroKeyPoolStatus.Low
             : CloroKeyPoolStatus.Healthy;
-        return new CloroKeyPoolSummary(Int(row[0]), available, Int(row[2]), Int(row[3]), Int(row[4]), known,
-            NullableUtc(row[7]), NullableUtc(row[8]), status);
+        var reason = CloroAvailabilityRules.KeyPoolReason(enabled, available, Int(row[3]), Int(row[4]));
+        return (new CloroKeyPoolSummary(Int(row[0]), available, Int(row[2]), Int(row[3]), Int(row[4]), known,
+            NullableUtc(row[7]), NullableUtc(row[8]), status, reason), enabled);
     }
 
     /// <inheritdoc />

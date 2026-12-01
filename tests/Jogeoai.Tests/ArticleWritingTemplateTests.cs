@@ -91,7 +91,7 @@ public sealed class ArticleWritingTemplateTests
         var result = await new ArticleGenerationProvider(factory).GenerateAsync(work, Configuration(), [evidence], []);
         Assert.Equal("article-writing-v2", result.StrategyVersion);
         using var request = JsonDocument.Parse(Assert.Single(factory.Requests));
-        Assert.Equal(ArticleGenerationProvider.ModelName, request.RootElement.GetProperty("model").GetString());
+        Assert.Equal(ArticleModelRules.LegacyModel, request.RootElement.GetProperty("model").GetString());
         var messages = request.RootElement.GetProperty("messages");
         Assert.Equal(2, messages.GetArrayLength());
         var system = messages[0].GetProperty("content").GetString()!;
@@ -207,7 +207,7 @@ public sealed class ArticleWritingTemplateTests
             ContextSnapshot = KnowledgeContextSnapshot.Serialize(Context(evidence)) };
     private static ArticleGenerationProvider.ArticleGenerationResultPayload Payload(string body)
         => new("测试选型指南", "摘要", body, null, null, [], true, [], [], "AI辅助生成");
-    private static ResearchProviderConfiguration Configuration() => new(ArticleGenerationProvider.ProviderName, "ignored-model", "https://llm.test/v1/chat/completions", "secret-token", false, 30, 1);
+    private static ArticleModelConfiguration Configuration() => new(Guid.NewGuid(), "DeepSeek（默认）", "https://llm.test/v1/chat/completions", ArticleModelRules.LegacyModel, "secret-token", 30, true);
 
     private sealed class RecordingFactory(params string[] responses) : IHttpClientFactory
     {

@@ -19,14 +19,21 @@ public sealed class AppDeviceDispatchSqlTests
         var b = await pool.BindAsync(node, "B", "doubao");
         var task = (await store.LeaseAsync(new(node, a, 60))).Task!;
         Assert.Equal(brand1.Site, task.SiteId);
-        var at = DateTimeOffset.UtcNow;
+        var at = DateTimeOffset.UtcNow.AddSeconds(-67);
         var send = new AppSentCommand(node, a, task.Id, task.LeaseVersion, at);
         Assert.Equal("accepted", await store.ReportSentAsync(send));
         Assert.Equal("duplicate", await store.ReportSentAsync(send));
+        var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ReportSentAsync(send with { SentAt = at.AddSeconds(1) }));
+        Assert.Equal((409, "INVALID_SENT_AT"), (conflict.StatusCode, conflict.Code));
+        Assert.Equal("1|1|1", await pool.RowAsync("""
+            SELECT a.sent_at >= a.leased_at AND a.sent_at <= UTC_TIMESTAMP(6), a.reported_sent_at = @sent,
+                   n.clock_skew_at = a.sent_at AND n.clock_skew_ms BETWEEN 65000 AND 75000
+            FROM collector_app_device_attempts a JOIN collector_app_nodes n USING (node_id) WHERE a.task_id = UUID_TO_BIN(@id);
+            """, ("@sent", at.UtcDateTime), ("@id", task.Id.ToString())));
         var fail = new AppFailureCommand(node, a, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
             new(task.Id, task.LeaseVersion), "sent", at);
         Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(fail)).TaskDisposition);
-        Assert.Equal(AppLeaseEmptyReason.DeviceCooldown, (await store.LeaseAsync(new(node, ak, 60))).Reason);
+        AssertEmpty(await store.LeaseAsync(new(node, ak, 60)), AppLeaseEmptyReason.DeviceCooldown, 90, 100);
         var retry = (await store.LeaseAsync(new(node, b, 60))).Task!;
         Assert.Equal((task.Id, task.LeaseVersion + 1, task.SiteId), (retry.Id, retry.LeaseVersion, retry.SiteId));
         Assert.Equal(CollectorTaskDisposition.Stale, (await store.ReportFailureAsync(fail with { FailureCode = AppFailureCode.LoginRequired })).TaskDisposition);
@@ -42,6 +49,30 @@ public sealed class AppDeviceDispatchSqlTests
         await pool.ExecAsync("UPDATE collector_app_device_attempts SET sent_at=UTC_TIMESTAMP(6)-INTERVAL 100 SECOND WHERE task_id=UUID_TO_BIN(@task) AND lease_version=1;",
             ("@task", task.Id.ToString()));
         Assert.Equal(brand2.Site, (await store.LeaseAsync(new(node, ak, 60))).Task!.SiteId);
+    });
+
+    [AppChannelMySqlFact]
+    public Task FailureCanFirstReportASendWithEitherClockOffsetWithoutChangingTheNodeClockMeasurement() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = pool.Store(rig.Tenant);
+        await CycleAsync(rig, "失败补报", 1, "doubao");
+        var (node, _) = await pool.NodeAsync("mac");
+        foreach (var offset in new[] { -67, 67 })
+        {
+            var binding = await pool.BindAsync(node, $"device{offset}", "doubao");
+            var task = (await store.LeaseAsync(new(node, binding, 120))).Task!;
+            var at = DateTimeOffset.UtcNow.AddSeconds(offset);
+            var failure = await store.ReportFailureAsync(new(node, binding, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
+                new(task.Id, task.LeaseVersion), "sent", at));
+            Assert.Equal(CollectorTaskDisposition.Requeued, failure.TaskDisposition);
+            Assert.Equal("1|1|1", await pool.RowAsync("""
+                SELECT a.sent_at BETWEEN a.leased_at AND a.failed_at, a.reported_sent_at = @sent, n.clock_skew_at IS NULL
+                FROM collector_app_device_attempts a JOIN collector_app_nodes n USING (node_id)
+                WHERE a.task_id = UUID_TO_BIN(@id) AND a.lease_version = @v;
+                """, ("@id", task.Id.ToString()), ("@v", task.LeaseVersion), ("@sent", at.UtcDateTime)));
+            AssertEmpty(await store.LeaseAsync(new(node, binding, 60)), AppLeaseEmptyReason.DeviceCooldown, 90, 100);
+        }
     });
 
     // A4 and the unknown send state: whatever the send state, a failure ends that attempt only and the task goes back to the
@@ -62,6 +93,9 @@ public sealed class AppDeviceDispatchSqlTests
         var failed = await store.ReportFailureAsync(new(node, winner.BindingId, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
             new(winner.Id, winner.LeaseVersion), "not_sent"));
         Assert.Equal((CollectorTaskDisposition.Requeued, AppBindingStatus.Active), (failed.TaskDisposition!.Value, failed.BindingStatus));
+        var contradiction = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ReportSentAsync(
+            new(node, winner.BindingId, winner.Id, winner.LeaseVersion, DateTimeOffset.UtcNow.AddSeconds(67))));
+        Assert.Equal((409, "INVALID_SENT_AT"), (contradiction.StatusCode, contradiction.Code));
         Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new(node, winner.BindingId, 60))).Reason);
         var other = (await store.LeaseAsync(new(node, winner.BindingId == a ? ak : a, 60))).Task!;
         Assert.NotEqual(winner.Id, other.Id);

@@ -150,7 +150,7 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
 
     /// <summary>
     /// 列出绑定：状态、停止原因与停止时长、是否待批准与批准时间、冷却、是否离线、最近出现 / 领取 / 成功时间、领取间隔和每日上限。账号只以代号出现。
-    /// 采集节点新登记的绑定是待批准（approvalPending 为 true，状态 stopped、原因 disabled_by_operator），调用恢复接口批准后才能领取任务。
+    /// 配额内的新绑定默认自动批准。关闭自动批准或已有待批准时，approvalPending 为 true，恢复后可领取任务。
     /// </summary>
     /// <param name="nodeId">可选，只看该节点的绑定。</param>
     /// <param name="platformCode">可选，只看该平台的绑定，例如 doubao。</param>
@@ -199,7 +199,7 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <summary>
     /// 恢复一个已停止的绑定（任何停止原因，包括需要登录、需要人工验证、App 拒绝模拟器和运营停用）。冷却不受影响；
     /// 平台被判定不可用的 App 入口不会随之恢复，需要另外调用恢复入口。先确认账号已在模拟器内由授权人员处理好。
-    /// 这个接口同时是批准：采集节点新登记的绑定在这里第一次恢复时记下批准时间，之后才能领取任务；
+    /// 这个接口同时批准待批准的绑定，记录首次批准时间。
     /// 批准前先核对节点、设备和账号代号确实是自己接入的。已批准的绑定再次停用、恢复，批准时间不变。
     /// </summary>
     /// <param name="bindingId">绑定标识。</param>

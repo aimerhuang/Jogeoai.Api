@@ -8,12 +8,12 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// 未采集的 App 检测（周期截止、第三次计数失败、第三次租约过期都经过 AppCollectionStore.MarkNotCollectedAsync）：
 /// 它有采集时间（判定为未采集的时刻），所以默认口径的各项（含 missingCapturedAtChecks）与文章监控的质量不变，
-/// App 口径的回答记录按 status=cancelled 能筛出它们并带原因码，详情可读。
+/// App 口径的回答记录不列出它们（即使筛 status=cancelled，2026-12-01 起），按 id 读取详情仍可读并带原因码（App 规范 7.2）。
 /// </summary>
 public sealed partial class AppAnalyticsSqlTests
 {
     [AppChannelMySqlFact]
-    public Task NotCollectedAppChecksLeaveTheDefaultViewUnchangedAndAreListedByStatusInTheAppView() => PoolAsync(async (pool, seedTenant) =>
+    public Task NotCollectedAppChecksLeaveTheDefaultViewUnchangedAndAreReadableByIdButNotListedInTheAppView() => PoolAsync(async (pool, seedTenant) =>
     {
         var (w, appRun) = await SeedWorldAsync(pool, await seedTenant());
         var (t, s, a) = (w.Tenant, w.Site, w.Analytics);
@@ -59,17 +59,13 @@ public sealed partial class AppAnalyticsSqlTests
         // (2) Article monitoring: same summary, same quality.
         if (after.Quality != before.Quality) problems.Add($"(2) article monitoring quality = {after.Quality}, expected {before.Quality}");
         if (after.Article != before.Article) problems.Add("(2) article monitoring summary changed");
-        // (3) The App view lists them by status, with their reason codes.
+        // (3) The App view never lists them, not even under status=cancelled; only the collected check is listed.
         var listed = await a.MonitoringRecordsAsync(t, s, w.AppView with { Statuses = ["cancelled"] }, null, null, 100);
-        var rows = listed.Items.ToDictionary(row => row.CheckId);
-        if (listed.TotalCount != 3 || !rows.Keys.ToHashSet().SetEquals(cancelled.Keys))
-            problems.Add($"(3) App view status=cancelled lists {listed.TotalCount} records, expected the 3 not collected");
-        foreach (var (check, code) in cancelled)
-            if (rows.TryGetValue(check, out var row) && (row.ErrorCode, row.CheckStatus, row.Channel, row.CaptureMode, row.AnswerPresent)
-                    != (code, "cancelled", CollectionChannel.App, "app", false))
-                problems.Add($"(3) record {check}: {row.ErrorCode}|{row.CheckStatus}|{row.Channel}|{row.CaptureMode}|{row.AnswerPresent}");
+        if (listed.TotalCount != 0 || listed.Items.Count != 0)
+            problems.Add($"(3) App view status=cancelled lists {listed.TotalCount} records, expected none");
         var all = await a.MonitoringRecordsAsync(t, s, w.AppView, null, null, 100);
-        if (all.TotalCount != 4) problems.Add($"(3) App view lists {all.TotalCount} records, expected 4");
+        if (all.TotalCount != 1 || all.Items.Any(row => cancelled.ContainsKey(row.CheckId)))
+            problems.Add($"(3) App view lists {all.TotalCount} records, expected only the collected one");
         // (4) The detail of each, under the token of that list.
         foreach (var (check, code) in cancelled)
         {

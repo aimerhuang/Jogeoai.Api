@@ -10,7 +10,7 @@ internal static class AppAdminSql
     /// 每个节点的绑定汇总（别名 b）：绑定数、active 绑定数、绑定最近一次出现的时间。与节点表按 node_id 左连接。
     /// </summary>
     internal const string NodeBindingsJoin = """
-        LEFT JOIN (SELECT node_id, COUNT(*) AS total, COALESCE(SUM(status = 'active'), 0) AS active, MAX(last_seen_at) AS seen
+        LEFT JOIN (SELECT node_id, COUNT(*) AS total, COUNT(DISTINCT device_id) AS devices, COALESCE(SUM(status = 'active'), 0) AS active, MAX(last_seen_at) AS seen
                    FROM collector_app_bindings GROUP BY node_id) b ON b.node_id = n.node_id
         """;
 
@@ -20,6 +20,13 @@ internal static class AppAdminSql
     /// </summary>
     internal const string NodeLastActivity =
         "(CASE WHEN n.last_seen_at IS NULL THEN b.seen WHEN b.seen IS NULL OR b.seen < n.last_seen_at THEN n.last_seen_at ELSE b.seen END)";
+
+    /// <summary>终端和模拟器视图使用相同的终端状态与失联阈值。</summary>
+    internal const string TerminalState = "CASE WHEN n.status = 'disabled' THEN 'disabled' "
+        + "WHEN n.activated_at IS NULL AND n.token_hash IS NULL THEN 'pending_activation' "
+        + "WHEN n.credential_revoked_at IS NOT NULL THEN 'revoked' "
+        + "WHEN " + NodeLastActivity + " IS NULL OR " + NodeLastActivity + " < UTC_TIMESTAMP(6) - INTERVAL @stale SECOND THEN 'offline' "
+        + "ELSE 'online' END";
 
     /// <summary>ISO 8601 UTC，毫秒精度，在 SQL 里生成：共用的行读取器把 DATETIME 转成只到秒的字符串。</summary>
     internal static string Iso(string column)

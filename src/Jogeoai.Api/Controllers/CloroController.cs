@@ -71,7 +71,7 @@ public sealed class CloroController(
         catch (CollectorStoreException exception) { return Error(exception.StatusCode, exception.Code, exception.Message); }
     }
 
-    /// <summary>从 key 池选账号提交 Cloro 任务并轮询，返回标准化回答和所用账号；仅限系统管理员。</summary>
+    /// <summary>从 key 池选账号提交 Cloro 任务并轮询，返回标准化回答和所用账号；仅限系统管理员。30 秒内未拿到回答返回 504（code=CLORO_TEST_TIMEOUT），即判定不可用。</summary>
     /// <param name="request">发送给 Cloro 的回答引擎、Prompt 和国家/地区。</param>
     /// <param name="cancellationToken">取消外部请求的令牌。</param>
     [HttpPost("test")]
@@ -102,7 +102,8 @@ public sealed class CloroController(
         {
             var status = exception.Code is "CLORO_NOT_CONFIGURED" or "CLORO_KEY_POOL_EXHAUSTED" or "CLORO_KEY_POOL_BUSY"
                     or "CLORO_KEY_POOL_UNAVAILABLE" or "CLORO_KEY_SWITCH_LIMIT" ? StatusCodes.Status503ServiceUnavailable
-                : exception.Code is "CLORO_POLL_TIMEOUT" or "CLORO_GENERATION_TIMEOUT" ? StatusCodes.Status504GatewayTimeout
+                : exception.Code is "CLORO_POLL_TIMEOUT" or "CLORO_GENERATION_TIMEOUT" or CloroAdapter.DiagnosticTimeoutCode
+                    ? StatusCodes.Status504GatewayTimeout
                 : StatusCodes.Status502BadGateway;
             var details = new ProblemDetails
             {

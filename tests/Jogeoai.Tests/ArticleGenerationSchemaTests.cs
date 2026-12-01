@@ -198,7 +198,7 @@ public sealed class ArticleGenerationSchemaTests
                 Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
                 "合成主问题", "[]", null, null, null, null, "zh-CN", "answer_guide", "medium", "professional",
                 null, [], null, null, null, false, 1, "test", 100),
-            new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName, "ignored", "https://llm.test/v1/chat/completions", "synthetic-credential", false, 30, 1),
+            new ArticleModelConfiguration(Guid.NewGuid(), "合成模型", "https://llm.test/v1/chat/completions", "deepseek-flash", "synthetic-credential", 30, true),
             [new KnowledgeEvidenceView("known", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "合成资料", "合成事实", "site", "test.md", null, 1, null, null)], []);
 
     private sealed class RecordingFactory(params string[] responses) : IHttpClientFactory

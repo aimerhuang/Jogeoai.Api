@@ -242,7 +242,7 @@ public sealed partial class ManagementStore
     }
 
     private static async Task<PromptView> ReadPrompt(MySqlConnection connection, MySqlTransaction? transaction, string[] row,
-        CancellationToken cancellationToken)
+        IReadOnlySet<string> disabled, CancellationToken cancellationToken)
     {
         var versionId = Guid.Parse(row[8]);
         var tags = await Rows(connection, transaction, """
@@ -253,11 +253,25 @@ public sealed partial class ManagementStore
         var groupId = string.IsNullOrEmpty(row[13]) ? (Guid?)null : Guid.Parse(row[13]);
         var targetScope = row[14] == "custom" ? "custom" : "all";
         IReadOnlyList<string>? targetKeys = null;
-        if (targetScope == "custom")
+        if (targetScope == "custom" && disabled.Count == 0)
             targetKeys = (await Rows(connection, transaction, """
                 SELECT target_key FROM prompt_target_scopes WHERE site_id = UUID_TO_BIN(@site) AND prompt_id = UUID_TO_BIN(@prompt)
                 ORDER BY target_key;
                 """, cancellationToken, ("@site", row[7]), ("@prompt", row[0]))).Select(r => r[0]).ToArray();
+        else if (targetScope == "custom")
+        {
+            // 057: keys of a model disabled system-wide are hidden from the view; they stay stored and are merged back on save.
+            var appHidden = disabled.Where(AppChannelDefinition.SupportsEngine).Select(CollectionIdentity.AppTargetKey)
+                .ToHashSet(StringComparer.Ordinal);
+            targetKeys = (await Rows(connection, transaction, """
+                SELECT pts.target_key, st.engine FROM prompt_target_scopes pts
+                LEFT JOIN site_targets st ON st.site_id = pts.site_id AND st.target_key = pts.target_key
+                WHERE pts.site_id = UUID_TO_BIN(@site) AND pts.prompt_id = UUID_TO_BIN(@prompt)
+                ORDER BY pts.target_key;
+                """, cancellationToken, ("@site", row[7]), ("@prompt", row[0])))
+                .Where(r => !appHidden.Contains(r[0]) && !ModelVisibilityRules.IsDisabled(disabled, r[1]))
+                .Select(r => r[0]).Distinct(StringComparer.Ordinal).ToArray();
+        }
         return new PromptView(Guid.Parse(row[0]), row[1], int.Parse(row[2]), row[3], Bool(row[4]),
             tags.Select(t => new TagView(Guid.Parse(t[0]), t[1], t[2], uint.Parse(t[3]))).ToArray(), row[5], row[6],
             Utc(row[9]), Utc(row[10]), NullableUtc(row[11]), uint.Parse(row[12]), groupId,
@@ -287,7 +301,8 @@ public sealed partial class ManagementStore
             ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@id", promptId.ToString()));
         if (row is null) return null;
         var appExcluded = includeAppEligibility ? await AppExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
-        return WithAppEligibility(await ReadPrompt(connection, null, row, cancellationToken), appExcluded);
+        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
+        return WithAppEligibility(await ReadPrompt(connection, null, row, disabled, cancellationToken), appExcluded);
     }
 
     // Prompts with an active operator exclusion from the App channel; null when the prompt views of this tenant carry no
@@ -299,7 +314,7 @@ public sealed partial class ManagementStore
             ? await AppCollectionStore.ActiveExclusionsAsync(connection, null, tenantId, siteId, cancellationToken)
             : null;
 
-    // The same function the weekly cycle run uses to decide whether the prompt gets an App task.
+    // The same function the App cycle run uses to decide whether the prompt gets an App task.
     private static PromptView WithAppEligibility(PromptView prompt, HashSet<Guid>? appExcluded)
         => appExcluded is null ? prompt
             : prompt with { AppEligibility = AppPromptRules.Eligibility(prompt.Content, appExcluded.Contains(prompt.PromptId)) };
@@ -379,8 +394,9 @@ public sealed partial class ManagementStore
         var rows = await Rows(connection, null, sql, cancellationToken, parameters.ToArray());
         var result = new List<PromptView>();
         var appExcluded = includeAppEligibility ? await AppExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
+        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
         foreach (var row in rows.Take(limit))
-            result.Add(WithAppEligibility(await ReadPrompt(connection, null, row, cancellationToken), appExcluded));
+            result.Add(WithAppEligibility(await ReadPrompt(connection, null, row, disabled, cancellationToken), appExcluded));
         string? next = null;
         if (rows.Count > limit)
         {
@@ -419,8 +435,16 @@ public sealed partial class ManagementStore
         {
             await PromptTargetScopeSchema.RequireAsync(connection, transaction, cancellationToken);
             if (request.TargetKeys is { Count: > 0 } keys)
+            {
+                // 057: the stored custom scope decides which hidden keys (of a model disabled system-wide) are kept and merged back.
+                var stored = row[14] == "custom"
+                    ? (await Rows(connection, transaction,
+                        "SELECT target_key FROM prompt_target_scopes WHERE site_id = UUID_TO_BIN(@site) AND prompt_id = UUID_TO_BIN(@prompt);",
+                        cancellationToken, ("@site", siteId.ToString()), ("@prompt", promptId.ToString()))).Select(r => r[0]).ToArray()
+                    : [];
                 newScope = await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, keys, cancellationToken,
-                    AppOpen(tenantId));
+                    AppOpen(tenantId), stored);
+            }
         }
         if (request.Enabled == true && !request.Archive && !Bool(row[4]))
             await SubscriptionLimitGuard.EnsurePromptsAsync(connection, transaction, tenantId, 1, cancellationToken);

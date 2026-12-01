@@ -59,10 +59,10 @@ public sealed class AppCollectorContractTests
             + "\"stopReason\":null,\"cooldownUntil\":null,\"minIntervalSeconds\":300,\"dailyQuota\":null},"
             + "{\"deviceId\":\"AI_Apps_4KB_2\",\"platformCode\":\"kimi\",\"bindingId\":\"" + Id + "\",\"status\":\"stopped\","
             + "\"stopReason\":\"login_required\",\"cooldownUntil\":\"2026-11-17T16:00:00.000Z\",\"minIntervalSeconds\":300,\"dailyQuota\":40}],"
-            + "\"rejected\":[{\"deviceId\":\"AI_Apps_4KB\",\"platformCode\":\"qwen\",\"code\":\"APP_ACCOUNT_ALREADY_BOUND\",\"message\":\"m\"}],\"dispatchProtocol\":\"device-v1\"}",
+            + "\"rejected\":[{\"deviceId\":\"AI_Apps_4KB\",\"platformCode\":\"qwen\",\"code\":\"APP_ACCOUNT_ALREADY_BOUND\",\"message\":\"m\"}],\"dispatchProtocol\":\"device-v1\",\"terminalAccepted\":false,\"ignoredDevices\":[]}",
             JsonSerializer.Serialize(new AppBindingReportResponse([active, stopped],
                 [new AppBindingRejection("AI_Apps_4KB", "qwen", "APP_ACCOUNT_ALREADY_BOUND", "m")]), Json));
-        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1"}""", JsonSerializer.Serialize(new AppBindingReportResponse([], []), Json));
+        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[]}""", JsonSerializer.Serialize(new AppBindingReportResponse([], []), Json));
 
         // implement 6.0a: cooldownUntil is always written, null when the binding is not cooling down.
         Assert.Equal("""{"bindingStatus":"active","stopReason":null,"cooldownUntil":null,"taskDisposition":null,"platformPaused":false,"platformUnavailable":false}""",
@@ -72,6 +72,29 @@ public sealed class AppCollectorContractTests
                 "2026-11-17T16:00:00.000Z", CollectorTaskDisposition.Requeued, true, true), Json));
         Assert.Equal(["requeued", "failed", "stale"], Enum.GetValues<CollectorTaskDisposition>().Select(value => JsonSerializer.Serialize(value, Json).Trim('"')));
         Assert.Equal("""{"leaseExpiresAt":"2026-11-17T01:11:00.123Z"}""", JsonSerializer.Serialize(new CollectorHeartbeatResponse("2026-11-17T01:11:00.123Z"), Json));
+    }
+
+    [Theory]
+    [InlineData("9223372036854775808")]
+    [InlineData("-9223372036854775809")]
+    [InlineData("2.5")]
+    public void OptionalDurationOutsideIntegerRangeRemainsAnIndividualSemanticRejection(string number)
+    {
+        var report = JsonSerializer.Deserialize<AppBindingReportRequest>($$"""
+            {"bindings":[],"terminal":{"runId":"synthetic_run_001","uptimeSeconds":{{number}}},
+             "devices":[{"deviceId":"A","state":"ready","observedAgeSeconds":{{number}}}]}
+            """, Json)!;
+        Assert.Equal(-1L, report.Terminal!.UptimeSeconds);
+        Assert.Equal(-1L, Assert.Single(report.Devices!)!.ObservedAgeSeconds);
+    }
+
+    [Theory]
+    [InlineData("\"5\"")]
+    [InlineData("true")]
+    public void OptionalDurationWrongJsonTypesAreRejected(string value)
+    {
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<AppTerminalReport>($$"""{"uptimeSeconds":{{value}}}""", Json));
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<AppDeviceReport>($$"""{"observedAgeSeconds":{{value}}}""", Json));
     }
 
     [Fact]
@@ -122,12 +145,17 @@ public sealed class AppCollectorContractTests
         foreach (var action in actions) AssertError(await action(), 403, "APP_NODE_MISMATCH");
         f.Node = "MAC-1"; // the comparison is exact
         foreach (var action in actions) AssertError(await action(), 403, "APP_NODE_MISMATCH");
-        f.Node = null;
-        foreach (var action in actions) AssertError(await action(), 400, "INVALID_REQUEST");
+        foreach (var invalid in new[] { "", new string('x', 129) })
+        {
+            f.Node = invalid;
+            foreach (var action in actions) AssertError(await action(), 400, "INVALID_REQUEST");
+        }
         Assert.All(f.Calls, call => Assert.Equal(nameof(IAppCollectorPoolStore.AuthenticateNodeAsync), call.Method));
 
-        f.Node = "mac-1";
+        f.Node = null;
         foreach (var action in actions) Assert.IsType<OkObjectResult>(await action());
+        Assert.All(new[] { f.Last<AppBindingReportCommand>().NodeId, f.Last<AppLeaseCommand>().NodeId, f.Last<AppSentCommand>().NodeId,
+            f.Last<AppHeartbeatCommand>().NodeId, f.Last<AppFailureCommand>().NodeId, f.Last<AppResultCommand>().NodeId }, id => Assert.Equal("mac-1", id));
     }
 
     [Fact]
@@ -154,12 +182,12 @@ public sealed class AppCollectorContractTests
         AssertError((await f.Controller.Heartbeat(new AppHeartbeatRequest(f.Node, Id.ToString(), 0), default)).Result, 400, "INVALID_LEASE");
         Assert.DoesNotContain(f.Calls, call => call.Method != nameof(IAppCollectorPoolStore.AuthenticateNodeAsync));
 
-        AssertError((await f.Controller.Lease(new AppLeaseRequest(f.Node, Id.ToString()), default)).Result, 409, "DISPATCH_PROTOCOL_REQUIRED");
+        AssertError((await f.Controller.Lease(new AppLeaseRequest(f.Node, Id.ToString(), DispatchProtocol: "device-v2"), default)).Result, 409, "DISPATCH_PROTOCOL_REQUIRED");
         var request = new AppLeaseRequest(f.Node, Id.ToString(), 300, "device-v1", true);
         var offline = Assert.IsType<OkObjectResult>((await f.Controller.Lease(request with { DeviceOnline = false }, default)).Result);
         Assert.Equal(AppLeaseEmptyReason.DeviceOffline, Assert.IsType<AppLeaseResponse>(offline.Value).Reason);
         Assert.DoesNotContain(f.Calls, call => call.Method != nameof(IAppCollectorPoolStore.AuthenticateNodeAsync));
-        var empty = Assert.IsType<OkObjectResult>((await f.Controller.Lease(request, default)).Result);
+        var empty = Assert.IsType<OkObjectResult>((await f.Controller.Lease(request with { DeviceOnline = null, DispatchProtocol = null }, default)).Result);
         Assert.Equal(new AppLeaseCommand("mac-1", Id, 300), f.Last<AppLeaseCommand>());
         Assert.Equal("""{"task":null,"reason":"no_task","retryAfterSeconds":60}""", JsonSerializer.Serialize(empty.Value, Json));
         Assert.Equal(60, new AppLeaseRequest(f.Node, Id.ToString()).LeaseSeconds);
@@ -182,7 +210,7 @@ public sealed class AppCollectorContractTests
         var report = Assert.IsType<OkObjectResult>((await f.Controller.ReportBindings(new AppBindingReportRequest(f.Node, "rev-1", [binding]), default)).Result);
         var command = f.Last<AppBindingReportCommand>();
         Assert.Equal(("mac-1", "rev-1", binding), (command.NodeId, command.CollectorBuildRevision, Assert.Single(command.Bindings)));
-        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1"}""", JsonSerializer.Serialize(report.Value, Json));
+        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[]}""", JsonSerializer.Serialize(report.Value, Json));
 
         var sent = Assert.IsType<OkObjectResult>((await f.Controller.Sent(new(f.Node, Id.ToString(), Id.ToString(), 2, At), default)).Result);
         Assert.Equal(new AppSentCommand("mac-1", Id, Id, 2, At), f.Last<AppSentCommand>());
@@ -266,6 +294,20 @@ public sealed class AppCollectorContractTests
             Enum.GetValues<AppFailureCode>().Where(AppPoolRules.CountsTowardVerificationBreaker));
         Assert.Equal((60, 2, 1800, 15), (AppPoolRules.VerificationBreakerWindowMinutes, AppPoolRules.VerificationBreakerBindingThreshold,
             AppPoolRules.CountedFailureBackoffSeconds, AppPoolRules.BindingOfflineMinutes));
+    }
+
+    [Theory]
+    [InlineData(null, 8, 12, 20)]
+    [InlineData(null, 99, 0, 20)]
+    [InlineData(null, -1, 20, 20)]
+    [InlineData(5, 8, 5, 13)]
+    [InlineData(5, 99, 5, 20)]
+    [InlineData(5, -1, 5, 5)]
+    public void SampleClockUsesElapsedDurationWithinTheServerWindow(int? prior, int duration, int sent, int completed)
+    {
+        var sample = AppCollectorPoolStore.SampleTimes(At, prior is null ? null : At.AddSeconds(prior.Value), At.AddSeconds(20),
+            TimeSpan.FromSeconds(duration));
+        Assert.Equal((At.AddSeconds(sent), At.AddSeconds(completed)), sample);
     }
 
     [Fact]

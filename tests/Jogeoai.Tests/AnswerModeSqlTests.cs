@@ -88,6 +88,67 @@ public sealed class AnswerModeSqlTests
         Assert.False((await TargetRowsAsync(cs, site))[DomesticKey].Enabled);
     }
 
+    // 055: every_three_days is stored on site targets and team default cells and moves the anchor like every_other_day / weekly.
+    // Needs 055 on the isolated database.
+    [AnswerModeMySqlFact]
+    public async Task EveryThreeDaysIsStoredAndMovesTheAnchorLikeTheOtherAnchoredFrequencies()
+    {
+        var cs = ConnectionString();
+        var (tenant, site, _) = await SeedAsync(cs);
+        var store = new ManagementStore(new MySqlDatabase(cs));
+        var today = ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow);
+        var old = new DateOnly(2026, 1, 1);
+        var chatGptKey = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US"));
+        var view = await store.GetSiteTargetsAsync(tenant, site);
+
+        // Newly enabled: anchored today.
+        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+            [DeepSeekFast with { Frequency = MonitoringFrequency.EveryThreeDays }, ChatGpt], SiteTargetsScope.Monitoring));
+        var rows = await TargetRowsAsync(cs, site);
+        Assert.Equal((null, "every_three_days", today, true), rows[DeepSeekLegacyKey]);
+        var item = Assert.Single(view.Items, i => i.TargetKey == DeepSeekLegacyKey);
+        Assert.Equal((MonitoringFrequency.EveryThreeDays, today), (item.Frequency, item.FrequencyAnchor));
+
+        // Unchanged every_three_days keeps its anchor; daily → every_three_days moves it to today.
+        await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
+        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+            [DeepSeekFast with { Frequency = MonitoringFrequency.EveryThreeDays }, ChatGpt with { Frequency = MonitoringFrequency.EveryThreeDays }],
+            SiteTargetsScope.Monitoring));
+        rows = await TargetRowsAsync(cs, site);
+        Assert.Equal((null, "every_three_days", old, true), rows[DeepSeekLegacyKey]);
+        Assert.Equal((null, "every_three_days", today, true), rows[chatGptKey]);
+
+        // every_three_days → weekly moves; every_three_days → daily keeps (daily ignores it); a new every_three_days cell is today.
+        await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
+        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+            [DeepSeekFast with { Frequency = MonitoringFrequency.Weekly }, ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.EveryThreeDays }],
+            SiteTargetsScope.Monitoring));
+        rows = await TargetRowsAsync(cs, site);
+        Assert.Equal((null, "weekly", today, true), rows[DeepSeekLegacyKey]);
+        Assert.Equal((null, "daily", old, true), rows[chatGptKey]);
+        Assert.Equal(("deep", "every_three_days", today, true), rows[DeepSeekDeepKey]);
+
+        // weekly → every_three_days moves as well.
+        await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
+        await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+            [DeepSeekFast with { Frequency = MonitoringFrequency.EveryThreeDays }], SiteTargetsScope.Monitoring));
+        rows = await TargetRowsAsync(cs, site);
+        Assert.Equal((null, "every_three_days", today, true), rows[DeepSeekLegacyKey]);
+        Assert.False(rows[chatGptKey].Enabled);
+
+        // Team default cells store it too and hand it to the following brand (this brand follows by default).
+        var team = await store.PutTeamMonitoringConfigAsync(tenant, Guid.NewGuid(), new TeamMonitoringConfigWrite(0,
+            [new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays), new("cloro", "chatgpt")]));
+        Assert.Equal((1u, TeamMonitoringDefaultSource.Saved), (team.ConfigVersion, team.DefaultSource));
+        Assert.Equal(MonitoringFrequency.EveryThreeDays, team.Cells.Single(c => c.Engine == "deepseek").Frequency);
+        Assert.Equal("every_three_days", Assert.Single(await RowsAsync(cs,
+            "SELECT frequency FROM tenant_monitoring_default_cells WHERE tenant_id=UUID_TO_BIN(@tenant) AND provider='deepseek_api';",
+            ("@tenant", tenant.ToString())))[0]);
+        rows = await TargetRowsAsync(cs, site);
+        Assert.Equal(("deep", "every_three_days", today, true), rows[DeepSeekDeepKey]);
+        Assert.False(rows[DeepSeekLegacyKey].Enabled);
+    }
+
     [AnswerModeMySqlFact]
     public async Task RunWithFastAndDeepOfOneEngineWritesTwoChecksAndLeasesCarryTheResolvedMode()
     {

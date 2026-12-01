@@ -62,20 +62,20 @@ public sealed class DeepSeekProviderOrchestrationTests
     {
         CloroVisibilityTarget deepSeek = new("deepseek_api", "deepseek", "zh-CN", "CN", "{}"), doubao = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
 
-        var skip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], null, new FakeSettings("doubao_api"), default);
+        var skip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], new FakeSettings("doubao_api"), default);
         Assert.Equal(("TARGET_UNAVAILABLE", "DeepSeek服务尚未配置或未启用，本时隙未提交，也未预留积分。"), (skip?.Code, skip?.Message));
-        var doubaoSkip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], null, new FakeSettings(), default);
+        var doubaoSkip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], new FakeSettings(), default);
         Assert.Equal(("TARGET_UNAVAILABLE", "豆包服务尚未配置或未启用，本时隙未提交，也未预留积分。"), (doubaoSkip?.Code, doubaoSkip?.Message));
         var unmigrated = new FakeSettings("deepseek_api") { Failure = new CollectorStoreException("ANSWER_PROVIDER_SCHEMA_NOT_MIGRATED", "025", 503) };
-        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], null, unmigrated, default))?.Code);
+        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], unmigrated, default))?.Code);
 
         var both = new FakeSettings("doubao_api", "deepseek_api");
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], null, both, default));
+        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], both, default));
         // A Doubao-only plan never consults the DeepSeek settings.
         var doubaoOnly = new FakeSettings("doubao_api");
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], null, doubaoOnly, default));
+        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], doubaoOnly, default));
         Assert.Equal(["doubao_api"], doubaoOnly.Lookups);
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], null, null, default));
+        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], null, default));
     }
 
     [Theory]

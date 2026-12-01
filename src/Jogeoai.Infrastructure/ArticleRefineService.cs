@@ -1,17 +1,28 @@
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Microsoft.Extensions.Logging;
 
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 智能微调编排：幂等重放 → 检查 deepseek-article 配置 → 预占 40 积分（短事务）→ 不持有数据库连接地同步调用模型（≤120 秒）
-/// → 校验输出并写入 refined 版本 + 结算；任何失败都释放预占。
+/// 智能微调编排：幂等重放 → 读取可用的文章模型列表（为空时 503，不预占）→ 预占 40 积分（短事务）→ 不持有数据库连接地按优先级调用模型，
+/// 某个模型失败或输出未通过校验时改用下一个（全部模型共享一个 120 秒总预算）→ 写入 refined 版本（记录成功模型名）+ 结算；任何失败都释放预占。
 /// </summary>
+/// <param name="store">微调预占与结算。</param>
+/// <param name="research">未注入文章模型存储时退回读取 deepseek-article 配置（兼容旧宿主与测试）。</param>
+/// <param name="provider">单个模型的微调调用。</param>
+/// <param name="models">文章模型列表（迁移 058）。</param>
+/// <param name="logger">回退警告日志。</param>
 public sealed class ArticleRefineService(
     IArticleEditorStore store,
     IResearchStore research,
-    IArticleRefineProvider provider) : IArticleRefineService
+    IArticleRefineProvider provider,
+    IArticleModelStore? models = null,
+    ILogger<ArticleRefineService>? logger = null) : IArticleRefineService
 {
+    private static readonly TimeSpan Budget = TimeSpan.FromSeconds(ArticleEditorLimits.RefineTimeoutSeconds);
+    private readonly ArticleModelFallback fallback = new((ILogger?)logger);
+
     /// <inheritdoc />
     public async Task<ArticleRefineResult> RefineAsync(Guid tenantId, Guid siteId, Guid articleId, Guid userId,
         ArticleRefineRequest request, string idempotencyKey, CancellationToken cancellationToken = default)
@@ -37,8 +48,10 @@ public sealed class ArticleRefineService(
             };
         }
 
-        var configuration = await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken);
-        if (configuration is null || string.IsNullOrWhiteSpace(configuration.Credential))
+        var usable = models is not null
+            ? await models.ListUsableAsync(cancellationToken)
+            : ArticleModelStore.FromLegacy(await research.GetProviderConfigurationAsync(ArticleGenerationProvider.ProviderName, cancellationToken));
+        if (usable.Count == 0)
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
 
         var hold = await store.ReserveRefineAsync(new ArticleRefineReservation(tenantId, siteId, articleId, userId, idempotencyKey,
@@ -46,16 +59,23 @@ public sealed class ArticleRefineService(
             ArticleRefinePricing.UnitPrice), cancellationToken);
 
         (string Title, string Body) refined;
-        var seconds = configuration.TimeoutSeconds is > 0 and < ArticleEditorLimits.RefineTimeoutSeconds
-            ? configuration.TimeoutSeconds : ArticleEditorLimits.RefineTimeoutSeconds;
+        string model;
+        // One shared 120-second budget for every model tried; each model also stops at its own timeout.
         using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
         {
-            timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
+            timeout.CancelAfter(Budget);
             try
             {
-                var output = await provider.RefineAsync(configuration, new ArticleRefineModelRequest(normalized.Scope, normalized.Instruction,
-                    hold.Title, hold.BodyMarkdown, normalized.SelectionMarkdown, hold.Language), timeout.Token);
-                refined = ArticleRefineRules.BuildResult(hold, normalized.Scope, normalized.SelectionMarkdown, output);
+                var modelRequest = new ArticleRefineModelRequest(normalized.Scope, normalized.Instruction,
+                    hold.Title, hold.BodyMarkdown, normalized.SelectionMarkdown, hold.Language);
+                var outcome = await fallback.RunAsync(usable, async (configuration, modelToken) =>
+                {
+                    var output = await provider.RefineAsync(configuration, modelRequest, modelToken);
+                    // Output validation belongs to the model: an invalid result falls back to the next model.
+                    return ArticleRefineRules.BuildResult(hold, normalized.Scope, normalized.SelectionMarkdown, output);
+                }, Budget, ArticleModelFallback.RefineOperation, hold.OperationId, timeout.Token);
+                refined = outcome.Value;
+                model = outcome.Model.Model;
             }
             catch (Exception exception)
             {
@@ -75,7 +95,7 @@ public sealed class ArticleRefineService(
         }
         try
         {
-            return await store.CompleteRefineAsync(tenantId, hold.OperationId, refined.Title, refined.Body, CancellationToken.None);
+            return await store.CompleteRefineAsync(tenantId, hold.OperationId, refined.Title, refined.Body, model, CancellationToken.None);
         }
         catch (Exception exception) when (exception is not CollectorStoreException)
         {

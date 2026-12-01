@@ -304,6 +304,8 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 查询 Provider 采集目标目录和能力（含每个 Provider 支持的回答模式 supportedAnswerModes 与默认模式 defaultAnswerMode）。
     /// App 渠道的目标行（channel = app）只对已开放 App 渠道的团队返回；未开放的团队看不到这些行，保存 App 目标返回 400 TARGET_NOT_ALLOWED。
+    /// 国外模型（Cloro）在设置停用、未配置、key 额度全部用完或全部失效时为 unavailable，unavailableReason.code 分别为
+    /// CLORO_DISABLED、CLORO_NOT_CONFIGURED、CLORO_KEYS_EXHAUSTED、CLORO_KEYS_INVALID；仅因限流短暂冷却时仍为 available。
     /// </summary>
     [HttpGet("collection-targets")]
     [ProducesResponseType(typeof(IReadOnlyList<CollectionTargetView>), StatusCodes.Status200OK)]
@@ -320,7 +322,9 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// 替换品牌目标集合，并保留旧 Target 的稳定标识。scope=all（默认）替换全部目标；scope=monitoring 只替换可参与每日监控的目标，国内网页采集目标保持原状。
     /// 回答模式不受支持返回 400 ANSWER_MODE_UNSUPPORTED；频率无效返回 400 FREQUENCY_INVALID；目标（含回答模式）重复返回 400 DUPLICATE_TARGET；
     /// 启用的每日监控目标超过 20 个返回 400 MONITORING_TOO_LARGE；版本不一致返回 409 CONFIG_VERSION_CONFLICT；
-    /// 使用非默认回答模式或非 daily 频率而迁移 047 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
+    /// 使用非默认回答模式或非 daily 频率而迁移 047 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED；
+    /// 使用 every_three_days（3天1次），或 App 目标（provider=app_collector）使用 weekly 以外的频率（含省略频率时的 daily），
+    /// 而迁移 055 未部署时返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
     /// 保存成功后品牌变为单独配置（followsTeamDefault = false），不再接收团队默认监控配置的变更；可通过 POST targets/follow-default 恢复跟随。
     /// </summary>
     [HttpPut("sites/{siteId:guid}/targets")]
@@ -331,7 +335,8 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 品牌恢复跟随团队默认监控配置：可监控目标立即替换为团队默认配置（国家 / 语言沿用品牌已有目标，不在默认配置中的可监控目标停用，
     /// 国内网页采集目标不变），目标配置版本加 1，followsTeamDefault 变为 true；之后团队默认配置的变更会自动同步到该品牌。
-    /// 团队从未保存过默认配置时按系统基线（ChatGPT 快速回答 1次/天）替换。权限同保存品牌目标（所有者、管理员、成员；只读成员 403）。
+    /// 团队从未保存过默认配置时按主品牌（团队内最早创建的启用品牌）当前启用的监控单元格替换，主品牌没有启用的监控单元格时按系统基线
+    /// （ChatGPT 快速回答 1次/天）替换，与 GET /team/monitoring-config 显示的单元格相同。权限同保存品牌目标（所有者、管理员、成员；只读成员 403）。
     /// 版本不一致返回 409 CONFIG_VERSION_CONFLICT；品牌已归档返回 404 RESOURCE_NOT_FOUND；迁移 048 未部署返回 503 TEAM_MONITORING_SCHEMA_NOT_MIGRATED。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
@@ -342,7 +347,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     public Task<IActionResult> FollowTeamDefault(Guid siteId, [FromBody] FollowTeamDefaultRequest request, CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.FollowTeamDefaultAsync(TenantForWrite("当前角色无权修改监控目标。"), siteId, request, cancellationToken)));
 
-    /// <summary>固定 Prompt 版本、Target 与样本数并预览 Check 规模。</summary>
+    /// <summary>固定 Prompt 版本、Target 与样本数并预览 Check 规模。所选 Target 属于已在全系统停用的模型时返回 400 MODEL_DISABLED，不创建预览。</summary>
     [HttpPost("sites/{siteId:guid}/collection-previews")]
     [ProducesResponseType(typeof(CollectionPreviewView), StatusCodes.Status200OK)]
     public Task<IActionResult> CreatePreview(Guid siteId, [FromBody] CollectionSelection selection, CancellationToken cancellationToken)

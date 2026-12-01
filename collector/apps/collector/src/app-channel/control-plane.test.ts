@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { AppControlPlaneError } from "./control-plane.ts";
+import type { AppControlPlane, AppControlPlaneError } from "./control-plane.ts";
 import { AppControlPlaneClient, controlPlaneUrlProblem } from "./control-plane.ts";
 
 const BINDING = "6f1f5f2a-2b8e-4a53-9d36-1c4f0d0e8a11";
@@ -27,6 +27,29 @@ const lease = {
 } as const;
 
 describe("App control-plane client", () => {
+  it("sends detailed reports to a device-v1 server that ignores them and then reads a lease", async () => {
+    const oldReport = fakeFetch(200, { dispatchProtocol: "device-v1", bindings: [], rejected: [] });
+    const oldLease = fakeFetch(200, { task: null, reason: "no_task", retryAfterSeconds: 60 });
+    const client = new AppControlPlaneClient(config, (url, init) =>
+      String(url).endsWith("/leases") ? oldLease.request(url, init) : oldReport.request(url, init),
+    );
+    const body = {
+      nodeId: "n",
+      collectorBuildRevision: "r",
+      bindings: [],
+      devices: [{ deviceId: "synthetic", state: "ready" as const, observedAgeSeconds: 2 }],
+      terminal: { runId: "test-run-00000001", uptimeSeconds: 10 },
+    };
+    await expect(client.reportBindings(body, signal)).resolves.toMatchObject({
+      dispatchProtocol: "device-v1",
+    });
+    expect(JSON.parse(String(oldReport.seen[0]?.init.body))).toEqual(body);
+    await expect(client.lease(lease, signal)).resolves.toMatchObject({
+      task: null,
+      reason: "no_task",
+    });
+    expect(oldLease.seen).toHaveLength(1);
+  });
   it("does not accept a legacy registration response as proof the server supports device-v1", async () => {
     const { request } = fakeFetch(200, { bindings: [], rejected: [] });
     await expect(
@@ -84,7 +107,12 @@ describe("App control-plane client", () => {
     // A framework 400 without the agreed shape is still a refusal.
     expect(await error(400, "not json")).toMatchObject({ kind: "rejected", code: null });
     expect(await error(500, "Internal Server Error")).toMatchObject({ kind: "unavailable" });
-    expect(await error(200, { unexpected: true })).toMatchObject({ kind: "unavailable" });
+    // Only a 2xx with an unusable body keeps its 2xx status: the server acted on the request.
+    expect(await error(200, { unexpected: true })).toMatchObject({
+      kind: "unavailable",
+      status: 200,
+    });
+    expect(await error(201, "not json")).toMatchObject({ kind: "unavailable", status: 201 });
   });
   it("maps network failures to unavailable and never sends a body the contract refuses", async () => {
     const throwing = (async () => {
@@ -98,6 +126,68 @@ describe("App control-plane client", () => {
       new AppControlPlaneClient(config, request).lease({ ...lease, leaseSeconds: 1_000 }, signal),
     ).rejects.toMatchObject({ kind: "invalid_request" });
     expect(seen).toHaveLength(0);
+  });
+  it("computes a conservative monotonic heartbeat deadline from server Date and fails closed without it", async () => {
+    const server = new Date("2020-02-02T02:02:02Z");
+    const expires = new Date(+server + 12000).toISOString();
+    for (const header of [server.toUTCString(), null]) {
+      const client = new AppControlPlaneClient(config, async () =>
+        Response.json({ leaseExpiresAt: expires }, { headers: header ? { date: header } : {} }),
+      );
+      const start = performance.now();
+      const receipt = await client.heartbeat(
+        { nodeId: "n", taskId: BINDING, leaseVersion: 1, extendSeconds: 60 },
+        signal,
+      );
+      if (header) {
+        // 12 s of lease less the 3 s margin, counted from the start of the request.
+        expect(receipt.deadlineMs).toBeGreaterThanOrEqual(start + 8999);
+        expect(receipt.deadlineMs).toBeLessThanOrEqual(performance.now() + 9001);
+      } else expect(receipt.deadlineMs).toBe(-Infinity);
+    }
+  });
+  it("applies the same 3 s margin to the deadline of a leased task", async () => {
+    const server = new Date("2020-02-02T02:02:02Z");
+    const task = {
+      id: "11111111-1111-4111-8111-111111111111",
+      tenantId: "11111111-1111-4111-8111-111111111111",
+      runId: "22222222-2222-4222-8222-222222222222",
+      checkId: "33333333-3333-4333-8333-333333333333",
+      brandProjectId: "44444444-4444-4444-8444-444444444444",
+      platformCode: "doubao",
+      platformEntryCode: "doubao.consumer_app",
+      questionVersionId: "55555555-5555-4555-8555-555555555555",
+      questionText: "合成租户提问",
+      region: "cn",
+      language: "zh-CN",
+      channel: "consumer_app",
+      promptRuleVersion: 1,
+      deadlineAt: "2020-02-02T15:59:59.000Z",
+      leaseVersion: 1,
+      leaseExpiresAt: new Date(+server + 180_000).toISOString(),
+      bindingId: BINDING,
+    };
+    const client: AppControlPlane = new AppControlPlaneClient(config, async () =>
+      Response.json(
+        { task, reason: null, retryAfterSeconds: null },
+        { headers: { date: server.toUTCString() } },
+      ),
+    );
+    const start = performance.now();
+    const leased = await client.lease(lease, signal);
+    expect(leased.task?.id).toBe(task.id);
+    expect(leased.deadlineMs).toBeGreaterThanOrEqual(start + 176_999);
+    expect(leased.deadlineMs).toBeLessThanOrEqual(performance.now() + 177_001);
+  });
+  it("retains Retry-After milliseconds for a 429", async () => {
+    const client = new AppControlPlaneClient(
+      config,
+      async () => new Response(null, { status: 429, headers: { "Retry-After": "17" } }),
+    );
+    await expect(client.lease(lease, signal)).rejects.toMatchObject({
+      status: 429,
+      retryAfterMs: 17000,
+    });
   });
   it("refuses the Mock and fixture queues and URLs with credentials", () => {
     expect(controlPlaneUrlProblem("http://127.0.0.1:5260")).toBeUndefined();

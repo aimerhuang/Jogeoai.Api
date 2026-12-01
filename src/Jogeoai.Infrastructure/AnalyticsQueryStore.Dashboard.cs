@@ -102,7 +102,8 @@ public sealed partial class AnalyticsQueryStore
         if (reputationFilter && !reputationReady) throw ReputationSchema.Missing();
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         var ops = await LoadDashboardOpsAsync(data.Snapshot, cancellationToken);
-        var facts = EnrichFacts(data.Facts, ops);
+        // 057: the records list keeps the answers of models disabled system-wide (RecordFacts, not the metric Facts).
+        var facts = EnrichFacts(data.RecordFacts, ops);
         var scope = MonitoringRecordScope(search, mention, cited, sentimentFilter, termKey, polarityFilter);
         var offset = DecodeDashboardCursor(cursor, data.Snapshot.Token, "monitoring-records", scope);
         // 总数在分页前、同一快照与筛选（含搜索、提及状态、被引域名、口碑状态、印象词和词极性）下计算，翻页时保持不变。
@@ -118,7 +119,7 @@ public sealed partial class AnalyticsQueryStore
             // 与 analytics/reputation 共用同一状态归并与成员判定（ReputationProjector.MatchesRecordFilter），计数逐条一致。
             reputation = await LoadReputationStatesAsync(data.Snapshot, data.Configuration.BrandId,
                 data.Snapshot.Filter.From, data.Snapshot.Filter.To, null, termKey is not null, cancellationToken);
-            var reputationFacts = BuildReputationFacts(data.Facts, data.Configuration, data.Zone, reputation)
+            var reputationFacts = BuildReputationFacts(data.RecordFacts, data.Configuration, data.Zone, reputation)
                 .ToDictionary(f => f.CheckId);
             matching = matching.Where(f => ReputationProjector.MatchesRecordFilter(reputationFacts[f.CheckId],
                 sentimentFilter, termKey, polarityFilter));
@@ -481,6 +482,8 @@ public sealed partial class AnalyticsQueryStore
         return targets.Where(target =>
             (snapshot.Filter.Providers.Count == 0 || snapshot.Filter.Providers.Contains(target.Provider))
             && (snapshot.Filter.Engines.Count == 0 || snapshot.Filter.Engines.Contains(target.Engine))
+            // 057: model cards and reputation platforms leave out the models the snapshot froze as disabled.
+            && (snapshot.Filter.ExcludedEngines is not { Count: > 0 } || !snapshot.Filter.ExcludedEngines.Contains(target.Engine, StringComparer.Ordinal))
             && (snapshot.Filter.Countries.Count == 0 || snapshot.Filter.Countries.Contains(target.Country, StringComparer.OrdinalIgnoreCase))
             && (snapshot.Filter.Locales.Count == 0 || snapshot.Filter.Locales.Contains(target.Locale, StringComparer.OrdinalIgnoreCase))
             && (snapshot.Filter.CaptureModes.Count == 0 || snapshot.Filter.CaptureModes.Contains(target.CaptureMode)))
