@@ -88,6 +88,36 @@ public sealed class VisibilityRunPermissionTests
         Assert.Equal(new[] { $"{nameof(ICloroVisibilityStore)}.{nameof(ICloroVisibilityStore.CreateRunAsync)}" }, f.RunStoreCalls);
     }
 
+    [Theory]
+    [InlineData("chatgpt")]
+    [InlineData("perplexity")]
+    [InlineData("copilot")]
+    [InlineData("gemini")]
+    public async Task UnsupportedAndroidManualRunReturnsDeviceErrorBeforeProviderAccess(string engine)
+    {
+        var f = new Fixture("owner");
+        var request = Request(f.Site) with { Targets = [new("cloro", engine, Device: CollectionDevice.Android)] };
+        AssertError((await f.Controller.Create(request, default)).Result!, 400, "DEVICE_NOT_SUPPORTED");
+        Assert.Empty(f.RunStoreCalls);
+    }
+
+    [Fact]
+    public async Task ManualGoogleRunHashFoldsDesktopAndDistinguishesAndroid()
+    {
+        var f = new Fixture("owner");
+        var request = Request(f.Site, "google-ai-mode");
+        var target = Assert.Single(request.Targets!);
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(request, default)).Result);
+        var original = f.Command!.HttpRequestHash;
+        foreach (var device in new[] { CollectionDevice.Desktop, CollectionDevice.Android })
+        {
+            var result = await f.Controller.Create(request with { Targets = [target with { Device = device }] }, default);
+            Assert.IsType<AcceptedAtActionResult>(result.Result);
+            Assert.Equal(device == CollectionDevice.Desktop, original == f.Command!.HttpRequestHash);
+            Assert.Equal(CloroDeviceRules.ToStorage(device), Assert.Single(f.Command.Targets).Device);
+        }
+    }
+
     [Fact]
     public async Task ClientRequestedByStaysInTheHttpRequestHashSoUsedIdempotencyKeysKeepReplaying()
     {
@@ -412,6 +442,63 @@ public sealed class VisibilityRunPermissionTests
         Assert.Contains("豆包", error.Message);
     }
 
+    // 060: a manual run that only names targets of a closed channel is refused with CHANNEL_DISABLED before any run store call;
+    // a mixed selection drops the closed channel's targets and runs the rest (Cloro is never closed by the API switch).
+    [Fact]
+    public async Task ManualRunOnlyOnAClosedChannelIsRefusedWithChannelDisabled()
+    {
+        var apiClosed = CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]);
+        var f = new Fixture("member", exclusion: apiClosed);
+        var result = (await f.Controller.Create(DoubaoRequest(f.Site), default)).Result!;
+        AssertError(result, 400, CollectionChannelRules.DisabledCode);
+        var message = JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString();
+        Assert.Contains("国内 API 提问", message);
+        Assert.Empty(f.RunStoreCalls);
+        Assert.Null(f.Command);
+
+        // The same targets with the model disabled as well report the model first.
+        var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["doubao"]), [CollectionChannelSwitch.Api]);
+        var g = new Fixture("member", exclusion: both);
+        AssertError((await g.Controller.Create(DoubaoRequest(g.Site), default)).Result!, 400, ModelVisibilityRules.DisabledCode);
+        Assert.Empty(g.RunStoreCalls);
+    }
+
+    [Fact]
+    public async Task ManualRunDropsTheClosedChannelAndKeepsCloro()
+    {
+        var f = new Fixture("member", exclusion: CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]))
+        {
+            ResolvedTargets = [new("cloro", "chatgpt", "zh-CN", "US", "{}"), new("doubao_api", "doubao", "zh-CN", "CN", "{}")],
+        };
+        var request = Request(f.Site) with { Targets = null, TargetIds = [Guid.NewGuid(), Guid.NewGuid()] };
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(request, default)).Result);
+        Assert.Equal("chatgpt", Assert.Single(f.Command!.Targets).Engine);
+
+        // A preview is frozen as a whole: a closed-channel target in it asks for a re-preview (never PREVIEW_EXPIRED).
+        var g = new Fixture("member", exclusion: CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]))
+        {
+            ResolvedTargets = [new("cloro", "chatgpt", "zh-CN", "US", "{}"), new("doubao_api", "doubao", "zh-CN", "CN", "{}")],
+        };
+        var preview = (await g.Controller.Create(Request(g.Site) with { Targets = null, PromptIds = null, PreviewId = Guid.NewGuid() }, default)).Result!;
+        AssertError(preview, 400, CollectionChannelRules.DisabledCode);
+        Assert.Contains("重新预览", JsonSerializer.SerializeToElement(((ObjectResult)preview).Value).GetProperty("error").GetProperty("message").GetString());
+        Assert.Empty(g.RunStoreCalls);
+    }
+
+    [Fact]
+    public void FreshPreviewRefusesToFreezeAClosedChannel()
+    {
+        var chatGpt = new SiteTargetWrite("cloro", "chatgpt", "scraped", "US", "zh-CN");
+        var doubao = new SiteTargetWrite("doubao_api", "doubao", "api", "CN", "zh-CN");
+        var apiClosed = CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]);
+        Assert.Null(ManagementStore.PreviewExcludedError([chatGpt], apiClosed));
+        var error = ManagementStore.PreviewExcludedError([chatGpt, doubao], apiClosed);
+        Assert.Equal((CollectionChannelRules.DisabledCode, 400), (error!.Code, error.StatusCode));
+        Assert.Contains("国内 API 提问", error.Message);
+        var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["doubao"]), [CollectionChannelSwitch.Api]);
+        Assert.Equal(ModelVisibilityRules.DisabledCode, ManagementStore.PreviewExcludedError([chatGpt, doubao], both)!.Code);
+    }
+
     private static CreateVisibilityRunRequest Request(Guid site, string engine = "copilot")
         => new(site, [Guid.NewGuid()], null, Targets: [new("cloro", engine, "zh-CN", "US")]);
     private static CreateVisibilityRunRequest DoubaoRequest(Guid site)
@@ -448,7 +535,8 @@ public sealed class VisibilityRunPermissionTests
         /// <summary>Targets returned by IManagementStore.ResolveRunAsync (preview / site Target shapes).</summary>
         internal IReadOnlyList<CloroVisibilityTarget> ResolvedTargets { get; set; } = [new CloroVisibilityTarget("cloro", "chatgpt", "zh-CN", "US", "{}")];
 
-        internal Fixture(string? role, string environment = "Production", IReadOnlySet<string>? disabledModels = null)
+        internal Fixture(string? role, string environment = "Production", IReadOnlySet<string>? disabledModels = null,
+            CollectionExclusion? exclusion = null)
         {
             var context = new DefaultHttpContext();
             context.Request.Headers["Idempotency-Key"] = "manual-permission-fixture";
@@ -461,7 +549,8 @@ public sealed class VisibilityRunPermissionTests
                 Proxy<ICloroSettingsStore>(), Proxy<ICloroKeyPool>(), Proxy<IAnswerProviderSettingsStore>(), Proxy<IManagementStore>(),
                 Proxy<IVisibilityRunQueryStore>(), new TenantContextResolver(host),
                 Proxy<IAppCollectionStore>(), host, Proxy<IResearchStore>(),
-                disabledModels is null ? null : new DisabledModels(disabledModels))
+                disabledModels is null && exclusion is null ? null
+                    : new DisabledModels(disabledModels ?? ModelVisibilityRules.NoneDisabled, exclusion))
             { ControllerContext = new() { HttpContext = context } };
         }
 
@@ -511,9 +600,11 @@ public sealed class VisibilityRunPermissionTests
         }
     }
 
-    // Model visibility (057) with a fixed disabled set; only the cached read is used by the controller.
-    private sealed class DisabledModels(IReadOnlySet<string> disabled) : IModelVisibilityStore
+    // Model visibility (057) with a fixed disabled set, optionally with closed channels (060); only the cached reads are used.
+    private sealed class DisabledModels(IReadOnlySet<string> disabled, CollectionExclusion? exclusion = null) : IModelVisibilityStore
     {
+        public Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
+            => Task.FromResult(exclusion ?? CollectionExclusion.FromEngines(disabled));
         public Task<ModelVisibilityListView> ListAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();

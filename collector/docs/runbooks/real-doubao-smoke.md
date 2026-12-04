@@ -83,14 +83,17 @@ sample IDs, pause collection and obtain approval before extra live queries.
 
 When the reviewed page presents collapsed sources, configure `sourcesToggle` and
 scope `citations` to that message's source links. After positive completion and
-stable answer text, the adapter clicks the single visible toggle once and waits
-up to five seconds (within the collection deadline) for stable public URLs whose
-deduplicated count equals the caption's positive integer count (1–100). Multiple
-toggles, malformed/ambiguous captions, incomplete/loading panels or a count
-mismatch fail with `page_contract_changed`; they never yield a false empty list.
-Keep `answerBody` scoped to the answer renderer, excluding source summaries,
-captions and follow-ups. An absent/hidden optional toggle preserves existing
-inline-citation or genuinely empty-source behavior; it does not claim networking.
+stable answer text, the adapter opens the single visible toggle once. It stores the
+caption's declared count (1–100) in `reportedCitationCount` and the observed, deduplicated
+public URLs in `citations`. The list may be shorter than the caption. An ambiguous toggle
+or caption, more URLs than declared, or a positive count with no readable links fails
+the page-contract check. If the toggle is absent, the adapter uses visible inline links.
+Keep source summaries, captions and follow-ups outside `answerBody`.
+
+For the caption's keyword count, `queryAvailability` is `available` for terms read,
+`empty` for an explicit zero, or `unreadable` when a reviewed selector cannot recover
+the declared terms. The shared contract can declare `queriesNotExposed: true` after
+page review. Missing keyword evidence alone leaves availability unspecified.
 
 Probe allows up to five seconds (bounded by collection timeout) for reviewed
 account/composer/conversation markers to hydrate after DOMContentLoaded. A visible
@@ -151,22 +154,17 @@ Or inject environment and use `pnpm collector:probe` / `pnpm collector:run`. CLI
 - Completed results are AES-256-GCM spooled **before** their first POST. The immutable key hashes task, lease version, answer and sorted unique citations, not completion time.
 - Replay precedes new leases and reuses the identical payload. Accepted/duplicate/stale removes its encrypted file only after the API response. Stale means audited late evidence, not a sample. Ambiguous failure retains ciphertext for restart.
 - Real spool is bound to mode, API, tenant, project and node; old/unbound nonempty Mock spools are rejected. Use distinct profile/spool directories and preserve the same key for replay.
-- A durable Profile journal reserves each approved task/question once before collection and survives restarts. The shipped automatic path caps the original campaign at four attempts, conservatively including interruptions before submission. A new lease version does not authorize another search. The three `sampleIndex=2` prompt-echo recoveries were explicit operator-driven exceptions tied to exact approved tasks and did not reset the original journal; this is not a general automatic retry facility. Never reset/replace a profile or increase limits automatically.
-- Mismatched tasks, unsupported adapters or unhealthy sessions stop the process. The frozen protocol has no failure-result API; no placeholder/Mock result is submitted and the lease expires for recovery.
+- Without a session profile ID, the durable attempt ledger enforces the configured cap (1–10, default 4) and protects against repeat sends. An operator-authorized retry must name the exact task. Preserve the ledger across restarts.
+- A registered session profile uses control-plane quotas and deduplicates each task and lease version. It reports supported probe and collection failures. Without a registered profile, a failed lease expires. Approval and ownership errors remain local. See [Account pool and challenge cooldown](account-pool.md).
 - Corrupt ciphertext blocks replay. Preserve it and investigate; do not delete evidence to force progress. Never copy profiles, bodies or tokens into Git, task notes or logs.
 
 ## Verification and read-back
 
 ```bash
-pnpm exec vitest run apps/collector packages/config
-pnpm lint
-pnpm typecheck
-pnpm test
-pnpm secrets:check
-pnpm compose:config
+pnpm exec vitest run --config vitest.config.ts apps/collector/src/adapters/doubao.test.ts
 ```
 
-Tests intercept page requests with synthetic HTML; CI uses no platform account or external search. PostgreSQL integration is separate and requires an explicitly authorized disposable database, never the real smoke database.
+This suite uses synthetic pages. Verify an authorized live run separately through its API read-back.
 
 For a clean reproduction, schedule exactly four tasks and verify four completed tasks/unique latest samples. If correcting retained immutable evidence, keep historical suspect samples separate and require explicit approval for exact new task/sample slots. Read:
 
@@ -262,8 +260,8 @@ Record safe IDs, dispositions, citation counts and whether `优联科技`/`ulink
 - `readFilledComposer` (`consumer-web.ts`) now reads such composers as the paragraphs' text joined
   by single newlines (zero-width `\uFEFF` removed); other composers keep the selected-text reading.
   Synthetic tests cover a question with a blank line and a paragraph editor that drops the blank
-  line (no submit click); since 2026-11-16 no prefix is sent, so only a question that itself has a
-  blank line takes this path. Verified read-only on the live page (fill, compare, clear; nothing sent).
+  line (no submit click). Since 2026-11-16 the readback preserves the question’s own line breaks.
+  The live check used fill, compare and clear without sending.
 - Live run 2026-10-24 (Jogeoai Run `dce8a3cd-…`): 10/10 accepted. Pre-send `challenge_required`
   stops left no conversation in history and were resumed once each with `COLLECTOR_RETRY_TASK_ID`
   after the operator cleared the verification in the profile window. Do not type into the

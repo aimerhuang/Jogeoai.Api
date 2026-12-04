@@ -76,7 +76,7 @@ public sealed class ArticleStudioPipeline(
                 {
                     var now = time.GetUtcNow();
                     sources = await analytics.TopCitedUrlsForPromptAsync(task.TenantId, task.SiteId, id, now.AddDays(-30), now,
-                        ArticleStudioLimits.MaxCitationSources, token);
+                        ArticleStudioLimits.MaxCitationSources, token, "all");
                 }
                 catch (CollectorStoreException exception) when (exception.Code is "ANALYSIS_VERSION_NOT_READY" or "RESOURCE_NOT_FOUND")
                 {

@@ -53,6 +53,8 @@ public sealed class CollectorResultIntakeTests
         Assert.IsType<OkObjectResult>((await f.Controller.Result(f.Request(Urls), default)).Result);
 
         var stored = Assert.Single(f.Normalized);
+        Assert.Null(stored.ReportedCitationCount);
+        Assert.Null(stored.QueryAvailability);
         Assert.All(stored.Citations, citation => Assert.Null(citation.Title));
         Assert.Equal([1, 2, 3], stored.Citations.Select(c => c.Position));
         Assert.Null(stored.SearchQueries);
@@ -146,6 +148,23 @@ public sealed class CollectorResultIntakeTests
     }
 
     [Fact]
+    public void ReportedCitationCountOnlyHasToCoverLinksThatWillBeStored()
+    {
+        CollectorResultCommand With(int count, params string[] urls) => Command() with
+        {
+            Citations = urls.Select((url, index) => new CollectorCitationInput(url, null, index + 1)).ToArray(),
+            ReportedCitationCount = count
+        };
+        // 页面显示 2 个来源，采集端多抓到一个内网链接和一个重复链接：入库只有 2 条，样本应被接受。
+        var accepted = DomesticCollectorStore.ValidateResultCommand(With(2,
+            "https://news.example.com/a", "http://intranet.local/x", "https://news.example.com/a", "https://example.org/b"));
+        Assert.Equal(2, accepted.ReportedCitationCount);
+        // 有效链接多于页面显示的来源数仍拒绝。
+        AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(1, "https://news.example.com/a", "https://example.org/b")));
+        AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(-1)));
+    }
+
+    [Fact]
     public void SearchQueriesWhoseStoredJsonExceeds64KilobytesAreRejected()
     {
         // 控制字符在 JSON 中转义为 \u0001（6 字节），32 × 500 个即约 94 KB，超过 ck_visibility_checks_search_size。
@@ -157,8 +176,8 @@ public sealed class CollectorResultIntakeTests
     public async Task SubmitWritesTitlesAndQueryAvailabilityAndReplaysWithNewFieldsStayDuplicate()
     {
         var f = await SqlFixture.CreateAsync();
-        var tasks = await f.LeaseAsync(3);
-        var (withQueries, emptyQueries, legacy) = (tasks[0], tasks[1], tasks[2]);
+        var tasks = await f.LeaseAsync(4);
+        var (withQueries, emptyQueries, legacy, partial) = (tasks[0], tasks[1], tasks[2], tasks[3]);
 
         Assert.Equal(CollectorResultDisposition.Accepted, (await f.Store.SubmitResultAsync(
             f.Command(withQueries, "intake-with-queries", Urls, [" 第一篇 ", null, "  "], [" 管道摄像机 ", "工业内窥镜"]))).Disposition);
@@ -167,6 +186,9 @@ public sealed class CollectorResultIntakeTests
         Assert.Equal(CollectorResultDisposition.Accepted, (await f.Store.SubmitResultAsync(
             f.Command(legacy, "intake-legacy-shape", Urls[..2]))).Disposition);
 
+        var observed = f.Command(partial, "intake-partial", Urls[..1]) with { QueryAvailability = "unreadable", ReportedCitationCount = 3 };
+        Assert.Equal(CollectorResultDisposition.Accepted, (await f.Store.SubmitResultAsync(observed)).Disposition);
+        await f.AssertPartialEvidenceAsync(partial.CheckId);
         await f.AssertCheckAsync(withQueries.CheckId, "available", ["管道摄像机", "工业内窥镜"]);
         Assert.Equal(new (string, string?, int)[] { (Urls[0], "第一篇", 1), (Urls[1], null, 2), (Urls[2], null, 3) },
             await f.CitationsAsync(withQueries.CheckId));
@@ -278,11 +300,11 @@ public sealed class CollectorResultIntakeTests
                 """, ("@tenant", f.Tenant.ToString()));
             f.Site = (await f.management.CreateBrandAsync(f.Tenant, new BrandWrite("Collector Intake", "collector-intake.test", IncludeSubdomains: false, Description: "测试品牌提供设备与服务。"))).SiteId;
             var prompts = new List<Guid>();
-            for (var i = 1; i <= 3; i++)
+            for (var i = 1; i <= 4; i++)
                 prompts.Add((await f.management.CreatePromptAsync(f.Tenant, f.Site, new PromptWrite($"管道摄像机怎么选？第 {i} 问", "zh-CN"))).PromptId);
             var run = await f.Store.CreateRunAsync(new CreateVisibilityRunCommand(f.Tenant, f.Site, prompts,
                 [new CollectorPlatformSelection("doubao", "doubao.consumer_web")], $"collector-intake-{Guid.NewGuid():N}"));
-            Assert.Equal(3, run.TotalChecks);
+            Assert.Equal(prompts.Count, run.TotalChecks);
             return f;
         }
 
@@ -298,6 +320,16 @@ public sealed class CollectorResultIntakeTests
             new(Tenant, task.Id, "intake-node", CollectorRegion.Cn, task.LeaseVersion, key, "CN", "intake-rev", "豆包回答正文",
                 urls.Select((url, index) => new CollectorCitationInput(url, titles?[index], index + 1)).ToArray(),
                 DateTimeOffset.UtcNow, null, queries);
+
+        internal async Task AssertPartialEvidenceAsync(Guid checkId)
+        {
+            var result = Assert.Single(await QueryAsync($"""
+                SELECT {AppAnswerMetadataCodec.QueryAvailabilitySql("all")}, c.result_metadata
+                FROM visibility_checks c WHERE c.id=UUID_TO_BIN(@check);
+                """, ("@check", checkId.ToString())));
+            Assert.Equal("unreadable", result[0]);
+            Assert.Equal(3, AppAnswerMetadataCodec.WebCitationTotal(result[1]));
+        }
 
         internal async Task AssertCheckAsync(Guid checkId, string queryAvailability, string[]? searchQueries)
         {

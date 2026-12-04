@@ -211,6 +211,13 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         await using var state = new MySqlCommand("SELECT published_release_id FROM site_analysis_state WHERE site_id = UUID_TO_BIN(@site) FOR UPDATE;", connection, transaction);
         state.Parameters.AddWithValue("@site", siteId.ToString());
         await state.ExecuteScalarAsync(cancellationToken);
+        // 历史补算 release（064）：重试耗尽不使整批失败，口碑到终态后才发布；普通重算保持原规则。
+        if (await HistoryPreviousReleaseAsync(connection, transaction, releaseId, cancellationToken) is { } previousRelease)
+        {
+            await RefreshHistoryJobAsync(connection, transaction, siteId, releaseId, previousRelease, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
         await using var summary = new MySqlCommand("""
             SELECT COUNT(*), SUM(status = 'completed'), SUM(status = 'failed' AND attempt_count >= 5)
             FROM analysis_check_work WHERE release_id = UUID_TO_BIN(@release);
@@ -261,9 +268,47 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         await transaction.CommitAsync(cancellationToken);
     }
 
+    private static async Task QueueHistoryReputationAsync(MySqlConnection connection, MySqlTransaction transaction,
+        Guid releaseId, CancellationToken cancellationToken)
+    {
+        await using var job = new MySqlCommand("""
+            SELECT scope_json FROM analysis_jobs WHERE release_id=UUID_TO_BIN(@release)
+              AND status='completed' AND JSON_CONTAINS_PATH(scope_json, 'one', '$.repairCandidateCount');
+            """, connection, transaction);
+        job.Parameters.AddWithValue("@release", releaseId.ToString());
+        if (await job.ExecuteScalarAsync(cancellationToken) is not string json) return;
+        using var scope = JsonDocument.Parse(json);
+        var previous = scope.RootElement.GetProperty("previousReleaseId").GetGuid();
+        var window = scope.RootElement.GetProperty("requested").Deserialize<AnalysisJobRequest>()!;
+        // Historical decisions, including impressions and evidence, must pass the normal
+        // classifier/input-hash checks. Only new work identities are required here.
+        await using var enqueue = new MySqlCommand($"""
+            INSERT IGNORE INTO reputation_check_work (release_id,check_id,tenant_id,site_id,status,created_at,updated_at)
+            SELECT a.release_id,a.check_id,a.tenant_id,a.site_id,'pending',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+            {ReputationStore.EligibleAnalysisSql}
+              AND a.release_id=UUID_TO_BIN(@release)
+              AND ((COALESCE(c.captured_at,c.created_at)>=@from AND COALESCE(c.captured_at,c.created_at)<@to)
+                   OR EXISTS (SELECT 1 FROM reputation_check_work prior
+                              WHERE prior.release_id=UUID_TO_BIN(@previous) AND prior.check_id=a.check_id));
+            """, connection, transaction);
+        enqueue.Parameters.AddWithValue("@previous", previous.ToString());
+        enqueue.Parameters.AddWithValue("@release", releaseId.ToString());
+        enqueue.Parameters.AddWithValue("@from", window.From!.Value.UtcDateTime);
+        enqueue.Parameters.AddWithValue("@to", window.To!.Value.UtcDateTime);
+        await enqueue.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     /// <inheritdoc />
-    public async Task<AnalysisJobView> CreateJobAsync(Guid tenantId, Guid siteId, string idempotencyKey,
+    public Task<AnalysisJobView> CreateJobAsync(Guid tenantId, Guid siteId, string idempotencyKey,
         AnalysisJobRequest request, CancellationToken cancellationToken = default)
+        => CreateJobCoreAsync(tenantId, siteId, idempotencyKey, request, null, null, cancellationToken);
+
+    internal Task<AnalysisJobView> RepairHistoryAsync(Guid tenantId, Guid siteId, string key,
+        AnalysisJobRequest request, IReadOnlyCollection<Guid> damaged, Guid published, CancellationToken cancellationToken)
+        => CreateJobCoreAsync(tenantId, siteId, key, request, damaged, published, cancellationToken);
+
+    private async Task<AnalysisJobView> CreateJobCoreAsync(Guid tenantId, Guid siteId, string idempotencyKey,
+        AnalysisJobRequest request, IReadOnlyCollection<Guid>? damaged, Guid? expectedRelease, CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length > 191)
             throw Error("IDEMPOTENCY_KEY_REQUIRED", "请提供长度不超过 191 的 Idempotency-Key。", 400);
@@ -328,6 +373,8 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             await transaction.CommitAsync(cancellationToken);
             return (await GetJobAsync(tenantId, siteId, priorId.Value, cancellationToken))!;
         }
+        if (expectedRelease is not null && expectedRelease != publishedId)
+            throw Error("HISTORY_RELEASE_CHANGED", "盘点后的分析版本已切换，请重新执行本批次。", 409);
         foreach (var promptId in promptIds)
         {
             await using var owner = new MySqlCommand("""
@@ -347,8 +394,10 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         var version = Convert.ToInt32(await nextVersion.ExecuteScalarAsync(cancellationToken));
         var releaseId = Guid.NewGuid();
         var jobId = Guid.NewGuid();
-        var hasScope = request.From is not null || request.To is not null || promptIds.Length > 0;
+        var hasScope = damaged is not null || request.From is not null || request.To is not null || promptIds.Length > 0;
         var effectiveScope = EffectiveScope(hasScope, configVersion, oldConfigVersion, oldUrlVersion, oldExtractorVersion);
+        if (damaged is not null && effectiveScope == "requested_scope_with_reuse")
+            effectiveScope = oldDetailVersion == "detail-v2" ? "historical_evidence_repair" : "detail_version_changed";
         await using var insert = new MySqlCommand("""
             INSERT INTO analysis_releases (id, tenant_id, site_id, version, subject_config_version,
                 subject_snapshot, extractor_version, metric_version, detail_version, url_normalization_version, status, created_at)
@@ -375,17 +424,15 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         insert.Parameters.AddWithValue("@job", jobId.ToString());
         insert.Parameters.AddWithValue("@key", idempotencyKey);
         insert.Parameters.AddWithValue("@hash", hash);
-        insert.Parameters.AddWithValue("@scope", JsonSerializer.Serialize(new
-        {
-            requested = request,
-            effective = effectiveScope,
-            previousReleaseId = publishedId
-        }));
+        var scope = damaged is null
+            ? JsonSerializer.Serialize(new { requested = request, effective = effectiveScope, previousReleaseId = publishedId })
+            : JsonSerializer.Serialize(new { requested = request, effective = effectiveScope, previousReleaseId = publishedId, repairCandidateCount = damaged.Count });
+        insert.Parameters.AddWithValue("@scope", scope);
         await insert.ExecuteNonQueryAsync(cancellationToken);
         if (CanReuseOutsideScope(hasScope, configVersion, oldConfigVersion, oldDetailVersion, oldUrlVersion,
                 oldExtractorVersion))
             await CopyOutsideScopeAsync(connection, transaction, releaseId, publishedId,
-                request.From, request.To, promptIds, cancellationToken);
+                request.From, request.To, promptIds, damaged, cancellationToken);
         await using (var updateReuse = new MySqlCommand("""
             UPDATE analysis_jobs SET reused_checks = (SELECT COUNT(*) FROM analysis_check_work
                 WHERE release_id = UUID_TO_BIN(@release) AND status = 'completed'),
@@ -459,7 +506,7 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
 
     private static async Task CopyOutsideScopeAsync(MySqlConnection connection, MySqlTransaction transaction,
         Guid releaseId, Guid previousReleaseId, DateTimeOffset? from, DateTimeOffset? to,
-        IReadOnlyList<Guid> promptIds, CancellationToken cancellationToken)
+        IReadOnlyList<Guid> promptIds, IReadOnlyCollection<Guid>? damaged, CancellationToken cancellationToken)
     {
         var parts = new List<string>();
         if (from is not null) parts.Add("c.captured_at >= @from");
@@ -467,9 +514,25 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         if (promptIds.Count > 0)
             parts.Add("c.prompt_id IN (" + string.Join(',', promptIds.Select((_, i) => $"UUID_TO_BIN(@p{i})")) + ")");
         var inScope = string.Join(" AND ", parts);
+        if (damaged is not null)
+        {
+            // Session-local set, never shared between two repair jobs. Reset on connection pool checkout.
+            await using var prepare = new MySqlCommand("CREATE TEMPORARY TABLE history_repair_candidates (id BINARY(16) PRIMARY KEY)", connection, transaction);
+            await prepare.ExecuteNonQueryAsync(cancellationToken);
+            foreach (var chunk in damaged.Chunk(512))
+            {
+                await using var ids = new MySqlCommand("""
+                    INSERT INTO history_repair_candidates (id)
+                    SELECT UUID_TO_BIN(j.id) FROM JSON_TABLE(@ids, '$[*]' COLUMNS(id CHAR(36) PATH '$')) j
+                    """, connection, transaction);
+                ids.Parameters.AddWithValue("@ids", JsonSerializer.Serialize(chunk));
+                await ids.ExecuteNonQueryAsync(cancellationToken);
+            }
+            inScope = "EXISTS (SELECT 1 FROM history_repair_candidates h WHERE h.id = c.id)";
+        }
         // Prior completed facts are immutable. A filtered rebuild copies only
         // out-of-scope facts; incomplete prior work is processed in the new release.
-        await using var copy = new MySqlCommand($"""
+        await using (var mark = new MySqlCommand($"""
             UPDATE analysis_check_work w
             JOIN visibility_checks c ON c.id = w.check_id
             JOIN check_analysis old ON old.check_id = w.check_id AND old.release_id = UUID_TO_BIN(@old)
@@ -480,79 +543,111 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
                 AND proof.url_normalization_version = 'url-v2' AND proof.completion_version = 'detailed-completion-v1'
             SET w.status = 'completed', w.updated_at = UTC_TIMESTAMP(6)
             WHERE w.release_id = UUID_TO_BIN(@release) AND NOT ({inScope});
+            """, connection, transaction))
+        {
+            mark.Parameters.AddWithValue("@release", releaseId.ToString());
+            mark.Parameters.AddWithValue("@old", previousReleaseId.ToString());
+            if (from is not null) mark.Parameters.AddWithValue("@from", from.Value.UtcDateTime);
+            if (to is not null) mark.Parameters.AddWithValue("@to", to.Value.UtcDateTime);
+            for (var i = 0; i < promptIds.Count; i++) mark.Parameters.AddWithValue($"@p{i}", promptIds[i].ToString());
+            await mark.ExecuteNonQueryAsync(cancellationToken);
+        }
+        if (damaged is not null)
+        {
+            await using var cleanup = new MySqlCommand("DROP TEMPORARY TABLE history_repair_candidates", connection, transaction);
+            await cleanup.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // At creation the only completed work items of the new release are the ones just marked as reused.
+        await CopyFactsAsync(connection, transaction, releaseId, previousReleaseId, """
+            SELECT check_id FROM analysis_check_work WHERE release_id = UUID_TO_BIN(@release) AND status = 'completed'
+            """, copyReputation: damaged is not null, cancellationToken);
+    }
+
+    /// <summary>
+    /// 把旧版本中一组回答的已完成事实原样复制到新版本：分析事件、提及、明细与完成凭据；
+    /// <paramref name="copyReputation"/> 为真时（仅历史补算）同时复制已终态的口碑工作、判定与情感因子，
+    /// 这些回答的提及事实与配置版本不变，判定可原样沿用，发布时不会退回待判定。
+    /// <paramref name="selection"/> 是只读取 <c>@release</c> / <c>@old</c> 参数、返回 check_id 列的受信 SQL。
+    /// </summary>
+    private static async Task CopyFactsAsync(MySqlConnection connection, MySqlTransaction transaction,
+        Guid releaseId, Guid previousReleaseId, string selection, bool copyReputation, CancellationToken cancellationToken)
+    {
+        // Session-local set; a temporary table is referenced at most once per statement.
+        await using (var prepare = new MySqlCommand($"""
+            CREATE TEMPORARY TABLE history_copy_set (id BINARY(16) PRIMARY KEY);
+            INSERT INTO history_copy_set (id) {selection};
+            """, connection, transaction))
+        {
+            prepare.Parameters.AddWithValue("@release", releaseId.ToString());
+            prepare.Parameters.AddWithValue("@old", previousReleaseId.ToString());
+            await prepare.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using var copy = new MySqlCommand("""
             INSERT INTO analysis_events (release_id, check_id, completed_at)
-            SELECT UUID_TO_BIN(@release), w.check_id, UTC_TIMESTAMP(6) FROM analysis_check_work w
-            WHERE w.release_id = UUID_TO_BIN(@release) AND w.status = 'completed';
+            SELECT UUID_TO_BIN(@release), h.id, UTC_TIMESTAMP(6) FROM history_copy_set h;
             INSERT INTO check_analysis (release_id, check_id, tenant_id, site_id, status,
                 configuration_missing, completed_event_id, completed_at)
             SELECT UUID_TO_BIN(@release), old.check_id, old.tenant_id, old.site_id, 'completed',
                    old.configuration_missing, event.id, UTC_TIMESTAMP(6)
-            FROM analysis_check_work w JOIN check_analysis old ON old.check_id = w.check_id
+            FROM history_copy_set h JOIN check_analysis old ON old.check_id = h.id
                 AND old.release_id = UUID_TO_BIN(@old)
-            JOIN analysis_events event ON event.release_id = w.release_id AND event.check_id = w.check_id
-            WHERE w.release_id = UUID_TO_BIN(@release) AND w.status = 'completed';
+            JOIN analysis_events event ON event.release_id = UUID_TO_BIN(@release) AND event.check_id = h.id;
             INSERT INTO check_subject_presence (release_id, check_id, subject_id, subject_type, first_offset)
             SELECT UUID_TO_BIN(@release), p.check_id, p.subject_id, p.subject_type, p.first_offset
-            FROM check_subject_presence p JOIN analysis_check_work w ON w.check_id = p.check_id
-            WHERE p.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM check_subject_presence p JOIN history_copy_set h ON h.id = p.check_id
+            WHERE p.release_id = UUID_TO_BIN(@old);
             INSERT INTO mention_evidence (id, release_id, check_id, subject_id, subject_type,
                 matched_text, snippet, match_basis, offset_start, offset_end, extractor_version,
                 subject_config_version, created_at)
             SELECT UUID_TO_BIN(UUID()), UUID_TO_BIN(@release), e.check_id, e.subject_id, e.subject_type,
                    e.matched_text, e.snippet, e.match_basis, e.offset_start, e.offset_end,
                    e.extractor_version, e.subject_config_version, UTC_TIMESTAMP(6)
-            FROM mention_evidence e JOIN analysis_check_work w ON w.check_id = e.check_id
-            WHERE e.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM mention_evidence e JOIN history_copy_set h ON h.id = e.check_id
+            WHERE e.release_id = UUID_TO_BIN(@old);
             INSERT INTO check_query_events (release_id, check_id, query_hash, query_key, original_query,
                 first_position, included, exclusion_reason, normalization_version)
             SELECT UUID_TO_BIN(@release), q.check_id, q.query_hash, q.query_key, q.original_query,
                 q.first_position, q.included, q.exclusion_reason, q.normalization_version
-            FROM check_query_events q JOIN analysis_check_work w ON w.check_id = q.check_id
-            WHERE q.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM check_query_events q JOIN history_copy_set h ON h.id = q.check_id
+            WHERE q.release_id = UUID_TO_BIN(@old);
             INSERT INTO query_term_facts (release_id, check_id, query_hash, term_hash, term, relation, tokenizer_version)
             SELECT UUID_TO_BIN(@release), t.check_id, t.query_hash, t.term_hash, t.term, t.relation,
-                t.tokenizer_version FROM query_term_facts t JOIN analysis_check_work w ON w.check_id = t.check_id
-            WHERE t.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+                t.tokenizer_version FROM query_term_facts t JOIN history_copy_set h ON h.id = t.check_id
+            WHERE t.release_id = UUID_TO_BIN(@old);
             INSERT INTO citation_events (release_id, check_id, url_hash, normalized_url, domain, title,
                 first_position, url_version, normalization_status)
             SELECT UUID_TO_BIN(@release), e.check_id, e.url_hash, e.normalized_url, e.domain,
                 e.title, e.first_position, e.url_version, e.normalization_status
-            FROM citation_events e JOIN analysis_check_work w ON w.check_id = e.check_id
-            WHERE e.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM citation_events e JOIN history_copy_set h ON h.id = e.check_id
+            WHERE e.release_id = UUID_TO_BIN(@old);
             INSERT INTO citation_classifications (release_id, check_id, url_hash, source_category,
                 page_type, ownership, subject_id, rule_version, rule_basis)
             SELECT UUID_TO_BIN(@release), c.check_id, c.url_hash, c.source_category,
                 c.page_type, c.ownership, c.subject_id, c.rule_version, c.rule_basis
-            FROM citation_classifications c JOIN analysis_check_work w ON w.check_id = c.check_id
-            WHERE c.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM citation_classifications c JOIN history_copy_set h ON h.id = c.check_id
+            WHERE c.release_id = UUID_TO_BIN(@old);
             INSERT INTO google_internal_events (release_id, check_id, url_hash, normalized_url,
                 kind, search_query, product, availability, ownership, subject_id, first_position, rule_version)
             SELECT UUID_TO_BIN(@release), g.check_id, g.url_hash, g.normalized_url,
                 g.kind, g.search_query, g.product, g.availability, g.ownership, g.subject_id,
                 g.first_position, g.rule_version
-            FROM google_internal_events g JOIN analysis_check_work w ON w.check_id = g.check_id
-            WHERE g.release_id = UUID_TO_BIN(@old) AND w.release_id = UUID_TO_BIN(@release)
-              AND w.status = 'completed';
+            FROM google_internal_events g JOIN history_copy_set h ON h.id = g.check_id
+            WHERE g.release_id = UUID_TO_BIN(@old);
             INSERT INTO check_detailed_completions (release_id, check_id, tenant_id, site_id,
                 completed_event_id, detail_version, url_normalization_version, completion_version, completed_at)
             SELECT a.release_id, a.check_id, a.tenant_id, a.site_id, a.completed_event_id,
                    proof.detail_version, proof.url_normalization_version, proof.completion_version, UTC_TIMESTAMP(6)
-            FROM check_analysis a JOIN check_detailed_completions proof ON proof.check_id = a.check_id
+            FROM history_copy_set h JOIN check_analysis a ON a.check_id = h.id AND a.release_id = UUID_TO_BIN(@release)
+            JOIN check_detailed_completions proof ON proof.check_id = a.check_id
                 AND proof.release_id = UUID_TO_BIN(@old) AND proof.tenant_id = a.tenant_id AND proof.site_id = a.site_id
-            WHERE a.release_id = UUID_TO_BIN(@release) AND a.status = 'completed';
+            WHERE a.status = 'completed';
             """, connection, transaction);
         copy.Parameters.AddWithValue("@release", releaseId.ToString());
         copy.Parameters.AddWithValue("@old", previousReleaseId.ToString());
-        if (from is not null) copy.Parameters.AddWithValue("@from", from.Value.UtcDateTime);
-        if (to is not null) copy.Parameters.AddWithValue("@to", to.Value.UtcDateTime);
-        for (var i = 0; i < promptIds.Count; i++) copy.Parameters.AddWithValue($"@p{i}", promptIds[i].ToString());
         await copy.ExecuteNonQueryAsync(cancellationToken);
+        if (copyReputation) await CopyReputationAsync(connection, transaction, releaseId, previousReleaseId, cancellationToken);
+        await using var drop = new MySqlCommand("DROP TEMPORARY TABLE history_copy_set", connection, transaction);
+        await drop.ExecuteNonQueryAsync(cancellationToken);
     }
 
     /// <inheritdoc />

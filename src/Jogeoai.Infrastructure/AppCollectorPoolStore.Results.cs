@@ -132,11 +132,11 @@ public sealed partial class AppCollectorPoolStore
             {
                 channel = AppChannel, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
                 reportedCompletedAt = command.CompletedAt.UtcDateTime, citationsStatus = AppContractNames.ToStorage(command.CitationsStatus),
-                citationsIssue = command.CitationsIssue,
+                citationsIssue = command.CitationsIssue, citationsPartial = command.CitationsPartial,
                 searchState = new
                 {
                     webSearch = AppContractNames.ToStorage(command.WebSearch), deepThinking = AppContractNames.ToStorage(command.DeepThinking),
-                    searchQueries = command.SearchQueries,
+                    searchQueries = command.SearchQueries, queryAvailability = command.QueryAvailability,
                 },
                 device = new { deviceId = command.DeviceId, androidVersion = command.AndroidVersion, abi = command.Abi },
                 app = new { package = command.AppPackage, version = command.AppVersion },
@@ -170,7 +170,8 @@ public sealed partial class AppCollectorPoolStore
             WHERE id = UUID_TO_BIN(@check) AND tenant_id = UUID_TO_BIN(@tenant);
             """, ct, task, ("@answer", command.AnswerText), ("@capture", AppChannelDefinition.CaptureMode),
             ("@evidence", AppChannelDefinition.EvidenceClass), ("@queries", queries),
-            ("@availability", command.SearchQueries is null ? null : command.SearchQueries.Count > 0 ? "available" : "empty"),
+            ("@availability", command.QueryAvailability == "unreadable" ? "unknown"
+                : command.QueryAvailability ?? (command.SearchQueries is null ? null : command.SearchQueries.Count > 0 ? "available" : "empty")),
             ("@node", command.NodeId), ("@region", row[10]), ("@revision", command.CollectorBuildRevision),
             ("@completed", sampleCompletedAt.UtcDateTime), ("@hash", hash), ("@binding", lease.Id.ToString()), ("@app", metadata),
             ("@check", checkId.ToString()), ("@tenant", tenantId.ToString()));
@@ -213,14 +214,14 @@ public sealed partial class AppCollectorPoolStore
     /// 块里的 sourcesWithoutUrlTruncated 明确写出这份列表是否被截断（保留的条数少于没有 URL 的引用总数时为 true），
     /// 读取方不必再从条数差推断。
     /// </summary>
-    internal static (List<(string Url, string Domain, string Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
+    internal static (List<(string Url, string Domain, string? Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
         string deviceId, string accountLabel, int promptRuleVersion, int budgetBytes)
     {
-        var withUrl = new List<(string Url, string Domain, string Title)>();
+        var withUrl = new List<(string Url, string Domain, string? Title)>();
         var without = new List<object>();
         foreach (var citation in command.Citations)
         {
-            if (citation.Url is { } url && NormalizeCitationUrl(url) is { } normalized) withUrl.Add((normalized.Url, normalized.Domain, citation.Title));
+            if (citation.Url is { } url && AppResultRules.NormalizeCitationUrl(url) is { } normalized) withUrl.Add((normalized.Url, normalized.Domain, citation.Title));
             else if (without.Count < MaxSourcesWithoutUrl) without.Add(new { title = citation.Title, site = citation.Site, list = citation.List });
         }
         // Every source that is not a citation, whether or not it is kept below.
@@ -232,6 +233,7 @@ public sealed partial class AppCollectorPoolStore
                 deviceId, androidVersion = command.AndroidVersion, appPackage = command.AppPackage, appVersion = command.AppVersion, accountLabel,
                 webSearch = AppContractNames.ToStorage(command.WebSearch), deepThinking = AppContractNames.ToStorage(command.DeepThinking),
                 citationsStatus = AppContractNames.ToStorage(command.CitationsStatus), citationsIssue = command.CitationsIssue,
+                queryAvailability = command.QueryAvailability, citationsPartial = command.CitationsPartial,
                 citationsTotal = command.Citations.Count, citationsWithUrl = withUrl.Count, sourcesWithoutUrl = without,
                 // The member name is AppAnswerMetadataCodec.TruncatedMember, which the answer detail reads.
                 sourcesWithoutUrlTruncated = without.Count < withoutTotal,
@@ -242,7 +244,7 @@ public sealed partial class AppCollectorPoolStore
         }
     }
 
-    private static (List<(string Url, string Domain, string Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
+    private static (List<(string Url, string Domain, string? Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
         LeaseBinding binding, int promptRuleVersion, int budgetBytes)
         => AppMetadata(command, binding.DeviceId, binding.AccountLabel, promptRuleVersion, budgetBytes);
 
@@ -251,22 +253,6 @@ public sealed partial class AppCollectorPoolStore
     /// 字符串内部的逗号和冒号也被算进去，所以只会高估。
     /// </summary>
     internal static int StoredJsonBytes(string json) => Encoding.UTF8.GetByteCount(json) + json.Count(character => character is ',' or ':');
-
-    /// <summary>
-    /// 与网页结果入库（DomesticCollectorStore.NormalizeUrl）相同的规则：只接受不带用户信息的 http / https 绝对地址，
-    /// 主机必须是带点的域名（不是 IP、不是本机或内网名称），整个地址不超过 750 个字符；域名去掉 www. 前缀。
-    /// </summary>
-    internal static (string Url, string Domain)? NormalizeCitationUrl(string value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo)) return null;
-        var host = uri.Host.TrimEnd('.').ToLowerInvariant();
-        if (host.Contains(':') || !host.Contains('.', StringComparison.Ordinal) || System.Net.IPAddress.TryParse(host, out _)) return null;
-        if (host is "localhost" or "0.0.0.0" || host.EndsWith(".local", StringComparison.Ordinal)
-            || host.EndsWith(".localhost", StringComparison.Ordinal) || host.EndsWith(".internal", StringComparison.Ordinal)
-            || host.EndsWith(".intranet", StringComparison.Ordinal) || host.EndsWith(".invalid", StringComparison.Ordinal)) return null;
-        if (uri.AbsoluteUri.Length > 750) return null;
-        return (uri.AbsoluteUri, host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host);
-    }
 
     // The attempt carries the binding only when the result was accepted: a stale or repeated submission names no binding.
     private static Task<int> InsertResultAttemptAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string[] taskRow,

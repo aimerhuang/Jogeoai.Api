@@ -168,6 +168,8 @@ public sealed record CollectorHeartbeatCommand(
 /// <param name="CompletedAt">采集完成的 UTC 时间。</param>
 /// <param name="ProviderMetadataJson">平台元数据 JSON。</param>
 /// <param name="SearchQueries">页面展示的搜索关键词；null 表示 Collector 未读取到关键词，不改动已有值；空数组表示页面未展示关键词。</param>
+/// <param name="QueryAvailability">可选网页搜索词读取状态，区分确认空、未公开、未能读取和未知。</param>
+/// <param name="ReportedCitationCount">可选网页明确公布的来源总数。</param>
 public sealed record CollectorResultCommand(
     Guid TenantId,
     Guid TaskId,
@@ -181,7 +183,7 @@ public sealed record CollectorResultCommand(
     IReadOnlyList<CollectorCitationInput> Citations,
     DateTimeOffset CompletedAt,
     string? ProviderMetadataJson = null,
-    IReadOnlyList<string>? SearchQueries = null);
+    IReadOnlyList<string>? SearchQueries = null, string? QueryAvailability = null, int? ReportedCitationCount = null);
 
 /// <summary>Collector 提交的引用。</summary>
 public sealed record CollectorCitationInput(string Url, string? Title = null, int Position = 0);

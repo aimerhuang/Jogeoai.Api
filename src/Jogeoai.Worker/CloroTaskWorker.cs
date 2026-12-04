@@ -47,7 +47,7 @@ public sealed class CloroTaskWorker(
             if (string.IsNullOrWhiteSpace(task.ExternalTaskId))
             {
                 await store.MarkSubmittingAsync(task, workerId, cancellationToken);
-                var submitted = await client.SubmitAsync(new CloroTaskRequest(task.Engine, task.Prompt, task.Locale, task.Country, task.TaskId), cancellationToken);
+                var submitted = await client.SubmitAsync(new CloroTaskRequest(task.Engine, task.Prompt, task.Locale, task.Country, task.TaskId, task.Device), cancellationToken);
                 await store.RecordSubmissionAsync(task, workerId, submitted, cancellationToken);
                 return;
             }

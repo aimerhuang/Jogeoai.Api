@@ -424,13 +424,14 @@ public sealed record ArticleDetailView(ArticleView Article, ArticleVersionView? 
 /// <param name="Cited">是否被引用：true 只返回区间内引用次数大于 0 的文章，false 只返回等于 0 的文章（含没有发布链接的文章）；为空不筛选。</param>
 /// <param name="CitationEngine">引用平台代码（visibility_checks.engine，规范化为小写）；设置后引用次数、平台、最早/最近被引、被引判定、被引计数与按引用排序只统计该平台。</param>
 /// <param name="Ownership">域名归属筛选：owned 或 external；为空不筛选。</param>
+/// <param name="CollectionScope">引用的实际采集渠道范围。</param>
 public sealed record ArticleListFilter(string? Query = null, ArticleStatus? Status = null,
     ArticleSourceKind? SourceKind = null, ArticleMonitorStatus? MonitorStatus = null,
     Guid? CreatedBy = null, Guid? TagId = null, DateTimeOffset? CreatedFrom = null,
     DateTimeOffset? CreatedTo = null, string Sort = "created_desc", string? Cursor = null, int Limit = 20,
     Guid? PromptId = null, Guid? TargetId = null, ArticleStage? Stage = null, string? Language = null,
     bool OwnedOnly = false, int CitationDays = 30, bool? Cited = null, string? CitationEngine = null,
-    ArticleOwnershipFilter? Ownership = null);
+    ArticleOwnershipFilter? Ownership = null, string? CollectionScope = null);
 
 /// <summary>文章手工编辑请求。</summary>
 /// <param name="Title">接口字段。</param>

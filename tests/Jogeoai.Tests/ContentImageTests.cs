@@ -114,6 +114,7 @@ public sealed class ContentImageTests
         public Task<string> PutAsync(Guid tenantId, Guid versionId, Stream content, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task PutAtAsync(string objectKey, Stream content, CancellationToken cancellationToken = default) { Keys.Add(objectKey); return Task.CompletedTask; }
         public Task<Stream?> OpenReadAsync(string objectKey, CancellationToken cancellationToken = default) => Task.FromResult<Stream?>(null);
+        public Task<Stream?> OpenReadRangeAsync(string objectKey, long offset, long length, CancellationToken cancellationToken = default) => Task.FromResult<Stream?>(null);
         public Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default) => Task.CompletedTask;
     }
 }

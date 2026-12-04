@@ -62,7 +62,7 @@ verification, export personal browser cookies, or fabricate citations.
 
 ## 4. Authorized-page review: 2026-10-22
 
-The current quick-answer UI uses `.agent-chat__list__item--ai` as the
+The quick-answer UI reviewed on that date used `.agent-chat__list__item--ai` as the
 assistant scope, `.hyc-common-markdown` for the answer, and the answer-local
 `[aria-label="重新生成"]` control as positive completion evidence. Wait for the
 body to appear after the assistant placeholder, then require stable text and
@@ -74,8 +74,10 @@ Its source drawer is outside the assistant scope. The Yuanbao-specific reader
 opens that answer's control, requires the declared number of DOM source cards,
 reads public URLs from `.hyc-common-markdown__ref_card[data-url]`, and aligns
 optional titles from `.hyc-common-markdown__ref_card-title`. Duplicate URLs
-are deduplicated after validating the raw card count. A missing/incomplete
-source drawer, stale open drawer, or non-public card stops collection.
+are deduplicated after validating the raw card count. A reviewed plugin card with its
+plugin marker and an empty URL counts toward the drawer total. Only cards with a public
+source URL contribute links. An incomplete or stale drawer, or an ordinary card without
+a usable public link, fails collection.
 
 Close the drawer through `.agent-dialogue-references__close button`.
 The surrounding `.agent-dialogue-references__close` div is wider than the
@@ -84,12 +86,18 @@ synthetic fixture preserves this distinction and declares UTF-8 explicitly;
 otherwise routed HTML can misdecode the Chinese accessible labels and skip
 the source reader in tests.
 
-Answers are plain text. Search queries are not reliably exposed and are not
-submitted. Titles are best effort; the result contract drops unreadable,
-invalid, or over-512-character titles while retaining their URLs. Never
-report such omissions as absent sources.
+The current adapter formats the answer body as Markdown and appends visible goods and
+video cards. A failed conversion keeps the plain-text answer. Citation titles are optional
+and aligned with their URLs. Only declare `queriesNotExposed: true` in a reviewed
+contract when the page does not expose search terms.
 
 If a prompt has already been sent when a DOM check fails, inspect the matching
 history conversation and save the existing completed answer under the still
 valid lease. Do not call `collect()` or reserve another attempt for inspection.
 Preserve encrypted spool files until the control plane accepts the result.
+
+## Recorded collection on 2026-10-22
+
+Jogeoai run `f7d6bcaf-a645-4d3d-8f57-9263456385a9` completed ten approved
+Ulinktek questions on port 5260, with one attempt per task and ten completed analyses.
+That round stored plain-text answers and 263 citation URLs, 262 with titles.

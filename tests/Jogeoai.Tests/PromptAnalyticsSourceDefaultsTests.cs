@@ -44,6 +44,23 @@ public sealed class PromptAnalyticsSourceDefaultsTests
         Assert.Same(page, result.Value);
     }
 
+    [Fact]
+    public async Task APageTokenRetainsItsOriginalSourceScope()
+    {
+        var page = new AnalyticsPage<PromptPerformanceView>(null!, [], null);
+        var controller = Controller("?snapshotToken=v2.frozen&cursor=next", (_, args) =>
+        {
+            var request = Assert.IsType<AnalyticsFilterRequest>(args[2]);
+            Assert.Null(request.Providers);
+            Assert.Null(request.CaptureModes);
+            Assert.Null(request.EvidenceClasses);
+            Assert.Equal("v2.frozen", args[3]);
+            Assert.Equal("next", args[4]);
+            return Task.FromResult(page);
+        });
+        Assert.Equal(200, Assert.IsType<ObjectResult>(await controller.Prompts(Site, default)).StatusCode);
+    }
+
     [Theory]
     // 单一 Provider 时采集模式与证据类别仍取全集，豆包 API 的 api/api_response 不会被旧的 scraped 默认排除。
     [InlineData("?provider=doubao_api", new[] { "doubao_api" }, new[] { "api", "scraped" },

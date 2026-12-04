@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.Security.Cryptography;
 using System.Text.Json;
 using Jogeoai.Domain;
 using MySqlConnector;
@@ -62,7 +61,7 @@ public sealed partial class AnalyticsQueryStore
         var google = await LoadGoogleAsync(data.Snapshot, data.Facts, cancellationToken);
         var total = citations.LongCount();
         var core = AnalyticsProjector.Compute(data.Facts, data.Configuration).Metrics;
-        var multipleSources = data.Facts.Select(SourceKey).Distinct(StringComparer.Ordinal).Skip(1).Any();
+        var multipleSources = data.Snapshot.Filter.CollectionScope is null && data.Facts.Select(SourceKey).Distinct(StringComparer.Ordinal).Skip(1).Any();
         var sources = citations.GroupBy(c => c.Category).Select(g =>
             new CitationDistributionRow(g.Key, g.LongCount(), MetricRatio.Of(g.LongCount(), total)))
             .OrderByDescending(g => g.CitationEvents).ThenBy(g => g.Value, StringComparer.Ordinal).ToArray();
@@ -213,7 +212,7 @@ public sealed partial class AnalyticsQueryStore
             if (urlIds.TryGetValue(fact.Url, out var urlCollector)) urlCollector.Add(fact.Check.CheckId);
             if (domainIds.TryGetValue(fact.Domain, out var domainCollector)) domainCollector.Add(fact.Check.CheckId);
         }
-        var previousEvidenceSnapshot = await CreatePreviousSnapshotAsync(data.Snapshot,
+        var previousEvidenceSnapshot = await CreateDerivedSnapshotAsync(data.Snapshot,
             previousFilter, cancellationToken);
         var changes = selected.Select(s => new CitationChangeRow(s.Aggregate.Kind, s.Aggregate.Key, s.Change,
             s.Aggregate.CurrentEvents, s.Aggregate.PreviousEvents,
@@ -377,10 +376,10 @@ public sealed partial class AnalyticsQueryStore
         => citations.OrderByDescending(c => c.Check.CapturedAt).ThenBy(c => c.Check.CheckId)
             .Select(c => c.Title).FirstOrDefault(t => !string.IsNullOrWhiteSpace(t));
 
-    private async Task<Snapshot> CreatePreviousSnapshotAsync(Snapshot source,
+    private async Task<Snapshot> CreateDerivedSnapshotAsync(Snapshot source,
         AnalyticsFilter previousFilter, CancellationToken cancellationToken)
     {
-        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var token = NewSnapshotToken(previousFilter);
         var filterJson = JsonSerializer.Serialize(previousFilter);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);

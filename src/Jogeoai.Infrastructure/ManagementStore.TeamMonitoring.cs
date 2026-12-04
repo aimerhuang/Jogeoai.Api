@@ -17,13 +17,13 @@ public sealed partial class ManagementStore
     /// 校验后的团队单元格：<see cref="StoredMode"/> 为折叠后的模式（与 Provider 默认模式相同时为空，对应
     /// tenant_monitoring_default_cells.answer_mode 空串与 site_targets.answer_mode IS NULL），<see cref="Mode"/> 为解析后的模式。
     /// </summary>
-    internal sealed record NormalizedTeamCell(string Provider, string Engine, string? StoredMode, AnswerMode Mode, MonitoringFrequency Frequency)
+    internal sealed record NormalizedTeamCell(string Provider, string Engine, string? StoredMode, AnswerMode Mode, MonitoringFrequency Frequency, string? Device = null)
     {
-        internal string Signature => TeamMonitoringRules.Signature(Provider, Engine, StoredMode, Frequency);
+        internal string Signature => TeamMonitoringRules.Signature(Provider, Engine, StoredMode, Frequency, Device);
     }
 
     /// <summary>品牌已有的站点目标行（物化时沿用其地区）。</summary>
-    internal sealed record ExistingTargetRow(string Provider, string Engine, string Country, string Locale, bool Enabled);
+    internal sealed record ExistingTargetRow(string Provider, string Engine, string Country, string Locale, bool Enabled, string? Device = null);
 
     /// <summary>
     /// 团队单元格的纯函数校验（与品牌目标保存同一套 Provider / 引擎 / 回答模式 / 频率规则）：为空 400 MONITORING_TARGETS_REQUIRED；
@@ -50,7 +50,7 @@ public sealed partial class ManagementStore
             {
                 // An App cell is the App target on its fixed surface (CN / zh-CN / app): fast only, any of the five frequencies.
                 var app = NormalizeTarget(new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode,
-                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency));
+                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency, cell.Device));
                 result.Add(new(app.Write.Provider, app.Write.Engine, null, AppChannelDefinition.DefaultAnswerMode, app.Write.Frequency));
                 continue;
             }
@@ -58,18 +58,18 @@ public sealed partial class ManagementStore
                 ?? throw Error("TARGET_NOT_ALLOWED", "团队默认监控配置只能包含可参与每日监控的模型。", 400);
             // The same normalization as a site target on the provider's default surface: engine, mode and frequency rules.
             var normalized = NormalizeTarget(new SiteTargetWrite(definition.Provider, cell.Engine, definition.CaptureMode,
-                definition.DefaultCountry, definition.DefaultLocale, true, cell.AnswerMode, cell.Frequency));
+                definition.DefaultCountry, definition.DefaultLocale, true, cell.AnswerMode, cell.Frequency, cell.Device));
             result.Add(new(normalized.Write.Provider, normalized.Write.Engine, normalized.StoredMode,
-                AnswerModeSchema.ParseStored(normalized.StoredMode) ?? definition.DefaultAnswerMode, normalized.Write.Frequency));
+                AnswerModeSchema.ParseStored(normalized.StoredMode) ?? definition.DefaultAnswerMode, normalized.Write.Frequency, normalized.Write.Device));
         }
-        if (result.Select(c => (c.Provider, c.Engine, c.StoredMode)).Distinct().Count() != result.Count)
-            throw Error("DUPLICATE_TARGET", "同一模型的同一回答模式不可重复。", 400);
+        if (result.Select(c => (c.Provider, c.Engine, c.StoredMode, c.Device)).Distinct().Count() != result.Count)
+            throw Error("DUPLICATE_TARGET", "同一模型、设备和回答模式不可重复。", 400);
         return result.ToArray();
     }
 
     /// <summary>
     /// 把团队单元格物化为某个品牌的站点目标（design §4.2）：品牌已有同 provider + engine 的行时沿用其国家 / 语言（优先启用的行，
-    /// 再按国家、语言排序取第一行）；没有时 Cloro 取目录国家 + 品牌语言，其他 Provider 取其默认国家 / 语言。固定地区的 Provider
+    /// 同一设备优先，再按国家、语言排序取第一行）；没有时 Cloro 取目录国家 + 品牌语言，其他 Provider 取其默认国家 / 语言。固定地区的 Provider
     /// （豆包、DeepSeek、PackyAPI）始终取其固定地区。结果全部启用，按单元格顺序排列。
     /// App 单元格固定为 CN / zh-CN / app，不取品牌的地区和语言；目录里该平台的 App 入口已不可用时跳过该单元格，
     /// 除非品牌已经启用了它（<paramref name="enabledAppEngines"/>，design 3.4：已启用的目标保留）。
@@ -94,25 +94,26 @@ public sealed partial class ManagementStore
                 }
                 // App cells never take the brand's region or locale: the App surface is fixed.
                 result[i] = new SiteTargetWrite(cell.Provider, cell.Engine, AppChannelDefinition.CaptureMode,
-                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.Mode, cell.Frequency);
+                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.Mode, cell.Frequency, cell.Device);
                 continue;
             }
             var definition = AnswerProviderDefinition.TryGet(cell.Provider)!;
             var current = existing.Where(r => r.Provider == cell.Provider && r.Engine == cell.Engine)
-                .OrderByDescending(r => r.Enabled).ThenBy(r => r.Country, StringComparer.Ordinal).ThenBy(r => r.Locale, StringComparer.Ordinal)
+                .OrderByDescending(r => r.Device == cell.Device).ThenByDescending(r => r.Enabled)
+                .ThenBy(r => r.Country, StringComparer.Ordinal).ThenBy(r => r.Locale, StringComparer.Ordinal)
                 .FirstOrDefault();
             var (country, locale) = definition.PinnedSurface ? (definition.DefaultCountry, definition.DefaultLocale)
                 : current is not null ? (current.Country, current.Locale)
                 : definition == AnswerProviderDefinition.Cloro
                     ? (catalog?.FirstOrDefault(c => c.Provider == cell.Provider && c.Engine == cell.Engine)?.Country ?? definition.DefaultCountry, brandLocale)
                     : (definition.DefaultCountry, definition.DefaultLocale);
-            result[i] = new SiteTargetWrite(cell.Provider, cell.Engine, definition.CaptureMode, country, locale, true, cell.Mode, cell.Frequency);
+            result[i] = new SiteTargetWrite(cell.Provider, cell.Engine, definition.CaptureMode, country, locale, true, cell.Mode, cell.Frequency, cell.Device);
         }
         return skipped ? result.Where(target => target is not null).ToArray() : result;
     }
 
     // Identity of a team cell for the hidden-cell check: provider | engine | stored mode ('' = default), as stored in the cells table.
-    private static string HiddenCellKey(NormalizedTeamCell cell) => $"{cell.Provider}|{cell.Engine}|{cell.StoredMode ?? ""}";
+    private static string HiddenCellKey(NormalizedTeamCell cell) => $"{cell.Provider}|{cell.Engine}|{cell.StoredMode ?? ""}|{cell.Device ?? ""}";
 
     /// <summary>
     /// 团队默认配置的 20 个单元格上限（含保留的隐藏单元格）：团队保存时已存的、属于全系统停用模型的单元格原样保留
@@ -127,36 +128,38 @@ public sealed partial class ManagementStore
         if (hidden == 0) return null;
         return visible.Count(c => !MonitoringProviders.IsApp(c.Provider)) + hidden > MonitoringMatrix.MaxTargets
             ? Error("MONITORING_TOO_LARGE",
-                $"团队默认监控配置最多 {MonitoringMatrix.MaxTargets} 个单元格（含 {hidden} 个已在全系统停用、暂时隐藏但仍保留的单元格）。", 400)
+                $"团队默认监控配置最多 {MonitoringMatrix.MaxTargets} 个单元格（含 {hidden} 个因模型停用或渠道关闭而暂时隐藏、仍保留的单元格）。", 400)
             : null;
     }
 
     /// <summary>
-    /// 已保存的团队默认单元格中属于全系统停用模型的单元格（团队保存时原样保留的那些）；<paramref name="disabled"/> 为空时不查询。
+    /// 已保存的团队默认单元格中被排除（全系统停用的模型或已关闭的渠道）的单元格（团队保存时原样保留的那些）；
+    /// <paramref name="exclusion"/> 为空时不查询。
     /// <paramref name="locking"/> 为 true 时用 FOR UPDATE（团队保存事务内，调用方已锁 tenants 与 tenant_monitoring_defaults）。
     /// </summary>
     private static async Task<NormalizedTeamCell[]> KeptHiddenCellsAsync(MySqlConnection connection, MySqlTransaction? transaction,
-        Guid tenantId, IReadOnlySet<string> disabled, bool locking, CancellationToken cancellationToken)
+        Guid tenantId, CollectionExclusion exclusion, bool locking, CancellationToken cancellationToken)
     {
-        if (disabled.Count == 0) return [];
+        if (exclusion.IsEmpty) return [];
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         return (await Rows(connection, transaction,
-                "SELECT provider, engine, answer_mode, frequency FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant)"
+                $"SELECT provider, engine, answer_mode, frequency, {(deviceSchema ? "device" : "NULL")} FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant)"
                 + (locking ? " FOR UPDATE;" : ";"), cancellationToken, ("@tenant", tenantId.ToString())))
-            .Where(r => ModelVisibilityRules.IsDisabled(disabled, r[1]))
-            .Select(r => StoredCell(r[0], r[1], r[2], r[3])).OfType<NormalizedTeamCell>().ToArray();
+            .Where(r => exclusion.IsExcluded(r[1], r[0], r[4]))
+            .Select(r => StoredCell(r[0], r[1], r[2], r[3], r[4])).OfType<NormalizedTeamCell>().ToArray();
     }
 
     // Computed on use: static initializers across the partial files have no guaranteed order.
     private static NormalizedTeamCell[] BaselineCells => ValidateTeamCells([TeamMonitoringRules.Baseline]);
 
     private static TeamMonitoringCellView CellView(NormalizedTeamCell cell)
-        => new(cell.Provider, cell.Engine, TargetDisplayName(cell.Provider, cell.Engine), cell.Mode, cell.Frequency);
+        => new(cell.Provider, cell.Engine, TargetDisplayName(cell.Provider, cell.Engine), cell.Mode, cell.Frequency, CloroDeviceRules.ViewDevice(cell.Provider, cell.Device));
 
     private static IEnumerable<NormalizedTeamCell> InCatalogOrder(IEnumerable<NormalizedTeamCell> cells)
-        => cells.OrderBy(c => TeamMonitoringRules.CatalogOrder(c.Provider, c.Engine, c.Mode)).ThenBy(c => c.Frequency);
+        => cells.OrderBy(c => TeamMonitoringRules.CatalogOrder(c.Provider, c.Engine, c.Mode, c.Device)).ThenBy(c => c.Frequency);
 
     // A stored cell or target row as a normalized cell; null for a provider that is no longer registered.
-    private static NormalizedTeamCell? StoredCell(string provider, string engine, string? storedMode, string frequency)
+    private static NormalizedTeamCell? StoredCell(string provider, string engine, string? storedMode, string frequency, string? device)
     {
         // App cells and App target rows have no stored mode (fast only); an unreadable frequency reads as weekly (historical rows).
         if (MonitoringProviders.IsApp(provider))
@@ -165,7 +168,7 @@ public sealed partial class ManagementStore
         if (AnswerProviderDefinition.TryGet(provider) is not { } definition) return null;
         var stored = string.IsNullOrEmpty(storedMode) ? null : storedMode;
         return new(provider, engine, stored, AnswerModeSchema.ParseStored(stored) ?? definition.DefaultAnswerMode,
-            MonitoringFrequencyRules.TryParse(frequency, out var parsed) ? parsed : MonitoringFrequency.Daily);
+            MonitoringFrequencyRules.TryParse(frequency, out var parsed) ? parsed : MonitoringFrequency.Daily, CloroDeviceRules.Normalize(device));
     }
 
     /// <summary>
@@ -184,12 +187,12 @@ public sealed partial class ManagementStore
     /// 同一 provider + engine + 模式只保留一个频率（团队单元格每个只有一个频率，多个地区频率不同时取目录顺序中的第一个），
     /// 保证结果能原样保存、下发与物化。没有可用行时为空。
     /// </summary>
-    internal static NormalizedTeamCell[] MainBrandCells(IEnumerable<(string Provider, string Engine, string? Mode, string Frequency)> rows,
+    internal static NormalizedTeamCell[] MainBrandCells(IEnumerable<(string Provider, string Engine, string? Mode, string Frequency, string? Device)> rows,
         bool appOpen)
-        => InCatalogOrder(rows.Select(r => StoredCell(r.Provider, r.Engine, r.Mode, r.Frequency)).OfType<NormalizedTeamCell>()
+        => InCatalogOrder(rows.Select(r => StoredCell(r.Provider, r.Engine, r.Mode, r.Frequency, r.Device)).OfType<NormalizedTeamCell>()
                 .Where(c => appOpen || !MonitoringProviders.IsApp(c.Provider))
                 .DistinctBy(c => c.Signature))
-            .DistinctBy(c => (c.Provider, c.Engine, c.StoredMode))
+            .DistinctBy(c => (c.Provider, c.Engine, c.StoredMode, c.Device))
             .ToArray();
 
     /// <summary>
@@ -203,15 +206,16 @@ public sealed partial class ManagementStore
     private static async Task<TeamDefault> ReadTeamDefaultAsync(MySqlConnection connection,
         MySqlTransaction? transaction, Guid tenantId, bool locking, bool appOpen, CancellationToken cancellationToken)
     {
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         var suffix = locking ? " FOR SHARE;" : ";";
         var row = await Row(connection, transaction, "SELECT config_version FROM tenant_monitoring_defaults WHERE tenant_id = UUID_TO_BIN(@tenant)" + suffix,
             cancellationToken, ("@tenant", tenantId.ToString()));
         if (row is not null)
         {
             var cells = (await Rows(connection, transaction,
-                    "SELECT provider, engine, answer_mode, frequency FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant)" + suffix,
+                    $"SELECT provider, engine, answer_mode, frequency, {(deviceSchema ? "device" : "NULL")} FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant)" + suffix,
                     cancellationToken, ("@tenant", tenantId.ToString())))
-                .Select(r => StoredCell(r[0], r[1], r[2], r[3])).OfType<NormalizedTeamCell>()
+                .Select(r => StoredCell(r[0], r[1], r[2], r[3], r[4])).OfType<NormalizedTeamCell>()
                 .Where(c => appOpen || !MonitoringProviders.IsApp(c.Provider));
             var ordered = InCatalogOrder(cells).ToArray();
             // A saved configuration always has at least one cell; an emptied row set falls back to the baseline (still "saved").
@@ -226,9 +230,9 @@ public sealed partial class ManagementStore
             """ + suffix, cancellationToken, ("@tenant", tenantId.ToString()));
         if (main is null) return new(0, TeamMonitoringDefaultSource.Baseline, BaselineCells);
         var mainCells = MainBrandCells((await Rows(connection, transaction,
-                "SELECT provider, engine, answer_mode, frequency FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND enabled = TRUE"
+                $"SELECT provider, engine, answer_mode, frequency, {(deviceSchema ? "device" : "NULL")} FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND enabled = TRUE"
                 + suffix, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", main[0])))
-            .Select(r => (r[0], r[1], (string?)r[2], r[3])), appOpen);
+            .Select(r => (r[0], r[1], (string?)r[2], r[3], (string?)r[4])), appOpen);
         return mainCells.Length == 0
             ? new(0, TeamMonitoringDefaultSource.Baseline, BaselineCells)
             : new(0, TeamMonitoringDefaultSource.MainBrand, mainCells, Guid.Parse(main[0]), main[1]);
@@ -237,11 +241,11 @@ public sealed partial class ManagementStore
     private static async Task<IReadOnlyList<ExistingTargetRow>> ExistingTargetsAsync(MySqlConnection connection, MySqlTransaction? transaction,
         Guid tenantId, Guid siteId, bool forUpdate, CancellationToken cancellationToken)
         => (await Rows(connection, transaction,
-                "SELECT provider, engine, country, locale, enabled FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)"
+                $"SELECT provider, engine, country, locale, enabled, {(await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken) ? "device" : "NULL")} FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)"
                 + (forUpdate ? " FOR UPDATE;" : ";"),
                 cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString())))
             .Where(r => AnswerProviderDefinition.IsRegistered(r[0]))
-            .Select(r => new ExistingTargetRow(r[0], r[1], r[2], r[3], Bool(r[4]))).ToArray();
+            .Select(r => new ExistingTargetRow(r[0], r[1], r[2], r[3], Bool(r[4]), CloroDeviceRules.Normalize(r[5]))).ToArray();
 
     private static void EnsureInCatalog(IEnumerable<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog, bool appOpen,
         IReadOnlySet<string>? savedAppEngines)
@@ -279,8 +283,9 @@ public sealed partial class ManagementStore
         await TeamMonitoringSchema.RequireAsync(connection, null, cancellationToken);
         var appOpen = AppOpen(tenantId);
         var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, appOpen, cancellationToken);
-        // 057: cells of a model disabled system-wide are hidden (the stored rows are kept and merged back on save).
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
+        // 057 / 060: cells of a model disabled system-wide or of a closed channel are hidden (the stored rows are kept and merged
+        // back on save).
+        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
         // Same brand scope as GET /team/summary: active brands of the tenant ordered by creation.
         var brands = await Rows(connection, null, """
             SELECT BIN_TO_UUID(s.id), s.display_name, b.monitoring_follows_default, b.target_config_version
@@ -297,17 +302,18 @@ public sealed partial class ManagementStore
                 ("@app", appOpen ? PromptMonitoringIdentity.AppScheduleName : PromptMonitoringIdentity.ScheduleName)))
             .Select(r => Guid.Parse(r[0])).ToHashSet();
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken);
         var targets = (await Rows(connection, null, $"""
-                SELECT BIN_TO_UUID(site_id), provider, engine, {(migrated ? "answer_mode, frequency" : "NULL, 'daily'")}
+                SELECT BIN_TO_UUID(site_id), provider, engine, {(migrated ? "answer_mode, frequency" : "NULL, 'daily'")}, {(deviceSchema ? "device" : "NULL")}
                 FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND enabled = TRUE;
                 """, cancellationToken, ("@tenant", tenantId.ToString())))
-            .Select(r => (Site: Guid.Parse(r[0]), Cell: StoredCell(r[1], r[2], r[3], r[4])))
+            .Select(r => (Site: Guid.Parse(r[0]), Cell: StoredCell(r[1], r[2], r[3], r[4], r[5])))
             // design 6.1: no App cells for a tenant the App channel is not open for.
             .Where(r => r.Cell is not null && (appOpen || !MonitoringProviders.IsApp(r.Cell.Provider))
-                && !ModelVisibilityRules.IsDisabled(disabled, r.Cell.Engine))
+                && !exclusion.IsExcluded(r.Cell.Engine, r.Cell.Provider, r.Cell.Device))
             .ToLookup(r => r.Site, r => r.Cell!);
         return new TeamMonitoringConfigView(teamDefault.Version, false, teamDefault.Cells
-            .Where(c => !ModelVisibilityRules.IsDisabled(disabled, c.Engine)).Select(CellView).ToArray(), brands.Select(row =>
+            .Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).Select(CellView).ToArray(), brands.Select(row =>
         {
             var siteId = Guid.Parse(row[0]);
             // Several regions of one model collapse into one cell (the signature ignores country / locale).
@@ -322,15 +328,12 @@ public sealed partial class ManagementStore
     {
         var requested = InCatalogOrder(ValidateTeamCells(request?.Cells)).ToArray();
         var appOpen = AppOpen(tenantId);
-        // 057: cells of a model disabled system-wide are never written from a request: a stored one is kept as it is (merged back
-        // below), a new one is refused with 400 MODEL_DISABLED inside the transaction. Only the visible cells are checked here.
-        var disabled = await CurrentDisabledAsync(cancellationToken);
-        var cells = requested.Where(c => !ModelVisibilityRules.IsDisabled(disabled, c.Engine)).ToArray();
-        // A request made only of hidden cells (an old page) would leave the followers without any visible cell: refused like an
-        // empty request.
-        if (cells.Length == 0)
-            throw Error("MONITORING_TARGETS_REQUIRED", "团队默认监控配置至少需要 1 个未停用的模型。", 400);
-        var catalog = await TargetCatalogAsync(disabled, cancellationToken, tenantId);
+        // 057 / 060: cells of a model disabled system-wide or of a closed channel are never written from a request: a stored one is
+        // kept as it is (merged back below), a new one is refused with 400 MODEL_DISABLED / CHANNEL_DISABLED inside the
+        // transaction. Only the visible cells are checked here.
+        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var cells = requested.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
+        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         EnsureInCatalog(cells, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, cells, catalog, cancellationToken) : null);
         var affected = new List<Guid>();
         await using (var connection = database.CreateConnection())
@@ -352,23 +355,31 @@ public sealed partial class ManagementStore
                 cancellationToken, ("@tenant", tenantId.ToString()));
             if (request!.ExpectedVersion != (current is null ? 0u : uint.Parse(current[0])))
                 throw Error("CONFIG_VERSION_CONFLICT", "团队默认监控配置已变化，请刷新后重试。", 409);
-            // Stored cells of a model disabled system-wide: kept as they are by the DELETE below (only a saved default has any).
+            // Stored cells of a model disabled system-wide or of a closed channel: kept as they are by the DELETE below (only a
+            // saved default has any).
             var keptHidden = current is null ? []
-                : await KeptHiddenCellsAsync(connection, transaction, tenantId, disabled, true, cancellationToken);
-            var hidden = requested.Where(c => ModelVisibilityRules.IsDisabled(disabled, c.Engine)).ToArray();
+                : await KeptHiddenCellsAsync(connection, transaction, tenantId, exclusion, true, cancellationToken);
+            var hidden = requested.Where(c => exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
             if (hidden.Length > 0)
             {
                 // A hidden cell already in the saved default (an old page replaying it) is not an error; a new one is.
                 var newly = ModelVisibilityRules.NewlyEnabledHidden(hidden.Select(HiddenCellKey), keptHidden.Select(HiddenCellKey),
                     hidden.Select(HiddenCellKey).ToHashSet(StringComparer.Ordinal));
                 if (newly.Count > 0)
-                    throw ModelDisabled(hidden.Where(c => newly.Contains(HiddenCellKey(c), StringComparer.Ordinal)).Select(c => (string?)c.Engine));
+                    throw ExcludedError(hidden.Where(c => newly.Contains(HiddenCellKey(c), StringComparer.Ordinal))
+                        .Select(c => ((string?)c.Engine, (string?)c.Provider, c.Device)), exclusion);
             }
+            if (cells.Length == 0)
+                throw Error("MONITORING_TARGETS_REQUIRED", "团队默认监控配置至少需要 1 个未停用的模型。", 400);
             // The kept hidden cells stay in the saved default (and come back when the model is enabled again), so they count
             // toward the team's 20-cell limit; the followers are then written without any brand-level limit check.
             if (TeamHiddenLimitError(cells, keptHidden) is { } tooLarge) throw tooLarge;
-            // Stored cells of a model disabled system-wide are kept as they are (hidden, restored when it is enabled again).
-            var keptEngines = disabled.ToArray();
+            // Stored cells of a model disabled system-wide or of a closed channel are kept as they are (hidden, restored when it
+            // is enabled again): the DELETE only removes cells whose engine is enabled and whose provider is not in a closed channel.
+            var keptEngines = exclusion.DisabledEngines.ToArray();
+            var keptProviders = exclusion.DisabledProviders;
+            var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
+            if (!deviceSchema && requested.Any(c => c.Device is not null)) throw DeviceSchema.Missing();
             await Exec(connection, transaction, """
                 INSERT INTO tenant_monitoring_defaults (tenant_id, config_version, updated_by, created_at, updated_at)
                 VALUES (UUID_TO_BIN(@tenant), 1, UUID_TO_BIN(@user), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
@@ -377,15 +388,18 @@ public sealed partial class ManagementStore
             // A tenant the App channel is not open for cannot see or submit App cells: stored ones are left as they are.
             await Exec(connection, transaction, "DELETE FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant)"
                 + (appOpen ? "" : " AND provider <> @app")
-                + (keptEngines.Length == 0 ? ";" : $" AND engine NOT IN ({string.Join(", ", keptEngines.Select((_, i) => $"@kept{i}"))});"),
+                + (deviceSchema && exclusion.CloroAndroidDisabled ? " AND NOT (provider = 'cloro' AND device = 'android')" : "")
+                + (keptEngines.Length == 0 ? "" : $" AND engine NOT IN ({string.Join(", ", keptEngines.Select((_, i) => $"@kept{i}"))})")
+                + (keptProviders.Count == 0 ? ";" : $" AND provider NOT IN ({string.Join(", ", keptProviders.Select((_, i) => $"@keptProvider{i}"))});"),
                 cancellationToken, [("@tenant", tenantId.ToString()), ("@app", AppChannelDefinition.Provider),
-                    .. keptEngines.Select((engine, i) => ($"@kept{i}", (object?)engine))]);
+                    .. keptEngines.Select((engine, i) => ($"@kept{i}", (object?)engine)),
+                    .. keptProviders.Select((provider, i) => ($"@keptProvider{i}", (object?)provider))]);
             foreach (var cell in cells)
-                await Exec(connection, transaction, """
-                    INSERT INTO tenant_monitoring_default_cells (tenant_id, provider, engine, answer_mode, frequency)
-                    VALUES (UUID_TO_BIN(@tenant), @provider, @engine, @mode, @frequency);
+                await Exec(connection, transaction, $"""
+                    INSERT INTO tenant_monitoring_default_cells (tenant_id, provider, engine, answer_mode, frequency{(deviceSchema ? ", device" : "")})
+                    VALUES (UUID_TO_BIN(@tenant), @provider, @engine, @mode, @frequency{(deviceSchema ? ", @device" : "")});
                     """, cancellationToken, ("@tenant", tenantId.ToString()), ("@provider", cell.Provider), ("@engine", cell.Engine),
-                    ("@mode", cell.StoredMode ?? ""), ("@frequency", MonitoringFrequencyRules.ToStorage(cell.Frequency)));
+                    ("@device", cell.Device ?? ""), ("@mode", cell.StoredMode ?? ""), ("@frequency", MonitoringFrequencyRules.ToStorage(cell.Frequency)));
             // Locking read of the following brands (latest committed flags): a brand saved individually before this point is
             // skipped; one saved after it waits for these locks and then fails its version check (409).
             var followers = await Rows(connection, transaction, """
@@ -397,7 +411,7 @@ public sealed partial class ManagementStore
             {
                 var site = await LockSite(connection, transaction, tenantId, siteId, cancellationToken);
                 if (site[2] != "active") continue;
-                await ApplyTeamCellsAsync(connection, transaction, tenantId, siteId, site, cells, catalog, migrated, appOpen, disabled,
+                await ApplyTeamCellsAsync(connection, transaction, tenantId, siteId, site, cells, catalog, migrated, appOpen, exclusion,
                     cancellationToken);
                 affected.Add(siteId);
             }
@@ -413,9 +427,9 @@ public sealed partial class ManagementStore
     {
         if (request is null) throw Error("CONFIG_VERSION_REQUIRED", "缺少 expectedVersion。", 400);
         var appOpen = AppOpen(tenantId);
-        // 057: hidden cells of the default are skipped for this brand (its own rows of those models are kept as stored).
-        var disabled = await CurrentDisabledAsync(cancellationToken);
-        var catalog = await TargetCatalogAsync(disabled, cancellationToken, tenantId);
+        // 057 / 060: hidden cells of the default are skipped for this brand (its own rows of those models / channels are kept as stored).
+        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         await using (var connection = database.CreateConnection())
         {
             await connection.OpenAsync(cancellationToken);
@@ -433,7 +447,7 @@ public sealed partial class ManagementStore
             var cells = (await ReadTeamDefaultAsync(connection, transaction, tenantId, true, appOpen, cancellationToken)).Cells;
             if (!migrated && cells.Any(c => c.StoredMode is not null || c.Frequency != MonitoringFrequency.Daily))
                 throw AnswerModeSchema.Missing();
-            await ApplyTeamCellsAsync(connection, transaction, tenantId, siteId, site, cells, catalog, migrated, appOpen, disabled,
+            await ApplyTeamCellsAsync(connection, transaction, tenantId, siteId, site, cells, catalog, migrated, appOpen, exclusion,
                 cancellationToken);
             await Exec(connection, transaction, "UPDATE site_brand_settings SET monitoring_follows_default = 1 WHERE site_id = UUID_TO_BIN(@site);",
                 cancellationToken, ("@site", siteId.ToString()));
@@ -446,11 +460,11 @@ public sealed partial class ManagementStore
     // Materializes the cells for one locked brand and writes them through the single site-target write path (scope = monitoring).
     private static async Task ApplyTeamCellsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
         string[] site, IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog, bool migrated, bool appOpen,
-        IReadOnlySet<string> disabled, CancellationToken cancellationToken)
+        CollectionExclusion exclusion, CancellationToken cancellationToken)
     {
-        // 057: cells of a model disabled system-wide are not materialized (the catalog has no row for them); the brand's own rows
-        // of those models are kept exactly as stored by ApplySiteTargetsAsync.
-        cells = cells.Where(c => !ModelVisibilityRules.IsDisabled(disabled, c.Engine)).ToArray();
+        // 057 / 060: cells of a model disabled system-wide or of a closed channel are not materialized (the catalog has no row for
+        // them); the brand's own rows of those models / channels are kept exactly as stored by ApplySiteTargetsAsync.
+        cells = cells.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         // Same anchor zone as PUT /targets: the main plan's zone once it exists, otherwise the brand zone.
         var today = BrandLocalDate(await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(connection, transaction, tenantId, siteId,
             cancellationToken) ?? site[5], DateTimeOffset.UtcNow);
@@ -461,7 +475,7 @@ public sealed partial class ManagementStore
             ? await EnabledAppEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken) : null;
         var normalized = MaterializeCells(cells, existing, site[4], catalog, enabledApps).Select(NormalizeTarget).ToArray();
         await ApplySiteTargetsAsync(connection, transaction, tenantId, siteId, normalized, SiteTargetsScope.Monitoring, today, migrated,
-            appOpen, disabled, rejectNewlyEnabledHidden: false, cancellationToken);
+            appOpen, exclusion, rejectNewlyEnabledHidden: false, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -481,14 +495,14 @@ public sealed partial class ManagementStore
         // A team that never saved a default and whose main brand has no enabled monitoring cell keeps the historical baseline
         // path (single ChatGPT target) in the caller. A saved default or the main brand's cells are materialized.
         if (teamDefault.Source == TeamMonitoringDefaultSource.Baseline) return null;
-        // 057: hidden cells are not handed to the brand (the caller writes through the public save path).
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
-        var cells = teamDefault.Cells.Where(c => !ModelVisibilityRules.IsDisabled(disabled, c.Engine)).ToArray();
+        // 057 / 060: hidden cells are not handed to the brand (the caller writes through the public save path).
+        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        var cells = teamDefault.Cells.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var existing = await ExistingTargetsAsync(connection, null, tenantId, siteId, false, cancellationToken);
         if (existing.Any(r => r.Enabled)) return null;
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
-        return MaterializeCells(cells, existing, brand[2], await TargetCatalogAsync(disabled, cancellationToken, tenantId), enabledApps);
+        return MaterializeCells(cells, existing, brand[2], await TargetCatalogAsync(exclusion, cancellationToken, tenantId), enabledApps);
     }
 
     /// <inheritdoc />
@@ -496,19 +510,20 @@ public sealed partial class ManagementStore
         IReadOnlyList<TeamMonitoringCellWrite> cells, CancellationToken cancellationToken = default)
     {
         var appOpen = AppOpen(tenantId);
-        // 057: the estimate never counts a model disabled system-wide (its cells are ignored, not refused).
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
+        // 057 / 060: the estimate never counts a model disabled system-wide or a closed channel (its cells are ignored, not refused).
+        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
         var normalized = InCatalogOrder(ValidateTeamCells(cells, enforceMonitoringLimit: false))
-            .Where(c => !ModelVisibilityRules.IsDisabled(disabled, c.Engine)).ToArray();
-        var catalog = await TargetCatalogAsync(disabled, cancellationToken, tenantId);
+            .Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
+        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         EnsureInCatalog(normalized, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, normalized, catalog, cancellationToken) : null);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await TeamMonitoringSchema.RequireAsync(connection, null, cancellationToken);
+        if (cells.Any(c => CloroDeviceRules.IsAndroid(c.Device))) await DeviceSchema.RequireAsync(connection, null, cancellationToken);
         // Same team limit as the save: the stored hidden cells the save would keep count toward the 20 cells. Reported as a
         // per-brand MONITORING_TOO_LARGE blocker (like a draft over 20 cells), so the estimate and the save agree.
         var teamTooLarge = TeamHiddenLimitError(normalized,
-            await KeptHiddenCellsAsync(connection, null, tenantId, disabled, false, cancellationToken)) is not null;
+            await KeptHiddenCellsAsync(connection, null, tenantId, exclusion, false, cancellationToken)) is not null;
         var followers = await Rows(connection, null, """
             SELECT BIN_TO_UUID(s.id), s.display_name, b.default_locale
             FROM sites s JOIN site_brand_settings b ON b.site_id = s.id AND b.tenant_id = s.tenant_id

@@ -19,7 +19,7 @@ public sealed partial class AnalyticsQueryStore
     /// 汇总按它创建快照，其余入口按它校验快照里冻结的筛选。
     /// </summary>
     internal sealed record CitationChannelSources(CollectionChannel Channel, IReadOnlyList<string> Providers,
-        IReadOnlyList<string> CaptureModes)
+        IReadOnlyList<string> CaptureModes, string? CollectionScope = null, bool Implicit = false)
     {
         // API 口径：与增加 channel 参数之前写死的集合相同（八个默认 Provider、api 与 scraped）。
         private static readonly CitationChannelSources Api = new(CollectionChannel.Api, DefaultProviders, ["api", "scraped"]);
@@ -28,9 +28,14 @@ public sealed partial class AnalyticsQueryStore
             [AppChannelDefinition.CaptureMode]);
 
         /// <summary>解析 channel 参数（忽略首尾空白与大小写）：省略或空白为 api；只接受 api 与 app。</summary>
-        internal static CitationChannelSources Parse(string? channel)
+        internal static CitationChannelSources Parse(string? channel, string? collectionScope = null)
         {
-            if (string.IsNullOrWhiteSpace(channel)) return Api;
+            if (AnalyticsCollectionScope.Normalize(collectionScope) is { } scope)
+            {
+                if (channel is not null) throw Error("INVALID_FILTER", "channel 与 collectionScope 不能同时指定。", 400);
+                return new(CollectionChannel.Api, [], [], scope);
+            }
+            if (string.IsNullOrWhiteSpace(channel)) return Api with { Implicit = true };
             return AppContractNames.TryParse<CollectionChannel>(channel, out var parsed) && parsed is CollectionChannel.Api or CollectionChannel.App
                 ? parsed == CollectionChannel.App ? App : Api
                 : throw Error("INVALID_FILTER", "channel 仅支持 api 或 app。", 400);
@@ -46,7 +51,7 @@ public sealed partial class AnalyticsQueryStore
     public async Task<CitationDomainSummaryView> CitationDomainSummaryAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? snapshotToken, string? channel, CancellationToken cancellationToken = default)
     {
-        var sources = CitationChannelSources.Parse(channel);
+        var sources = CitationChannelSources.Parse(channel, request.CollectionScope);
         // Explicitly independent from the legacy cloro-only analytics defaults.
         var data = await PrepareCitationDomainsAsync(tenantId, siteId, CitationSummaryRequest(request, sources),
             snapshotToken, sources, cancellationToken);
@@ -55,14 +60,14 @@ public sealed partial class AnalyticsQueryStore
 
     private static AnalyticsFilterRequest CitationSummaryRequest(AnalyticsFilterRequest request, CitationChannelSources sources)
         => request with { Providers = sources.Providers, CaptureModes = sources.CaptureModes,
-            EvidenceClasses = ["api_response", "observed_surface", "unknown"], AggregationMode = "observed" };
+            EvidenceClasses = sources.CollectionScope is null ? ["api_response", "observed_surface", "unknown"] : [], AggregationMode = "observed" };
 
     /// <inheritdoc />
     public async Task<(CitationDomainMeta Meta, IReadOnlyList<CitationDomainSummaryRow> Domains, CitationDomainTypeIndex Dictionary)>
         CitationDomainsForRecommendationsAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
             CancellationToken cancellationToken = default)
     {
-        var sources = CitationChannelSources.Parse(null);
+        var sources = CitationChannelSources.Parse(null, request.CollectionScope);
         var data = await PrepareCitationDomainsAsync(tenantId, siteId, CitationSummaryRequest(request, sources),
             null, sources, cancellationToken, allowCoarseDictionary: true);
         return (data.Meta, data.Projection.Domains, data.Dictionary);
@@ -78,13 +83,13 @@ public sealed partial class AnalyticsQueryStore
     /// <inheritdoc />
     public async Task<CitationDomainSummaryPage> CitationDomainSummaryDomainsAsync(Guid tenantId, Guid siteId,
         string? snapshotToken, string? q, string? websiteCategory, string? ownership,
-        string? cursor, int limit, string? channel, CancellationToken cancellationToken = default)
+        string? cursor, int limit, string? channel, CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         RequireMonitoringSnapshot(snapshotToken);
         ValidateLimit(limit);
         var filter = NormalizeCitationDomainFilter(q, websiteCategory, ownership);
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(), snapshotToken,
-            CitationChannelSources.Parse(channel), cancellationToken);
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(Devices: devices, CollectionScope: collectionScope), snapshotToken,
+            CitationChannelSources.Parse(channel, collectionScope), cancellationToken);
         var scope = CitationScope(data.Meta, JsonSerializer.Serialize(filter));
         var offset = DecodeCursor(cursor, data.Base.Snapshot, "citation-summary-domains", scope);
         var rows = data.Projection.Domains.Where(r =>
@@ -111,15 +116,15 @@ public sealed partial class AnalyticsQueryStore
     /// <inheritdoc />
     public async Task<CitationDomainEvidencePage> CitationDomainSummaryEvidenceAsync(Guid tenantId, Guid siteId,
         string? snapshotToken, string domain, string? cursor, int limit, string? channel,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         RequireMonitoringSnapshot(snapshotToken);
         ValidateLimit(limit);
         // Input is the canonical key emitted by the row, not a fresh raw host.
         var host = CitationDomainRules.CanonicalHost(domain, alreadyCanonical: true);
         if (host is null) throw Error("INVALID_FILTER", "domain 必须是有效的规范化主机域名。", 400);
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(), snapshotToken,
-            CitationChannelSources.Parse(channel), cancellationToken);
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(Devices: devices, CollectionScope: collectionScope), snapshotToken,
+            CitationChannelSources.Parse(channel, collectionScope), cancellationToken);
         var scope = CitationScope(data.Meta, host);
         var offset = DecodeCursor(cursor, data.Base.Snapshot, "citation-summary-evidence", scope);
         var totals = data.Projection.Domains.FirstOrDefault(d => d.Domain == host);
@@ -186,11 +191,17 @@ public sealed partial class AnalyticsQueryStore
         AnalyticsFilterRequest request, string? token, CitationChannelSources sources, CancellationToken cancellationToken,
         Action<CitationDomainCountedEvent>? onCounted = null, bool allowCoarseDictionary = false)
     {
+        var inheritScope = sources.Implicit && token?.StartsWith(AnalyticsCollectionScope.SnapshotTokenPrefix, StringComparison.Ordinal) == true;
+        if (inheritScope) request = request with { Providers = null, CaptureModes = null, EvidenceClasses = null };
         var data = await PrepareDetailedAsync(tenantId, siteId, request, token, cancellationToken);
         var filter = data.Snapshot.Filter;
-        if (!filter.Providers.Order().SequenceEqual(sources.Providers.Order())
+        if (inheritScope) sources = CitationChannelSources.Parse(null, filter.CollectionScope);
+        if ((filter.CollectionScope is null || request.Devices is not null)
+            && !(NormalizeDevices(request.Devices) ?? []).SequenceEqual(filter.Devices ?? []))
+            throw Error("INVALID_FILTER", "设备筛选必须与域名汇总快照一致。", 400);
+        if (filter.CollectionScope != sources.CollectionScope || !filter.Providers.Order().SequenceEqual(sources.Providers.Order())
             || !filter.CaptureModes.Order().SequenceEqual(sources.CaptureModes.Order())
-            || !filter.EvidenceClasses.Order().SequenceEqual(new[] { "api_response", "observed_surface", "unknown" })
+            || !filter.EvidenceClasses.Order().SequenceEqual(sources.CollectionScope is null ? new[] { "api_response", "observed_surface", "unknown" } : Array.Empty<string>())
             || filter.PromptIds.Count > 0 || filter.PromptVersionIds.Count > 0 || filter.Tags.Count > 0
             || filter.Countries.Count > 0 || filter.Locales.Count > 0 || filter.SubjectIds.Count > 0
             || filter.Statuses.Count > 0 || filter.ModelVersions.Count > 0 || filter.ModelVersionUnavailable is not null
@@ -229,7 +240,17 @@ public sealed partial class AnalyticsQueryStore
         // ORDER BY e.check_id below is part of the accumulator's bounded-memory contract.
         await foreach (var item in ReadCitationDomainEventsAsync(snapshot, false, cancellationToken))
             accumulator.Add(item);
-        return (facts, accumulator.Complete(), integrityUnproven);
+        var projection = accumulator.Complete();
+        if (snapshot.Filter.CollectionScope is not null)
+        {
+            var eligible = facts.Where(f => CitationDomainRules.IsEligible(f, configuration)).ToArray();
+            projection = projection with { Metrics = projection.Metrics with
+            {
+                AnswersWithSources = eligible.LongCount(f => f.HasLinkedSource || f.HasUnlinkedSource),
+                AnswersWithOnlyUnlinkedSources = eligible.LongCount(f => !f.HasLinkedSource && f.HasUnlinkedSource)
+            }};
+        }
+        return (facts, projection, integrityUnproven);
     }
 
     /// <summary>
@@ -306,7 +327,7 @@ public sealed partial class AnalyticsQueryStore
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
+        await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(e.check_id), e.normalized_url, e.first_position
             FROM visibility_checks c
             JOIN analytics_check_arrivals ar ON ar.check_id = c.id
@@ -316,7 +337,7 @@ public sealed partial class AnalyticsQueryStore
               AND c.captured_at >= @from AND c.captured_at < @to
               AND ar.id <= @arrival AND a.completed_event_id <= @analysis
               AND c.status = 'succeeded' AND a.configuration_missing = FALSE
-              AND COALESCE(c.answer_present, c.answer IS NOT NULL AND TRIM(c.answer) <> '') = TRUE
+              AND {AnalyticsChannelSql.AnswerPresent("c", snapshot.Filter.CollectionScope)} = TRUE
             """ + (evidenceOrder ? " ORDER BY e.normalized_url, e.check_id;" : " ORDER BY e.check_id, e.normalized_url;"), connection);
         AddDetailFilter(command, snapshot);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

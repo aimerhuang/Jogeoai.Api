@@ -80,9 +80,10 @@ internal static class AppMonitoringEstimate
     /// <list type="bullet">
     /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (fast, the cell's frequency,
     /// weekly runs of that frequency, prompt count = prompts in scope that pass the App check);</item>
-    /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> counts prompts that
-    /// pass the check × weekly runs, only as far as they fit the platform capacity (<see cref="AppCapacityRules.ForBrand"/>,
-    /// fed with the weekly demand of <see cref="WeeklyDemand"/>);</item>
+    /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> counts every prompt
+    /// that passes the check × weekly runs, whether or not it fits the platform capacity; the capacity
+    /// (<see cref="AppCapacityRules.ForBrand"/>, fed with the weekly demand of <see cref="WeeklyDemand"/>) only fills
+    /// <c>platforms</c> (expectedUncollected) and <c>firstResultAt</c>;</item>
     /// <item>the top-level weekly figures are the sum of both; next slot, shortfall and blockers stay the API figures;</item>
     /// <item><c>firstResultAt</c> is the earliest next due App slot (09:11, or 21:11 for twice_daily, in <paramref name="zone"/>)
     /// of a cell that gets at least one check, now for an instant cell, null when no cell does.</item>
@@ -115,9 +116,10 @@ internal static class AppMonitoringEstimate
                 cell.Frequency, runs, eligible, CollectionChannel.App));
             platforms.Add(new AppPlatformEstimate(cell.Engine, platform.Capacity.WeeklyCapacity, platform.Capacity.WeeklyDemand,
                 platform.Capacity.ExpectedUncollected));
-            // One sample per check: the App cycle run always uses a sample count of 1. The capacity share is whole checks per
-            // week; when the whole weekly demand fits it the exact (possibly fractional) demand × runs is counted.
-            appChecks += Math.Min(demand * runs, platform.Scheduled);
+            // One sample per check: the App cycle run always uses a sample count of 1. The cost is the full demand (12-02: the
+            // configured cost, not capped by the capacity); a check that is not collected is released, so the shortfall shows
+            // only in the platform's expectedUncollected.
+            appChecks += demand * runs;
             if (platform.Scheduled > 0 && (cell.Instant ? nowUtc
                     : AppCycleCalendar.NextCycleStart(cell.Frequency, cell.Anchor, nowUtc, zone) is { } next ? AppCycleRules.LocalToUtc(next, zone)
                     : (DateTimeOffset?)null) is { } slot)

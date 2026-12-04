@@ -169,6 +169,20 @@ describe("App-channel control-plane contract (contract.md §9)", () => {
       appResultSubmissionSchema.safeParse({ ...validResult, ...patch }).success;
     expect(invalid({ sentAt: "2026-11-17T16:00:10.000+08:00" })).toBe(false);
     expect(invalid({ answerText: "   " })).toBe(false);
+    expect(invalid({ citations: [{ title: null, site: "日报", url: null, list: null }] })).toBe(
+      true,
+    );
+    expect(
+      invalid({
+        citations: [{ title: null, site: null, url: "https://news.example/a", list: null }],
+      }),
+    ).toBe(true);
+    expect(
+      invalid({ citations: [{ title: null, site: null, url: "http://127.0.0.1", list: null }] }),
+    ).toBe(false);
+    expect(invalid({ citations: [{ title: null, site: null, url: null, list: null }] })).toBe(
+      false,
+    );
     expect(invalid({ citationsStatus: "absent" })).toBe(false);
     expect(invalid({ citations: [], citationsStatus: "unreadable", citationsIssue: null })).toBe(
       false,

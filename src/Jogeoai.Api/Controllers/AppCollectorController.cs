@@ -186,9 +186,10 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
         if (request.Citations is { } submitted && submitted.Any(citation => citation is null)) throw Invalid("citations 不能包含空项。");
         return new AppResultCommand(nodeId, taskId, request.LeaseVersion, request.IdempotencyKey ?? "", request.CollectorBuildRevision ?? "",
             sentAt, completedAt, request.AnswerText ?? "",
-            (request.Citations ?? []).Select(citation => new AppResultCitation(citation.Title ?? "", citation.Site, citation.Url, citation.List)).ToArray(),
+            (request.Citations ?? []).Select(citation => new AppResultCitation(citation.Title, citation.Site, citation.Url, citation.List)).ToArray(),
             citationsStatus, request.CitationsIssue, webSearch, deepThinking, request.SearchState?.SearchQueries,
-            device.DeviceId ?? "", device.AndroidVersion ?? "", device.Abi, app.Package ?? "", app.Version ?? "", request.ScreenshotSha256);
+            device.DeviceId ?? "", device.AndroidVersion ?? "", device.Abi, app.Package ?? "", app.Version ?? "", request.ScreenshotSha256,
+            request.SearchState?.QueryAvailability, request.CitationsPartial);
     }
 
     /// <summary>
@@ -374,13 +375,14 @@ public sealed record AppFailureResponse(AppBindingStatus BindingStatus, AppBindi
 /// <param name="Device">采集时的设备信息。</param>
 /// <param name="App">采集时的 App 信息。</param>
 /// <param name="ScreenshotSha256">完成截图文件的 SHA-256（64 位十六进制）；截图本身不上传。没有截图时为 null。</param>
+/// <param name="CitationsPartial">采集端已知仅上报部分来源时为 true；旧端默认 false。</param>
 public sealed record AppResultRequest(string? NodeId, string? TaskId, int LeaseVersion, string? IdempotencyKey, string? CollectorBuildRevision,
     DateTimeOffset? SentAt, DateTimeOffset? CompletedAt, string? AnswerText, IReadOnlyList<AppResultCitationRequest>? Citations,
     string? CitationsStatus, string? CitationsIssue = null, AppResultSearchStateRequest? SearchState = null, AppResultDeviceRequest? Device = null,
-    AppResultAppRequest? App = null, string? ScreenshotSha256 = null);
+    AppResultAppRequest? App = null, string? ScreenshotSha256 = null, bool CitationsPartial = false);
 
 /// <summary>App 回答里的一条引用来源，只含界面上展示的内容。</summary>
-/// <param name="Title">来源标题，1–512 个字符。</param>
+/// <param name="Title">可选来源标题，最多 512 个字符。只显示站点名或可用链接时可留空。</param>
 /// <param name="Site">站点名，最多 255 个字符；界面没有展示时为 null。</param>
 /// <param name="Url">来源 URL，最多 2048 个字符；界面没有展示时为 null，不推测、不补全。</param>
 /// <param name="List">来源所在的列表（例如 cited）：小写字母开头的 1–20 个小写字母、数字或下划线；界面只有一个列表时可以为 null。</param>
@@ -390,7 +392,9 @@ public sealed record AppResultCitationRequest(string? Title, string? Site = null
 /// <param name="WebSearch">联网搜索：on、off 或 unknown。</param>
 /// <param name="DeepThinking">深度思考：on、off 或 unknown。</param>
 /// <param name="SearchQueries">界面上展示的搜索词，最多 32 条，每条 1–500 个字符；为 null 表示没有读取。</param>
-public sealed record AppResultSearchStateRequest(string? WebSearch, string? DeepThinking, IReadOnlyList<string>? SearchQueries = null);
+/// <param name="QueryAvailability">搜索词读取证据，available、empty、not_exposed、unreadable 或 unknown；旧节点省略。</param>
+public sealed record AppResultSearchStateRequest(string? WebSearch, string? DeepThinking, IReadOnlyList<string>? SearchQueries = null,
+    string? QueryAvailability = null);
 
 /// <summary>采集时的设备信息。样本上的设备标识取自租约的绑定；这里的 deviceId 只保留在原始提交里。</summary>
 /// <param name="DeviceId">设备标识（AVD 名称），1–128 个字符。</param>

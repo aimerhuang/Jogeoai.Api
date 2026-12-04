@@ -97,36 +97,110 @@ internal static class AutomaticMonitoringSelection
     /// One materialized automatic-monitoring slot: <see cref="Current"/> is the plan snapshot written back to the schedule,
     /// <see cref="Selected"/> the frozen slot selection, <see cref="SkipCode"/> non-null when the slot is skipped.
     /// </summary>
-    internal sealed record SlotPlan(CollectionScheduleSelection Current, CollectionScheduleSelection Selected, string? SkipCode);
+    internal sealed record SlotPlan(CollectionScheduleSelection Current, CollectionScheduleSelection Selected, string? SkipCode,
+        string? ChannelMessage = null);
 
     /// <summary>
     /// Plans a slot of the 09:01 main or the 00:05 night schedule. <paramref name="reference"/> supplies the known (legacy
     /// activation) target keys and the sample count: the main plan's own snapshot for both kinds, so a night slot follows the
     /// main plan's membership. The main plan snapshot keeps every configured cell; the night plan only twice_daily cells.
     /// The slot itself only takes cells due on <paramref name="slotLocalDate"/> (the slot's original local date). When the
-    /// frequency filter alone empties an otherwise valid slot, it is skipped as <see cref="NotDueCode"/>.
+    /// frequency filter alone empties an otherwise valid slot, it is skipped as <see cref="NotDueCode"/>. When open Cloro Android
+    /// cells alone push the plan over the per-round limit, the slot runs without them (<see cref="CloroAndroidOverLimitMessage"/>).
     /// </summary>
     internal static SlotPlan PlanSlot(MonitoringSlotKind kind, CollectionScheduleSelection reference,
-        IReadOnlyList<MonitoringPromptScope> prompts, IReadOnlyList<Target> targets, DateOnly slotLocalDate, DateTimeOffset nominalSlot)
+        IReadOnlyList<MonitoringPromptScope> prompts, IReadOnlyList<Target> targets, DateOnly slotLocalDate, DateTimeOffset nominalSlot,
+        CollectionExclusion? exclusion = null)
     {
         var planTargets = kind == MonitoringSlotKind.Night
             ? targets.Where(t => t.Frequency == MonitoringFrequency.TwiceDaily).ToArray()
             : targets.ToArray();
         var knownKeys = reference.Targets.Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
-        var pendingActivation = planTargets.Any(t => t.EnabledAt is null && !knownKeys.Contains(CollectionIdentity.TargetKey(t.Value)));
+        var androidGate = exclusion?.CloroAndroidOnly;
         var current = Select(prompts,
             planTargets.Where(t => t.EnabledAt is not null || knownKeys.Contains(CollectionIdentity.TargetKey(t.Value))).ToArray(), reference);
+        // Keep the complete brand configuration for reopening. A closed Android cell, including one added by migration 063,
+        // cannot consume capacity in this slot or keep desktop cells waiting for its activation.
+        var (selected, skip) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot, androidGate);
+        // Open Cloro Android cells (e.g. backfilled by 063, or reopened after prompts were added while the switch was closed) that
+        // alone push the plan over the per-round limit leave this slot instead of skipping it; Current keeps them for later slots.
+        // Every other oversized plan keeps the original result. A slot left without anything to collect once they are dropped
+        // (e.g. only the Android cells are due today) is skipped for that reason, never as MONITORING_TOO_LARGE.
+        if (skip == TooLargeCode && OverLimitOnlyByCloroAndroid(CollectionChannelRules.WithoutExcluded(current, androidGate)))
+        {
+            var (fitted, fittedSkip) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot,
+                CloroAndroidExcluded);
+            var dropped = selected.SkipCode is null && selected.Selection.Targets.Any(IsCloroAndroid);
+            if (fittedSkip is null)
+                return new(current, fitted.Selection, null, dropped ? selected.NoteMessage + CloroAndroidOverLimitMessage : selected.NoteMessage);
+            // The gate's own closed-channel skip message is never shown; other skips use the materializer's default text.
+            return new(current, fitted.Selection, fittedSkip, fittedSkip == NotDueCode && dropped ? CloroAndroidOverLimitNotDueMessage : null);
+        }
+        return new(current, selected.Selection, skip, skip is null ? selected.NoteMessage : skip == selected.SkipCode ? selected.SkipMessage : null);
+    }
+
+    // The slot selection and skip under one Android gate: closed (or capacity-dropped) Cloro Android cells neither count for
+    // the plan validity nor keep the slot waiting for their activation.
+    private static (ModelSelectionTrim Selected, string? Skip) EvaluateSlot(MonitoringSlotKind kind, CollectionScheduleSelection reference,
+        IReadOnlyList<MonitoringPromptScope> prompts, Target[] planTargets, IReadOnlySet<string> knownKeys, CollectionScheduleSelection current,
+        DateOnly slotLocalDate, DateTimeOffset nominalSlot, CollectionExclusion? androidGate)
+    {
+        var pendingActivation = planTargets.Any(t => t.EnabledAt is null && !knownKeys.Contains(CollectionIdentity.TargetKey(t.Value))
+            && androidGate?.IsExcluded(t.Value) != true);
         var due = planTargets.Where(t => MonitoringFrequencyRules.IsDue(t.Frequency, t.Anchor, slotLocalDate, kind)).ToArray();
-        var selected = Select(prompts, due, reference, nominalSlot);
-        var skip = pendingActivation ? "MONITORING_ACTIVATION_PENDING" : InvalidReason(current);
+        var selected = CollectionChannelRules.Trim(Select(prompts, due, reference, nominalSlot), androidGate);
+        var skip = pendingActivation ? "MONITORING_ACTIVATION_PENDING" : InvalidReason(CollectionChannelRules.WithoutExcluded(current, androidGate));
         if (skip is null)
         {
-            skip = InvalidReason(selected);
+            skip = selected.SkipCode ?? InvalidReason(selected.Selection);
             if (skip == "MONITORING_SELECTION_EMPTY" && due.Length < planTargets.Length
-                && InvalidReason(Select(prompts, planTargets, reference, nominalSlot)) is null)
+                && InvalidReason(CollectionChannelRules.WithoutExcluded(Select(prompts, planTargets, reference, nominalSlot), androidGate)) is null)
                 skip = NotDueCode;
         }
-        return new(current, selected, skip);
+        return (selected, skip);
+    }
+
+    private const string TooLargeCode = "MONITORING_TOO_LARGE";
+
+    // Excludes every Cloro Android target (the same predicate as the closed cloro_android switch); used only as a slot gate,
+    // its closed-channel note is never shown.
+    private static readonly CollectionExclusion CloroAndroidExcluded = CollectionExclusion.Create(null, [CollectionChannelSwitch.CloroAndroid]);
+
+    /// <summary>
+    /// Slot note appended when Cloro Android targets were dropped because they alone push the plan over the per-round limit
+    /// (<see cref="MonitoringMatrix.MaxTargets"/> targets or <see cref="MonitoringMatrix.MaxChecks"/> checks); the rest of the slot
+    /// runs normally. The completed slot records it under <see cref="CollectionChannelRules.TargetsSkippedCode"/>.
+    /// </summary>
+    internal const string CloroAndroidOverLimitMessage =
+        "Cloro 手机 App（安卓）目标加入后超过每轮监控上限（20 个目标或 1000 次检测），本时隙跳过安卓目标（未提交、未预留其积分），其余目标照常采集。";
+
+    /// <summary>Skip message of a <see cref="NotDueCode"/> slot whose only due cells were Cloro Android targets dropped for capacity.</summary>
+    internal const string CloroAndroidOverLimitNotDueMessage =
+        "Cloro 手机 App（安卓）目标加入后超过每轮监控上限（20 个目标或 1000 次检测），本时隙跳过安卓目标；其余目标本时隙没有按采集频率到期，未提交，也未预留积分。";
+
+    /// <summary>A Cloro target on the Android (mobile web) device.</summary>
+    internal static bool IsCloroAndroid(CloroVisibilityTarget target)
+        => CollectionChannelRules.SwitchChannel(target.Provider, target.Device) == CollectionChannelSwitch.CloroAndroid;
+
+    /// <summary>
+    /// The plan is over the per-round limit, contains Cloro Android targets and fits once they are removed. The caller passes
+    /// the plan after the Android switch gate (closed Android targets already removed).
+    /// </summary>
+    internal static bool OverLimitOnlyByCloroAndroid(CollectionScheduleSelection plan)
+    {
+        if (InvalidReason(plan) != TooLargeCode) return false;
+        var trimmed = MonitoringMatrix.WithoutTargets(plan, IsCloroAndroid);
+        return !ReferenceEquals(trimmed, plan) && InvalidReason(trimmed) is null;
+    }
+
+    /// <summary>
+    /// The plan part a slot validates and reserves capacity for: closed Cloro Android targets never count, and open ones are
+    /// dropped when they alone push the plan over the limit (see <see cref="PlanSlot"/>). Otherwise the gated plan unchanged.
+    /// </summary>
+    internal static CollectionScheduleSelection CapacitySelection(CollectionScheduleSelection plan, CollectionExclusion? exclusion)
+    {
+        var gated = CollectionChannelRules.WithoutExcluded(plan, exclusion?.CloroAndroidOnly);
+        return OverLimitOnlyByCloroAndroid(gated) ? MonitoringMatrix.WithoutTargets(gated, IsCloroAndroid) : gated;
     }
 
     /// <summary>The slot key's original local date (yyyyMMdd prefix of <see cref="CollectionScheduleCalendar.LocalSlotKey"/>).</summary>
@@ -198,9 +272,10 @@ internal static class AutomaticMonitoringSelection
         // Every registered API answer provider (cloro, doubao_api, deepseek_api) takes part in automatic monitoring.
         // The stored non-default answer mode is part of the target (and its key); NULL is the provider default.
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, tx, ct);
+        var hasDevice = await DeviceSchema.IsMigratedAsync(connection, tx, ct);
         await using var query = Scoped(connection, tx, $"""
             SELECT BIN_TO_UUID(id), provider, engine, locale, country, monitoring_enabled_at,
-                   {(migrated ? "answer_mode, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')" : "NULL, 'daily', NULL")}
+                   {(migrated ? "answer_mode, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')" : "NULL, 'daily', NULL")}, {(hasDevice ? "device" : "NULL")}
             FROM site_targets WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site)
               AND enabled=TRUE AND provider IN ({string.Join(", ", AnswerProviderDefinition.All.Select((_, i) => $"@provider{i}"))}) ORDER BY id
             """ + (forUpdate ? " FOR UPDATE;" : ";"), tenant, site);
@@ -210,7 +285,7 @@ internal static class AutomaticMonitoringSelection
         await using var reader = await query.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) result.Add(new(Guid.Parse(reader.GetString(0)),
             StoredTarget(reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4),
-                reader.IsDBNull(6) ? null : reader.GetString(6)),
+                reader.IsDBNull(6) ? null : reader.GetString(6), reader.IsDBNull(9) ? null : reader.GetString(9)),
             reader.IsDBNull(5) ? null : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc)),
             MonitoringFrequencyRules.TryParse(reader.IsDBNull(7) ? null : reader.GetString(7), out var frequency) ? frequency : MonitoringFrequency.Daily,
             reader.IsDBNull(8) ? null : DateOnly.ParseExact(reader.GetString(8), "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture)));
@@ -219,9 +294,9 @@ internal static class AutomaticMonitoringSelection
 
     // Folds the default mode to null (byte-identical keys and hashes). A stored mode the provider no longer supports is
     // kept verbatim so the run creation reports ANSWER_MODE_UNSUPPORTED instead of silently collecting another mode.
-    internal static CloroVisibilityTarget StoredTarget(string provider, string engine, string locale, string country, string? answerMode)
+    internal static CloroVisibilityTarget StoredTarget(string provider, string engine, string locale, string country, string? answerMode, string? device = null)
     {
-        var target = new CloroVisibilityTarget(provider, engine, locale, country, "{}", answerMode);
+        var target = new CloroVisibilityTarget(provider, engine, locale, country, "{}", answerMode, device);
         return AnswerModeRules.TryNormalize(target, out var normalized) ? normalized : target;
     }
 

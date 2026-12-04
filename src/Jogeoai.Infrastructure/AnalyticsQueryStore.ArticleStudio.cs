@@ -5,17 +5,18 @@ namespace Jogeoai.Infrastructure;
 
 public sealed partial class AnalyticsQueryStore
 {
-    /// <summary>全来源口径：全部 Provider、两种采集模式与三类证据（与 AnalyticsController.AllSourcesFilter 相同）。</summary>
-    internal static AnalyticsFilterRequest AllSourcesRequest(DateTimeOffset from, DateTimeOffset to, IReadOnlyList<Guid>? promptIds)
-        => new(From: from, To: to, Providers: DefaultProviders, CaptureModes: ["api", "scraped"],
+    /// <summary>提问来源的采集口径。新版按实际渠道筛选，省略时沿用旧版来源集合。</summary>
+    internal static AnalyticsFilterRequest AllSourcesRequest(DateTimeOffset from, DateTimeOffset to, IReadOnlyList<Guid>? promptIds, string? scope = null)
+        => scope is not null ? new(From: from, To: to, PromptIds: promptIds, CollectionScope: scope)
+            : new(From: from, To: to, Providers: DefaultProviders, CaptureModes: ["api", "scraped"],
             EvidenceClasses: ["api_response", "observed_surface", "unknown"], PromptIds: promptIds);
 
     /// <inheritdoc />
     public async Task<PromptCitedSourcesView> TopCitedUrlsForPromptAsync(Guid tenantId, Guid siteId, Guid promptId,
-        DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken cancellationToken = default)
+        DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken cancellationToken = default, string? collectionScope = null)
     {
         ValidateLimit(limit);
-        var data = await PrepareDetailedAsync(tenantId, siteId, AllSourcesRequest(from, to, [promptId]), null, cancellationToken);
+        var data = await PrepareDetailedAsync(tenantId, siteId, AllSourcesRequest(from, to, [promptId], collectionScope), null, cancellationToken);
         var citations = (await LoadCitationsAsync(data.Snapshot, data.Facts, cancellationToken))
             .Where(citation => citation.Check.PromptId == promptId).ToArray();
         return BuildPromptCitedSources(citations.Select(citation => new PromptCitationFact(citation.Hash, citation.Url,

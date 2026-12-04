@@ -45,10 +45,11 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
         if (appChannel?.Value.IsOpen(tenantId) != true || !await AppChannelSchema.IsMigratedAsync(c, t, ct))
             return new AppCollectionStatusView(false, []);
 
-        // 057: platforms of models disabled system-wide are hidden here like everywhere on the user side (cached read).
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, ct);
+        // 057 / 060: platforms of models disabled system-wide, and every platform while the App channel is closed, are hidden here
+        // like everywhere on the user side (cached read).
+        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, ct);
         var targets = (await AppMonitoringPlan.TargetsAsync(c, t, tenantId, siteId, ct))
-            .Where(target => !ModelVisibilityRules.IsDisabled(disabled, target.Value.Engine))
+            .Where(target => !exclusion.IsExcluded(target.Value))
             .OrderBy(target => Position(target.Value.Engine)).ToArray();
         var plan = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(id), enabled, time_zone FROM collection_schedules

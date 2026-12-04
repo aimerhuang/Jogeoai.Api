@@ -281,7 +281,7 @@ public sealed class MonitoringAnswerDetailTests
             "analysis", "matchesListFilters", "mentionState", "citationAttribution", "resultQuality", "modelVersionUnavailable",
             "brandMetrics", "reputationSentiment", "answerMode",
             // App 渠道任务（11-16）新增：采集模式、渠道、App 块与没有 URL 的引用。
-            "captureMode", "channel", "app", "sourcesWithoutUrl" };
+            "captureMode", "channel", "device", "app", "sourcesWithoutUrl" };
         Assert.Equal(expected.Order(), json.RootElement.EnumerateObject().Select(p => p.Name).Order());
         Assert.Equal(detail.Answer!.Text, json.RootElement.GetProperty("answer").GetProperty("text").GetString());
         Assert.Equal(new[] { "domain", "position", "title", "url" },

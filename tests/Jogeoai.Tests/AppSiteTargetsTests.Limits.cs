@@ -145,9 +145,9 @@ public sealed partial class AppSiteTargetsTests
         Assert.Equal(["cloro:chatgpt", "cloro:gemini", "deepseek_api:deepseek", $"{last.Provider}:{last.Engines[0]}",
             .. AppChannelDefinition.Engines.Select(engine => $"app_collector:{engine}")], ordered);
         // Existing providers keep their keys; an unknown provider still sorts after everything, the App segment included.
-        Assert.Equal((0, 0, 0), TeamMonitoringRules.CatalogOrder("cloro", "chatgpt", AnswerMode.Fast));
-        Assert.Equal((AnswerProviderDefinition.All.Count, 0, 0), TeamMonitoringRules.CatalogOrder("app_collector", "doubao", AnswerMode.Fast));
-        Assert.Equal((int.MaxValue, int.MaxValue, 0), TeamMonitoringRules.CatalogOrder("domestic_collector", "doubao", AnswerMode.Fast));
+        Assert.Equal((0, 0, 0, 0), TeamMonitoringRules.CatalogOrder("cloro", "chatgpt", AnswerMode.Fast));
+        Assert.Equal((AnswerProviderDefinition.All.Count, 0, 0, 0), TeamMonitoringRules.CatalogOrder("app_collector", "doubao", AnswerMode.Fast));
+        Assert.Equal((int.MaxValue, int.MaxValue, 0, 0), TeamMonitoringRules.CatalogOrder("domestic_collector", "doubao", AnswerMode.Fast));
     }
 
     [Fact]

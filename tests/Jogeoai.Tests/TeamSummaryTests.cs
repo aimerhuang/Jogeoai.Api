@@ -208,6 +208,26 @@ public sealed class TeamSummaryTests
     }
 
     [Fact]
+    public async Task AllChannelTeamSummaryIncludesBrandsAfterTheFirstHundred()
+    {
+        var created = DateTimeOffset.UtcNow.AddYears(-1);
+        BrandView Brand(int index) => new(Guid.NewGuid(), $"Brand {index}", null, [], [], "CN", "zh-CN", "UTC",
+            "active", 1, created.AddMinutes(index), created);
+        var firstPage = Enumerable.Range(1, 100).Select(Brand).ToArray();
+        var last = Brand(101);
+        var fixture = new Fixture(firstPage, [last]);
+        fixture.Metrics[last.SiteId] = new(Core(4, 5), null, new RankingMetric(null, 0, 0, null),
+            null, Exposure(80), null, 1, null);
+        var request = new TeamSummaryRequest(CollectionScope: "all");
+        var result = await fixture.Query.SummaryAsync(fixture.TenantId, Guid.NewGuid(), request);
+        Assert.Equal(101, result.Totals.Brands);
+        Assert.Equal(last.SiteId, result.Brands[^1].SiteId);
+        Assert.NotNull(result.Brands[^1].MentionRate.Current);
+        var legacy = await fixture.Query.SummaryAsync(fixture.TenantId, Guid.NewGuid(), new TeamSummaryRequest());
+        Assert.Equal(100, legacy.Totals.Brands);
+    }
+
+    [Fact]
     public async Task NoActiveBrandsYieldsAnEmptySummaryInTheDefaultZone()
     {
         var f = new Fixture([]);
@@ -227,11 +247,13 @@ public sealed class TeamSummaryTests
         internal Dictionary<Guid, AnalyticsFilterRequest> Filters { get; } = [];
         internal TeamSummaryQuery Query { get; }
 
-        internal Fixture(IReadOnlyList<BrandView> brands)
+        internal Fixture(IReadOnlyList<BrandView> brands, IReadOnlyList<BrandView>? nextBrands = null)
         {
             var management = Proxy<IManagementStore>((method, args) => method switch
             {
-                nameof(IManagementStore.ListBrandsAsync) => Task.FromResult(new CursorPage<BrandView>(brands, null)),
+                nameof(IManagementStore.ListBrandsAsync) => Task.FromResult(args![1] is null
+                    ? new CursorPage<BrandView>(brands, nextBrands is null ? null : "second")
+                    : new CursorPage<BrandView>(nextBrands!, null)),
                 nameof(IManagementStore.SummarizePromptsAsync) => Task.FromResult(new PromptSummaryView(9, 7, 1)),
                 nameof(IManagementStore.CountPromptGroupsAsync) => Task.FromResult(2),
                 nameof(IManagementStore.ListCompetitorsAsync) => Task.FromResult(new CursorPage<CompetitorView>(

@@ -23,13 +23,11 @@ Never, in any configuration:
 
 A challenge is resolved only by the operator, by hand, in that account's profile window.
 
-The pool needs a control plane that implements the account-pool endpoints added in this
-repository (`/internal/collector/eligibility`, `/failures`, `/session-events`, profile-aware
-leases) and migration `0016_session_profiles_and_challenge_cooldown.sql`. As of 2026-10-28 only
-this repository's API does. The production control plane, Jogeoai (`127.0.0.1:5260`), does not
-yet; implementing the same contract there is a follow-up, and the attended two-account smoke
-runs against Jogeoai after that. Single-account runs without `COLLECTOR_SESSION_PROFILE_ID` work
-against any of them unchanged.
+Before enabling the pool, verify that the target control plane supports profile-aware
+leases, eligibility, failure reports and session events under `/internal/collector/`.
+This repository implements them with migration
+`0016_session_profiles_and_challenge_cooldown.sql`. Confirm the deployed Jogeoai
+API supports the same contract before an attended run against it.
 
 ## Concepts
 
@@ -101,7 +99,7 @@ pnpm db:platforms resume --platform doubao --region cn
   `--probe-offline` (min, 1–1440: how long a probe failure keeps an account out of the
   fairness queue).
   Omitted options keep their current value. The region must be the platform's region.
-- Every operator command writes a health event.
+- Changes to profile or platform dispatch state write health events. The list commands only read state.
 
 `profiles list` reports per profile: `status`, `cooldownUntil`, `hourlyQuota`, `dailyQuota`,
 `minIntervalSeconds`, `consecutiveChallenges`, `lastLeasedAt`, `lastSeenAt`, `leasedLastHour`,

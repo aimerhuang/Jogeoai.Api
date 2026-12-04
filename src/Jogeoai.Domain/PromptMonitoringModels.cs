@@ -105,9 +105,11 @@ public sealed record MonitoringTargetsEstimateRequest(IReadOnlyList<SiteTargetWr
 /// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。App 单元格只数通过进入 App 渠道检查的提问。</param>
 /// <param name="Channel">单元格所属渠道：api 或 app。只在草稿含已启用的 App 单元格时出现（此时每个单元格都带）；没有 App 单元格时不出现，
 /// 响应与引入 App 渠道之前完全相同。</param>
+/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engine, AnswerMode AnswerMode,
     MonitoringFrequency Frequency, decimal WeeklyRuns, int PromptCount,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CollectionChannel? Channel = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CollectionChannel? Channel = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>
 /// 品牌监控目标草稿的每周与下一轮检测、积分预估；与每日监控使用同一检测矩阵、提问平台范围交集与积分单价。

@@ -61,7 +61,7 @@ public sealed class ArticleStudioService(
             try
             {
                 engineCount = (await analytics.TopCitedUrlsForPromptAsync(tenantId, siteId, prompt.PromptId, now.AddDays(-30), now, 1,
-                    cancellationToken)).EngineCount;
+                    cancellationToken, "all")).EngineCount;
             }
             catch (CollectorStoreException) { engineCount = 0; }
             var existing = await studio.GetLatestStudioArticleAsync(tenantId, siteId, prompt.PromptId, cancellationToken);
@@ -227,7 +227,7 @@ public sealed class ArticleStudioService(
             // LeaderboardAsync rejects multi-source populations, so read the share-of-voice source groups
             // (one projection per provider|captureMode|evidenceClass) and add the per-subject counts.
             var view = await analytics.ShareOfVoiceAsync(tenantId, siteId,
-                AnalyticsQueryStore.AllSourcesRequest(now.AddDays(-7), now, [promptId]), null, 100, cancellationToken);
+                AnalyticsQueryStore.AllSourcesRequest(now.AddDays(-7), now, [promptId], "all"), null, 100, cancellationToken);
             foreach (var group in (view.SourceGroups ?? new Dictionary<string, VoiceProjection>()).Values)
             {
                 eligible += group.Metrics.EligibleChecks;

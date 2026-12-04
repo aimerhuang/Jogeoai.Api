@@ -72,17 +72,17 @@ public sealed class TeamMonitoringConfigTests
     [Fact]
     public void MainBrandCellsAreNormalizedDeduplicatedAndInCatalogOrder()
     {
-        (string, string, string?, string)[] rows =
+        (string, string, string?, string, string?)[] rows =
         [
-            ("packy_kimi", "kimi", "", "weekly"),
-            ("doubao_api", "doubao", "fast", "daily"),
-            ("doubao_api", "doubao", "", "every_three_days"),     // default mode (deep) is stored as NULL / empty
-            ("cloro", "chatgpt", "", "daily"),                    // US
-            ("cloro", "chatgpt", "", "daily"),                    // JP: same signature, collapses
-            ("cloro", "chatgpt", "", "weekly"),                   // GB: same model and mode, another frequency → dropped
-            ("domestic_collector", "doubao", "", "daily"),        // not a monitoring provider
-            ("retired_provider", "x", "", "daily"),               // no longer registered
-            ("app_collector", "doubao", "", "weekly"),
+            ("packy_kimi", "kimi", "", "weekly", null),
+            ("doubao_api", "doubao", "fast", "daily", null),
+            ("doubao_api", "doubao", "", "every_three_days", null),     // default mode (deep) is stored as NULL / empty
+            ("cloro", "chatgpt", "", "daily", null),                    // US
+            ("cloro", "chatgpt", "", "daily", null),                    // JP: same signature, collapses
+            ("cloro", "chatgpt", "", "weekly", null),                   // GB: same model and mode, another frequency → dropped
+            ("domestic_collector", "doubao", "", "daily", null),        // not a monitoring provider
+            ("retired_provider", "x", "", "daily", null),               // no longer registered
+            ("app_collector", "doubao", "", "weekly", null),
         ];
         var open = ManagementStore.MainBrandCells(rows, appOpen: true);
         Assert.Equal(["cloro|chatgpt||daily", "doubao_api|doubao|fast|daily", "doubao_api|doubao||every_three_days", "packy_kimi|kimi||weekly",
@@ -90,8 +90,8 @@ public sealed class TeamMonitoringConfigTests
         Assert.Equal([AnswerMode.Fast, AnswerMode.Fast, AnswerMode.Deep, AnswerMode.Fast, AnswerMode.Fast], open.Select(c => c.Mode));
         // A tenant the App channel is not open for never gets App cells; nothing usable → empty (the caller falls back to the baseline).
         Assert.DoesNotContain(ManagementStore.MainBrandCells(rows, appOpen: false), c => c.Provider == "app_collector");
-        Assert.Empty(ManagementStore.MainBrandCells([("domestic_collector", "doubao", null, "daily")], appOpen: true));
-        Assert.Empty(ManagementStore.MainBrandCells([("app_collector", "kimi", null, "weekly")], appOpen: false));
+        Assert.Empty(ManagementStore.MainBrandCells([("domestic_collector", "doubao", null, "daily", null)], appOpen: true));
+        Assert.Empty(ManagementStore.MainBrandCells([("app_collector", "kimi", null, "weekly", null)], appOpen: false));
         // The result is a valid team default: it passes the save validation unchanged and materializes without duplicates.
         var writes = open.Select(c => new TeamMonitoringCellWrite(c.Provider, c.Engine, c.Mode, c.Frequency)).ToArray();
         Assert.Equal(open.Select(c => c.Signature), ManagementStore.ValidateTeamCells(writes).Select(c => c.Signature));

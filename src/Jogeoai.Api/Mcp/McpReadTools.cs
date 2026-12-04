@@ -79,7 +79,7 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
             var snapshot = Normalize(snapshotToken);
             var page = await queries.PromptsAsync(caller.TenantId, siteId, Filter(brand, from, to, snapshot),
                 snapshot, Normalize(cursor), size, null, cancellationToken);
-            RequireNoAppScope(page.Meta.Filters);
+            RequireMcpScope(page.Meta.Filters);
             return new McpPromptPage(McpWindow.Of(page.Meta), page.Items.Select(item => new McpPromptItem(item.PromptId,
                 item.PromptVersionId, item.PromptSnapshot, item.Source, item.CheckCount, item.EligibleChecks, item.BrandMentions,
                 item.Visibility, item.OwnCitationRate, item.LastCapturedAt)).ToArray(), page.NextCursor);
@@ -105,6 +105,35 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
                 view.BrandVisibility, view.Comparison.PreviousBrandVisibility, view.Comparison.VisibilityPercentagePointDifference,
                 view.Latency.AverageMs, view.StatusCounts, view.Quality.FailedChecks, view.Quality.NoAnswerChecks,
                 view.Quality.PendingAnalysisChecks);
+        });
+    }
+
+    /// <summary>在同一快照下读取各采集渠道的可见性、口碑、真实搜索词和来源覆盖。</summary>
+    [McpServerTool(Name = "get_collection_analytics", ReadOnly = true, Destructive = false, Idempotent = true, OpenWorld = false)]
+    [Description("读取品牌的全渠道汇总，含历史已停用模型，可按 App、API 或网页筛选。返回合并分子分母、口碑判定状态、搜索词和来源覆盖。" + RangeNote)]
+    public Task<McpCollectionAnalytics> GetCollectionAnalytics(
+        [Description("品牌（站点）ID，来自 list_sites。")] Guid siteId,
+        [Description("渠道，all 全部、app 原生 App、api 模型接口、web 网页。")] string collectionScope = "all",
+        [Description("起始日期或时间。")] string? from = null,
+        [Description("结束日期或时间。")] string? to = null,
+        CancellationToken cancellationToken = default)
+    {
+        var caller = Caller();
+        return McpToolAudit.RunAsync(logger, caller, "get_collection_analytics", siteId, async () =>
+        {
+            var brand = await RequireSiteAsync(caller, siteId, cancellationToken);
+            var (start, end) = McpScope.Range(from, to, brand.TimeZone, DateTimeOffset.UtcNow);
+            if (collectionScope is not ("all" or "app" or "api" or "web"))
+                throw new CollectorStoreException("INVALID_FILTER", "采集渠道应为 all、app、api 或 web。", 400);
+            var request = new AnalyticsFilterRequest(From: start, To: end, TimeZone: brand.TimeZone, CollectionScope: collectionScope);
+            var citations = await queries.CitationDomainSummaryAsync(caller.TenantId, siteId, request, null, cancellationToken);
+            var token = citations.Meta.SnapshotToken;
+            var overview = await queries.OverviewAsync(caller.TenantId, siteId, request, token, cancellationToken);
+            var reputation = await queries.ReputationAsync(caller.TenantId, siteId, request, token, "range", cancellationToken);
+            var search = await queries.FanOutAsync(caller.TenantId, siteId, request, token, cancellationToken);
+            return new McpCollectionAnalytics(McpWindow.Of(overview.Meta), collectionScope, McpCoreMetrics.Of(overview.Metrics),
+                overview.Meta.PendingAnalysisChecks, overview.Meta.FailedAnalysisChecks, reputation.Metrics,
+                search.Metrics, citations.Metrics, overview.Meta.AnswerCountsByChannel);
         });
     }
 
@@ -136,7 +165,7 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
             var page = await queries.MonitoringRecordsAsync(caller.TenantId, siteId,
                 Filter(brand, from, to, snapshot, provider, engine, promptId), snapshot, Normalize(cursor), size,
                 Normalize(search), Normalize(mention), cancellationToken);
-            RequireNoAppScope(page.Meta.Filters);
+            RequireMcpScope(page.Meta.Filters);
             return new McpRecordPage(McpWindow.Of(page.Meta), page.Items.Select(Record).ToArray(), page.NextCursor, page.TotalCount);
         });
     }
@@ -233,7 +262,7 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
             var snapshot = Normalize(snapshotToken);
             var page = await queries.CitationDomainsAsync(caller.TenantId, siteId, Filter(brand, from, to, snapshot),
                 snapshot, Normalize(cursor), size, cancellationToken);
-            RequireNoAppScope(page.Meta.Filters);
+            RequireMcpScope(page.Meta.Filters);
             return new McpCitationDomainPage(McpWindow.Of(page.Meta), page.Items.Select(row => new McpCitationDomainItem(row.Domain,
                 row.CitationEvents, row.Share, row.CheckCount, row.PromptCount, row.FirstSeen, row.LastSeen, row.Ownership,
                 row.SourceCategory)).ToArray(), page.NextCursor);
@@ -256,14 +285,14 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
     /// <param name="snapshotToken">读取使用的快照令牌。</param>
     public static McpRecordDetail Detail(MonitoringAnswerDetailView detail, string snapshotToken)
     {
-        var (answer, truncated, length) = TruncateAnswer(detail.Answer?.Text);
+        var (answer, truncated, length) = TruncateAnswer(detail.Answer?.OriginalText ?? detail.Answer?.Text);
         var citations = detail.Citations.OrderBy(citation => citation.Position)
             .Take(MaxCitations).Select(citation => new McpCitation(citation.Position, citation.Url, citation.Title, citation.Domain)).ToArray();
         return new McpRecordDetail(detail.SiteId, detail.CheckId, detail.RunId, detail.PromptId, detail.PromptSnapshot,
             detail.Provider, detail.Engine, detail.ModelVersion, detail.Country, detail.Locale, detail.Status, detail.CapturedAt,
             detail.AnswerPresent, answer, truncated, length, detail.WebQueries.Take(MaxWebQueries).ToArray(), detail.QueryAvailability,
             citations, detail.Citations.Count > MaxCitations, detail.MentionState, McpBrandMetrics.Of(detail.BrandMetrics),
-            detail.ErrorCode, snapshotToken);
+            detail.ErrorCode, snapshotToken, detail.Device);
     }
 
     /// <summary>把可见性视图映射为工具输出；跨来源时合并指标、趋势与切片为空。</summary>
@@ -303,18 +332,28 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
     public static McpRecordItem Record(MonitoringRecordView row)
         => new(row.CheckId, row.CapturedAt, row.Provider, row.Engine, row.DisplayName, row.ModelVersion, row.PromptId,
             row.PromptSnapshot, row.AnswerSummary, row.AnswerPresent, row.BrandMentioned, row.MentionState, row.CheckStatus,
-            row.AnalysisStatus, row.CitationCount, McpBrandMetrics.Of(row.BrandMetrics));
+            row.AnalysisStatus, row.CitationCount, McpBrandMetrics.Of(row.BrandMetrics), row.Device);
 
     /// <summary>MCP 只读工具不提供 App 口径时的拒绝说明（400 INVALID_FILTER，工具错误为 invalid_argument）。</summary>
     public const string AppScopeRefused = "MCP 只读工具不提供 App 口径。";
 
-    // A snapshot token frozen by the web app for the App view (captureMode=app, provider=app_collector) is refused after
-    // the store has resolved it: the frozen filter is only known then.
-    private static void RequireNoAppScope(AnalyticsFilter filters)
+    /// <summary>
+    /// MCP 只读工具不接受按设备筛选的快照令牌时的拒绝说明（400 INVALID_FILTER，工具错误为 invalid_argument）。
+    /// </summary>
+    public const string DeviceScopeRefused = "MCP 只读工具按合并全部设备的口径统计，不接受按设备筛选的快照令牌，请改用未按设备筛选的快照。";
+
+    // A snapshot token frozen by the web app for the App view (captureMode=app, provider=app_collector) or for one device
+    // (device=desktop / android) is refused after the store has resolved it: the frozen filter is only known then. MCP
+    // reports the merged-device scope and McpWindow carries no device, so a device token would silently narrow the metrics.
+    private static void RequireMcpScope(AnalyticsFilter filters)
     {
+        if (filters.CollectionScope is not null)
+            throw new CollectorStoreException("INVALID_FILTER", "此工具使用旧统计口径，请重新取得列表快照。", 400);
         if (filters.CaptureModes.Contains(AppChannelDefinition.CaptureMode, StringComparer.OrdinalIgnoreCase)
             || filters.Providers.Any(MonitoringProviders.IsApp))
             throw new CollectorStoreException("INVALID_FILTER", AppScopeRefused, 400);
+        if (filters.Devices is { Count: > 0 })
+            throw new CollectorStoreException("INVALID_FILTER", DeviceScopeRefused, 400);
     }
 
     private McpCallerContext Caller()

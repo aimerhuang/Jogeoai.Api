@@ -7,8 +7,10 @@ namespace Jogeoai.Domain;
 /// <param name="Provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；省略时统计全部。</param>
 /// <param name="Engine">可选引擎；省略时统计全部。</param>
 /// <param name="SiteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
+/// <param name="Device">设备筛选，省略为全部；desktop 为网页端，android 为 Cloro 安卓。</param>
+/// <param name="CollectionScope">实际采集渠道 all、app、api 或 web；缺省为旧口径。</param>
 public sealed record TeamSummaryRequest(DateTimeOffset? From = null, DateTimeOffset? To = null, string? TimeZone = null,
-    string? Provider = null, string? Engine = null, Guid? SiteId = null);
+    string? Provider = null, string? Engine = null, Guid? SiteId = null, string? Device = null, string? CollectionScope = null);
 
 /// <summary>本期与上一期的指标及差值；任一侧不可用时差值为空。</summary>
 /// <param name="Current">本期值。</param>
@@ -46,11 +48,14 @@ public sealed record TeamBrandTarget(string Provider, string Engine, string Disp
 /// <param name="ExposureIndustryRank">行业曝光排名；暂未提供，恒为空。</param>
 /// <param name="MentionIndustryRank">行业提及排名；暂未提供，恒为空。</param>
 /// <param name="RankingIndustryRank">行业平均排名名次；暂未提供，恒为空。</param>
+/// <param name="ObservedPlatforms">新版口径本期实际观测到的模型，含历史已停用模型。</param>
 public sealed record TeamBrandRow(Guid SiteId, string Name, string? PrimaryDomain,
     PeriodMetric MentionRate, PeriodMetric Exposure, PeriodMetric AverageRanking, PeriodMetric MonitoredPrompts,
     int EnabledPromptCount, int PromptGroupCount, int CompetitorCount, TeamBrandArticles Articles,
     IReadOnlyList<TeamBrandTarget> EnabledTargets,
-    int? IndustryRank = null, int? ExposureIndustryRank = null, int? MentionIndustryRank = null, int? RankingIndustryRank = null);
+    int? IndustryRank = null, int? ExposureIndustryRank = null, int? MentionIndustryRank = null, int? RankingIndustryRank = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    IReadOnlyList<TeamBrandTarget>? ObservedPlatforms = null);
 
 /// <summary>汇总采用的时间范围。</summary>
 /// <param name="From">本期起点（含）。</param>
@@ -84,8 +89,10 @@ public sealed record TeamSummaryView(TeamSummaryRange Range, IReadOnlyList<TeamB
 /// <param name="PreviousExposure">上一期曝光分数。</param>
 /// <param name="MonitoredPrompts">本期有合格回答的去重提问数。</param>
 /// <param name="PreviousMonitoredPrompts">上一期有合格回答的去重提问数。</param>
+/// <param name="ObservedPlatforms">本期实际有观测记录的模型，包括已停用的历史模型。</param>
 public sealed record BrandPeriodMetrics(CoreMetrics Current, CoreMetrics? Previous, RankingMetric Ranking, RankingMetric? PreviousRanking,
-    ExposureScore Exposure, ExposureScore? PreviousExposure, int MonitoredPrompts, int? PreviousMonitoredPrompts);
+    ExposureScore Exposure, ExposureScore? PreviousExposure, int MonitoredPrompts, int? PreviousMonitoredPrompts,
+    IReadOnlyList<TeamBrandTarget>? ObservedPlatforms = null);
 
 /// <summary>团队汇总的纯函数：时间范围、环比差值、行组装与引擎去重。</summary>
 public static class TeamSummaryProjector
@@ -156,7 +163,7 @@ public static class TeamSummaryProjector
             metrics is null ? Unavailable(reason) : Exposure(metrics),
             metrics is null ? Unavailable(reason) : AverageRanking(metrics),
             metrics is null ? Unavailable(reason) : MonitoredPrompts(metrics),
-            enabledPromptCount, promptGroupCount, competitorCount, articles, enabledTargets);
+            enabledPromptCount, promptGroupCount, competitorCount, articles, enabledTargets, ObservedPlatforms: metrics?.ObservedPlatforms);
     }
 
     /// <summary>文章计数：总数剔除已归档，追踪中取阶段计数。</summary>

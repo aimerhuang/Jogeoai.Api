@@ -244,6 +244,8 @@ public sealed class GeminiAnswerPersistenceSqlTests
         var detail = (await analytics.MonitoringAnswerDetailAsync(f.Tenant, f.Site, row.CheckId, first.Meta.SnapshotToken, null))!;
         Assert.Equal("已保存问题", detail.PromptSnapshot);
         Assert.Equal("保存的答案", detail.Answer!.Text);
+        Assert.Equal("原始回答\n第二段", detail.Answer.OriginalText);
+        Assert.Equal(detail.Answer, (await f.Runs.GetCheckAsync(f.Tenant, row.CheckId))!.Answer);
         Assert.True(detail.ModelVersionUnavailable);
         Assert.Equal("unknown", detail.MentionState);
         Assert.Equal(JsonSerializer.Serialize(row.ResultQuality), JsonSerializer.Serialize(detail.ResultQuality));
@@ -399,7 +401,7 @@ public sealed class GeminiAnswerPersistenceSqlTests
             lease = await Lease(check);
             var answer = new CloroAnswerSnapshot("cloro", engine, "scraped", "observed_surface", engine,
                 "保存的答案", true, [new("https://github.com/a", "github.com", null, 1), new("https://github.com/a", "github.com", "第二行", 2)],
-                [], JsonSerializer.SerializeToElement(new { text = "保存的答案" }), DateTimeOffset.UtcNow, "cloro-v2",
+                [], JsonSerializer.SerializeToElement(new { text = "原始回答\n第二段", markdown = "保存的答案" }), DateTimeOffset.UtcNow, "cloro-v2",
                 QueryAvailability: "not_exposed", ResultQuality: new(false, false, new("available", "complete", 2, 2, 0, 0, 0, [])));
             await Runs.CompleteTaskAsync(lease, "gemini-sql", answer, 5);
         }

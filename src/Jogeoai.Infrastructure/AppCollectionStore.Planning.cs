@@ -31,7 +31,7 @@ public sealed partial class AppCollectionStore
     /// </summary>
     internal static async Task<PairPlan> PlanPairsAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid siteId,
         CollectionScheduleSelection selection, DateTimeOffset coveredAtUtc, CancellationToken ct,
-        Func<string, DateTimeOffset?>? coverBound = null)
+        Func<string, CoverWindow?>? coverBound = null)
     {
         var (tenant, site) = (tenantId.ToString(), siteId.ToString());
         PairPlan Stop(CycleOutcome outcome) => new([], [], [], [], [], [], [], null, outcome);
@@ -43,11 +43,12 @@ public sealed partial class AppCollectionStore
             .Select(engine => AutomaticMonitoringSelection.StoredTarget(AppChannelDefinition.Provider, engine,
                 AppChannelDefinition.Locale, AppChannelDefinition.Country, null))
             .ToArray();
-        // 057: platforms of models disabled system-wide produce no pair (read in the caller's transaction, uncached). The cycle run
-        // and the instant-slot decision share this function, so neither queues nor plans a disabled platform; nothing left
-        // skips as MONITORING_SELECTION_EMPTY. Tasks already queued for it are not cancelled.
-        var disabled = await ModelVisibilityStore.ReadDisabledAsync(c, t, ct);
-        if (disabled.Count > 0) targets = targets.Where(target => !ModelVisibilityRules.IsDisabled(disabled, target.Engine)).ToArray();
+        // 057 / 060: platforms of models disabled system-wide produce no pair, and a closed App channel produces none at all (read
+        // in the caller's transaction, uncached). The cycle run and the instant-slot decision share this function, so neither
+        // queues nor plans an excluded platform; nothing left skips as MONITORING_SELECTION_EMPTY. Tasks already queued for it
+        // are not cancelled.
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(c, t, ct);
+        if (!exclusion.IsEmpty) targets = targets.Where(target => !exclusion.IsExcluded(target)).ToArray();
         if (selection.PromptIds.Count == 0 || targets.Length == 0) return Stop(Skip(AppMonitoringPlan.SelectionEmptyCode));
 
         var brand = await QuerySingleAsync(c, t, """
@@ -116,24 +117,30 @@ public sealed partial class AppCollectionStore
     /// after a frequency is raised (weekly → daily) the long deadline of a task queued under the old frequency no longer holds
     /// the pair back, and the new frequency applies at once (11-30-monitoring-unified-frequency, Q3; the pair may be collected
     /// once more during the change). Weekly platforms have no bound, so their coverage is exactly the rule before.
+    /// A bounded platform's task also has to be created at or after <see cref="CoverWindow.CreatedFrom"/>
+    /// (<see cref="AppCycleRules.CoverCreatedFromUtc"/>): a task left by an earlier cycle under the old frequency does not count
+    /// even when its deadline happens to equal the bound (12-02: a weekly task queued 11-26 ending 12-03 09:11, the bound of a
+    /// daily slot on 12-02, skipped that whole day as MONITORING_ALREADY_COLLECTED).
     /// </summary>
     internal static async Task<HashSet<(Guid PromptId, string Platform)>> CoveredPairsAsync(MySqlConnection c, MySqlTransaction? t,
-        Guid tenantId, Guid siteId, DateTimeOffset atUtc, CancellationToken ct, Func<string, DateTimeOffset?>? coverBound = null)
+        Guid tenantId, Guid siteId, DateTimeOffset atUtc, CancellationToken ct, Func<string, CoverWindow?>? coverBound = null)
     {
         List<object> parameters = [("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
             ("@channel", AppChannelDefinition.CollectorChannel), ("@at", atUtc.UtcDateTime)];
         var bound = "";
         var bounds = coverBound is null ? []
-            : AppChannelDefinition.Engines.Select(engine => (Engine: engine, Bound: coverBound(engine))).Where(item => item.Bound is not null).ToArray();
+            : AppChannelDefinition.Engines.Select(engine => (Engine: engine, Window: coverBound(engine))).Where(item => item.Window is not null).ToArray();
         if (bounds.Length > 0)
         {
-            // A bounded platform's task counts only up to its bound; every other platform is unbounded, as before.
+            // A bounded platform's task counts only up to its bound and only from this cycle; every other platform is unbounded.
             bound = $"AND (task.platform_code NOT IN ({string.Join(", ", bounds.Select((_, i) => $"@p{i}"))}) OR "
-                + string.Join(" OR ", bounds.Select((_, i) => $"(task.platform_code = @p{i} AND task.deadline_at <= @d{i})")) + ")";
+                + string.Join(" OR ", bounds.Select((_, i) =>
+                    $"(task.platform_code = @p{i} AND task.deadline_at <= @d{i} AND task.created_at >= @c{i})")) + ")";
             for (var i = 0; i < bounds.Length; i++)
             {
                 parameters.Add(($"@p{i}", bounds[i].Engine));
-                parameters.Add(($"@d{i}", bounds[i].Bound!.Value.UtcDateTime));
+                parameters.Add(($"@d{i}", bounds[i].Window!.DeadlineBound.UtcDateTime));
+                parameters.Add(($"@c{i}", bounds[i].Window!.CreatedFrom.UtcDateTime));
             }
         }
         return (await QueryRowsAsync(c, t, $"""
@@ -175,8 +182,21 @@ public sealed partial class AppCollectionStore
     /// platform's deadline in this slot (<see cref="DeadlineFunc"/>) when its target is not weekly; null (unbounded, the rule
     /// before 11-30-monitoring-unified-frequency) for a weekly target or a platform without an enabled target.
     /// </summary>
-    internal static Func<string, DateTimeOffset?> CoverBoundFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences)
+    internal static Func<string, CoverWindow?> CoverBoundFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences)
         => engine => cadences.TryGetValue(engine, out var cadence) && cadence.Frequency != MonitoringFrequency.Weekly
-            ? AppCycleRules.SlotDeadlineUtc(localSlotKey, cadence.Frequency, cadence.Anchor, zone)
+            ? CoverWindow.For(cadence.Frequency, AppCycleRules.SlotDeadlineUtc(localSlotKey, cadence.Frequency, cadence.Anchor, zone), zone)
             : null;
+}
+
+/// <summary>
+/// The coverage window of one bounded platform (<see cref="AppCollectionStore.CoveredPairsAsync"/>): a task counts when its
+/// deadline is not later than <paramref name="DeadlineBound"/> and it was created at or after <paramref name="CreatedFrom"/>.
+/// </summary>
+/// <param name="DeadlineBound">The deadline the slot gives the platform under its current frequency.</param>
+/// <param name="CreatedFrom">The earliest creation time of a task of the current cycle (<see cref="AppCycleRules.CoverCreatedFromUtc"/>).</param>
+internal sealed record CoverWindow(DateTimeOffset DeadlineBound, DateTimeOffset CreatedFrom)
+{
+    /// <summary>The window of a platform with <paramref name="frequency"/> whose slot deadline is <paramref name="deadlineBound"/>.</summary>
+    internal static CoverWindow For(MonitoringFrequency frequency, DateTimeOffset deadlineBound, TimeZoneInfo zone)
+        => new(deadlineBound, AppCycleRules.CoverCreatedFromUtc(frequency, deadlineBound, zone));
 }

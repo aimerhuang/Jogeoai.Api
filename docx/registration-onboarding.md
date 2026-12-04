@@ -37,7 +37,7 @@ Email__FromName='Jogeo AI'
 | 接口 | 行为 |
 | --- | --- |
 | `POST /auth/register/email-code` | 请求 `{email}`；发送 6 位验证码，响应仅含有效期和重发间隔 |
-| `POST /auth/register` | 请求 `{email,password,emailCode,displayName?}`；验证成功后创建账号、预建团队、500 积分和会话 |
+| `POST /auth/register` | 请求 `{email,password,emailCode,displayName?}`；验证成功后创建账号、初始团队及会话，按免费体验版的 `signup_credits` 发放注册积分（迁移 024 的初始值为 500） |
 | `POST /auth/login` | 请求 `{email,password}`；同一账号连续失败 30 次后锁定（1→2→4→8→15 分钟），锁定期 429 `RATE_LIMITED` + `Retry-After`；迁移 045 未执行时 503（2026-11-08，C2） |
 | `GET /onboarding` | 返回固定的初始品牌、进度、`teamConfigured`、`required` |
 | `PUT /onboarding/team` | 请求 `{name}`；仅团队所有者可确认/修改初始团队名称 |
@@ -45,7 +45,7 @@ Email__FromName='Jogeo AI'
 | `PUT /onboarding/{siteId}/draft` | 保存步骤、选中的问题/竞品和最近的研究任务 ID |
 | `POST /onboarding/brands/{siteId}/complete` | 必选 1–5 个问题，可选 0–10 个竞品；同一事务写入全部内容和完成状态，重复提交不重复创建 |
 
-验证码有效期 10 分钟，同邮箱 60 秒发送间隔、每小时最多 10 次，最多尝试 5 次。验证码使用 PBKDF2 哈希保存；发送失败的验证码不能使用；消费与账号创建在同一事务中。接口另外按直连 IP 限流：发送每小时 20 次，注册每 10 分钟 30 次。若生产代理后需要按最终客户端 IP 区分，必须配置受信任的转发代理，不能无条件信任客户端提供的转发头。
+验证码有效期 10 分钟，同邮箱 60 秒发送间隔、每小时最多 10 次，最多尝试 5 次。验证码使用 PBKDF2 哈希保存；发送失败的验证码不能使用；消费与账号创建在同一事务中。接口还按客户端 IP 限流，发送每小时 20 次，注册每 10 分钟 30 次。默认取直连对端地址。配置受信任的转发代理后，按转发头中间件还原的客户端地址计数。
 
 既有账号保留登录能力；015 不伪造历史邮箱验证时间。2026-11-08 起登录与注册响应默认不再在响应体返回 `sessionToken`（只写 HttpOnly Cookie），非浏览器客户端须带 `X-Jogeoai-Session-Delivery: token`；身份接口响应带 `Cache-Control: no-store`。新账号的业务页面由前端路由守卫强制走引导。API 层验证团队、品牌、问题数量以及租户归属；业务 API 的权限仍沿用现有会话/租户规则，引导状态不替代授权校验。
 
@@ -117,7 +117,7 @@ dotnet test tests/Jogeoai.Tests --filter 'FullyQualifiedName~RegistrationOnboard
 
 本机 API 5260 与仅研究 Worker 已更新；健康检查均为 200。未执行数据库迁移、未写入业务测试记录、未运行全局测试。第二阶段真实咨询、公开问答、搜索需求信号尚未接入。
 
-### 2026-11-27 发起额度与领取顺序（SQL 测试已在本机隔离库通过，本机 API / Worker 已重启；409 / 429 未在运行态验证）
+### 2026-11-27 发起额度与领取顺序
 
 提问弹窗的 `brand-research` 发起接口增加了额度，领取顺序改为按团队轮转；没有迁移。引导第三/四步的同步快速推荐不经过研究队列，不受影响。
 
@@ -142,8 +142,8 @@ dotnet test tests/Jogeoai.Tests --filter 'FullyQualifiedName~RegistrationOnboard
 
 - `BrandResearchQuotaSqlTests` 的 7 个新用例已在本机隔离测试库全部通过（同一品牌并发只插入一条任务、滚动 24 小时上限、领取顺序、新团队不插队）。连同 `BrandResearchStoreTests` 合计 8 项通过、1 项跳过；跳过的是既有用例 `BrandResearchStoreTests.PersistsContext…`，它需要带有既有租户数据的专用库 `jogeoai_registration_20260929`，这个用例调整后的断言仍未运行。
 - 本机开发库（79 个任务、2 个团队）上对领取语句执行过 `EXPLAIN`，按当前数据量不需要补索引，结果见 README「品牌研究额度与公平领取」。
-- 本机 API 5260 与 Worker 已于 2026-11-27 22:07 用新构建重启，健康检查为 200；Worker 重启后运行一分多钟日志没有错误，研究循环按新的领取语句轮询。409 和 429 没有在运行态触发过；上面两项前端改动仍未做。
-- 验证命令见 `.trellis/tasks/11-07-sec-task-storage-quota/verification.md`。
+- 本机 API 5260 与 Worker 已于 2026-11-27 22:07 用新构建重启，健康检查为 200；Worker 重启后运行一分多钟日志没有错误，研究循环按新的领取语句轮询。
+- SQL 测试命令与本机 409 接管实测见[验证记录](../.trellis/tasks/11-07-sec-task-storage-quota/verification.md)。
 
 ### 2026-11-09 画像校验与部分结果
 

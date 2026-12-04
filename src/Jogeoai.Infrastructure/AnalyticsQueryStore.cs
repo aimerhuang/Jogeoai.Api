@@ -18,7 +18,8 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         int AnalysisVersion, int SubjectConfigVersion, int CurrentConfigVersion, string SubjectSnapshot,
         AnalyticsFilter Filter, long ArrivalWatermark, long AnalysisWatermark,
         DateTimeOffset AsOf, DateTimeOffset ExpiresAt);
-    // Facts are the metric population: the snapshot filter without the models it froze as disabled (ExcludedEngines, 057).
+    // Facts are the metric population: the snapshot filter without the models it froze as disabled (ExcludedEngines, 057) and
+    // without the answers of the channels it froze as closed (ExcludedChannels, 060).
     // RecordFacts are the answer-record population: the same filter including those models (records list and detail keep them).
     // Both are the same list instance when the snapshot excludes nothing.
     private sealed record Prepared(Snapshot Snapshot, SubjectConfiguration Configuration,
@@ -39,7 +40,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         RequireObserved(data.Snapshot.Filter);
         var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var projection = SingleSourceProjection(sourceGroups, data.Configuration);
+        var projection = TopLevelProjection(data, data.Facts, sourceGroups);
         var previousFilter = data.Snapshot.Filter with
         {
             From = data.Snapshot.Filter.From - (data.Snapshot.Filter.To - data.Snapshot.Filter.From),
@@ -52,8 +53,8 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         var sourceTrends = SourceTrends(data.Facts, data.Configuration, from, to, data.Zone, "observed");
         return new OverviewView(data.Meta, projection.Metrics,
-            sourceGroups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(data.Facts, data.Configuration, from, to, data.Zone),
-            sourceGroups.Count > 1 ? new Dictionary<string, CoreMetrics>() : engines,
+            data.Snapshot.Filter.CollectionScope is null && sourceGroups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(data.Facts, data.Configuration, from, to, data.Zone),
+            data.Snapshot.Filter.CollectionScope is null && sourceGroups.Count > 1 ? new Dictionary<string, CoreMetrics>() : engines,
             Compare(projection.Metrics.Visibility, previous.Visibility),
             Compare(projection.Metrics.ShareOfVoice, previous.ShareOfVoice),
             Compare(projection.Metrics.OwnCitationRate, previous.OwnCitationRate), sourceGroups, sourceTrends);
@@ -65,7 +66,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var observed = SingleSourceProjection(sourceGroups, data.Configuration);
+        var observed = TopLevelProjection(data, data.Facts, sourceGroups);
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         IReadOnlyList<AnalyticsDayPoint> trend;
@@ -90,7 +91,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             slices.Add(new VisibilitySlice("tag", tag, AnalyticsProjector.Compute(
                 metricFacts.Where(f => f.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray(), data.Configuration).Metrics));
         var groups = SourceGroups(metricFacts, data.Configuration);
-        var multi = groups.Count > 1;
+        var multi = data.Snapshot.Filter.CollectionScope is null && groups.Count > 1;
         var sourceTrends = SourceTrends(data.Facts, data.Configuration, from, to, data.Zone,
             data.Snapshot.Filter.AggregationMode);
         return new VisibilityView(data.Meta, multi ? AnalyticsProjector.Compute([], data.Configuration).Metrics
@@ -108,7 +109,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         if (topN is < 1 or > 100) throw Error("INVALID_LIMIT", "topN 必须在 1–100。", 400);
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var observed = SingleSourceProjection(sourceGroups, data.Configuration);
+        var observed = TopLevelProjection(data, data.Facts, sourceGroups);
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         IReadOnlyList<AnalyticsDayPoint> trend;
@@ -121,7 +122,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             metricFacts = data.Facts;
         }
         var groups = SourceGroups(metricFacts, data.Configuration);
-        var multi = groups.Count > 1;
+        var multi = data.Snapshot.Filter.CollectionScope is null && groups.Count > 1;
         var projection = multi ? AnalyticsProjector.Compute([], data.Configuration)
             : AnalyticsProjector.Compute(metricFacts, data.Configuration);
         var top = multi ? [] : projection.Entries.Take(topN).ToArray();
@@ -142,7 +143,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         ValidateLimit(limit);
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
-        if (SourceGroups(data.Facts, data.Configuration).Count > 1)
+        if (data.Snapshot.Filter.CollectionScope is null && SourceGroups(data.Facts, data.Configuration).Count > 1)
             throw Error("INVALID_FILTER", "跨来源全榜请分别选择单一来源。", 400);
         var scope = "leaderboard";
         var offset = DecodeCursor(cursor, data.Snapshot, "leaderboard", scope);
@@ -198,7 +199,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
 
         var facts = data.Facts.Where(f => f.PromptId == promptId).ToArray();
         var groups = SourceGroups(facts, data.Configuration);
-        var metrics = SingleSourceProjection(groups, data.Configuration).Metrics;
+        var metrics = TopLevelProjection(data, facts, groups).Metrics;
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         var trends = SourceTrends(facts, data.Configuration, from, to, data.Zone, "observed");
@@ -225,7 +226,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var evidence = await LoadPromptEvidenceAsync(data.Snapshot, promptId, facts, cancellationToken);
         var historyPath = $"/api/v1/sites/{siteId}/prompts/{promptId}/checks?snapshotToken={data.Snapshot.Token}";
         return new PromptDetailView(data.Meta, promptId, versions, metrics, groups,
-            groups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(facts, data.Configuration, from, to, data.Zone),
+            data.Snapshot.Filter.CollectionScope is null && groups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(facts, data.Configuration, from, to, data.Zone),
             trends, engines, runs.Take(20).ToArray(), facts.Select(f => f.RunId).Distinct().LongCount(),
             runs.Length > 20, historyPath, evidence, gaps);
     }
@@ -269,12 +270,13 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var included = facts.Select(f => f.CheckId).ToHashSet();
         var queriesByCheck = new Dictionary<Guid, string[]>();
         var citations = new List<(Guid CheckId, string Domain)>();
+        var urlsSeen = new HashSet<(Guid, string)>();
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
+        await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(c.id), c.search_queries, ci.normalized_url
             FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
-            LEFT JOIN citations ci ON ci.check_id = c.id
+            LEFT JOIN citations ci ON ci.check_id = c.id {(snapshot.Filter.CollectionScope is null ? "" : "AND ci.created_at <= @evidenceAsOf")}
             WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
               AND c.prompt_id = UUID_TO_BIN(@prompt) AND ar.id <= @arrival
               AND c.captured_at >= @from AND c.captured_at < @to
@@ -286,6 +288,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         command.Parameters.AddWithValue("@arrival", snapshot.ArrivalWatermark);
         command.Parameters.AddWithValue("@from", snapshot.Filter.From.UtcDateTime);
         command.Parameters.AddWithValue("@to", snapshot.Filter.To.UtcDateTime);
+        if (snapshot.Filter.CollectionScope is not null) command.Parameters.AddWithValue("@evidenceAsOf", snapshot.AsOf.UtcDateTime);
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
@@ -299,6 +302,30 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                 var domain = Uri.TryCreate(reader.GetString(2), UriKind.Absolute, out var url)
                     && url.Scheme is "http" or "https" ? url.IdnHost.ToLowerInvariant() : "unknown";
                 citations.Add((checkId, domain));
+                urlsSeen.Add((checkId, reader.GetString(2)));
+            }
+        }
+        if (snapshot.Filter.CollectionScope is not null)
+        {
+            await using var recovery = new MySqlCommand($"""
+                SELECT BIN_TO_UUID(c.id), c.provider, recovered.citations, CASE WHEN c.provider = 'app_collector'
+                         THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
+                FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
+                {CollectorEvidenceRecovery.AcceptedJoin}
+                WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
+                  AND c.prompt_id = UUID_TO_BIN(@prompt) AND ar.id <= @arrival AND c.captured_at >= @from AND c.captured_at < @to
+                  AND c.provider IN ('app_collector', 'domestic_collector') AND recovered.id IS NOT NULL;
+                """, connection);
+            foreach (MySqlParameter parameter in command.Parameters) recovery.Parameters.AddWithValue(parameter.ParameterName, parameter.Value);
+            await using var reader = await recovery.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = Guid.Parse(reader.GetString(0));
+                if (!included.Contains(id)) continue;
+                var extra = CollectorEvidenceRecovery.Decode(reader.GetString(1), NullString(reader, 2), NullString(reader, 3));
+                queriesByCheck[id] = extra.CompleteQueries(queriesByCheck.GetValueOrDefault(id) ?? []).Distinct(StringComparer.Ordinal).ToArray();
+                foreach (var link in extra.LinkedSources)
+                    if (urlsSeen.Add((id, link.Url))) citations.Add((id, new Uri(link.Url).IdnHost.ToLowerInvariant()));
             }
         }
         return facts.GroupBy(SourceKey).OrderBy(g => g.Key, StringComparer.Ordinal).Select(group =>
@@ -349,13 +376,14 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "c.device" : "NULL";
+        await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(c.site_id), BIN_TO_UUID(c.run_id), BIN_TO_UUID(c.prompt_id),
                    BIN_TO_UUID(c.prompt_version_id), BIN_TO_UUID(c.run_target_id), c.sample_index,
                    c.prompt_snapshot, c.provider, c.engine, c.model_version, c.country, c.locale,
                    c.capture_mode, c.evidence_class, c.status, c.answer, c.captured_at,
                    c.search_queries, c.prompt_tags_snapshot, c.branded_status_snapshot, c.snapshot_missing,
-                   c.error_code, c.error_message, c.query_availability
+                   c.error_code, c.error_message, c.query_availability, {deviceColumn}
             FROM visibility_checks c WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.id = UUID_TO_BIN(@check);
             """, connection);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -364,6 +392,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         Guid? versionId, targetId;
         int sample;
         string prompt, provider, engine, status, queryAvailability;
+        string? device;
         string? model, country, locale, mode, evidenceClass, answer, branded, errorCode, errorMessage;
         DateTimeOffset? captured;
         IReadOnlyList<string> queries, tags;
@@ -395,6 +424,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             errorCode = NullString(reader, 21);
             errorMessage = NullString(reader, 22);
             queryAvailability = reader.GetString(23);
+            device = NullString(reader, 24);
         }
         Snapshot? snapshot = null;
         if (snapshotToken is not null)
@@ -403,34 +433,51 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             var filterFact = new AnalyticsCheckFact(checkId, runId, promptId, versionId, targetId, sample,
                 captured, status, !string.IsNullOrWhiteSpace(answer), "pending", false, snapshotMissing,
                 false, [], provider, engine, country ?? "unknown", locale ?? "unknown",
-                mode ?? "unknown", evidenceClass ?? "unknown", tags, branded, prompt);
+                mode ?? "unknown", evidenceClass ?? "unknown", tags, branded, prompt, Device: device);
             if (captured is null || captured < snapshot.Filter.From || captured >= snapshot.Filter.To
                 || !MatchesFilter(filterFact, snapshot.Filter))
                 throw Error("RESOURCE_NOT_FOUND", "该 Check 不在查询快照内。", 404);
-            await using var included = new MySqlCommand("SELECT id FROM analytics_check_arrivals WHERE check_id = UUID_TO_BIN(@check) AND id <= @watermark;", connection);
+            await using var included = new MySqlCommand($"""
+                SELECT {AppAnswerMetadataCodec.QueryAvailabilitySql(snapshot.Filter.CollectionScope)}
+                FROM analytics_check_arrivals ar JOIN visibility_checks c ON c.id = ar.check_id
+                WHERE ar.check_id = UUID_TO_BIN(@check) AND ar.id <= @watermark;
+                """, connection);
             included.Parameters.AddWithValue("@check", checkId.ToString());
             included.Parameters.AddWithValue("@watermark", snapshot.ArrivalWatermark);
-            if (await included.ExecuteScalarAsync(cancellationToken) is null)
+            if (await included.ExecuteScalarAsync(cancellationToken) is not string availability)
                 throw Error("RESOURCE_NOT_FOUND", "该 Check 不在查询快照内。", 404);
+            queryAvailability = availability;
         }
         var citations = new List<AnalysisCitationView>();
-        await using (var cited = new MySqlCommand("""
+        await using (var cited = new MySqlCommand($"""
             SELECT normalized_url, source_domain, title, position FROM citations
-            WHERE check_id = UUID_TO_BIN(@check) ORDER BY position, id;
+            WHERE check_id = UUID_TO_BIN(@check) {(snapshot?.Filter.CollectionScope is null ? "" : "AND created_at <= @evidenceAsOf")}
+            ORDER BY position, id;
             """, connection))
         {
             cited.Parameters.AddWithValue("@check", checkId.ToString());
+            if (snapshot?.Filter.CollectionScope is not null) cited.Parameters.AddWithValue("@evidenceAsOf", snapshot.AsOf.UtcDateTime);
             await using var reader = await cited.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
                 citations.Add(new AnalysisCitationView(reader.GetString(0), NullString(reader, 1),
                     NullString(reader, 2), reader.GetInt32(3)));
+        }
+        if (snapshot?.Filter.CollectionScope is not null && CollectorEvidenceRecovery.Supports(provider))
+        {
+            var recovered = await CollectorEvidenceRecovery.ReadAsync(connection, null, tenantId, siteId, checkId, snapshot.AsOf, cancellationToken);
+            if (recovered is not null)
+            {
+                queries = recovered.CompleteQueries(queries);
+                queryAvailability = recovered.EffectiveAvailability(queryAvailability);
+                recovered.CompleteCitations(citations);
+            }
         }
         var analysis = await analysisStore.GetCheckAnalysisAsync(tenantId, checkId,
             snapshot?.ReleaseId, snapshot?.AnalysisWatermark, cancellationToken);
         return new AnalyticsCheckDetail(checkId, runId, promptId, versionId, targetId, sample,
             prompt, provider, engine, model, country, locale, mode, evidenceClass, status,
             answer, captured, queries, citations, analysis, tags, branded,
-            snapshotMissing, errorCode, errorMessage, queryAvailability);
+            snapshotMissing, errorCode, errorMessage, queryAvailability, CloroDeviceRules.ViewDevice(provider, device));
     }
 
     private async Task<Prepared> PrepareAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
@@ -446,22 +493,29 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         if (snapshot.Filter.SubjectIds.Any(id => configuration.Subjects.All(subject => subject.Id != id)))
             throw Error("RESOURCE_NOT_FOUND", "主体不存在。", 404);
         var recordFacts = await LoadFactsAsync(snapshot, configuration, cancellationToken, includeExcluded: true);
-        var facts = ExcludeEngines(recordFacts, snapshot.Filter);
+        var facts = Exclude(recordFacts, snapshot.Filter);
         var zone = TimeZoneInfo.FindSystemTimeZoneById(snapshot.Filter.TimeZone);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "c.device" : "NULL";
+        await using var command = new MySqlCommand($"""
             SELECT (SELECT MAX(completed_at) FROM analysis_events WHERE release_id = UUID_TO_BIN(@release)
                        AND id <= @analysis),
                    (SELECT COUNT(*) FROM analytics_check_arrivals a JOIN visibility_checks c ON c.id = a.check_id
                     WHERE a.tenant_id = UUID_TO_BIN(@tenant) AND a.site_id = UUID_TO_BIN(@site)
-                      AND a.id <= @arrival AND c.captured_at IS NULL)
+                      AND a.id <= @arrival AND c.captured_at IS NULL
+                      {(snapshot.Filter.CollectionScope is null or "all" ? "" : $"AND ({AnalyticsChannelSql.Classification("c")}) = @scope")}
+                      AND CASE WHEN c.provider = 'cloro' AND {deviceColumn} = 'android' THEN @android ELSE @desktop END)
             """, connection);
         command.Parameters.AddWithValue("@release", snapshot.ReleaseId.ToString());
         command.Parameters.AddWithValue("@analysis", snapshot.AnalysisWatermark);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
         command.Parameters.AddWithValue("@site", siteId.ToString());
         command.Parameters.AddWithValue("@arrival", snapshot.ArrivalWatermark);
+        command.Parameters.AddWithValue("@scope", (object?)snapshot.Filter.CollectionScope ?? DBNull.Value);
+        command.Parameters.AddWithValue("@android", MatchesDevice("cloro", "android", snapshot.Filter)
+            && !IsExcludedChannel("cloro", "android", snapshot.Filter));
+        command.Parameters.AddWithValue("@desktop", MatchesDevice("cloro", null, snapshot.Filter));
         DateTimeOffset? updated;
         long missingTime;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -478,6 +532,13 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             snapshot.SubjectConfigVersion < snapshot.CurrentConfigVersion,
             snapshot.AsOf, snapshot.ExpiresAt, facts.Select(f => f.CapturedAt).Max(),
             updated, snapshot.ArrivalWatermark, snapshot.AnalysisWatermark, pending, failed, missingTime);
+        if (snapshot.Filter.CollectionScope is not null)
+        {
+            var counts = new Dictionary<string, long> { ["app"] = 0, ["api"] = 0, ["web"] = 0, ["unknown"] = 0 };
+            foreach (var fact in facts.Where(f => f.Status == "succeeded" && f.AnswerPresent))
+                counts[AnalyticsCollectionScope.Classify(fact.Provider, fact.CaptureMode)]++;
+            meta = meta with { AnswerCountsByChannel = counts };
+        }
         var prepared = new Prepared(snapshot, configuration, facts, zone, meta, recordFacts);
         RememberPrepared(prepared);
         return prepared;
@@ -486,6 +547,14 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     private async Task<Snapshot> ResolveSnapshotAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
         string? token, CancellationToken cancellationToken)
     {
+        if (request.ParentSnapshotToken is { } parentToken)
+        {
+            if (token is not null || request.CollectionScope is null)
+                throw Error("INVALID_FILTER", "派生快照与已有快照不能同时指定。", 400);
+            var parent = await ResolveSnapshotAsync(tenantId, siteId, new(), parentToken, cancellationToken);
+            var child = DeriveFilter(parent.Filter, request);
+            return await CreateDerivedSnapshotAsync(parent, child, cancellationToken);
+        }
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         if (token is not null)
@@ -527,8 +596,10 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                 reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetString(4),
                 filter, reader.GetInt64(6), reader.GetInt64(7), Utc(reader.GetDateTime(8)), Utc(reader.GetDateTime(9)));
         }
-        // 057: models disabled system-wide (process cache, 30 s) are frozen into the new snapshot; read before any lock is taken.
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
+        // 057 / 060: models disabled system-wide and closed collection channels (process cache, 30 s) are frozen into the new
+        // snapshot; read before any lock is taken.
+        var exclusion = request.CollectionScope is null
+            ? await ModelVisibilityStore.ExclusionAsync(database, cancellationToken) : CollectionExclusion.None;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         // Prompt 写入也先锁 sites；共享这把锁后，版本提交与快照 asOf 有确定顺序。
         await using (var siteFence = new MySqlCommand("""
@@ -577,9 +648,9 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             analysis = reader.GetInt64(1);
             asOf = Utc(reader.GetDateTime(2));
         }
-        var filterNew = WithExcludedEngines(NormalizeFilter(request, defaultZone, asOf), disabled);
+        var filterNew = WithExclusion(NormalizeFilter(request, defaultZone, asOf), exclusion);
         var filterJson = JsonSerializer.Serialize(filterNew);
-        var newToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var newToken = NewSnapshotToken(filterNew);
         var expiry = asOf.AddMinutes(15);
         await using var insert = new MySqlCommand("""
             INSERT INTO analytics_snapshots (token_hash, tenant_id, site_id, release_id,
@@ -606,22 +677,42 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             configVersion, currentConfigVersion, subjectSnapshot, filterNew, arrival, analysis, asOf, expiry);
     }
 
-    // includeExcluded = false (every metric caller) also drops the models frozen in the snapshot's ExcludedEngines.
+    // includeExcluded = false (every metric caller) also drops the models frozen in the snapshot's ExcludedEngines and the
+    // channels frozen in its ExcludedChannels.
+    private const string SourceCoverageColumns = """
+        EXISTS(SELECT 1 FROM citations ci WHERE ci.check_id = c.id AND ci.created_at <= @evidenceAsOf),
+        COALESCE(JSON_VALUE(c.result_metadata, '$.app.citationsTotal' RETURNING UNSIGNED), 0)
+          > COALESCE(JSON_VALUE(c.result_metadata, '$.app.citationsWithUrl' RETURNING UNSIGNED), 0)
+        """;
+
     private async Task<IReadOnlyList<AnalyticsCheckFact>> LoadFactsAsync(Snapshot snapshot,
         SubjectConfiguration configuration, CancellationToken cancellationToken, bool includeExcluded = false)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "c.device" : "NULL";
+        var recover = snapshot.Filter.CollectionScope is not null;
+        // Limit transfer to checks with missing facts. Raw submission metadata may carry device/other private fields;
+        // select only the part used by the keyword evidence reader.
+        const string recoveredColumns = """
+            CASE WHEN c.provider = 'domestic_collector' OR JSON_EXTRACT(c.result_metadata, '$.app.citationsTotal') IS NULL
+                        OR JSON_VALUE(c.result_metadata, '$.app.citationsWithUrl' RETURNING UNSIGNED)
+                           > (SELECT COUNT(*) FROM citations ci WHERE ci.check_id = c.id AND ci.created_at <= @evidenceAsOf)
+                 THEN recovered.citations END,
+            CASE WHEN c.provider = 'app_collector' AND c.query_availability <> 'available'
+                 THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
+            """;
+        await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(c.id), BIN_TO_UUID(c.run_id), BIN_TO_UUID(c.prompt_id),
                    BIN_TO_UUID(c.prompt_version_id), BIN_TO_UUID(c.run_target_id), c.sample_index,
-                   c.captured_at, c.status, COALESCE(c.answer_present,
-                       c.answer IS NOT NULL AND TRIM(c.answer) <> ''),
+                   c.captured_at, c.status, {AnalyticsChannelSql.AnswerPresent("c", snapshot.Filter.CollectionScope)},
                    w.status, a.configuration_missing, a.completed_event_id, c.snapshot_missing,
                    c.provider, c.engine, c.country, c.locale, c.capture_mode, c.evidence_class,
                    c.prompt_tags_snapshot, c.branded_status_snapshot, c.prompt_snapshot,
-                   c.query_availability, c.model_version, c.duration_ms
+                   {AppAnswerMetadataCodec.QueryAvailabilitySql(snapshot.Filter.CollectionScope)}, c.model_version, c.duration_ms, {deviceColumn},
+                   {(recover ? SourceCoverageColumns : "FALSE, FALSE")}, {(recover ? recoveredColumns : "NULL, NULL")}
             FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
+            {(recover ? CollectorEvidenceRecovery.AcceptedJoin : "")}
             LEFT JOIN analysis_check_work w ON w.check_id = c.id AND w.release_id = UUID_TO_BIN(@release)
             LEFT JOIN check_analysis a ON a.check_id = c.id AND a.release_id = UUID_TO_BIN(@release)
             WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
@@ -634,7 +725,10 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         command.Parameters.AddWithValue("@watermark", snapshot.ArrivalWatermark);
         command.Parameters.AddWithValue("@from", snapshot.Filter.From.UtcDateTime);
         command.Parameters.AddWithValue("@to", snapshot.Filter.To.UtcDateTime);
+        if (recover) command.Parameters.AddWithValue("@evidenceAsOf", snapshot.AsOf.UtcDateTime);
         var rows = new List<AnalyticsCheckFact>();
+        var recoveredOwn = new HashSet<Guid>();
+        var ownDomains = OwnCitationDomains(configuration);
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             while (await reader.ReadAsync(cancellationToken))
@@ -653,8 +747,18 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                     NullString(reader, 17) ?? "unknown", NullString(reader, 18) ?? "unknown",
                     ParseArray(NullString(reader, 19)), NullString(reader, 20), NullString(reader, 21) ?? "",
                     NullString(reader, 22) ?? "unknown", NullString(reader, 23),
-                    reader.IsDBNull(24) ? null : reader.GetInt32(24));
-                if (MatchesFilter(row, snapshot.Filter) && (includeExcluded || !IsExcludedEngine(row, snapshot.Filter))) rows.Add(row);
+                    reader.IsDBNull(24) ? null : reader.GetInt32(24), Device: NullString(reader, 25),
+                    HasLinkedSource: reader.GetBoolean(26), HasUnlinkedSource: reader.GetBoolean(27));
+                if (!reader.IsDBNull(28) || !reader.IsDBNull(29))
+                {
+                    var evidence = CollectorEvidenceRecovery.Decode(row.Provider, NullString(reader, 28), NullString(reader, 29));
+                    row = row with { QueryAvailability = evidence.EffectiveAvailability(row.QueryAvailability),
+                        HasLinkedSource = row.HasLinkedSource || evidence.LinkedSources.Count > 0,
+                        HasUnlinkedSource = row.HasUnlinkedSource || evidence.UnlinkedSources.Count > 0 };
+                    if (evidence.LinkedSources.Any(link => IsOwnCitationUrl(link.Url, ownDomains, configuration.IncludeSubdomains)))
+                        recoveredOwn.Add(row.CheckId);
+                }
+                if (MatchesFilter(row, snapshot.Filter) && (includeExcluded || !IsExcluded(row, snapshot.Filter))) rows.Add(row);
             }
         }
         if (rows.Count == 0) return rows;
@@ -676,17 +780,18 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                 if (subjects.TryGetValue(check, out var set)) set.Add(Guid.Parse(reader.GetString(1)));
             }
         }
-        var ownDomains = OwnCitationDomains(configuration);
-        var own = new HashSet<Guid>();
+        var own = recoveredOwn;
         if (ownDomains.Length > 0)
         {
-            await using var citations = new MySqlCommand("""
+            await using var citations = new MySqlCommand($"""
                 SELECT BIN_TO_UUID(c.check_id), c.normalized_url
                 FROM citations c JOIN visibility_checks v ON v.id = c.check_id
                 JOIN analytics_check_arrivals a ON a.check_id = v.id
                 WHERE v.tenant_id = UUID_TO_BIN(@tenant) AND v.site_id = UUID_TO_BIN(@site)
-                  AND a.id <= @watermark AND v.captured_at >= @from AND v.captured_at < @to;
+                  AND a.id <= @watermark AND v.captured_at >= @from AND v.captured_at < @to
+                  {(recover ? "AND c.created_at <= @evidenceAsOf" : "")};
                 """, connection);
+            if (recover) citations.Parameters.AddWithValue("@evidenceAsOf", snapshot.AsOf.UtcDateTime);
             citations.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
             citations.Parameters.AddWithValue("@site", snapshot.SiteId.ToString());
             citations.Parameters.AddWithValue("@watermark", snapshot.ArrivalWatermark);
@@ -740,19 +845,53 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     internal static AnalyticsFilter WithExcludedEngines(AnalyticsFilter filter, IReadOnlySet<string> disabled)
         => disabled.Count == 0 ? filter : filter with { ExcludedEngines = disabled.Order(StringComparer.Ordinal).ToArray() };
 
+    /// <summary>
+    /// 冻结关闭的采集渠道（060）：没有关闭的渠道时原样返回同一个筛选（ExcludedChannels 为空，JSON 中不出现，快照形状与之前逐字节一致）。
+    /// </summary>
+    internal static AnalyticsFilter WithExcludedChannels(AnalyticsFilter filter, IEnumerable<CollectionChannelSwitch> channels)
+    {
+        var codes = channels.Select(CollectionChannelRules.Code)
+            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        return codes.Length == 0 ? filter : filter with { ExcludedChannels = codes };
+    }
+
+    /// <summary>冻结排除判定（禁用模型 + 关闭渠道）；什么都没排除时原样返回同一个筛选。</summary>
+    internal static AnalyticsFilter WithExclusion(AnalyticsFilter filter, CollectionExclusion exclusion)
+        => filter.CollectionScope is null
+            ? WithExcludedChannels(WithExcludedEngines(filter, exclusion.DisabledEngines), exclusion.DisabledChannels) : filter;
+
     /// <summary>事实的模型是否被快照冻结为停用（只用于指标；回答记录列表与详情不看它）。</summary>
     internal static bool IsExcludedEngine(AnalyticsCheckFact fact, AnalyticsFilter filter)
         => filter.ExcludedEngines is { Count: > 0 } excluded && excluded.Contains(fact.Engine, StringComparer.Ordinal);
 
-    /// <summary>指标口径：去掉快照冻结为停用的模型的事实；没有可去掉的事实时原样返回同一个列表。</summary>
-    internal static IReadOnlyList<AnalyticsCheckFact> ExcludeEngines(IReadOnlyList<AnalyticsCheckFact> facts, AnalyticsFilter filter)
-        => filter.ExcludedEngines is not { Count: > 0 } || !facts.Any(f => IsExcludedEngine(f, filter))
-            ? facts : facts.Where(f => !IsExcludedEngine(f, filter)).ToArray();
+    /// <summary>
+    /// Provider 是否属于快照冻结为关闭的渠道：api 只命中国内官方接口 Provider（Cloro 永不命中），app 命中 App 渠道；
+    /// 国内网页采集与未知 Provider 永不命中。
+    /// </summary>
+    internal static bool IsExcludedChannel(string? provider, string? device, AnalyticsFilter filter)
+        => filter.ExcludedChannels is { Count: > 0 } excluded && CollectionChannelRules.SwitchChannel(provider, device) is { } channel
+            && excluded.Contains(CollectionChannelRules.Code(channel), StringComparer.Ordinal);
 
-    // Answer-record membership (records list, record and check detail). ExcludedEngines is deliberately not part of it: a model
-    // disabled system-wide keeps its historical answers in the records list (057, D1); every metric drops them (IsExcludedEngine).
-    private static bool MatchesFilter(AnalyticsCheckFact fact, AnalyticsFilter filter)
-        => (filter.Providers.Count == 0 || filter.Providers.Contains(fact.Provider))
+    /// <summary>事实是否被快照冻结排除（模型停用或渠道关闭；只用于指标，回答记录列表与详情不看它）。</summary>
+    internal static bool IsExcluded(AnalyticsCheckFact fact, AnalyticsFilter filter)
+        => IsExcludedEngine(fact, filter) || IsExcludedChannel(fact.Provider, fact.Device, filter);
+
+    /// <summary>指标口径：去掉快照冻结排除的事实（停用模型、关闭渠道）；没有可去掉的事实时原样返回同一个列表。</summary>
+    internal static IReadOnlyList<AnalyticsCheckFact> Exclude(IReadOnlyList<AnalyticsCheckFact> facts, AnalyticsFilter filter)
+        => filter.ExcludedEngines is not { Count: > 0 } && filter.ExcludedChannels is not { Count: > 0 } || !facts.Any(f => IsExcluded(f, filter))
+            ? facts : facts.Where(f => !IsExcluded(f, filter)).ToArray();
+
+    /// <summary>指标口径（057 名称保留）：同 <see cref="Exclude"/>。</summary>
+    internal static IReadOnlyList<AnalyticsCheckFact> ExcludeEngines(IReadOnlyList<AnalyticsCheckFact> facts, AnalyticsFilter filter)
+        => Exclude(facts, filter);
+
+    // Answer-record membership (records list, record and check detail). ExcludedEngines / ExcludedChannels are deliberately not
+    // part of it: a model disabled system-wide or a closed channel keeps its historical answers in the records list (057 D1,
+    // 060 D2); every metric drops them (IsExcluded).
+    internal static bool MatchesFilter(AnalyticsCheckFact fact, AnalyticsFilter filter)
+        => AnalyticsCollectionScope.Matches(filter.CollectionScope, fact.Provider, fact.CaptureMode)
+        && MatchesDevice(fact.Provider, fact.Device, filter)
+        && (filter.Providers.Count == 0 || filter.Providers.Contains(fact.Provider))
         && (filter.Engines.Count == 0 || filter.Engines.Contains(fact.Engine))
         && (filter.Countries.Count == 0 || filter.Countries.Contains(fact.Country, StringComparer.OrdinalIgnoreCase))
         && (filter.Locales.Count == 0 || filter.Locales.Contains(fact.Locale, StringComparer.OrdinalIgnoreCase))
@@ -804,6 +943,37 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         }
     }
 
+    // A child selects a subset of its parent (or the approved preceding equal window).
+    // Fields absent from the request inherit their frozen value, including every source dimension.
+    internal static AnalyticsFilter DeriveFilter(AnalyticsFilter parent, AnalyticsFilterRequest request)
+    {
+        var from = request.PreviousWindow ? parent.From - (parent.To - parent.From) : parent.From;
+        var to = request.PreviousWindow ? parent.From : parent.To;
+        var child = parent with
+        {
+            From = request.From?.ToUniversalTime() ?? from,
+            To = request.To?.ToUniversalTime() ?? to,
+            Providers = Narrow(parent.Providers, request.Providers is null ? null : NormalizeStrings(request.Providers)),
+            CaptureModes = Narrow(parent.CaptureModes, request.CaptureModes is null ? null : NormalizeStrings(request.CaptureModes)),
+            Engines = Narrow(parent.Engines, request.Engines is null ? null : NormalizeStrings(request.Engines)),
+            PromptIds = Narrow(parent.PromptIds, request.PromptIds is null ? null : NormalizeGuids(request.PromptIds))
+        };
+        if (request.CollectionScope is null || !MatchesExplicitFilter(request, child)
+            || child.From < from || child.To > to || child.From >= child.To
+            || request.PreviousWindow && (child.From != from || child.To != to)
+            || child.Providers.Any(p => !Providers.Contains(p)) || child.CaptureModes.Any(m => !Modes.Contains(m)))
+            throw Error("INVALID_FILTER", "下钻筛选必须在父快照范围内。", 400);
+        return child;
+    }
+
+    private static IReadOnlyList<T> Narrow<T>(IReadOnlyList<T> parent, IReadOnlyList<T>? requested)
+    {
+        if (requested is null) return parent;
+        if (parent.Count > 0 && (requested.Count == 0 || requested.Except(parent).Any()))
+            throw Error("INVALID_FILTER", "下钻筛选扩大了父快照范围。", 400);
+        return requested;
+    }
+
     internal static AnalyticsFilter NormalizeFilter(AnalyticsFilterRequest request, string defaultZone,
         DateTimeOffset now)
     {
@@ -820,13 +990,14 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var localTo = LocalDate(to.AddTicks(-1), zone).AddDays(1);
         if (from >= to || localTo.DayNumber - localFrom.DayNumber > 366)
             throw Error("INVALID_TIME_RANGE", "时间范围必须递增且不超过 366 天。", 400);
-        var providers = NormalizeStrings(request.Providers ?? ["cloro"]);
-        var modes = NormalizeStrings(request.CaptureModes ?? ["scraped"]);
-        var classes = NormalizeStrings(request.EvidenceClasses ?? ["observed_surface"]);
+        var scope = AnalyticsCollectionScope.Normalize(request.CollectionScope);
+        var providers = NormalizeStrings(request.Providers ?? (scope is null ? ["cloro"] : []));
+        var modes = NormalizeStrings(request.CaptureModes ?? (scope is null ? ["scraped"] : []));
+        var classes = NormalizeStrings(request.EvidenceClasses ?? (scope is null ? ["observed_surface"] : []));
         if (providers.Any(v => !Providers.Contains(v)) || modes.Any(v => !Modes.Contains(v))
             || classes.Any(v => !EvidenceClasses.Contains(v)))
             throw Error("INVALID_FILTER", "来源或证据类别筛选不受支持。", 400);
-        RequireSingleChannelModes(modes);
+        if (scope is null) RequireSingleChannelModes(modes);
         var aggregation = request.AggregationMode ?? "observed";
         if (aggregation is not ("observed" or "latest_observation"))
             throw Error("INVALID_FILTER", "聚合模式不受支持。", 400);
@@ -842,7 +1013,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             NormalizeGuids(request.PromptIds), NormalizeGuids(request.PromptVersionIds),
             NormalizeStrings(request.Tags), tagMode, branded, aggregation,
             NormalizeStrings(request.ModelVersions), request.ModelVersionUnavailable,
-            NormalizeGuids(request.SubjectIds), NormalizeStrings(request.Statuses));
+            NormalizeGuids(request.SubjectIds), NormalizeStrings(request.Statuses), Devices: NormalizeDevices(request.Devices), CollectionScope: scope);
     }
 
     /// <summary>
@@ -855,17 +1026,31 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             throw Error("INVALID_FILTER", "采集模式 app 不能与其他采集模式出现在同一个筛选里。", 400);
     }
 
+    internal static IReadOnlyList<string>? NormalizeDevices(IReadOnlyList<string>? devices)
+    {
+        if (devices is null) return null;
+        if (devices is [var value] && value.Trim().ToLowerInvariant() is { } device
+            && device is CloroDeviceRules.Desktop or CloroDeviceRules.Android) return [device];
+        throw Error("INVALID_FILTER", "device 只接受单个 desktop 或 android；查看全部时请省略该参数。", 400);
+    }
+
+    internal static bool MatchesDevice(string provider, string? device, AnalyticsFilter filter)
+        => filter.Devices is not { Count: > 0 }
+            || filter.Devices.Contains(CloroDeviceRules.ViewDevice(provider, device) ?? "desktop");
+
     private static IReadOnlyList<string> NormalizeStrings(IReadOnlyList<string>? values)
         => (values ?? []).Select(v => v.Trim().ToLowerInvariant()).Where(v => v.Length > 0)
             .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
     private static IReadOnlyList<Guid> NormalizeGuids(IReadOnlyList<Guid>? values)
         => (values ?? []).Distinct().Order().ToArray();
     private static bool MatchesExplicitFilter(AnalyticsFilterRequest request, AnalyticsFilter stored)
-        => (request.From is null || request.From.Value.ToUniversalTime() == stored.From)
+        => (request.CollectionScope is null || AnalyticsCollectionScope.Normalize(request.CollectionScope) == stored.CollectionScope)
+        && (request.From is null || request.From.Value.ToUniversalTime() == stored.From)
         && (request.To is null || request.To.Value.ToUniversalTime() == stored.To)
         && (request.TimeZone is null || request.TimeZone == stored.TimeZone)
         && (request.Providers is null || NormalizeStrings(request.Providers).SequenceEqual(stored.Providers))
         && (request.Engines is null || NormalizeStrings(request.Engines).SequenceEqual(stored.Engines))
+        && (request.Devices is null || NormalizeDevices(request.Devices)!.SequenceEqual(stored.Devices ?? []))
         && (request.Countries is null || NormalizeStrings(request.Countries).SequenceEqual(stored.Countries))
         && (request.Locales is null || NormalizeStrings(request.Locales).SequenceEqual(stored.Locales))
         && (request.CaptureModes is null || NormalizeStrings(request.CaptureModes).SequenceEqual(stored.CaptureModes))
@@ -897,15 +1082,19 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             .ToDictionary(g => g.Key, g => mode == "latest_observation"
                 ? AnalyticsProjector.LatestObservation(g.ToArray(), config, from, to, zone).Trend
                 : AnalyticsProjector.ObservedTrend(g.ToArray(), config, from, to, zone));
-    private static VoiceProjection SingleSourceProjection(IReadOnlyDictionary<string, VoiceProjection> groups,
-        SubjectConfiguration config) => groups.Count == 1 ? groups.Values.Single()
-        : AnalyticsProjector.Compute([], config);
+    private static VoiceProjection TopLevelProjection(Prepared data, IReadOnlyList<AnalyticsCheckFact> facts,
+        IReadOnlyDictionary<string, VoiceProjection> groups) => groups.Count == 1 ? groups.Values.Single()
+        : AnalyticsProjector.Compute(data.Snapshot.Filter.CollectionScope is null ? [] : facts, data.Configuration);
     private static RatioComparison Compare(MetricRatio current, MetricRatio previous)
         => new(current, previous, current.Value is null || previous.Value is null
             ? null : (current.Value - previous.Value) * 100,
             previous.Value is null ? "previous_denominator_zero_or_not_ready" : null);
     private static DateOnly LocalDate(DateTimeOffset timestamp, TimeZoneInfo zone)
         => DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(timestamp, zone).DateTime);
+    private static string NewSnapshotToken(AnalyticsFilter filter)
+        => (filter.CollectionScope is null ? "" : AnalyticsCollectionScope.SnapshotTokenPrefix)
+            + Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+
     private static string Hash(string text) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text))).ToLowerInvariant();
     private static DateTimeOffset Utc(DateTime value) => new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
     private static Guid? GuidOrNull(MySqlDataReader reader, int index)

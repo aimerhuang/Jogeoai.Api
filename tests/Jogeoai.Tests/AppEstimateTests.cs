@@ -235,39 +235,39 @@ public sealed class AppEstimateTests
             (estimate.NextSlotChecks, estimate.NextSlotCredits, estimate.Shortfall, estimate.Blockers, estimate.NextSlotAt, estimate.NextSlotKind, estimate.PromptCount));
         Assert.Equal(new ApiChannelEstimate(1, 35m, 350m), estimate.Channels!.Api);
 
-        // App: doubao has the 'all' prompt and the doubao-only prompt (2), kimi the 'all' prompt (1). Only doubao has capacity,
-        // so 2 checks a week can be expected; kimi's prompt is expected uncollected.
+        // App: doubao has the 'all' prompt and the doubao-only prompt (2), kimi the 'all' prompt (1). The cost is the full demand
+        // (3 checks a week) even though only doubao has capacity; kimi's prompt shows as expected uncollected on its platform.
         Assert.Equal([CollectionChannel.Api, CollectionChannel.App, CollectionChannel.App], estimate.Cells.Select(c => c.Channel));
         Assert.Equal(api.Cells[0] with { Channel = CollectionChannel.Api }, estimate.Cells[0]);
         Assert.Equal(new MonitoringTargetCellEstimate(DoubaoKey, "doubao", AnswerMode.Fast, MonitoringFrequency.Weekly, 1m, 2, CollectionChannel.App),
             estimate.Cells[1]);
         Assert.Equal(("kimi", 1), (estimate.Cells[2].Engine, estimate.Cells[2].PromptCount));
         var app = estimate.Channels.App;
-        Assert.Equal((2, 2m, 20m), (app.Targets, app.WeeklyChecks, app.WeeklyCredits));
+        Assert.Equal((2, 3m, 30m), (app.Targets, app.WeeklyChecks, app.WeeklyCredits));
         Assert.Equal([new AppPlatformEstimate("doubao", 6048, 7, 0), new AppPlatformEstimate("kimi", 0, 1, 1)], app.Platforms);
         // Prompts on an App cell that do not enter the App channel; the TOO_LONG prompt scoped to ChatGPT only is not counted.
         Assert.Equal([new AppReasonCount(AppPromptRules.ReasonExcludedByOperator, 1), new AppReasonCount(AppPromptRules.ReasonTooLong, 1)],
             app.ExcludedPrompts);
         // Newly enabled targets start tomorrow: 2026-11-10 09:11 Asia/Shanghai.
         Assert.Equal(new DateTimeOffset(2026, 11, 10, 1, 11, 0, TimeSpan.Zero), app.FirstResultAt);
-        // Top level: API plus the executable App part.
-        Assert.Equal((37m, 370m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
+        // Top level: API plus the whole App demand.
+        Assert.Equal((38m, 380m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
     }
 
     [Fact]
-    public void OnlyChecksThatFitTheCapacityAreCountedAndNothingScheduledMeansNoFirstResult()
+    public void TheCostIsTheWholeDemandWhateverTheCapacityAndNothingScheduledMeansNoFirstResult()
     {
         AppMonitoringEstimate.BrandPrompt[] prompts = [.. Enumerable.Range(0, 10).Select(_ => Prompt(null))];
         var api = ApiEstimate(prompts);
-        // 14 a week shared with two brands of 10: the brand gets its first four prompts.
+        // 14 a week shared with two brands of 10: the brand gets its first four prompts, but all ten are costed.
         AppBrandCapacityShare Tight(string engine, long demand)
             => AppCapacityRules.ForBrand(Input(engine, bindings: 1, deviceSeconds: OneDevice, taskSeconds: 43200, samples: 20), [10, 10], demand);
         var estimate = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday.AddDays(1))], Tight, BeforeMain, Shanghai);
-        Assert.Equal((4m, 40m), (estimate.Channels!.App.WeeklyChecks, estimate.Channels.App.WeeklyCredits));
+        Assert.Equal((10m, 100m), (estimate.Channels!.App.WeeklyChecks, estimate.Channels.App.WeeklyCredits));
         Assert.Equal(new AppPlatformEstimate("doubao", 14, 30, 16), Assert.Single(estimate.Channels.App.Platforms));
         Assert.Equal(10, Assert.Single(estimate.Cells).PromptCount);
         // An App-only draft: no API cell, the blocker logic is the API estimate's (tested elsewhere), the totals are the App part.
-        Assert.Equal((4m, 40m, 0), (estimate.WeeklyChecks, estimate.WeeklyCredits, estimate.Channels.Api.Targets));
+        Assert.Equal((10m, 100m, 0), (estimate.WeeklyChecks, estimate.WeeklyCredits, estimate.Channels.Api.Targets));
 
         // An existing anchor: a target anchored on a Monday two weeks ago has its next cycle today (08:00 now, 09:11 slot),
         // and an hour after the slot the one a week later.
@@ -275,9 +275,11 @@ public sealed class AppEstimateTests
         Assert.Equal(AppCycleCalendar.SlotUtc(Monday, Shanghai), kept.Channels!.App.FirstResultAt);
         var later = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday.AddDays(-14))], Share, BeforeMain.AddHours(2), Shanghai);
         Assert.Equal(AppCycleCalendar.SlotUtc(Monday.AddDays(7), Shanghai), later.Channels!.App.FirstResultAt);
-        // Nothing expected to be collected (no binding): no first result; a brand over 200 prompts has its App slots skipped.
+        // Nothing expected to be collected (no binding): still costed, but no first result and all of it expected uncollected;
+        // a brand over 200 prompts has its App slots skipped, so nothing is costed.
         var none = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("kimi", Monday.AddDays(1))], Share, BeforeMain, Shanghai);
-        Assert.Equal((0m, (DateTimeOffset?)null), (none.Channels!.App.WeeklyChecks, none.Channels.App.FirstResultAt));
+        Assert.Equal((10m, 100m, (DateTimeOffset?)null), (none.Channels!.App.WeeklyChecks, none.Channels.App.WeeklyCredits, none.Channels.App.FirstResultAt));
+        Assert.Equal(new AppPlatformEstimate("kimi", 0, 10, 10), Assert.Single(none.Channels.App.Platforms));
         var tooLarge = AppMonitoringEstimate.Combine(api, new(prompts, true), [new("doubao", Monday.AddDays(1))], Share, BeforeMain, Shanghai);
         Assert.Equal((0m, 5L), (tooLarge.Channels!.App.WeeklyChecks, tooLarge.Channels.App.Platforms[0].WeeklyDemand));
     }
@@ -323,12 +325,12 @@ public sealed class AppEstimateTests
         Assert.Equal(AppCycleCalendar.SlotUtc(Monday.AddDays(1), Shanghai), AppMonitoringEstimate.Combine(api, new(prompts, false),
             [new("doubao", Monday, false, MonitoringFrequency.Daily)], Wide, afterMorning, Shanghai).Channels!.App.FirstResultAt);
 
-        // A tight platform: the brand's share of whole checks is what is counted.
+        // A tight platform: the whole demand is still costed; the shortfall is the platform's expectedUncollected.
         AppBrandCapacityShare Tight(string engine, long demand)
             => AppCapacityRules.ForBrand(Input(engine, bindings: 1, deviceSeconds: OneDevice, taskSeconds: 43200, samples: 20), [10, 10], demand);
         var tight = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday, false, MonitoringFrequency.Daily)], Tight, BeforeMain, Shanghai);
         Assert.Equal(new AppPlatformEstimate("doubao", 14, 41, 27), tight.Channels!.App.Platforms[0]);
-        Assert.Equal(4m, tight.Channels.App.WeeklyChecks);
+        Assert.Equal(21m, tight.Channels.App.WeeklyChecks);
     }
 
     [Fact]

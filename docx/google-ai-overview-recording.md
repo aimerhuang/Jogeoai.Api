@@ -2,7 +2,7 @@
 
 更新：2026-10-16。Google AI Overview（引擎 `google-ai-overview`，Cloro `GOOGLE` 任务）复用现有 Cloro 链路，没有新表、迁移或接口。它是 Perplexity 故障期间的替代回答面。
 
-本机 `jogeoai` 已完成一次 5 个问题的真实采集，并为 `szulink.com.cn` 启用了每日监控。首个含该引擎的每日轮次尚未发生。
+截至 2026-10-16，本机 `jogeoai` 已完成一次 5 个问题的真实采集，并为 `szulink.com.cn` 启用了每日监控。当日尚无首个含该引擎的每日轮次记录。
 
 ## 1. 功能与启用
 
@@ -21,7 +21,7 @@
 
 | Cloro 返回 | 本系统处理 |
 | --- | --- |
-| `aioverview.markdown` / `text` | 正文，Markdown 优先 |
+| `aioverview.text` / `aioverview.markdown` | 正文优先使用 `aioverview.text` 原文，缺失或只有空白时使用 `aioverview.markdown` |
 | 无模型字段 | 版本显示为 `google-ai-overview` 并标记版本不可用 |
 | `aioverview.sources[]` 与 `citationPills[]` | 按顺序展平保存，不去重，与 [Perplexity](perplexity-answer-recording.md) 相同 |
 | `relatedLinks`、`videos`、`places`、`map`、`ads` | 不作为引用 |
@@ -47,13 +47,13 @@ Google 不是每次都会展示 AI 概览。没有展示时，Cloro 返回 200 �
 - **代码**：
   - 新增 `GoogleAiOverviewAdapterTests`，并在 Worker、监控和目标的参数化用例中加入该引擎。
   - 定向 359 项通过、0 失败、1 跳过（需隔离库的 `CloroKeyPoolSqlTests`）。
-  - 命令见[实施记录](../.trellis/tasks/10-16-google-ai-overview-monitoring/research/implementation-validation.md)。
+  - 命令见[实施记录](../.trellis/tasks/archive/2026-11/10-16-google-ai-overview-monitoring/research/implementation-validation.md)。
 - **真实采集（2026-10-16）**：
   - 品牌 `szulink.com.cn` 5 个问题 × US/zh-CN，Run `d083f032-ff2e-491e-b402-3b5d525b00be`。
   - 5/5 成功，5 题都出现了 AI 概览，共保存 141 条引用（每题 20–44 条）。
   - 分析完成：1 条提及，4 条未提及。监控列表和同快照详情回查一致。
   - Cloro 每题实扣 5 额度。
-  - 详见[实测记录](../.trellis/tasks/10-16-google-ai-overview-monitoring/research/real-collection-2026-10-16.md)。
+  - 详见[实测记录](../.trellis/tasks/archive/2026-11/10-16-google-ai-overview-monitoring/research/real-collection-2026-10-16.md)。
 - **启用**：`szulink.com.cn` 目标配置版本 9 → 10，下一时隙为 2026-10-17 09:00（北京时间）。
 - **未执行**：
   - 未展示 AI 概览的真实样本，本次没有出现，只由单元测试覆盖。

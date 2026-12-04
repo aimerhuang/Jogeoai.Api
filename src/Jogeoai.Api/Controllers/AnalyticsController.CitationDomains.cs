@@ -8,16 +8,17 @@ public sealed partial class AnalyticsController
     private void CitationQueryKeys(params string[] keys)
     {
         var allowed = keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        allowed.Add("collectionScope");
         foreach (var key in Request.Query.Keys)
             if (!allowed.Contains(key)) throw new CollectorStoreException("INVALID_FILTER", $"不支持的筛选参数：{key}。", 400);
     }
 
-    // 不带 channel 时仍走原有入口，旧调用的参数保持不变；带 channel 时由 Store 校验取值并按所选渠道比较快照。
-    private bool HasCitationChannel() => Request.Query.ContainsKey("channel");
+    // 显式选择渠道或设备时，Store 会同时校验两个维度与冻结的摘要快照是否一致。
+    private bool HasCitationPopulation() => Request.Query.ContainsKey("channel") || Request.Query.ContainsKey("device") || Request.Query.ContainsKey("collectionScope");
 
     /// <summary>
     /// 引用域名汇总：统一合格回答分母、完整网站类型分布和冻结品牌归属。channel 省略或为 api 时是全来源口径（与增加该参数之前相同）；
-    /// 为 app 时只统计 App 渠道的回答。同族其余入口须带与摘要快照相同的 channel，否则返回 INVALID_FILTER。
+    /// 为 app 时只统计 App 渠道的回答。同族其余入口须带与摘要快照相同的 channel 和 device，否则返回 INVALID_FILTER。
     /// </summary>
     /// <param name="siteId">当前品牌标识。</param><param name="cancellationToken">取消令牌。</param>
     [HttpGet("analytics/citation-domain-summary")]
@@ -30,10 +31,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummary(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("from", "to", "timeZone", "engine", "snapshotToken", "channel");
+            CitationQueryKeys("from", "to", "timeZone", "engine", "snapshotToken", "channel", "device");
             var request = new AnalyticsFilterRequest(From: ParseTime("from"), To: ParseTime("to"),
-                TimeZone: One("timeZone"), Engines: Many("engine"));
-            return HasCitationChannel()
+                TimeZone: One("timeZone"), Engines: Many("engine"), Devices: Many("device"), CollectionScope: ReadCollectionScope());
+            return HasCitationPopulation()
                 ? await queries.CitationDomainSummaryAsync(Tenant(), siteId, request, One("snapshotToken"), One("channel"), cancellationToken)
                 : await queries.CitationDomainSummaryAsync(Tenant(), siteId, request, One("snapshotToken"), cancellationToken);
         });
@@ -50,10 +51,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummaryDomains(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("snapshotToken", "q", "websiteCategory", "ownership", "cursor", "limit", "channel");
-            return HasCitationChannel()
+            CitationQueryKeys("snapshotToken", "q", "websiteCategory", "ownership", "cursor", "limit", "channel", "device");
+            return HasCitationPopulation()
                 ? await queries.CitationDomainSummaryDomainsAsync(Tenant(), siteId, One("snapshotToken"),
-                    One("q"), One("websiteCategory"), One("ownership"), One("cursor"), Number("limit", 20), One("channel"), cancellationToken)
+                    One("q"), One("websiteCategory"), One("ownership"), One("cursor"), Number("limit", 20), One("channel"), cancellationToken, Many("device"), ReadCollectionScope())
                 : await queries.CitationDomainSummaryDomainsAsync(Tenant(), siteId, One("snapshotToken"),
                     One("q"), One("websiteCategory"), One("ownership"), One("cursor"), Number("limit", 20), cancellationToken);
         });
@@ -70,10 +71,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummaryEvidence(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("snapshotToken", "domain", "cursor", "limit", "channel");
-            return HasCitationChannel()
+            CitationQueryKeys("snapshotToken", "domain", "cursor", "limit", "channel", "device");
+            return HasCitationPopulation()
                 ? await queries.CitationDomainSummaryEvidenceAsync(Tenant(), siteId, One("snapshotToken"),
-                    One("domain") ?? "", One("cursor"), Number("limit", 20), One("channel"), cancellationToken)
+                    One("domain") ?? "", One("cursor"), Number("limit", 20), One("channel"), cancellationToken, Many("device"), ReadCollectionScope())
                 : await queries.CitationDomainSummaryEvidenceAsync(Tenant(), siteId, One("snapshotToken"),
                     One("domain") ?? "", One("cursor"), Number("limit", 20), cancellationToken);
         });
@@ -90,10 +91,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummaryUrls(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("snapshotToken", "domain", "engine", "q", "mine", "cursor", "limit", "channel");
-            return HasCitationChannel()
+            CitationQueryKeys("snapshotToken", "domain", "engine", "q", "mine", "cursor", "limit", "channel", "device");
+            return HasCitationPopulation()
                 ? await queries.CitationDomainSummaryUrlsAsync(Tenant(), siteId, One("snapshotToken"),
-                    One("domain"), One("engine"), One("q"), CitationMine(), One("cursor"), Number("limit", 50), One("channel"), cancellationToken)
+                    One("domain"), One("engine"), One("q"), CitationMine(), One("cursor"), Number("limit", 50), One("channel"), cancellationToken, Many("device"), ReadCollectionScope())
                 : await queries.CitationDomainSummaryUrlsAsync(Tenant(), siteId, One("snapshotToken"),
                     One("domain"), One("engine"), One("q"), CitationMine(), One("cursor"), Number("limit", 50), cancellationToken);
         });
@@ -110,10 +111,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummaryDetail(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("snapshotToken", "domain", "engine", "channel");
-            return HasCitationChannel()
+            CitationQueryKeys("snapshotToken", "domain", "engine", "channel", "device");
+            return HasCitationPopulation()
                 ? await queries.CitationDomainDetailAsync(Tenant(), siteId, One("snapshotToken"),
-                    One("domain"), One("engine"), One("channel"), cancellationToken)
+                    One("domain"), One("engine"), One("channel"), cancellationToken, Many("device"), ReadCollectionScope())
                 : await queries.CitationDomainDetailAsync(Tenant(), siteId, One("snapshotToken"),
                     One("domain"), One("engine"), cancellationToken);
         });
@@ -130,10 +131,10 @@ public sealed partial class AnalyticsController
     public Task<IActionResult> CitationDomainSummaryUrlPrompts(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            CitationQueryKeys("snapshotToken", "urlHash", "engine", "channel");
-            return HasCitationChannel()
+            CitationQueryKeys("snapshotToken", "urlHash", "engine", "channel", "device");
+            return HasCitationPopulation()
                 ? await queries.CitationUrlPromptsAsync(Tenant(), siteId, One("snapshotToken"),
-                    One("urlHash"), One("engine"), One("channel"), cancellationToken)
+                    One("urlHash"), One("engine"), One("channel"), cancellationToken, Many("device"), ReadCollectionScope())
                 : await queries.CitationUrlPromptsAsync(Tenant(), siteId, One("snapshotToken"),
                     One("urlHash"), One("engine"), cancellationToken);
         });

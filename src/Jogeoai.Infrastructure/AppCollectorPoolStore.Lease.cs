@@ -271,8 +271,12 @@ public sealed partial class AppCollectorPoolStore
 
     // design 6.4, one row at a time. A task is a candidate when its check already holds a reservation (a requeued task needs
     // no new credit) or its tenant can pay for one check; tenants that lost their credits during this call are passed over.
-    // Each device attempts a task once: any attempt row of this node and device excludes the task, whether that attempt
-    // reported a failure or its lease just ran out, so a device that went silent cannot get the same task back.
+    // A device gets a task back only after attempts that certainly did not send. An attempt row of this node and device
+    // excludes the task when the question was sent or may have been (sent_at, send_state 'sent' or 'unknown'), or when the
+    // attempt was never resolved (send_state NULL: still leased, or its lease ran out with no report), so a device that went
+    // silent cannot get the same task back. 'not_sent' failures say nothing about the question on this device and do not
+    // exclude it, up to AppPoolRules.MaxNotSentAttemptsPerDevice of them, which keeps a device that keeps failing before
+    // the send from spinning on one task.
     private static async Task<Candidate?> NextCandidateAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode, IReadOnlyList<Guid> tenants,
         List<Guid> broke, List<Guid> closed, CancellationToken ct)
     {
@@ -284,13 +288,18 @@ public sealed partial class AppCollectorPoolStore
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
               AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}
               AND NOT EXISTS (SELECT 1 FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
-                   AND prev.node_id = @node AND prev.device_id = @device)
+                   AND prev.node_id = @node AND prev.device_id = @device
+                   AND (prev.sent_at IS NOT NULL OR prev.send_state IS NULL OR prev.send_state <> 'not_sent'))
+              AND (SELECT COUNT(*) FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
+                   AND prev.node_id = @node AND prev.device_id = @device
+                   AND prev.send_state = 'not_sent' AND prev.sent_at IS NULL) < @maxNotSent
               {(closed.Count == 0 ? "" : $"AND task.id NOT IN ({IdList("closed", closed)})")}
               AND ({HeldItemExists} OR (NOT {TenantLacksCredit}{(broke.Count == 0 ? "" : $" AND task.tenant_id NOT IN ({IdList("broke", broke)})")}))
             ORDER BY fair_rank, created_at, id
             LIMIT 1
             FOR UPDATE OF task SKIP LOCKED;
-            """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), ("@price", PromptMonitoringPricing.UnitPrice), .. TenantParameters(tenants),
+            """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), ("@price", PromptMonitoringPricing.UnitPrice),
+                ("@maxNotSent", AppPoolRules.MaxNotSentAttemptsPerDevice), .. TenantParameters(tenants),
                 .. IdParameters("closed", closed), .. IdParameters("broke", broke)]);
         return row is null ? null : new Candidate(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Flag(row[4]),
             Int(row[5]), row[6].Length == 0 ? null : row[6], row[7].Length == 0 ? null : Guid.Parse(row[7]), Int(row[8]));

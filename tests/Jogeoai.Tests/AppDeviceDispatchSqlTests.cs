@@ -96,7 +96,8 @@ public sealed class AppDeviceDispatchSqlTests
         var contradiction = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ReportSentAsync(
             new(node, winner.BindingId, winner.Id, winner.LeaseVersion, DateTimeOffset.UtcNow.AddSeconds(67))));
         Assert.Equal((409, "INVALID_SENT_AT"), (contradiction.StatusCode, contradiction.Code));
-        Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new(node, winner.BindingId, 60))).Reason);
+        // A not_sent failure leaves no cooldown and does not use up A's chance at the task (12-02-app-not-sent-retry-and-coverage;
+        // AppLeaseSqlTests.NotSentRetry); A is not asked again here, so the task goes to B below.
         var other = (await store.LeaseAsync(new(node, winner.BindingId == a ? ak : a, 60))).Task!;
         Assert.NotEqual(winner.Id, other.Id);
         var bk = await pool.BindAsync(node, "B", "kimi");

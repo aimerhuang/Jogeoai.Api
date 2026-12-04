@@ -127,7 +127,7 @@ public sealed partial class ContentStore
     /// 已发布分析版本中的回答，链接发布（未填写取登记时间）后、停用前，且在文章追踪范围内；与
     /// <see cref="LoadArticleCitationSummariesAsync"/> 同口径。<paramref name="engineScoped"/> 时只计 @citation_engine 平台。
     /// </summary>
-    private static string ArticleCitationObservationsSql(bool engineScoped) => $"""
+    private static string ArticleCitationObservationsSql(bool engineScoped, string? collectionScope) => $"""
         FROM content_publication_links cop
         JOIN content_references cor ON cor.tenant_id=cop.tenant_id AND cor.id=cop.reference_id
         JOIN citation_events ce ON ce.url_hash=cor.url_hash
@@ -139,8 +139,16 @@ public sealed partial class ContentStore
         WHERE cop.tenant_id=a.tenant_id AND cop.site_id=a.site_id AND cop.article_id=a.id
           AND COALESCE(cop.published_at,cop.created_at)<=vc.captured_at
           AND (cop.status='active' OR cop.disabled_at IS NULL OR vc.captured_at<cop.disabled_at){(engineScoped ? " AND vc.engine=@citation_engine" : "")}
+          {CitationCollectionCondition(collectionScope)}
           AND {CitationMonitorScopeSql}
         """;
+
+    private static string CitationCollectionCondition(string? scope)
+    {
+        if (scope is null) return "";
+        var accepted = $"AND vc.status='succeeded' AND {AnalyticsChannelSql.AnswerPresent("vc", scope)}";
+        return scope == "all" ? accepted : accepted + $" AND ({AnalyticsChannelSql.Classification("vc")}) = @citation_scope";
+    }
 
     /// <summary>规范化并校验文章列表筛选；非法取值抛出 400 INVALID_FILTER。</summary>
     internal static ArticleListFilter NormalizeFilter(ArticleListFilter filter)
@@ -166,7 +174,7 @@ public sealed partial class ContentStore
         return filter with
         {
             Query = query, Sort = sort, Limit = Math.Clamp(filter.Limit, 1, 100), Language = language,
-            CitationEngine = engine, Ownership = ownership, OwnedOnly = ownership == ArticleOwnershipFilter.Owned
+            CitationEngine = engine, CollectionScope = AnalyticsCollectionScope.Normalize(filter.CollectionScope), Ownership = ownership, OwnedOnly = ownership == ArticleOwnershipFilter.Owned
         };
     }
 
@@ -226,7 +234,7 @@ public sealed partial class ContentStore
             filter.TagId, filter.CreatedFrom, filter.CreatedTo, filter.Sort, filter.PromptId, filter.TargetId,
             citationWindow.FromUtc, citationWindow.ToUtc, filter.Stage, filter.Language, filter.OwnedOnly,
             filter.CitationDays, filter.Cited, filter.CitationEngine, filter.Ownership
-        }));
+        }) + (filter.CollectionScope is null ? "" : "/" + filter.CollectionScope));
     private static IReadOnlyList<string> DeserializeStrings(string? value)
     {
         if (string.IsNullOrWhiteSpace(value)) return [];
@@ -374,7 +382,7 @@ public sealed partial class ContentStore
     /// <summary>按文章批量读取统计窗口内的引用摘要；<paramref name="engine"/> 非空时只统计该平台的观测。没有观测的文章不在结果中。</summary>
     private static async Task<IReadOnlyDictionary<Guid, ArticleCitationSummary>> LoadArticleCitationSummariesAsync(
         MySqlConnection connection, Guid tenantId, Guid siteId, IReadOnlyList<Guid> articleIds,
-        CitationWindow window, string? engine, CancellationToken cancellationToken)
+        CitationWindow window, string? engine, CancellationToken cancellationToken, string? collectionScope = null)
     {
         if (articleIds.Count == 0) return new Dictionary<Guid, ArticleCitationSummary>();
 
@@ -402,10 +410,11 @@ public sealed partial class ContentStore
               AND COALESCE(p.published_at,p.created_at)<=vc.captured_at
               AND (p.status='active' OR p.disabled_at IS NULL OR vc.captured_at<p.disabled_at)
               {(engine is null ? "" : "AND vc.engine=@citation_engine")}
+              {CitationCollectionCondition(collectionScope)}
               AND {CitationMonitorScopeSql};
             """, cancellationToken,
             [.. parameters, ("@citation_from", (object?)window.FromUtc.UtcDateTime), ("@citation_to", (object?)window.ToUtc.UtcDateTime),
-                ("@citation_engine", engine)]);
+                ("@citation_engine", engine), ("@citation_scope", collectionScope)]);
 
         var observations = rows
             .Select(row => new

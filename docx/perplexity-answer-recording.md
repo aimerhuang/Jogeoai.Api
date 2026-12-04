@@ -25,7 +25,7 @@
 
 | Cloro 返回 | 本系统处理 |
 | --- | --- |
-| `markdown` / `text` | 正文，Markdown 优先 |
+| `text` / `markdown` | 正文优先使用 `text` 原文，缺失或只有空白时使用 `markdown` |
 | 无 `model` 字段 | 版本显示为 `perplexity` 且标记版本不可用，不推测底层模型 |
 | `sources[]` | 保存 `url` 与 `label`（空则标题为空） |
 | `citationPills[]` | 接在 sources 之后保存；同一引用块引用多个来源时全部保留 |

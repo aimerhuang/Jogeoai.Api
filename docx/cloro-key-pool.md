@@ -22,6 +22,8 @@
 
 **行为变化**：`GET/PUT /api/v1/providers/cloro/settings` 和 `POST /test` 现在需要系统管理员（未登录 401、非管理员 403），与研究 Provider 接口一致。`tests/stage1_api_smoke.py` 的设置变更步骤（`STAGE1_ALLOW_SETTINGS_MUTATION=1`）已改为通过 `STAGE1_ADMIN_TOKEN` 使用测试管理员会话，并断言匿名调用返回 401；尚未对运行中的 API 实际执行。
 
+Google 的桌面和安卓目标共用账号、租约和冷却队列。启用安卓会增加请求数。上线时观察 429 冷却及 `CLORO_KEY_POOL_BUSY` 延后次数。[设备发布说明](cloro-device.md)
+
 ## 配置（API 与 Worker 共用，节 `Cloro:KeyPool`）
 
 | 配置 | 默认 | 说明 |

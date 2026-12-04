@@ -128,11 +128,14 @@ public interface IObjectStorage
     /// <summary>写入对象并返回对象键。</summary>
     Task<string> PutAsync(Guid tenantId, Guid versionId, Stream content, CancellationToken cancellationToken = default);
 
-    /// <summary>按服务端生成的非知识库对象键写入（目前只允许编辑器图片 content-images/{tenantId:N}/{imageId:N}）；知识库仍使用 <see cref="PutAsync"/>。</summary>
+    /// <summary>按服务端生成的非知识库对象键写入（只允许编辑器图片 content-images/{tenantId:N}/{imageId:N}、官网文章图片 blog/images/{imageId:N} 与视频 blog/videos/{videoId:N}）；知识库仍使用 <see cref="PutAsync"/>。</summary>
     Task PutAtAsync(string objectKey, Stream content, CancellationToken cancellationToken = default);
 
     /// <summary>读取对象。</summary>
     Task<Stream?> OpenReadAsync(string objectKey, CancellationToken cancellationToken = default);
+
+    /// <summary>从指定字节偏移读取最多 length 个字节。offset 须非负，length 须为正；对象不存在返回空。</summary>
+    Task<Stream?> OpenReadRangeAsync(string objectKey, long offset, long length, CancellationToken cancellationToken = default);
 
     /// <summary>删除对象。</summary>
     Task DeleteAsync(string objectKey, CancellationToken cancellationToken = default);

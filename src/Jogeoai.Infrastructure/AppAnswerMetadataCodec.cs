@@ -9,6 +9,29 @@ namespace Jogeoai.Infrastructure;
 /// </summary>
 internal static class AppAnswerMetadataCodec
 {
+    // Before nodes reported an explicit search status, a missing UI selector produced [] and was stored as empty.
+    // Only the versioned observation scope interprets this as unknown; old frozen snapshots retain their published counts.
+    internal static string QueryAvailabilitySql(string? collectionScope) => collectionScope is null ? "c.query_availability" : """
+        CASE WHEN c.provider = 'app_collector' AND JSON_UNQUOTE(JSON_EXTRACT(c.result_metadata, '$.app.queryAvailability')) = 'unreadable'
+             THEN 'unreadable' WHEN c.provider = 'domestic_collector' AND JSON_VALUE(c.result_metadata, '$.webEvidence.queryAvailability') = 'unreadable'
+             THEN 'unreadable' WHEN c.provider = 'app_collector' AND c.query_availability = 'empty'
+                  AND NOT (JSON_UNQUOTE(JSON_EXTRACT(c.result_metadata, '$.app.queryAvailability')) <=> 'empty')
+             THEN 'unknown' ELSE c.query_availability END
+        """;
+
+    internal static int? WebCitationTotal(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try
+        {
+            using var data = JsonDocument.Parse(json);
+            return data.RootElement.ValueKind == JsonValueKind.Object && data.RootElement.TryGetProperty("webEvidence", out var web)
+                && web.ValueKind == JsonValueKind.Object && web.TryGetProperty("reportedCitationCount", out var count)
+                && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var total) && total >= 0 ? total : null;
+        }
+        catch (JsonException) { return null; }
+    }
+
     /// <summary>app 块里表示“没有 URL 的引用来源被截断”的成员名。</summary>
     internal const string TruncatedMember = "sourcesWithoutUrlTruncated";
 
@@ -38,7 +61,8 @@ internal static class AppAnswerMetadataCodec
             return (new AppAnswerView(Text(app, "deviceId"), Text(app, "androidVersion"), Text(app, "appPackage"), Text(app, "appVersion"),
                 State(app, "webSearch"), State(app, "deepThinking"),
                 AppContractNames.TryParse<AppCitationsStatus>(Text(app, "citationsStatus"), out var status) ? status : AppCitationsStatus.NotDeclared,
-                Text(app, "citationsIssue"), total, withUrl, truncated, Text(app, "screenshotSha256"), Number(app, "promptRuleVersion")), sources);
+                Text(app, "citationsIssue"), total, withUrl, truncated, Text(app, "screenshotSha256"), Number(app, "promptRuleVersion"),
+                app.TryGetProperty("citationsPartial", out var partial) && partial.ValueKind == JsonValueKind.True), sources);
         }
         catch (JsonException) { return (null, null); }
     }

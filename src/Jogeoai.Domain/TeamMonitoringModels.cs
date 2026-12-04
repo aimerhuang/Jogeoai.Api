@@ -8,8 +8,10 @@ namespace Jogeoai.Domain;
 /// 迁移 055 未部署时，every_three_days（3天1次），以及 App 单元格 weekly 以外的频率（含省略时的 daily），保存返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
 /// App 单元格（provider=app_collector，engine 为平台代码，answerMode 只能为 fast 或省略）同样接受这五种频率，省略为 daily；
 /// 同步到品牌时固定为 CN / zh-CN，不取品牌的地区。</param>
+/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record TeamMonitoringCellWrite(string Provider, string Engine, AnswerMode? AnswerMode = null,
-    MonitoringFrequency Frequency = MonitoringFrequency.Daily);
+    MonitoringFrequency Frequency = MonitoringFrequency.Daily,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>团队默认监控配置或品牌已启用监控配置中的一个单元格（模型 × 回答模式 × 采集频率）。</summary>
 /// <param name="Provider">API 回答 Provider。</param>
@@ -17,8 +19,10 @@ public sealed record TeamMonitoringCellWrite(string Provider, string Engine, Ans
 /// <param name="DisplayName">模型显示名称（与目录 displayName 相同）。</param>
 /// <param name="AnswerMode">实际回答模式（已按 Provider 默认模式解析，不为空）。</param>
 /// <param name="Frequency">采集频率。</param>
+/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record TeamMonitoringCellView(string Provider, string Engine, string DisplayName, AnswerMode AnswerMode,
-    MonitoringFrequency Frequency);
+    MonitoringFrequency Frequency,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>团队内一个启用品牌的监控配置状态。</summary>
 /// <param name="SiteId">品牌工作区标识。</param>
@@ -130,23 +134,26 @@ public static class TeamMonitoringRules
     /// <param name="engine">引擎标识（小写）。</param>
     /// <param name="storedMode">折叠后的模式存储值；默认模式为空。</param>
     /// <param name="frequency">采集频率。</param>
-    public static string Signature(string provider, string engine, string? storedMode, MonitoringFrequency frequency)
-        => string.Join('|', provider, engine, storedMode ?? "", MonitoringFrequencyRules.ToStorage(frequency));
+    /// <param name="device">Cloro 采集设备。</param>
+    public static string Signature(string provider, string engine, string? storedMode, MonitoringFrequency frequency, string? device = null)
+        => string.Join('|', provider, engine, storedMode ?? "", MonitoringFrequencyRules.ToStorage(frequency))
+            + (CloroDeviceRules.IsAndroid(device) ? "|device=android" : "");
 
     /// <summary>目录顺序的排序键：Provider 注册顺序、引擎在 Provider 中的顺序、回答模式（fast 在前）。
     /// App 单元格排在全部 API Provider 之后，App 平台之间按 <see cref="AppChannelDefinition.Platforms"/> 的顺序。</summary>
     /// <param name="provider">Provider 标识。</param>
     /// <param name="engine">引擎标识。</param>
     /// <param name="mode">已解析的回答模式。</param>
-    public static (int Provider, int Engine, int Mode) CatalogOrder(string provider, string engine, AnswerMode mode)
+    /// <param name="device">同一引擎和模式内，桌面排在安卓前面。</param>
+    public static (int Provider, int Engine, int Mode, int Device) CatalogOrder(string provider, string engine, AnswerMode mode, string? device = null)
     {
         // The App segment follows every registered API provider; App platforms keep the AppChannelDefinition.Platforms order.
         if (MonitoringProviders.IsApp(provider))
-            return (AnswerProviderDefinition.All.Count, IndexOf(AppChannelDefinition.Engines, engine), (int)mode);
+            return (AnswerProviderDefinition.All.Count, IndexOf(AppChannelDefinition.Engines, engine), (int)mode, 0);
         var definition = AnswerProviderDefinition.TryGet(provider);
         var providerIndex = definition is null ? int.MaxValue : IndexOf(AnswerProviderDefinition.All, definition);
         var engineIndex = definition is null ? int.MaxValue : IndexOf(definition.Engines, engine);
-        return (providerIndex, engineIndex, (int)mode);
+        return (providerIndex, engineIndex, (int)mode, CloroDeviceRules.IsAndroid(device) ? 1 : 0);
     }
 
     private static int IndexOf<T>(IReadOnlyList<T> items, T value)

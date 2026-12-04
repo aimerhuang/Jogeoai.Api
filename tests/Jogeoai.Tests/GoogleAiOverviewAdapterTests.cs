@@ -40,7 +40,7 @@ public sealed class GoogleAiOverviewAdapterTests
     {
         var result = await NormalizeAsync(OfficialShape, "google-ai-overview");
 
-        Assert.Equal("AI 概览 **回答**，正文链接 https://body.example.org/ 不是引用", result.AnswerText);
+        Assert.Equal("AI 概览纯文本", result.AnswerText);
         Assert.True(result.AnswerPresent);
         Assert.Equal(("cloro", "google-ai-overview", "scraped", "observed_surface"),
             (result.Provider, result.Engine, result.CaptureMode, result.EvidenceClass));
@@ -69,7 +69,7 @@ public sealed class GoogleAiOverviewAdapterTests
             (q.Availability, q.Completeness, q.ReceivedCount, q.RetainedCount, q.FilteredCount, q.InvalidCount, q.TruncatedCount));
         Assert.Equal(q.RetainedCount, result.Citations.Count);
         Assert.Empty(q.Reasons);
-        Assert.Equal("cloro-v2", result.ParserVersion);
+        Assert.Equal("cloro-v3", result.ParserVersion);
     }
 
     [Theory]
@@ -119,7 +119,7 @@ public sealed class GoogleAiOverviewAdapterTests
     }
 
     [Fact]
-    public async Task TextFallbackFailureAndSynchronousEnvelopeRemainDistinct()
+    public async Task TextOnlyFailureAndSynchronousEnvelopeRemainDistinct()
     {
         var textOnly = await NormalizeAsync("{\"aioverview\":{\"text\":\"仅纯文本\",\"sources\":[]}}", "google-ai-overview");
         Assert.Equal(("仅纯文本", true), (textOnly.AnswerText, textOnly.AnswerPresent));
@@ -202,7 +202,7 @@ public sealed class GoogleAiOverviewAdapterTests
     {
         var result = await NormalizeAsync("""
             {"html":"<!doctype html><html>private-page</html>","screenshot":"data:image/png;base64,private-shot",
-             "aioverview":{"markdown":"AI 概览 Bearer private-value test-api-key 回答","text":"纯文本",
+             "aioverview":{"text":"AI 概览 Bearer private-value test-api-key 回答","markdown":"备用正文",
               "sources":[
                {"position":1,"url":"https://github.com/a","label":"Bearer private-value"},
                {"position":2,"url":"https://github.com/test-api-key","label":"密钥路径"}],
@@ -223,6 +223,24 @@ public sealed class GoogleAiOverviewAdapterTests
         foreach (var value in new[] { "private-value", "test-api-key", "secret-key", "Authorization", "private-cookie",
                      "<html>", "<!doctype", "private-page", "raw-pill", "screenshot", "private-shot", "data:image" })
             Assert.DoesNotContain(value, raw, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Theory]
+    [InlineData("google-ai-overview", "android")]
+    [InlineData("google-ai-mode", "mobile")]
+    public async Task AndroidSubmissionUsesEngineSpecificDeviceAndSeparateRequestHash(string engine, string value)
+    {
+        var handler = new FakeHandler(_ => Json("""{"task":{"id":"fixture-device"}}"""));
+        var adapter = Create(handler);
+        var request = new CloroTaskRequest(engine, "same question", "en-US", "US");
+        var desktop = await adapter.SubmitAsync(request);
+        var explicitDesktop = await adapter.SubmitAsync(request with { Device = "desktop" });
+        var mobile = await adapter.SubmitAsync(request with { Device = "android" });
+        Assert.Equal(handler.RequestBodies[0], handler.RequestBodies[1]);
+        Assert.Equal(desktop.RequestHash, explicitDesktop.RequestHash);
+        Assert.NotEqual(desktop.RequestHash, mobile.RequestHash);
+        using var payload = JsonDocument.Parse(handler.RequestBodies[2]);
+        Assert.Equal(value, payload.RootElement.GetProperty("payload").GetProperty("device").GetString());
     }
 
     [Fact]

@@ -381,6 +381,18 @@ describe("Doubao synthetic page contract (not live selector proof)", () => {
       "Synthetic source snippet two",
     ]);
   });
+  it("carries an explicit zero search count with its sources", async () => {
+    const doubao = await adapter(
+      sourcesHtml
+        .replace("搜索 2 个关键词", "搜索 0 个关键词")
+        .replace("“合成关键词 一”、“合成关键词 二”", ""),
+      keywordsContract,
+    );
+    await doubao.probe(new AbortController().signal);
+    const result = await doubao.collect(fixtureTask(), new AbortController().signal);
+    expect(result.searchQueries).toEqual([]);
+    expect(result.queryAvailability).toBe("empty");
+  });
   it("omits keywords (keeps the answer) when the live selector finds no own-text line", async () => {
     // :text-matches only matches the smallest element; per-keyword child elements leave no div.
     const doubao = await adapter(
@@ -390,6 +402,7 @@ describe("Doubao synthetic page contract (not live selector proof)", () => {
     await doubao.probe(new AbortController().signal);
     const result = await doubao.collect(fixtureTask(), new AbortController().signal);
     expect(result).not.toHaveProperty("searchQueries");
+    expect(result.queryAvailability).toBe("unreadable");
     expect(result.answerText).toBe("Synthetic answer body only.");
     expect(result.citations).toEqual(["https://example.com/first", "https://example.com/second"]);
   });
@@ -510,6 +523,7 @@ describe("Doubao synthetic page contract (not live selector proof)", () => {
     );
     await doubao.probe(new AbortController().signal);
     const result = await doubao.collect(fixtureTask(), new AbortController().signal);
+    expect(result.reportedCitationCount).toBe(2);
     expect(result.citations).toEqual(["https://example.com/first"]);
     expect(await page.locator(".sources-toggle").getAttribute("data-clicks")).toBe("1");
   });

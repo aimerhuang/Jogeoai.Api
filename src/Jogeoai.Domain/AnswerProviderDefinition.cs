@@ -41,7 +41,7 @@ public sealed record AnswerProviderDefinition(
 
     /// <summary>Cloro：海外回答引擎的页面抓取证据，键值与历史 site_targets.target_key 保持一致。</summary>
     public static AnswerProviderDefinition Cloro { get; } = new(
-        "cloro", "scraped", "observed_surface", "cloro-v2", "cloro_call", "cloro:", "US", "en-US",
+        "cloro", "scraped", "observed_surface", "cloro-v3", "cloro_call", "cloro:", "US", "en-US",
         ["chatgpt", "perplexity", "copilot", "gemini", "google-ai-mode", "google-ai-overview"])
     {
         DisplayName = "Cloro",

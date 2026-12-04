@@ -46,6 +46,8 @@ export interface CollectionResult {
   citationTitles?: (string | null)[];
   // Optional search keywords; omitted when the platform does not expose them reliably.
   searchQueries?: string[];
+  queryAvailability?: ResultSubmission["queryAvailability"];
+  reportedCitationCount?: number;
   completedAt: string;
 }
 export type CollectionPhase = "pre_send" | "post_send";
@@ -168,6 +170,17 @@ export function createSubmission(
     citations,
     ...(titles ? { citationTitles } : {}),
     ...(searchQueries ? { searchQueries } : {}),
+    ...(result.queryAvailability
+      ? {
+          queryAvailability:
+            result.queryAvailability === "available" && !searchQueries?.length
+              ? "unreadable"
+              : result.queryAvailability,
+        }
+      : {}),
+    ...(result.reportedCitationCount === undefined
+      ? {}
+      : { reportedCitationCount: result.reportedCitationCount }),
     completedAt: result.completedAt,
   });
 }

@@ -40,7 +40,7 @@ public sealed partial class ContentStore(
         // per-row citation summary's observation rules (window, engine,
         // link lifetime, monitor scope), so a row's「已被引用」agrees with the
         // citationCount it displays.
-        var observations = ArticleCitationObservationsSql(engineScoped);
+        var observations = ArticleCitationObservationsSql(engineScoped, filter.CollectionScope);
         // NO_SEMIJOIN: MySQL 8.4 turns this EXISTS into a semi-join, which next to
         // the LATERAL joins in ArticleJoinsSql returns an article once per matching
         // observation (reproduced on 2026-11-04: 46 rows for 39 articles).
@@ -159,7 +159,7 @@ public sealed partial class ContentStore(
             ("@cursor_time", cursorTime?.UtcDateTime), ("@cursor_id", cursorId?.ToString()),
             ("@cursor_citations", cursorCitations), ("@cursor_cited_at", cursorCitedAt),
             ("@citation_from", citationWindow.FromUtc.UtcDateTime), ("@citation_to", citationWindow.ToUtc.UtcDateTime),
-            ("@citation_engine", filter.CitationEngine), ("@limit", filter.Limit + 1)
+            ("@citation_engine", filter.CitationEngine), ("@citation_scope", filter.CollectionScope), ("@limit", filter.Limit + 1)
         ];
         // Cursor keys are read as microsecond text: the generic row reader formats
         // DATETIME values without fractions, and articles created in the same
@@ -194,7 +194,7 @@ public sealed partial class ContentStore(
         {
             var articleIds = items.Select(item => item.ArticleId).ToArray();
             var summaries = await LoadArticleCitationSummariesAsync(connection, tenantId, siteId,
-                articleIds, citationWindow, filter.CitationEngine, cancellationToken);
+                articleIds, citationWindow, filter.CitationEngine, cancellationToken, filter.CollectionScope);
             var primaryLinks = await LoadPrimaryLinksAsync(connection, tenantId, siteId, articleIds, cancellationToken);
             for (var index = 0; index < items.Length; index++)
             {

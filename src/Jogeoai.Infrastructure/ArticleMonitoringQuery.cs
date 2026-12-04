@@ -29,7 +29,8 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
 
     /// <inheritdoc />
     public async Task<ArticleMonitoringSummaryView> SummaryAsync(Guid tenantId, Guid siteId, Guid? articleId,
-        DateTimeOffset from, DateTimeOffset to, string? snapshotToken, CancellationToken cancellationToken = default)
+        DateTimeOffset from, DateTimeOffset to, string? snapshotToken, CancellationToken cancellationToken = default,
+        IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         if (articleId is not null)
             await AssertArticleAsync(tenantId, siteId, articleId.Value, cancellationToken);
@@ -39,11 +40,11 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
             // makes a summary request with omitted from/to parameters stable
             // while the controller's rolling default advances.
             var restored = await analytics.CitationsAsync(tenantId, siteId,
-                new AnalyticsFilterRequest(), snapshotToken, cancellationToken);
+                new AnalyticsFilterRequest(CollectionScope: collectionScope), snapshotToken, cancellationToken);
             from = restored.Meta.Filters.From;
             to = restored.Meta.Filters.To;
         }
-        var snapshot = await PrepareSnapshotAsync(tenantId, siteId, from, to, snapshotToken, cancellationToken);
+        var snapshot = await PrepareSnapshotAsync(tenantId, siteId, from, to, snapshotToken, cancellationToken, devices, collectionScope);
         from = snapshot.Citations.Meta.Filters.From;
         to = snapshot.Citations.Meta.Filters.To;
         var publications = await LoadPublicationLinksAsync(tenantId, siteId, articleId, cancellationToken);
@@ -83,7 +84,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
     /// <inheritdoc />
     public async Task<CursorPage<ArticleMonitoringEvidenceView>> EvidenceAsync(Guid tenantId, Guid siteId,
         Guid? articleId, DateTimeOffset from, DateTimeOffset to, string? cursor, int limit,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, string? collectionScope = null, string? snapshotToken = null)
     {
         limit = Math.Clamp(limit, 1, 100);
         if (articleId is not null)
@@ -91,7 +92,10 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         // The first page creates a snapshot. Subsequent pages must restore the
         // exact snapshot embedded in the opaque cursor; creating a new snapshot
         // here could move the arrival/analysis watermarks between pages.
-        var snapshotToken = ReadSnapshotToken(cursor);
+        var cursorToken = ReadSnapshotToken(cursor);
+        if (snapshotToken is not null && cursorToken is not null && snapshotToken != cursorToken)
+            throw new CollectorStoreException("INVALID_CURSOR", "游标与快照不匹配。", 400);
+        snapshotToken ??= cursorToken;
         if (snapshotToken is not null)
         {
             // The controller's omitted from/to defaults are evaluated again on
@@ -99,11 +103,11 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
             // snapshot so a delayed next-page request cannot mismatch merely
             // because the current time moved forward.
             var restored = await analytics.CitationsAsync(tenantId, siteId,
-                new AnalyticsFilterRequest(), snapshotToken, cancellationToken);
+                new AnalyticsFilterRequest(CollectionScope: collectionScope), snapshotToken, cancellationToken);
             from = restored.Meta.Filters.From;
             to = restored.Meta.Filters.To;
         }
-        var snapshot = await PrepareSnapshotAsync(tenantId, siteId, from, to, snapshotToken, cancellationToken);
+        var snapshot = await PrepareSnapshotAsync(tenantId, siteId, from, to, snapshotToken, cancellationToken, collectionScope: collectionScope);
         from = snapshot.Citations.Meta.Filters.From;
         to = snapshot.Citations.Meta.Filters.To;
         var scope = articleId?.ToString("N") ?? "all";
@@ -153,12 +157,15 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
             // GET analytics/citation-domain-summary.
             var summary = await analytics.CitationDomainSummaryAsync(tenantId, siteId,
                 new AnalyticsFilterRequest(From: request.From, To: request.To, TimeZone: request.TimeZone,
-                    Engines: request.Engines), null, cancellationToken);
+                    Engines: request.Engines, CollectionScope: request.CollectionScope), null, cancellationToken);
             token = summary.Meta.SnapshotToken;
         }
         // Rows, cursor and total come from the same frozen projection as the
         // overview's domain module; the cursor is already bound to token + q.
-        var page = await analytics.CitationDomainSummaryDomainsAsync(tenantId, siteId, token, q, null, null,
+        var page = request.CollectionScope is not null
+            ? await analytics.CitationDomainSummaryDomainsAsync(tenantId, siteId, token, q, null, null,
+                cursor, limit, null, cancellationToken, collectionScope: request.CollectionScope)
+            : await analytics.CitationDomainSummaryDomainsAsync(tenantId, siteId, token, q, null, null,
             cursor, limit, cancellationToken);
         var publications = await LoadPublicationLinksAsync(tenantId, siteId, null, cancellationToken);
         var registered = RegisteredByCanonicalHost(publications.Select(link => (link.ArticleId, link.Url, link.Status)));
@@ -178,7 +185,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         if (limit is < 1 or > 20) throw new CollectorStoreException("INVALID_LIMIT", "limit 必须在 1–20。", 400);
         var (meta, rows, dictionary) = await analytics.CitationDomainsForRecommendationsAsync(tenantId, siteId,
             new AnalyticsFilterRequest(From: request.From, To: request.To, TimeZone: request.TimeZone,
-                Engines: request.Engines), cancellationToken);
+                Engines: request.Engines, CollectionScope: request.CollectionScope), cancellationToken);
         // 与原先 50 页、每页 100 个域名的上限一致。
         return new(meta, RankRecommendedChannels(rows.Take(5000), dictionary, limit));
     }
@@ -231,14 +238,14 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
                 StringComparer.Ordinal);
 
     private async Task<SnapshotInfo> PrepareSnapshotAsync(Guid tenantId, Guid siteId,
-        DateTimeOffset from, DateTimeOffset to, string? snapshotToken, CancellationToken cancellationToken)
+        DateTimeOffset from, DateTimeOffset to, string? snapshotToken, CancellationToken cancellationToken, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         if (to <= from) throw new CollectorStoreException("INVALID_FILTER", "监控时间范围无效。", 400);
         // Empty source lists intentionally request all configured providers and
         // capture modes.  The analytics store still validates the token's
         // release, filters, and expiry before we read its watermarks below.
         var request = new AnalyticsFilterRequest(from, to, Providers: [], CaptureModes: [], EvidenceClasses: [],
-            AggregationMode: "observed");
+            AggregationMode: "observed", Devices: devices, CollectionScope: collectionScope);
         var citations = await analytics.CitationsAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         var row = await ReadRowAsync(connection, """
@@ -347,21 +354,36 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
-        var rows = await ReadRowsAsync(connection, """
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "c.device" : "NULL";
+        var filters = snapshot.Citations.Meta.Filters;
+        var eligible = filters.CollectionScope is null ? "" : $"AND c.status='succeeded' AND analysis.configuration_missing=FALSE AND {AnalyticsChannelSql.AnswerPresent("c", filters.CollectionScope)}";
+        var rows = await ReadRowsAsync(connection, $"""
             SELECT DISTINCT BIN_TO_UUID(p.article_id),BIN_TO_UUID(p.id),BIN_TO_UUID(c.id),BIN_TO_UUID(c.prompt_id),
                    c.prompt_snapshot,c.provider,c.engine,c.locale,c.country,c.captured_at,
-                   ce.url_hash,ce.normalized_url,ce.first_position,ce.title,c.capture_mode,c.evidence_class,ce.domain
-            """ + "\n" + OwnCitationGateSql + "\n" + """
+                   ce.url_hash,ce.normalized_url,ce.first_position,ce.title,c.capture_mode,c.evidence_class,ce.domain,{deviceColumn}
+            """ + "\n" + OwnCitationGateSql + "\n" + $"""
+              {eligible}
               AND (@article IS NULL OR p.article_id=UUID_TO_BIN(@article))
             ORDER BY c.captured_at DESC,BIN_TO_UUID(c.id) DESC,BIN_TO_UUID(p.id) DESC;
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
             ("@article", articleId?.ToString()), ("@release", snapshot.ReleaseId.ToString()),
             ("@arrival", snapshot.ArrivalWatermark), ("@analysis", snapshot.AnalysisWatermark),
             ("@from", from.UtcDateTime), ("@to", to.UtcDateTime));
-        return rows.Select(row => new MonitoringRow(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]),
+        return rows.Where(row => CountsTowardMetrics(row[5], row[6], row[17], filters)
+            && AnalyticsCollectionScope.Matches(filters.CollectionScope, row[5], row[14]))
+            .Select(row => new MonitoringRow(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]),
             Guid.Parse(row[3]), row[4], row[5], row[6], Null(row[7]), Null(row[8]), ParseDate(row[9]), row[10],
             row[11], int.Parse(row[12], CultureInfo.InvariantCulture), Null(row[13]), row[14], row[15], row[16])).ToArray();
     }
+
+    /// <summary>
+    /// 分子（引用到本品牌文章的回答）与分母（快照的 EligibleChecks）使用同一指标口径：符合快照冻结的设备筛选，且不属于签发快照时
+    /// 已在全系统停用的模型（057）或已关闭的采集渠道（060，含 cloro_android）。
+    /// </summary>
+    internal static bool CountsTowardMetrics(string provider, string engine, string? device, AnalyticsFilter filters)
+        => AnalyticsQueryStore.MatchesDevice(provider, device, filters)
+            && !AnalyticsQueryStore.IsExcludedChannel(provider, device, filters)
+            && filters.ExcludedEngines?.Contains(engine) != true;
 
     private static IReadOnlyList<MonitoringRow> Deduplicate(IReadOnlyList<MonitoringRow> rows)
         => rows.GroupBy(row => (row.ArticleId, row.CheckId, row.UrlHash))

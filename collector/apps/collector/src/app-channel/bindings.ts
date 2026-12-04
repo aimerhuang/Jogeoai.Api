@@ -10,11 +10,8 @@ import { AppSetupError, setupIssues } from "./failure.ts";
 // platform and account. It is the only source for "open which App on which device" and holds no
 // sensitive data, so it is committed. Loading never contacts a device.
 
-// Send limits (PRD KD-21 as changed on 2026-11-17, task 11-16-app-collector-control-plane design §8):
-// one account on one platform at most once every 100 seconds, one platform (all devices together)
-// at most once every 30 seconds, and no hourly or daily count unless the file sets one. The lower
-// bounds are the control plane's own (Jogeoai.Api AppAdminRules); in the control-plane mode the
-// larger of this file's interval and the control plane's applies.
+// The attended local trial uses these binding and platform limits. In device-v1 serve mode,
+// the control plane grants leases according to the device's send history.
 export const DEFAULT_BINDING_LIMITS = {
   minIntervalSeconds: 100,
   hourlyQuota: null,

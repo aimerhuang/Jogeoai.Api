@@ -19,6 +19,15 @@ if (reconcileRunId is not null && researchOnly) throw new InvalidOperationExcept
 var connectionString = builder.Configuration.GetConnectionString("Default")
     ?? throw new InvalidOperationException("Missing ConnectionStrings:Default. Run ./scripts/setup-local.sh first.");
 var database = new MySqlDatabase(connectionString);
+// 历史补算只从命令行参数触发，避免同名环境变量或配置文件让普通 Worker 误入一次性命令。
+var historyArguments = new ConfigurationBuilder().AddCommandLine(args).Build();
+if (AnalyticsHistoryCommand.Action(historyArguments) is { } historyAction)
+{
+    using var cancellation = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+    await AnalyticsHistoryCommand.RunAsync(database, historyArguments, historyAction, cancellation.Token);
+    return;
+}
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton<IVisibilityCollectorStore, DomesticCollectorStore>();
 builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
@@ -39,6 +48,8 @@ builder.Services.AddSingleton<IResearchStore, ResearchStore>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 // 采集模型的全系统可见性（迁移 057）：Worker 的时隙与 App 计划在事务内直接读表剔除已禁用的模型；与 API 必须同批发布。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
+// 采集渠道全局开关（迁移 060）：Worker 的时隙与 App 计划经 ModelVisibilityStore 在事务内直接读表剔除已关闭渠道；与 API 必须同批发布。
+builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
 builder.Services.AddSingleton<IResearchProvider, OpenAiCompatibleResearchProvider>();
 builder.Services.AddKnowledgeServices(builder.Configuration);
 builder.Services.AddSingleton<ICreditStore, CreditStore>();

@@ -51,6 +51,9 @@ public sealed partial class AnalyticsQueryStore
         return (string?)await command.ExecuteScalarAsync(cancellationToken) ?? DetailedAnalyticsRules.UrlV1;
     }
 
+    private static IEnumerable<AnalyticsCheckFact> DetailedPopulation(Snapshot snapshot, IReadOnlyList<AnalyticsCheckFact> facts)
+        => snapshot.Filter.CollectionScope is null ? facts : facts.Where(f => f.Status == "succeeded" && f.AnswerPresent);
+
     private Task<IReadOnlyList<QueryFact>> LoadQueriesAsync(Snapshot snapshot,
         IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
         => CachedDetailedFactsAsync(queryFactCache, snapshot,
@@ -60,7 +63,7 @@ public sealed partial class AnalyticsQueryStore
         IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
     {
         if (facts.Count == 0) return [];
-        var included = facts.ToDictionary(f => f.CheckId);
+        var included = DetailedPopulation(snapshot, facts).ToDictionary(f => f.CheckId);
         var rows = new List<QueryFact>();
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -95,7 +98,7 @@ public sealed partial class AnalyticsQueryStore
         IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
     {
         if (facts.Count == 0) return [];
-        var included = facts.ToDictionary(f => f.CheckId);
+        var included = DetailedPopulation(snapshot, facts).ToDictionary(f => f.CheckId);
         var rows = new List<CitationFact>();
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -134,7 +137,7 @@ public sealed partial class AnalyticsQueryStore
         IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
     {
         if (facts.Count == 0) return [];
-        var included = facts.ToDictionary(f => f.CheckId);
+        var included = DetailedPopulation(snapshot, facts).ToDictionary(f => f.CheckId);
         var rows = new List<GoogleFact>();
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -170,7 +173,7 @@ public sealed partial class AnalyticsQueryStore
         IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
     {
         if (facts.Count == 0) return [];
-        var included = facts.Select(f => f.CheckId).ToHashSet();
+        var included = DetailedPopulation(snapshot, facts).Select(f => f.CheckId).ToHashSet();
         var rows = new List<TermFact>();
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -241,7 +244,8 @@ public sealed partial class AnalyticsQueryStore
             availability.Count(f => f.QueryAvailability == "not_exposed"),
             availability.Count(f => f.QueryAvailability == "unknown"),
             facts.Count(f => f.Status == "succeeded"
-                && f.AnalysisStatus is "pending" or "processing"));
+                && f.AnalysisStatus is "pending" or "processing"),
+            availability.Count(f => f.QueryAvailability == "unreadable"));
     }
 
     private static string QueryEvidencePath(Guid siteId, string hash, string token)

@@ -7,8 +7,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 模型可见性（迁移 057 model_visibility）的 MySQL 实现，也是运行侧唯一的读取入口：其他模块只通过这里的静态方法取禁用集合，
-/// 不各自查表。缺行视同启用；未迁移时读取为空集合（全部启用）。
+/// 模型可见性（迁移 057 model_visibility）的 MySQL 实现，也是运行侧唯一的读取入口：其他模块只通过这里的静态方法取禁用集合
+/// 或排除判定（叠加迁移 060 的采集渠道开关，见 <see cref="CollectionChannelStore"/>），不各自查表。缺行视同启用；未迁移时读取为空集合（全部启用）。
 /// <list type="bullet">
 /// <item><see cref="DisabledAsync(MySqlDatabase, CancellationToken)"/>：进程内缓存 30 秒（API 与 Worker 各自一份），本进程写入后立即失效，
 /// 跨进程最多 30 秒延迟；用于目录、品牌目标读取、分析快照等。</item>
@@ -19,27 +19,47 @@ namespace Jogeoai.Infrastructure;
 /// <param name="database">业务数据库。</param>
 public sealed class ModelVisibilityStore(MySqlDatabase database) : IModelVisibilityStore
 {
-    /// <summary>禁用集合的进程内缓存时长。</summary>
+    /// <summary>排除判定（禁用模型 + 关闭渠道）的进程内缓存时长。</summary>
     internal static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(30);
 
-    private static readonly ConcurrentDictionary<string, (DateTimeOffset ExpiresAt, IReadOnlySet<string> Disabled)> Cache =
+    private static readonly ConcurrentDictionary<string, (DateTimeOffset ExpiresAt, CollectionExclusion Exclusion)> Cache =
         new(StringComparer.Ordinal);
 
     /// <inheritdoc />
     public Task<IReadOnlySet<string>> GetDisabledEnginesAsync(CancellationToken cancellationToken = default)
         => DisabledAsync(database, cancellationToken);
 
+    /// <inheritdoc />
+    public Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
+        => ExclusionAsync(database, cancellationToken);
+
     /// <summary>当前被禁用的引擎代码，进程内缓存 30 秒；未迁移时为空集合。</summary>
     internal static async Task<IReadOnlySet<string>> DisabledAsync(MySqlDatabase database, CancellationToken ct)
+        => (await ExclusionAsync(database, ct)).DisabledEngines;
+
+    /// <summary>
+    /// 当前的排除判定（057 禁用模型 + 060 关闭渠道），进程内缓存 30 秒（与 <see cref="DisabledAsync"/> 共用同一缓存与失效点）；
+    /// 两张表都未迁移时为 <see cref="CollectionExclusion.None"/>。
+    /// </summary>
+    internal static async Task<CollectionExclusion> ExclusionAsync(MySqlDatabase database, CancellationToken ct)
     {
         var key = database.CacheKey;
-        if (Cache.TryGetValue(key, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow) return cached.Disabled;
+        if (Cache.TryGetValue(key, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow) return cached.Exclusion;
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
-        var disabled = await ReadDisabledAsync(connection, null, ct);
-        Cache[key] = (DateTimeOffset.UtcNow + CacheDuration, disabled);
-        return disabled;
+        var exclusion = await ReadExclusionAsync(connection, null, ct);
+        Cache[key] = (DateTimeOffset.UtcNow + CacheDuration, exclusion);
+        return exclusion;
     }
+
+    /// <summary>
+    /// 不走缓存，直接读当前的排除判定（禁用模型 + 关闭渠道；可在调用方事务内使用，普通一致性读，不加锁、不改变锁顺序）；
+    /// 用于 Worker 的时隙处理与 App 计划、写路径的隐藏行合并与新启用校验。未迁移的部分视同全部启用。
+    /// </summary>
+    internal static async Task<CollectionExclusion> ReadExclusionAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        CancellationToken ct)
+        => CollectionExclusion.Create(await ReadDisabledAsync(connection, transaction, ct),
+            await CollectionChannelStore.ReadDisabledChannelsAsync(connection, transaction, ct));
 
     /// <summary>不走缓存，直接读当前被禁用的引擎代码（可在调用方事务内使用；普通一致性读，不加锁）；未迁移时为空集合。</summary>
     internal static async Task<IReadOnlySet<string>> ReadDisabledAsync(MySqlConnection connection, MySqlTransaction? transaction,
@@ -62,28 +82,58 @@ public sealed class ModelVisibilityStore(MySqlDatabase database) : IModelVisibil
     internal static void Invalidate(MySqlDatabase database) => Cache.TryRemove(database.CacheKey, out _);
 
     /// <summary>
-    /// 品牌站点目标中属于已禁用模型的目标键（site_targets.target_key，不论是否启用）。<paramref name="disabled"/> 为空时不访问数据库。
-    /// 提问平台范围的键就是这些目标键，因此可以用它判定范围里的哪些键被隐藏。
+    /// 品牌站点目标中被排除（模型已禁用或渠道已关闭）的目标键（site_targets.target_key，不论是否启用）。<paramref name="exclusion"/>
+    /// 为空时不访问数据库。提问平台范围的键就是这些目标键，因此可以用它判定范围里的哪些键被隐藏。<see cref="HiddenTargetKeys.ByModel"/>
+    /// 是其中模型已禁用的键（两者同时命中时按模型停用报告）。
     /// </summary>
-    internal static async Task<IReadOnlySet<string>> HiddenTargetKeysAsync(MySqlConnection connection, MySqlTransaction? transaction,
-        Guid tenantId, Guid siteId, IReadOnlySet<string> disabled, CancellationToken ct)
+    internal static async Task<HiddenTargetKeys> HiddenTargetKeysAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, CollectionExclusion exclusion, CancellationToken ct)
     {
-        if (disabled.Count == 0) return ModelVisibilityRules.NoneDisabled;
-        var engines = disabled.ToArray();
+        if (exclusion.IsEmpty) return HiddenTargetKeys.None;
         await using var command = new MySqlCommand($"""
-            SELECT target_key FROM site_targets
-            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)
-              AND engine IN ({string.Join(", ", engines.Select((_, i) => $"@e{i}"))});
+            SELECT target_key, provider, engine, {(exclusion.CloroAndroidDisabled ? "device" : "NULL")}, country, locale FROM site_targets
+            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);
             """, connection, transaction);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
         command.Parameters.AddWithValue("@site", siteId.ToString());
-        for (var i = 0; i < engines.Length; i++) command.Parameters.AddWithValue($"@e{i}", engines[i]);
         var keys = new HashSet<string>(StringComparer.Ordinal);
-        await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) keys.Add(reader.GetString(0));
-        // App target keys do not depend on the brand: a scope may name the App key of a disabled platform without a stored row.
-        foreach (var engine in engines.Where(AppChannelDefinition.SupportsEngine)) keys.Add(CollectionIdentity.AppTargetKey(engine));
-        return keys;
+        var byModel = new HashSet<string>(StringComparer.Ordinal);
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+            {
+                var (key, provider, engine) = (reader.GetString(0), reader.GetString(1), reader.GetString(2));
+                var modelHidden = exclusion.IsModelDisabled(engine);
+                if (exclusion.IsExcluded(engine, provider, reader.IsDBNull(3) ? null : reader.GetString(3)))
+                {
+                    keys.Add(key);
+                    if (modelHidden) byModel.Add(key);
+                }
+                // 063 also expands custom scopes of disabled desktop rows without creating an Android site target.
+                if (CloroDeviceRules.SupportsAndroid(provider, engine) && (modelHidden || exclusion.CloroAndroidDisabled))
+                {
+                    var androidKey = CollectionIdentity.TargetKey(provider, engine, "scraped", reader.GetString(4),
+                        reader.GetString(5), null, CloroDeviceRules.Android);
+                    keys.Add(androidKey);
+                    if (modelHidden) byModel.Add(androidKey);
+                }
+            }
+        // App target keys do not depend on the brand: a scope may name the App key of a hidden platform without a stored row.
+        foreach (var platform in AppChannelDefinition.Platforms)
+        {
+            if (!exclusion.IsExcluded(platform.Code, AppChannelDefinition.Provider)) continue;
+            var key = CollectionIdentity.AppTargetKey(platform.Code);
+            keys.Add(key);
+            if (exclusion.IsModelDisabled(platform.Code)) byModel.Add(key);
+        }
+        return new(keys, byModel);
+    }
+
+    /// <summary>被排除的目标键与其中模型已禁用的键。</summary>
+    /// <param name="All">被排除（模型禁用或渠道关闭）的键。</param>
+    /// <param name="ByModel">其中模型已禁用的键。</param>
+    internal sealed record HiddenTargetKeys(IReadOnlySet<string> All, IReadOnlySet<string> ByModel)
+    {
+        internal static HiddenTargetKeys None { get; } = new(ModelVisibilityRules.NoneDisabled, ModelVisibilityRules.NoneDisabled);
     }
 
     /// <inheritdoc />

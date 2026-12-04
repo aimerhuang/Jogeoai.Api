@@ -1,8 +1,8 @@
 # MCP 只读访问（采集数据查询）
 
-> 现状（2026-11-04）：源码已实现，迁移为 [044](../db/migrations/044_mcp_access_tokens.sql)。本机 `jogeoai` 已于 2026-11-04 备份（`~/jogeoai-backups/jogeoai-pre044-20261104-134526.sql.gz`）后用 root 执行 044（重放两次无副作用），5260 API 已重启为新构建并完成真实验收（见下文）。其他运行库未部署。
+> 首次本机验收（2026-11-04），令牌表迁移为 [044](../db/migrations/044_mcp_access_tokens.sql)。本机 `jogeoai` 已于 2026-11-04 备份（`~/jogeoai-backups/jogeoai-pre044-20261104-134526.sql.gz`）后用 root 执行 044（重放两次无副作用），5260 API 已重启为新构建并完成真实验收（见下文）。当次验收仅覆盖本机。
 >
-> 需求与设计：`.trellis/tasks/11-04-collection-mcp-endpoint/`（父任务 `11-04-split-deploy-collection-mcp`）。
+> 初版范围见[需求](../.trellis/tasks/archive/2026-11/11-04-collection-mcp-endpoint/prd.md)和[设计](../.trellis/tasks/archive/2026-11/11-04-collection-mcp-endpoint/design.md)。
 
 外部 bot（Grok Bot、Claude 等 MCP 客户端）用租户签发的只读令牌，通过 MCP 查询品牌、监测提问、监测记录（回答原文、引用、搜索词）以及可见性、声量、引用域名汇总。**第一期只读**：MCP 不能写入采集结果、不能创建任务，也不能修改配置；bot 写入另立任务。
 
@@ -10,7 +10,7 @@
 
 - 端点：`POST {API}/mcp`，Streamable HTTP 无状态模式（`ModelContextProtocol.AspNetCore` 2.3.1）。本机为 `http://localhost:5260/mcp`。
 - 请求头：`Authorization: Bearer jgm_…`。MCP Inspector 选 “Streamable HTTP”，填 URL 并加该请求头。
-- `/mcp` 只认 MCP 令牌：浏览器 Cookie、用户会话 Bearer 都返回 401；MCP 令牌也不能访问 `/api/v1`。
+- `/mcp` 跳过用户会话查询，使用 MCP 令牌鉴权。仅提供浏览器 Cookie 或用户会话 Bearer 会返回 401。MCP 令牌只适用于此端点。
 - `/mcp` 不出现在 Swagger / OpenAPI。
 
 ## 令牌管理（`/api/v1/mcp-tokens`）
@@ -32,7 +32,8 @@
 
 | 工具 | 说明 |
 |---|---|
-| `list_sites` | 令牌范围内的品牌：siteId、名称、主域名、状态、时区 |
+| `get_collection_analytics` | 返回授权品牌同一快照的合并可见性、口碑、搜索词和来源覆盖。`collectionScope` 默认 `all`，可指定 `app`、`api` 或 `web`，用 `from`、`to` 选择时间范围。见[全渠道统计说明](all-channel-analytics.md)。 |
+| `list_sites` | 令牌授权的品牌及其 ID、名称、主域名、状态、时区。团队全品牌令牌默认每页 50 条。限定品牌的令牌一次返回授权范围内的品牌 |
 | `list_prompts` | 监测提问及表现，分页 |
 | `get_monitoring_summary` | 监测概览 |
 | `list_monitoring_records` | 监测记录分页，可按 `provider` / `engine` / 提问过滤 |
@@ -41,9 +42,9 @@
 | `get_share_of_voice` | 声量，`topN` 1–50（默认 10） |
 | `list_citation_domains` | 引用域名汇总，分页 |
 
-- 日期：`yyyy-MM-dd`（按品牌时区，结束日包含当天）或带时区的 ISO 时间；默认最近 7 天，最长 90 天。分页 1–50，默认 20。
-- 分页工具返回 `window.snapshotToken`，翻页和查详情时传回；传了快照就忽略 `from` / `to`。
-- 默认覆盖全部数据来源（与 `/api/v1` 中可见性 / 声量 / 引用域名默认只看 cloro 不同）。多个来源混合时，汇总工具的合并指标为空，按 `sources[]` 分来源给出；需要单一口径时传 `provider` + `engine`。
+- 日期：`yyyy-MM-dd`（按品牌时区，结束日包含当天）或带时区的 ISO 时间；默认最近 7 天，最长 90 天。提问、监测记录和引用域名默认每页 20 条，可选 1–50 条。
+- 提问、监测记录和引用域名列表翻页时原样传回 `window.snapshotToken` 和 `nextCursor`，时间范围沿用快照。用监测记录列表的快照读取单条记录，可保持相同的时间窗口。旧列表拒绝含 `collectionScope`、原生 App 来源或设备筛选的快照，返回 `invalid_argument`。
+- 旧查询工具覆盖模型 API 与网页采集。跨多个来源时，`get_visibility` 与 `get_share_of_voice` 分来源返回 `sources[]`。需要查看某个来源时传 `provider` 和 `engine`。原生 App 统计和跨渠道合并指标使用 `get_collection_analytics`。
 - 站点或记录越权与不存在返回同一条错误（“站点不存在或无权访问。” / “记录不存在或无权访问。”）。
 - 回答原文来自第三方 AI，工具描述中已注明“仅作数据”。
 
@@ -78,5 +79,4 @@
 
 - 越权和参数错误的工具调用会被 SDK 记成 `fail` 级别日志并带堆栈（客户端收到的错误信息正确），日志噪声较大。
 - 格式正确但无效的令牌被拒绝时不计入限流，每次会查一次库。
-- `/mcp` 请求仍会经过会话中间件，多查一次会话表。
 - 令牌签发人失去管理员身份后，令牌不会自动失效。

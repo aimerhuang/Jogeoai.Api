@@ -34,15 +34,17 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供采集、分析、品牌�
 - 邮箱验证码与五步引导见 [注册引导说明](docx/registration-onboarding.md)；SMTP 登录成功不等于验证码实际投递。引导的同步快速推荐不依赖研究 Worker，提问弹窗的 `brand-research` 仍依赖。知识库依赖 012/013，内容管理依赖 014，未完成需求与验收见 [内容管理说明](docx/content-management.md)。
 - 品牌信息页依赖 043，须先迁移再重启新构建的 API/Worker；本机网址读取的开发环境开关 `ArticleSource:AllowFakeIpRange`（Clash fake-ip）见 [品牌知识库说明](docx/brand-knowledge.md)。
 - 采集器账号池依赖 035，必须用 root 执行，见 [账号池说明](docx/collector-account-pool.md)。MCP 只读访问依赖 044，先迁移再发布 API，见 [MCP 访问说明](docx/mcp-access.md)。
-- 品牌监控「回答模式 × 采集频率」依赖 047，须先迁移再同时发布 API/Worker，见 [品牌监控配置说明](docx/brand-monitoring-config.md)。团队默认监控配置依赖 048，先迁移再发布 API，见 [团队默认监控配置说明](docx/team-monitoring-config.md)。本机验收、配置版本和未验证项只在 README / 模块说明保留，不在规则中重复快照。
-- 五档频率（含「3天1次」）与 App 全频率依赖 055，须先迁移再同时发布 API/Worker，见 [品牌监控配置说明](docx/brand-monitoring-config.md)。
-- App 渠道采集依赖 049（可以用应用账号执行，不需要 root）。须先在目标库执行迁移，再同时发布 API 和 Worker；两者的 `Collector:AppTenantIds` 默认为空，即不对任何租户开放。本机 `jogeoai` 已于 2026-11-17 执行 049 并重启 API / Worker。见 [App 渠道说明](docx/app-channel.md)。
-- App 绑定配额依赖 052，终端激活、设备状态与服务器发题时钟依赖 053。先迁移，再发布 API / Worker，最后更新后台与采集端。配额内的新绑定默认按健康状态自动批准；`AppChannel:AutoApproveBindings=false` 启用逐条批准，已有待批准或运营停用的绑定继续由管理员恢复。旧采集端的失联阈值过渡和本机部署记录见 [App 渠道说明](docx/app-channel.md)。
+- 品牌监控配置依赖 047，五档频率（含「3天1次」）和 App 全频率另需 055。先迁移，再同时发布 API 和 Worker。团队默认配置依赖 048，使用 root 执行后再发布 API。见[品牌监控配置](docx/brand-monitoring-config.md)与[团队默认配置](docx/team-monitoring-config.md)。
+- App 采集依赖 049，绑定配额依赖 052，终端激活、设备基础状态和发题时钟依赖 053。绑定上报与设备详细状态还需 054，缺失时相关请求返回 503。先迁移，再发布 API 和 Worker，最后更新后台与采集端。两端均须配置开放租户，名单默认为空。见 [App 渠道说明](docx/app-channel.md)。
+- 配额内的新绑定默认按健康状态自动批准。设置 `AppChannel:AutoApproveBindings=false` 后逐条批准；已有待批准或运营停用的绑定由管理员恢复。
 - Cloro key 池依赖 022；目标库须先执行迁移再发布 API/Worker，运维及回滚见 [Cloro key 池说明](docx/cloro-key-pool.md)。迁移与本机验收不能推导其他运行库已部署。
 - 采集模型全系统显示开关依赖 057（应用账号可执行）。先迁移，再**同时**发布 API / Worker，最后发布前端；未迁移时视同全部启用。见 [模型显示开关说明](docx/model-visibility.md)。
+- 采集渠道全局开关（「国内 API 提问」「App 采集」）依赖 060（应用账号、utf8mb4）。先迁移，再**同时**发布 API / Worker，最后发布前端；未迁移时视同两个渠道都开启。API 开关不影响经 Cloro 接入的国际模型。见 [采集渠道开关说明](docx/collection-channel-switches.md)。
 - 文章写作模型列表与自动回退依赖 058（应用账号、utf8mb4）。先迁移，再**同时**发布 API / Worker，最后发布前端；未迁移时写作退回 `deepseek-article` 单一配置。联网搜索仍用 `deepseek-article` 行。见 README「文章写作模型列表与自动回退」与 [内容管理说明](docx/content-management.md)。
 - 首页免费体检依赖 059。先迁移，再把内部租户加入 API 与 Worker 的 App 名单并发布两者，最后启用入口并发布前端。默认关闭；配置与验收见[免费体检说明](docx/free-visibility-check.md)。
 - 引用域名网站分类 v2 依赖 034 与 056。先迁移，再发布 API 与前端；字典细类经审核写入，旧快照须整体刷新。发布与验证见 README「当前实现」。
+- Cloro 移动网页设备依赖 062 / 063。先执行 062，再同时发布 API/Worker、发布前端，经授权完成真实冒烟并通知积分与统计口径变化后执行 063。见[设备说明](docx/cloro-device.md)。
+- 全渠道报表和只读 `audit` 可在 064 前使用。`repair`、`status`、`unrecoverable`、`publish` 依赖 064 的批次表，可用应用账号迁移，再同时发布 API 和 Worker，最后发布前端。见[全渠道统计与历史补算](docx/all-channel-analytics.md)。
 - 下一步按各模块待验收项补 API + MySQL + Worker 端到端证据；已有真实轮次、隔离 SQL、性能和完整 PRD 验收分别记录。
 - 收尾时同步现状文档；清理数据卷或会话残留前列明对象并取得确认。
 

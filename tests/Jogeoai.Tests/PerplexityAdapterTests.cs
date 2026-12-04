@@ -38,7 +38,7 @@ public sealed class PerplexityAdapterTests
     {
         var result = await NormalizeAsync(OfficialShape, "perplexity");
 
-        Assert.Equal("Perplexity 回答 [1][2]，正文链接 https://body.example.org/ 不是引用", result.AnswerText);
+        Assert.Equal("Perplexity 纯文本回答", result.AnswerText);
         Assert.True(result.AnswerPresent);
         Assert.Equal(("cloro", "perplexity", "scraped", "observed_surface"),
             (result.Provider, result.Engine, result.CaptureMode, result.EvidenceClass));
@@ -65,7 +65,7 @@ public sealed class PerplexityAdapterTests
             (q.Availability, q.Completeness, q.ReceivedCount, q.RetainedCount, q.FilteredCount, q.InvalidCount, q.TruncatedCount));
         Assert.Equal(q.RetainedCount, result.Citations.Count);
         Assert.Empty(q.Reasons);
-        Assert.Equal("cloro-v2", result.ParserVersion);
+        Assert.Equal("cloro-v3", result.ParserVersion);
     }
 
     [Theory]
@@ -141,7 +141,7 @@ public sealed class PerplexityAdapterTests
     public async Task PollBoundaryRemovesSensitiveFieldsRawHtmlAndScreenshotsAndFlagsRedaction()
     {
         var result = await NormalizeAsync("""
-            {"markdown":"Perplexity Bearer private-value test-api-key 回答","text":"纯文本",
+            {"text":"Perplexity Bearer private-value test-api-key 回答","markdown":"备用正文",
              "sources":[
               {"position":1,"url":"https://github.com/a","label":"Bearer private-value"},
               {"position":2,"url":"https://github.com/test-api-key","label":"密钥路径"}],
@@ -167,7 +167,7 @@ public sealed class PerplexityAdapterTests
     }
 
     [Fact]
-    public async Task EmptyAnswerTextFallbackFailureAndSynchronousEnvelopeRemainDistinct()
+    public async Task TextOnlyEmptyAnswerFailureAndSynchronousEnvelopeRemainDistinct()
     {
         var textOnly = await NormalizeAsync("{\"text\":\"仅纯文本\",\"sources\":[]}", "perplexity");
         Assert.Equal(("仅纯文本", true), (textOnly.AnswerText, textOnly.AnswerPresent));

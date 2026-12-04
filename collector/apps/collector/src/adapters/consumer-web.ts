@@ -35,6 +35,8 @@ export const pageContractSchema = z
     reviewedAt: z.iso.datetime(),
     // Explicit operational assertion, NOT proof supplied by our fixture tests.
     verifiedOnAuthorizedPage: z.literal(true),
+    // Set only after reviewing a platform which explicitly does not disclose the queries.
+    queriesNotExposed: z.literal(true).optional(),
     selectors: z
       .object({
         authenticated: selector,
@@ -64,7 +66,8 @@ export const pageContractSchema = z
 export type ConsumerWebPageContract = z.infer<typeof pageContractSchema>;
 // Result of an adapter-specific completed-sources reader. `titles` is position-aligned with
 // `urls`; titles and searchQueries are best-effort and omitted when not reliably readable.
-export interface CompletedSources {
+export interface CompletedSources
+  extends Pick<CollectionResult, "queryAvailability" | "reportedCitationCount"> {
   urls: string[];
   titles?: (string | null)[];
   searchQueries?: string[];
@@ -559,6 +562,14 @@ export class ConsumerWebAdapter implements PlatformAdapter {
                 citations: sources.urls,
                 ...(sources.titles ? { citationTitles: sources.titles } : {}),
                 ...(sources.searchQueries ? { searchQueries: sources.searchQueries } : {}),
+                ...(sources.queryAvailability
+                  ? { queryAvailability: sources.queryAvailability }
+                  : this.contract.queriesNotExposed
+                    ? { queryAvailability: "not_exposed" as const }
+                    : {}),
+                ...(sources.reportedCitationCount === undefined
+                  ? {}
+                  : { reportedCitationCount: sources.reportedCitationCount }),
                 completedAt: new Date().toISOString(),
               };
             }
@@ -591,6 +602,12 @@ export class ConsumerWebAdapter implements PlatformAdapter {
                   deadline,
                 ),
                 citations: urls,
+                ...(this.contract.queriesNotExposed
+                  ? { queryAvailability: "not_exposed" as const }
+                  : {}),
+                ...(expectedSources === undefined
+                  ? {}
+                  : { reportedCitationCount: expectedSources }),
                 completedAt: new Date().toISOString(),
               };
             }

@@ -21,7 +21,8 @@ public sealed class TeamMonitoringConfigSqlTests
     private static string ConnectionString()
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_TEAM_MONITORING_TEST_CONNECTION")!;
-        Assert.StartsWith("jogeoai_team_monitoring_", new MySqlConnectionStringBuilder(connectionString).Database, StringComparison.Ordinal);
+        var database = new MySqlConnectionStringBuilder(connectionString).Database;
+        Assert.True(database == "jogeoai_cloro_device_test" || database.StartsWith("jogeoai_team_monitoring_", StringComparison.Ordinal));
         return connectionString;
     }
 

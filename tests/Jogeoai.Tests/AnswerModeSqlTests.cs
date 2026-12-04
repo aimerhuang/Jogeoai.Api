@@ -456,6 +456,67 @@ public sealed class AnswerModeSqlTests
             ("@site", site.ToString()));
     }
 
+    [CloroDeviceMySqlFact("JOGEOAI_CLORO_DEVICE_PRE062_TEST_CONNECTION")]
+    public async Task Pre062KeepsDesktopWritesAndRejectsAndroid()
+    {
+        var cs = Environment.GetEnvironmentVariable("JOGEOAI_CLORO_DEVICE_PRE062_TEST_CONNECTION")!;
+        Assert.Equal("jogeoai_cloro_device_migration_test", new MySqlConnectionStringBuilder(cs).Database);
+        var (tenant, site, _) = await SeedAsync(cs);
+        var management = new ManagementStore(new MySqlDatabase(cs));
+        var catalog = await management.GetTargetCatalogAsync(tenantId: tenant);
+        Assert.All(catalog.Where(row => row.Provider == "cloro"), row => Assert.Equal("desktop", row.Device));
+        var original = await management.GetSiteTargetsAsync(tenant, site);
+        var desktop = new SiteTargetWrite("cloro", "google-ai-mode", "scraped", "US", "en-US", Device: "desktop");
+        var saved = await management.PutSiteTargetsAsync(tenant, site, new(original.ConfigVersion, [desktop], SiteTargetsScope.Monitoring));
+        var error = await Assert.ThrowsAsync<CollectorStoreException>(() => management.PutSiteTargetsAsync(tenant, site,
+            new(saved.ConfigVersion, [desktop, desktop with { Device = "android" }], SiteTargetsScope.Monitoring)));
+        Assert.Equal(("DEVICE_SCHEMA_NOT_MIGRATED", 503), (error.Code, error.StatusCode));
+    }
+
+    [CloroDeviceMySqlFact]
+    public async Task DesktopAndAndroidProduceIndependentLeasesAndTenCreditSettlements()
+    {
+        var cs = Environment.GetEnvironmentVariable("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION")!;
+        Assert.Equal("jogeoai_cloro_device_test", new MySqlConnectionStringBuilder(cs).Database);
+        var (tenant, site, prompt) = await SeedAsync(cs);
+        var database = new MySqlDatabase(cs);
+        var management = new ManagementStore(database);
+        var write = new SiteTargetWrite("cloro", "google-ai-mode", "scraped", "US", "en-US");
+        var original = await management.GetSiteTargetsAsync(tenant, site);
+        await management.PutSiteTargetsAsync(tenant, site, new(original.ConfigVersion,
+            [write, write with { Device = "android" }], SiteTargetsScope.Monitoring));
+        var target = new CloroVisibilityTarget("cloro", "google-ai-mode", "en-US", "US");
+        var runs = new CloroVisibilityStore(database);
+        var command = new CreateCloroVisibilityRunCommand(tenant, site, [prompt], [target, target with { Device = "android" }],
+            $"device:{Guid.NewGuid():N}", RequireEnabledTargets: true, ChargeMonitoringCredits: true);
+        var run = await runs.CreateRunAsync(command);
+        Assert.Equal(run.RunId, (await runs.CreateRunAsync(command)).RunId);
+        Assert.Equal(2, run.TotalChecks);
+        var rows = await RowsAsync(cs, """
+            SELECT e.target_key,c.device,JSON_UNQUOTE(JSON_EXTRACT(t.provider_request,'$.device')),CAST(i.amount AS SIGNED),i.status
+            FROM visibility_checks c JOIN run_engines e ON e.id=c.run_target_id
+            JOIN provider_tasks t ON t.check_id=c.id JOIN monitoring_credit_items i ON i.check_id=c.id
+            WHERE c.run_id=UUID_TO_BIN(@run) ORDER BY c.device;
+            """, ("@run", run.RunId.ToString()));
+        Assert.Equal(new string?[] { CollectionIdentity.TargetKey(target), null, null, "10", "held" }, rows[0]);
+        Assert.Equal(new string?[] { CollectionIdentity.TargetKey(target with { Device = "android" }), "android", "android", "10", "held" }, rows[1]);
+        var scoped = new CloroVisibilityStore(database, tenant, run.RunId);
+        var leases = await scoped.LeaseTasksAsync("device-fixture", 2, 60, "cloro");
+        Assert.Equal(new string?[] { null, "android" }, leases.Select(l => l.Device).Order());
+        foreach (var lease in leases)
+        {
+            await scoped.MarkSubmittingAsync(lease, "device-fixture");
+            await scoped.RecordSubmissionAsync(lease, "device-fixture",
+                new($"fixture-{lease.CheckId:N}", DateTimeOffset.UtcNow, "fixture"));
+        }
+        var settled = await RowsAsync(cs, "SELECT status,CAST(amount AS SIGNED) FROM monitoring_credit_items WHERE run_id=UUID_TO_BIN(@run);",
+            ("@run", run.RunId.ToString()));
+        Assert.Equal(2, settled.Count);
+        Assert.All(settled, row => Assert.Equal(new[] { "captured", "10" }, row));
+        var checks = await runs.GetChecksAsync(tenant, run.RunId, null, 10, null, null);
+        Assert.Equal(new[] { "android", "desktop" }, checks.Items.Select(c => c.Device).Order());
+    }
+
     private static async Task<(Guid Tenant, Guid Site, Guid Prompt)> SeedAsync(string cs)
     {
         var tenant = Guid.NewGuid();
@@ -523,5 +584,16 @@ public sealed class AnswerModeMySqlFactAttribute : FactAttribute
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("JOGEOAI_ANSWER_MODE_TEST_CONNECTION")))
             Skip = "需提供已执行 001–047 的独立测试库 JOGEOAI_ANSWER_MODE_TEST_CONNECTION（库名 jogeoai_answer_mode_*）。";
+    }
+}
+
+
+/// <summary>在已部署 062 的专用设备测试库上验证检测、租约与结算。</summary>
+public sealed class CloroDeviceMySqlFactAttribute : FactAttribute
+{
+    public CloroDeviceMySqlFactAttribute(string variable = "JOGEOAI_CLORO_DEVICE_TEST_CONNECTION")
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(variable)))
+            Skip = $"需要专用隔离库 {variable}。";
     }
 }

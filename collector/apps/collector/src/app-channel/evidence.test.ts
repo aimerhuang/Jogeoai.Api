@@ -189,6 +189,7 @@ describe("record schema", () => {
         ...fields,
         "evidenceIssue",
         "citationsStatus",
+        "citationsPartial",
         "citationsIssue",
         "citationLists",
         "task",

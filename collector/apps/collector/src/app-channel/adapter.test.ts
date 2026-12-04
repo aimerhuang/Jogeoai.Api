@@ -1004,6 +1004,34 @@ describe("one collection attempt", () => {
     expect(record!.searchState).toEqual({
       webSearch: "unknown",
       deepThinking: "unknown",
+      queryAvailability: "unknown",
+      searchQueries: [],
+    });
+  });
+
+  it("distinguishes an explicit empty keyword marker from a missing keyword selector", async () => {
+    const h = await harness({
+      app: { citations: [{ title: "合成来源一" }] },
+      contract: (contract) => {
+        Object.assign(contract.citations.searchQueries as object, {
+          emptyMarker: { id: "com.larus.nova:id/bottom_sheet_title" },
+        });
+      },
+    });
+    await h.collect();
+    expect((await h.records())[0]!.searchState).toMatchObject({
+      queryAvailability: "empty",
+      searchQueries: [],
+    });
+  });
+
+  it("only marks keywords as not exposed with a reviewed declaration", async () => {
+    const h = await harness({
+      contract: (contract) => Object.assign(contract.searchState!, { queriesNotExposed: true }),
+    });
+    await h.collect();
+    expect((await h.records())[0]!.searchState).toMatchObject({
+      queryAvailability: "not_exposed",
       searchQueries: [],
     });
   });
@@ -1011,7 +1039,10 @@ describe("one collection attempt", () => {
   it("does not take a source number for the keyword line", async () => {
     const h = await harness({ app: { citations: [{ title: "合成来源一" }] } });
     await h.collect();
-    expect((await h.records())[0]!.searchState!.searchQueries).toEqual([]);
+    expect((await h.records())[0]!.searchState).toMatchObject({
+      searchQueries: [],
+      queryAvailability: "unreadable",
+    });
   });
 
   it("reads the answer through the App's copy control when the contract says so", async () => {
@@ -1504,6 +1535,7 @@ describe("sources behind the tool steps of an answer", () => {
     expect(record!.searchState).toEqual({
       webSearch: "on",
       deepThinking: "unknown",
+      queryAvailability: "available",
       searchQueries: ["合成关键词一", "合成关键词二"],
     });
     // One press per list, one for the steps; the step that is no search was not opened.
@@ -1551,6 +1583,7 @@ describe("sources behind the tool steps of an answer", () => {
     expect(record!.searchState).toEqual({
       webSearch: "unknown",
       deepThinking: "unknown",
+      queryAvailability: "unknown",
       searchQueries: [],
     });
     expect(unreadable(h)).toEqual([]);
@@ -2256,6 +2289,7 @@ describe("several source lists of one answer", () => {
     expect(record!.searchState).toEqual({
       webSearch: "on",
       deepThinking: "unknown",
+      queryAvailability: "available",
       searchQueries: ["合成关键词一", "合成关键词二"],
     });
     expect(unreadable(h)).toEqual([]);
@@ -2365,6 +2399,7 @@ describe("several source lists of one answer", () => {
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
     expect(record).not.toHaveProperty("citationsIssue");
     expect(record!.citations).toEqual(CITED);
+    expect(record!.citationsPartial).toBe(true);
     expect(record!.citationLists).toEqual([
       { label: "cited", status: "read", count: 2 },
       { label: "search", status: "unreadable", issue: "source_panel_not_opened", count: 0 },
@@ -2421,6 +2456,7 @@ describe("several source lists of one answer", () => {
     expect(record!.searchState).toEqual({
       webSearch: "unknown",
       deepThinking: "unknown",
+      queryAvailability: "unknown",
       searchQueries: [],
     });
     expect(unreadable(h)).toEqual([]);

@@ -98,9 +98,10 @@ public sealed record McpBrandMetrics(double? Rank, string? RankUnavailableReason
 /// <param name="AnalysisStatus">分析状态。</param>
 /// <param name="CitationCount">引用数。</param>
 /// <param name="BrandMetrics">本品牌在该回答中的排名与曝光分数。</param>
+/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
 public sealed record McpRecordItem(Guid CheckId, DateTimeOffset? CapturedAt, string Provider, string Engine, string DisplayName,
     string? ModelVersion, string PromptId, string Prompt, string AnswerSummary, bool AnswerPresent, bool BrandMentioned,
-    string MentionState, string CheckStatus, string AnalysisStatus, long CitationCount, McpBrandMetrics? BrandMetrics);
+    string MentionState, string CheckStatus, string AnalysisStatus, long CitationCount, McpBrandMetrics? BrandMetrics, string? Device = null);
 
 /// <summary>监测记录分页。</summary>
 /// <param name="Window">快照窗口。</param>
@@ -141,11 +142,12 @@ public sealed record McpCitation(int Position, string Url, string? Title, string
 /// <param name="BrandMetrics">本品牌在该回答中的排名与曝光分数。</param>
 /// <param name="ErrorCode">采集错误代码。</param>
 /// <param name="SnapshotToken">读取时使用的快照令牌。</param>
+/// <param name="Device">Cloro 回答的采集设备；其他来源为空。</param>
 public sealed record McpRecordDetail(Guid SiteId, Guid CheckId, Guid RunId, Guid PromptId, string Prompt, string Provider,
     string Engine, string? ModelVersion, string? Country, string? Locale, string Status, DateTimeOffset? CapturedAt,
     bool AnswerPresent, string? Answer, bool AnswerTruncated, int AnswerLength, IReadOnlyList<string> WebQueries,
     string QueryAvailability, IReadOnlyList<McpCitation> Citations, bool CitationsTruncated, string MentionState,
-    McpBrandMetrics? BrandMetrics, string? ErrorCode, string SnapshotToken);
+    McpBrandMetrics? BrandMetrics, string? ErrorCode, string SnapshotToken, string? Device = null);
 
 /// <summary>核心指标。</summary>
 /// <param name="CheckCount">检测数。</param>
@@ -247,3 +249,17 @@ public sealed record McpCitationDomainItem(string Domain, long CitationEvents, M
 /// <param name="Items">域名。</param>
 /// <param name="NextCursor">下一页游标（需同时传回 snapshotToken）。</param>
 public sealed record McpCitationDomainPage(McpWindow Window, IReadOnlyList<McpCitationDomainItem> Items, string? NextCursor);
+
+/// <summary>授权品牌在同一快照上的全渠道汇总，仅包含指标与质量计数。</summary>
+/// <param name="Window">统计时间与快照。</param>
+/// <param name="CollectionScope">观测渠道范围。</param>
+/// <param name="Metrics">检测量、可见性和声量。</param>
+/// <param name="AnalysisPending">待分析回答数。</param>
+/// <param name="AnalysisFailed">分析失败回答数。</param>
+/// <param name="Reputation">口碑计数、分母与健康度。</param>
+/// <param name="Search">实际搜索词覆盖与事件数。</param>
+/// <param name="Citations">引用覆盖、域名与 URL 计数。</param>
+/// <param name="AnswerCountsByChannel">当前范围中各渠道成功且有正文的回答数，包含无法归类的 unknown。</param>
+public sealed record McpCollectionAnalytics(McpWindow Window, string CollectionScope, McpCoreMetrics Metrics,
+    long AnalysisPending, long AnalysisFailed, ReputationMetrics Reputation, FanOutMetrics Search, CitationDomainMetrics Citations,
+    IReadOnlyDictionary<string, long>? AnswerCountsByChannel);

@@ -29,7 +29,7 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// 创建自定义采集计划；未指定 enabled 时保持关闭。计划的每个时隙运行都按每日监控同价预占积分（检测数 × 10），余额不足时该时隙
     /// 被跳过（CREDIT_INSUFFICIENT），计划保持启用。App 采集计划的名称为系统保留，使用它返回 400 INVALID_SCHEDULE_NAME；
     /// 每日监控主计划与凌晨计划的名称（含仅大小写、全角或重音不同的写法）返回 409 SCHEDULE_NAME_RESERVED；
-    /// 站点的自定义计划数量达到上限（默认 20）时返回 409 SCHEDULE_LIMIT_REACHED。
+    /// 站点的自定义计划数量达到上限（默认 20）时返回 409 SCHEDULE_LIMIT_REACHED。Cloro 安卓开关关闭期间，新计划选择安卓目标返回 400 CHANNEL_DISABLED。
     /// </summary>
     /// <param name="siteId">站点标识。</param>
     /// <param name="request">计划时区、频率和固定采集选择。</param>
@@ -57,6 +57,7 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// 只能修改 enabled，修改其他属性返回 400 INVALID_SCHEDULE；品牌已有每日监控计划时它的启停跟随每日监控计划，
     /// 单独修改返回 409 APP_SCHEDULE_FOLLOWS_MAIN。App 晚间计划（jogeoai:auto-prompt-monitoring:app-evening:v1，本地 21:11，只包含 1天2次 的 App 目标）
     /// 同样由系统维护：修改 enabled 以外的属性返回 400 INVALID_SCHEDULE，它的启停跟随 App 采集计划，修改 enabled 返回 409 APP_SCHEDULE_FOLLOWS_MAIN。
+    /// Cloro 安卓开关关闭期间，自定义计划新增安卓目标或重新启用含安卓目标的计划返回 400 CHANNEL_DISABLED。原计划可暂停和编辑。
     /// 每日监控主计划与凌晨计划不能改名（409 SCHEDULE_NAME_LOCKED）；
     /// 自定义计划不能改名为系统保留的计划名称（409 SCHEDULE_NAME_RESERVED，两个 App 计划名称为 400 INVALID_SCHEDULE_NAME）。
     /// </summary>

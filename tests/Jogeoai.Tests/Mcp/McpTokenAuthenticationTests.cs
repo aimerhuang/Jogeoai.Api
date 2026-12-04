@@ -27,7 +27,7 @@ public sealed class McpTokenAuthenticationTests : IAsyncLifetime
     private const string SessionToken = "session-token-for-mcp-tests";
     private static readonly string[] ExpectedTools =
     [
-        "get_monitoring_record", "get_monitoring_summary", "get_share_of_voice", "get_visibility",
+        "get_collection_analytics", "get_monitoring_record", "get_monitoring_summary", "get_share_of_voice", "get_visibility",
         "list_citation_domains", "list_monitoring_records", "list_prompts", "list_sites"
     ];
 

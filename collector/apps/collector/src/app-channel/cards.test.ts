@@ -56,7 +56,9 @@ describe("source card template", () => {
 
   it("refuses templates that cannot be fitted unambiguously", () => {
     const refuse = (value: unknown) => expect(cardsSchema.safeParse(value).success).toBe(false);
-    refuse({ layout: [{ name: "site" }] });
+    expect(cardsSchema.safeParse({ layout: [{ name: "site" }] }).success).toBe(true);
+    expect(cardsSchema.safeParse({ layout: [{ name: "url" }] }).success).toBe(true);
+    refuse({ layout: [{ name: "index" }] });
     refuse({ layout: [{ name: "title", optional: true }] });
     refuse({ layout: [{ name: "title" }, { name: "title" }] });
     refuse({ layout: [{ name: "title" }, { name: "index", pattern: "(" }] });

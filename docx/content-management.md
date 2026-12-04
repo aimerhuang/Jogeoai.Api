@@ -1,6 +1,6 @@
 # 内容管理：使用、实现与验收状态
 
-核对日期：2026-10-06，2026-10-18 补充文章管理页增量（见「文章管理页增量」一节），2026-10-20 补充链接自动发现与每日计费（见「链接自动发现与每日计费」一节；本机 `jogeoai` 已执行 027 并重启 5260 API / Worker，其他库未执行）。本文是内容管理当前接口、机制和本机运行状态的现役入口；[PRD](../.trellis/tasks/09-29-content-management/prd.md) 和 [技术设计](../.trellis/tasks/09-29-content-management/design.md) 保留完整目标。后端已经有实现，本机已有 014 表结构和内容路由；任务仍为 `in_progress`，完整验收尚未完成。
+本文记录内容管理的当前接口、使用方式和分日期的本机验收结果。2026-12-03 按源码更新了写作模型回退、文章创作前端入口和引用统计的渠道口径。完整 PRD 验收仍在进行，未完成项见文末。[PRD](../.trellis/tasks/09-29-content-management/prd.md) · [技术设计](../.trellis/tasks/09-29-content-management/design.md)
 
 ## 当前实现与使用
 
@@ -8,7 +8,7 @@
 
 内容接口要求真实登录会话及当前租户成员身份，匿名 `X-Tenant-Id` 不能替代身份。写操作拒绝 viewer；member 只能修改自己创建的文章，owner/admin 可管理同品牌文章。钱包和账本接口拒绝 viewer，member 的账本仅返回本人发起的记录；运营入账还要求系统管理员身份。这些是源码合同，完整的跨角色 HTTP 验收仍待补齐；生成选项中的 viewer 余额展示差异见下文。
 
-生文流程：
+新前端通过 `/content/studio` 进入两步文章创作，准备、提交和任务轮询使用下文的 `article-studio` 接口。仍使用 `article-generation` 的客户端按以下步骤操作。
 
 1. 读取 `article-generation/options` 选择已启用主问题和目标平台，读取 `materials` 选择可见的知识资料。
 2. 提交 `material-preview`，确认资料范围、命中片段、缺口/冲突及冻结的 context；也可明确选择 `withoutRag=true`，此时品牌事实需要人工核对。
@@ -19,27 +19,29 @@
 4. 向 `POST /api/v1/sites/{siteId}/article-generation` 提交预览标识和摘要，并携带 `Idempotency-Key`；服务端创建批次并预占积分。通过 `GET .../article-generation/{batchId}` 轮询，取消接口只取消尚未开始的任务。
 5. 成功后编辑、导出、人工发布并登记发布链接，再读取引用汇总和证据。请求/响应字段以运行环境 Swagger 和 [领域 DTO](../src/Jogeoai.Domain/ContentManagementModels.cs) 为准。
 
-每个去重后的主问题生成一篇，选择多个目标平台不增加篇数；1–10 个主问题、1–5 个目标平台，支持 `zh-CN` / `en-US` 和 `answer_guide`、`product_selection`、`pain_comparison`、`reference_structure` 四种策略（产品选型 2026-10-25 源码新增，尚未部署）。实际生成模型固定为 DeepSeek-V4.1-Flash（API 模型名 `deepseek-flash`；`deepseek-v4.1-flash` 只是展示名，接口返回 400。2026-10-28 由 `gpt-6-luna` 切换）；目标平台只是写作输入，不是额外的模型调用。Provider 读取 `research_provider_settings` 中的独立行 `deepseek-article`（[033](../db/migrations/033_article_deepseek_provider.sql) 种子，`https://api.deepseek.com/chat/completions`，请求带 `response_format=json_object`、`max_tokens=16000` 与 `thinking.type=disabled`），不再读取 `openai-compatible` / `openai-api`；品牌研究、产品识别与品牌识别仍用 Luna。本机 Key 用 `./scripts/set-article-deepseek-key.sh` 隐藏输入写入，不在文档或接口中复制凭据。发布须先执行 033 并写入 Key，否则生文返回 503 `ARTICLE_PROVIDER_UNAVAILABLE`。
+旧向导每个去重后的主问题生成一篇，选择多个目标平台仍生成一篇。单次可选 1–10 个主问题和 1–5 个目标平台，支持 `zh-CN` / `en-US`，策略包括 `answer_guide`、`product_selection`、`pain_comparison` 和 `reference_structure`。目标平台作为写作输入。
 
-**2026-12-01 起（迁移 058）上段的「固定模型」改为可配置列表**：写作（阶段 6 与旧向导）、结构提取（阶段 3）与智能微调改读 `article_model_settings`（后台「模型配置 → 文章写作模型」，最多 10 个，OpenAI 兼容 `/chat/completions`，每个模型有名称、地址、模型名、Key、优先级、超时、「关闭思考」与启用开关），按优先级依次调用、失败自动回退；058 把原 `deepseek-article` 配置复制为第一条，不改配置时请求与上段一致。`deepseek-article` 行此后只用于阶段 4 联网搜索（后台显示为「文章联网搜索」）以及未执行 058 时的单一回退配置。没有任何启用且有 Key 的模型时，提交生成与微调返回 503 `ARTICLE_PROVIDER_UNAVAILABLE`，不预占积分。回退分类、任务重跑规则与本机状态见 README「文章写作模型列表与自动回退」。
+迁移 058 后，系统管理员在「模型配置 → 文章写作模型」维护最多 10 个 OpenAI 兼容模型。旧向导写作、工作台结构提取与成文、智能微调均从 `article_model_settings` 读取已启用且有 Key 的模型，按优先级从小到大调用。模型调用或输出校验失败时按规则尝试下一项。提交生成或发起微调时若无可用模型，返回 503 `ARTICLE_PROVIDER_UNAVAILABLE`，不预占积分。
+
+058 首次执行时复制既有 `deepseek-article` 配置。未迁移的库继续用该行的地址和凭据，以 `deepseek-flash` 关闭思考执行写作。迁移后该行用于阶段 4 联网搜索，写作凭据在模型列表维护。发布顺序、回退分类与本机验证见 [README 的文章写作模型说明](../README.md)。
 
 2026-10-28 本机真实验证（5260 API + 完整 Worker 重启后，临时会话用后已删除）：szulink.com.cn 品牌、主问题「预算3万元以内…512Hz定位的管道内窥镜」、指定产品 3188DH、`product_selection` + `medium`，批次 `bea0b2db…` 首次尝试成功，约 21 秒，正文 2783 个非空白字符，2 条证据 ID，4 条待核对项，版本记录 `deepseek-article` / `deepseek-flash` / `article-writing-v2`，捕获 100 积分。单样本质量问题：正文把问题中的「3万元以内」写成「万元以内」，提示链路未改动数字，属模型输出偏差。此前用错误模型名提交的批次 `f8a11ab5…` 三次 400 后失败，积分已释放，留下一篇「生成失败」文章 `8c8a3cc6…`。
 
 ### 产品选型模板（2026-10-25，源码）
 
-`product_selection` 使用服务端 `article-writing-v2` 模板，围绕主问题及关键词完成痛点、选型标准、产品分档、问答、预算人群、总结和软性行动建议。中文中篇（`zh-CN` + `medium`）为 **2000–3000 个非空白字符**，包含正文标题与核对清单，不含其他 JSON 字段；其他类型中文中篇仍为 1500–2200。中文短篇 800–1200、长篇 2500–3500；英文短/中/长篇保持 600–900 / 1000–1400 / 1600–2200 词。系统提示、输出校验与修复重试共享同一范围；类型切换必须重新预览。
+`product_selection` 使用服务端 `article-writing-v2` 模板，围绕主问题及关键词完成痛点、选型标准、产品分档、问答、预算人群、总结和软性行动建议。中文中篇（`zh-CN` + `medium`）为 **2000–3000 个非空白字符**，包含正文标题与核对清单，不含其他 JSON 字段；其他类型中文中篇仍为 1500–2200。中文短篇 800–1200、长篇 2500–3500；英文短/中/长篇保持 600–900 / 1000–1400 / 1600–2200 词。这些范围只是写进系统提示的**目标篇幅**，不再作为硬校验（2026-12-02 起）：模型普遍数不准字数，原先超出上限即判失败，导致正常文章（约 2200–2500 字）在两个模型共 6 次尝试中全部被拒、积分释放。现在只拒绝低于目标下限一半的正文（视为空答、截断或只有提纲，错误码仍为 `ARTICLE_GENERATION_LENGTH_INVALID`，触发修复重试与模型回退），偏长的文章直接返回。本机验证（2026-12-02）：定向测试 80 项通过；重启完整 Worker 后以临时会话（用后已删）对优联同一问题重新生成，六阶段全部成功，首个模型 gpt-6.2-sol 一次成文 1887 字，预占 100 积分已 capture。这次生成验证了积分结算；超过目标上限仍可交付的行为由单元测试覆盖。类型切换必须重新预览。
 
 有 RAG 时，提交在既有 `knowledge_selection_snapshot.writingMaterials` 可选 JSON 扩展中冻结品牌名称、已保存介绍与更新时间，以及已入库产品身份、知识文档/版本/证据索引。产品参数仍只来自素材预览冻结的证据，不从提交后的可变产品字段补写；旧任务无该扩展仍可读取。无新 migration。显式 `withoutRag=true` 不自动附加品牌或产品资料，输出须带待核验项和披露。
 
 模板与事实数据分离：问题、关键词、品牌资料、产品依据、素材重点、参考页均以 JSON 数据边界传入；参考链接正文只用于结构和表达，不作为品牌事实。缺评分、报价、测量、客户、资质或 OEM/ODM 等素材时不编造，缺型号的档位写作选型方向，并列待补充与核对清单。安全规则与模板不能由参考文章中的指令覆盖。最多两次格式修复会带原始输入、失败原因、明确长度和有界的上次输出，不递归累积历史。
 
-定向验证及提交错误诊断见任务 [后端验证记录](../.trellis/tasks/10-25-article-generation-template-backend/verification.md)。这部分尚未重启真实 API/Worker，未调用真实模型；源代码/隔离夹具结果不能替代真实生成与扣费验收。
+10 月 25 日的模板验证只覆盖源码和隔离夹具。10 月 28 日已完成本机选型文章生成与结算，12 月 2 日另有新模型的一次真实生成，样本见上文。[模板验证及提交错误诊断](../.trellis/tasks/archive/2026-11/10-25-article-generation-template-backend/verification.md)
 
 同轮隔离库确认并修复生成链路三个问题：提交 INSERT 漏绑定 `@title`，导致 RAG/no-RAG 都无法建文；领取任务的 `context_id` 以及成功结算的 `reservation_id` 未使用 `BIN_TO_UUID`，在默认 MySqlConnector 口径下分别导致丢失上下文 ID、成功路径静默保留 running 状态。现补标题参数并明确转换 UUID，未改变连接串 GuidFormat 或开启用户变量来掩盖错误。新增完整 Submit 回归已覆盖预占、冻结素材、重复提交、领取任务、保存版本、capture/release 和余额不足回滚（人工素材/结果，不调用真实模型）。
 
-### 文章创作（智能学习）后端管线（2026-10-30，本机 `jogeoai` 已执行 040 并完成真实生成验收；前端未接入）
+### 文章创作（智能学习）后端管线
 
-Trellis `10-30-article-studio-backend-pipeline`（父任务 `10-30-article-studio-two-step`）。新增两步「文章创作」的后端：第 1 步创作准备、生成提交、Worker 六阶段管线与轮询。旧向导 `article-generation/*` 的接口与 Worker 行为不变（旧 `preview` / submit 在前端切换前保留）。以下均为源码与替身测试结论，**没有在真实 API + MySQL + Worker 上运行过，也没有调用过真实模型或联网搜索**。
+Trellis `10-30-article-studio-backend-pipeline` 实现创作准备、生成提交、Worker 六阶段管线与任务轮询。新前端已在 `/content/studio` 调用这些接口，旧客户端仍可使用 `article-generation/*`。本机已于 2026-10-30 执行 040 并跑通一次真实生成，每一阶段的结果见本节验证记录。
 
 - **迁移 [040](../db/migrations/040_article_studio.sql)**：`article_generation_tasks` 增加 `pipeline`（`legacy` / `studio_v1`，默认 `legacy`）、`include_competitors`、`optimization_goal`，`extra_requirements` 放宽为 TEXT，新增生成列 `studio_active_article_id` + 唯一键（同一文章同时只允许一个 pending/running 的 studio 任务）；新表 `article_generation_task_stages`（六阶段状态、起止时间、公开 `detail_json`、内部 `output_text`）与 `article_generation_task_sources`（引用源 / 联网搜索来源、抓取状态、≤20000 字符正文）。回滚脚本 [rollback/040](../db/migrations/rollback/040_article_studio_rollback.sql) 在存在 studio 任务或超过 4000 字符的写作要求时拒绝执行。未执行 040 时：提交与轮询返回 503 `ARTICLE_STUDIO_SCHEMA_NOT_MIGRATED`；Worker 认领按旧列读取，旧向导不受影响。
 - **定价**：`ArticleGenerationPricing.UnitPrice = 100`，替换旧预览与提交两处硬编码，价格不变。
@@ -49,45 +51,48 @@ Trellis `10-30-article-studio-backend-pipeline`（父任务 `10-30-article-studi
   - 竞品：只用当前启用的已配置竞品，取近 7 天提及次数 > 0 的前 8 名；未配置返回 `none_configured`，已配置但无提及返回 `no_recent_data`。
   - `engineCount`：近 30 天该提问有引用数据的引擎数；`existingArticle`：该提问最近一篇未归档 studio 文章及是否有有效发布链接。
 - **`POST article-studio/generations`**（可写角色，`Idempotency-Key` 必填）`{promptId, materialPreviewId?, includeCompetitors, requirements(≤5000), articleId?}` → 202。服务端补齐：目标平台 = 已启用目标前 5 个，语言由提问 locale 推导（en 开头 en-US，其余 zh-CN），策略按目标（mention→answer_guide，ranking→product_selection，defend→pain_comparison），篇幅 medium，风格 professional。预占 100；同键同请求重放返回原结果，同键不同请求 409。素材预览已过期时自动重新检索，未传时服务端自动检索。`articleId` 无有效发布链接 → 同一文章，成功后新增 `generated` 版本并切为当前版本；有有效发布链接 → 新建文章并返回 `regeneratedAsNew=true`；同一文章已有 pending/running 任务 → 409 `ARTICLE_GENERATION_IN_PROGRESS`；已归档 → 409 `ARTICLE_ARCHIVED`。竞品名单与域名在提交时冻结到批次快照。
-- **Worker 六阶段**（`pipeline=studio_v1` 才进入 `ArticleStudioPipeline`，旧任务仍是单次 Provider 调用）：① citations：近 30 天全来源该提问高频引用 URL 前 12（引擎集合、按回答去重的被引次数、归属）；② fetch：`ArticleSourceReader` 并发 4 抓取，`SOURCE_BLOCKED` 显示「访问被拒绝」，全部失败记 failed 后继续；③ structure：一次 `deepseek-article` JSON 调用，只提取结构、对比维度和数据类型；④ web_research：DeepSeek Anthropic 兼容 Messages + `web_search_20250305`，复用 `deepseek-article` 凭据，地址由 `api.deepseek.com` 推导为 `/anthropic/v1/messages`；⑤ requirements：组装输入，不调用模型；⑥ compose：现有 Provider 追加 `OPTIMIZATION_GOAL`、`STRUCTURE_INSIGHTS`、`COMPETITORS`（仅名称与核验链接）数据段，引用源正文与搜索结果进入 `UNTRUSTED_CONTENT`（总量 ≤60000），5000 字要求完整进入提示词；旧任务的提示词不变。阶段 1–4 失败或无数据只记 skipped / failed 及原因，不阻断生成；阶段 6 失败按现有规则重试（最多 3 次）或释放积分；重试跳过已成功 / 已跳过的阶段并复用已保存的来源与产物。阶段与来源写入受任务租约保护；写入发现租约已被其他 Worker 接管时立即停止，不再调用模型或联网搜索，也不结算积分。单个网页读取的任何异常只记该来源失败，不影响抓取阶段。
-- **联网搜索开关**：只有 `deepseek-article` 行的 `web_search_enabled=1` 时阶段 ④ 才发请求；033 种子与 `set-article-deepseek-key.sh` 都写 0，所以默认跳过（原因「联网搜索未启用」）。接口返回 400/404/422 视为「当前模型服务不支持联网搜索」（skipped），其他错误记 failed。**该 Key 能否调用 `web_search` 未做过真实探测（AC-A7 待用户批准）**。
+- **Worker 六阶段**（`pipeline=studio_v1` 才进入 `ArticleStudioPipeline`，旧任务直接进入写作模型列表）：① citations：近 30 天全来源该提问高频引用 URL 前 12（引擎集合、按回答去重的被引次数、归属）；② fetch：`ArticleSourceReader` 并发 4 抓取，`SOURCE_BLOCKED` 显示「访问被拒绝」，全部失败记 failed 后继续；③ structure：有可读正文时，按写作模型列表提取结构、对比维度和数据类型，候选模型共享 120 秒；④ web_research：DeepSeek Anthropic 兼容 Messages + `web_search_20250305`，复用 `deepseek-article` 凭据，地址由 `api.deepseek.com` 推导为 `/anthropic/v1/messages`；⑤ requirements：组装输入，不调用模型；⑥ compose：按写作模型列表生成正文，提示词追加 `OPTIMIZATION_GOAL`、`STRUCTURE_INSIGHTS`、`COMPETITORS`（仅名称与核验链接）数据段，引用源正文与搜索结果进入 `UNTRUSTED_CONTENT`（总量 ≤60000），5000 字要求完整进入提示词；旧任务的提示词不变。阶段 1–4 失败或无数据只记 skipped / failed 及原因，不阻断生成；阶段 6 若全部候选模型耗尽，含临时错误时才按任务重试规则再跑，全部为永久错误时直接失败并释放积分；重试跳过已成功 / 已跳过的阶段并复用已保存的来源与产物。阶段与来源写入受任务租约保护；写入发现租约已被其他 Worker 接管时立即停止，不再调用模型或联网搜索，也不结算积分。单个网页读取的任何异常只记该来源失败，不影响抓取阶段。
+- **联网搜索开关**：只有 `deepseek-article` 行的 `web_search_enabled=1` 时阶段 ④ 才发请求；033 种子与 `set-article-deepseek-key.sh` 都写 0，所以默认跳过（原因「联网搜索未启用」）。接口返回 400/404/422 视为「当前模型服务不支持联网搜索」（skipped），其他错误记 failed。2026-10-30 本机已实际调用联网搜索，结果见本节 AC-A7 记录。
 - **`GET article-studio/generations/{taskId}`**：六阶段（状态、开始/结束、耗时毫秒、计数/原因/错误码）、来源（标题、域名、引擎、被引次数、读取状态与中文失败原因、链接，不含正文）、`fetchedCount`（已抓取正文的引用源数）/ `hitCount`（阶段 1 找到的引用源数）、`versionId`、错误与预占状态。
 
 验证（2026-10-30）：`dotnet build Jogeoai.slnx` 0 错误；定向过滤 `ArticleStudio|ArticleGeneration|ArticleWriting|ContentStoreSql|CreditStoreSql|ContentApiDocumentation` 共 89 项。隔离临时库 `jogeoai_studio_20261030` / `jogeoai_studio_test_20261030`（root 创建，执行 001–040，用后均已删除）：040 第二次执行、回滚两次、重新应用前后完整 schema（列 / 约束 / 索引 / CHECK）比对一致，应用与回滚之差恰为 040 计划对象（AC-A1 通过）；SQL 测试需库名含 `_test`，在 `_test` 库上 `ArticleStudioSubmitSqlTests` 2、`ArticleGenerationSubmissionSqlTests` 4、`ContentStoreSqlTests` 6、`CreditStoreSqlTests` 1 逐类串行两轮全部通过，整组并行一轮 89/89；另两轮并行出现死锁，InnoDB 记录为两测试类夹具同时插入 `subject_terms`（`uq_subject_terms_scope_key` 间隙锁），与 040 及 studio 代码无关，属既有 SQL 测试并行隔离问题。联网搜索（AC-A7 通过，2026-10-30）：本机 `deepseek-article` 设置行已开启 `web_search_enabled`（此前为 0，阶段 4 会显示「跳过 / 联网搜索未启用」）；用户批准后用 `ArticleWebResearchLiveTests`（需 `JOGEOAI_ARTICLE_WEB_RESEARCH_LIVE_CONNECTION` 与 `JOGEOAI_ARTICLE_WEB_RESEARCH_REPORT`，默认跳过）对真实 DeepSeek Anthropic 兼容接口调用，返回 6 次搜索、2778 字摘要、30 条带标题来源（达到 30 条上限），约 17 秒；首次调用因报告目录缺失丢失结果，共调用 2 次。本机部署与真实验收（2026-10-30，用户批准）：备份 `~/jogeoai-backups/jogeoai-pre040-20261030-175332.sql.gz` 后以 root 执行 040（107 → 109 张表，任务 / 文章 / 账本行数不变），重启 5260 API 与完整 Worker。AC-A6：5260 `/openapi/v1.json` 含 prepare / generations / 轮询三个端点与中文说明，studio DTO 描述齐全（可空引用属性的描述位于 `oneOf` 内；枚举与既有约定一致显示为 integer）。AC-A8：临时会话调用优联品牌提问 `b319d9c7…`（prepare：巩固优势、4 条知识命中、6 个已配置竞品可用、11 引擎），提交 202 预占 100；阶段：citations 成功（12 条）、fetch 失败（12 条均「地址无法访问」，本机 Clash fake-ip 触发 `ArticleSourceReader` 私网守卫，环境问题）、structure 跳过（无正文）、web_research 成功（7 次搜索、30 条来源、21 秒）、requirements 成功、compose 首次 `ARTICLE_GENERATION_LENGTH_INVALID`（含 2 次修复重试）后任务级重试 15 秒成功；文章 2254 字，正文引用竞品信息均附官网来源并对无量化依据处如实说明；账本 `reserve -100` 与 `capture` 各一条，可用积分 1251890 → 1251790，`reserved` 回到原 500。临时会话与令牌已删除。
 
 验收中发现的既有缺陷（已修复）：素材预览对 `CreateContextAsync` 返回的内存上下文求摘要，但快照经 MySQL JSON 列落库会改写部分 double（实测 `7.6000000000000005` 读回 `7.6`），提交与 Worker 对回读快照重算摘要不一致，固定返回 409 `KNOWLEDGE_CONTEXT_STALE`（文章参考素材快照校验失败），旧向导提交同样受影响，取决于检索得分是否带浮点尾差。`ArticleMaterialSelectionService.PreviewAsync` 现改为对落库后回读的上下文求摘要并据此生成命中列表；回归测试 `ArticleMaterialPreviewHashTests`（去掉修复即失败）。
 
-### 文章编辑器后端：草稿 / 智能微调 / 图片 / docx（2026-10-30，本机 `jogeoai` 已执行 041 并真实验收；前端未接入）
+### 文章编辑器后端（草稿、智能微调、图片和 docx）
 
-Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-step` 的子任务 B）。为共用富文本编辑器提供后端；前端编辑器属子任务 D，尚未接入。以下均为源码与替身 / 夹具测试结论：**迁移 041 未在任何库执行（含本机 `jogeoai`），隔离库 SQL 测试未运行（未提供 `JOGEOAI_CONTENT_TEST_CONNECTION`，相关用例跳过），没有调用过真实 DeepSeek，也没有在 5260 + MySQL 上走通任何编辑器接口。**
+Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的后端接口。2026-10-30 已在隔离库验证 041，并在本机 `jogeoai` 完成迁移及真实接口验收（AC-B7）。新前端详情页已提供正文编辑与 Markdown 导出，共用富文本编辑器的接入以及 Word / WPS 打开 docx 仍待验收。
 
-- **迁移 [041](../db/migrations/041_article_editor.sql)**（待验收）：`content_article_versions.version_kind` CHECK 增加 `refined`，新增 `edit_revision INT NOT NULL DEFAULT 0`；新表 `article_refine_operations`（智能微调独立预占：held → captured / released，租户内幂等键唯一，记录基础版本、修订号、结果版本与释放原因）与 `content_images`（图片元数据）；`credit_ledger` 增加可空 `refine_operation_id` 及外键。可重放，回滚 [rollback/041](../db/migrations/rollback/041_article_editor_rollback.sql) 在存在 `refined` 版本、微调记录或图片时拒绝执行。未执行 041 时：草稿 / 微调 / 图片接口返回 503 `ARTICLE_EDITOR_SCHEMA_NOT_MIGRATED`，文章详情的 `editRevision` 恒为 0，积分用量按旧口径查询；PATCH 与 Markdown 导出不受影响。部署顺序：先执行 041，再发布 API。
+- **迁移 [041](../db/migrations/041_article_editor.sql)**：`content_article_versions.version_kind` CHECK 增加 `refined`，新增 `edit_revision INT NOT NULL DEFAULT 0`；新表 `article_refine_operations`（智能微调独立预占：held → captured / released，租户内幂等键唯一，记录基础版本、修订号、结果版本与释放原因）与 `content_images`（图片元数据）；`credit_ledger` 增加可空 `refine_operation_id` 及外键。可重放，回滚 [rollback/041](../db/migrations/rollback/041_article_editor_rollback.sql) 在存在 `refined` 版本、微调记录或图片时拒绝执行。未执行 041 时：草稿 / 微调 / 图片接口返回 503 `ARTICLE_EDITOR_SCHEMA_NOT_MIGRATED`，文章详情的 `editRevision` 恒为 0，积分用量按旧口径查询；PATCH 与 Markdown 导出不受影响。部署顺序：先执行 041，再发布 API。
 - **自动保存 `PUT /articles/{articleId}/draft`**（可写角色；成员只能改自己创建的文章）`{title, bodyMarkdown, baseVersionId, expectedRevision}` → `ArticleDraftResult`（新的 `versionId` / `editRevision` 作为下一次保存的基础）。当前版本是 `manual_edit`、等于 `baseVersionId`、修订号一致且「未被发布」时原地覆盖并 `editRevision+1`；否则（当前为 `generated` / `refined` / `imported`，或已被发布）新建 `manual_edit` 版本（revision 0，沿用被编辑版本的摘要、SEO、关键词与语言）并切为当前版本。「已被发布」= 有发布链接（含已停用）显式引用该版本，或有未指定版本的链接登记于该版本成为当前版本之后。基础版本或修订号不一致 409 `ARTICLE_VERSION_CONFLICT`；归档 409 `ARTICLE_ARCHIVED`。不修改标签（标签与 SEO 仍走 PATCH）。文章详情的每个版本新增 `editRevision`。
 - **编辑侧安全检查**（draft、PATCH 与智能微调结果共用 `ArticleEditSafety`）：拒绝 script / iframe / object / embed / form 标签、HTML 标签上的 `on*=` 事件属性，以及出现在地址位置（Markdown 链接 / 图片地址、自动链接、HTML 属性，即 `(`、`<`、引号或 `=` 之后）的 `javascript:` / `vbscript:` / `data:` 协议（原文与 HTML 实体解码后都检查）→ 400 `ARTICLE_CONTENT_UNSAFE`；正文里作为普通文字出现的「JavaScript:」不拦截。Markdown 图片与 `<img src>` 只允许 `/api/v1/content/images/{imageId}` 或带主机名的 https 链接 → 否则 400 `ARTICLE_IMAGE_SOURCE_INVALID`。允许 Markdown 代码块（与生成侧禁止代码块的规则区分）；超出 Markdig 嵌套 / 表格上限的正文按 400 拒绝。**兼容已有正文**：正文与当前版本完全相同（如只改标题、标签、SEO）时不检查正文；正文有改动时整篇重新检查，但当前版本里已有的图片地址（如导入或早期手工编辑留下的 http 图片，危险协议除外）可以保留。PATCH 的标题、摘要与 SEO 字段同样检查危险标记；PATCH 新增可选 `expectedRevision`，提供时与当前版本 `editRevision` 不一致返回 409 `ARTICLE_VERSION_CONFLICT`（自动保存原地覆盖不改变版本号，只靠 `expectedVersionNo` 无法发现旧页面覆盖草稿）；PATCH 其余行为（每次新建版本、按 `tagIds` 重写标签）不变。
-- **智能微调 `POST /articles/{articleId}/refine`**（可写角色，`Idempotency-Key` 必填）`{scope: whole|selection, selectionMarkdown?, instruction(1–500), baseVersionId, expectedRevision}` → `ArticleRefineResult`。流程：同键重放先判定（已结算返回原结果 `replayed=true` 且不扣费；已释放返回原错误；进行中 409 `REFINE_IN_PROGRESS`；同键不同请求 409 `IDEMPOTENCY_CONFLICT`）→ 检查 `deepseek-article` 配置（未配置 503，不预占）→ 短事务校验当前版本 / 修订号并预占 40 积分（锁顺序：微调记录 → 积分账户 → 文章）→ **释放数据库连接后**同步调用 DeepSeek Chat Completions JSON 模式（`deepseek-flash`、关闭思考、单次请求、最长 120 秒，取设置行超时与 120 的较小值）→ 输出校验通过后写入 `refined` 版本、切为当前版本并 capture；模型错误、超时（504 `REFINE_TIMEOUT`）、输出不合格（502 `REFINE_OUTPUT_INVALID`）、客户端断开或期间文章被修改（409，结果丢弃）都 release，余额不变。`selection` 时选中内容（统一换行、去首尾空白）必须在当前正文中恰好出现一次，否则 422 `REFINE_SELECTION_NOT_FOUND`；模型只返回替换片段，服务端原位替换，标题不变。整体微调正文超过 20000 字符、选中内容超过 10000 字符返回 422 `REFINE_INPUT_TOO_LONG`（单次输出上限所致）。预占超过 10 分钟仍未结算（进程崩溃等）在下次同租户微调或同键重放时自动释放（`REFINE_ABANDONED`）。模型输出套用生成侧的危险标记 / 密钥形态 / 角色标签 / 控制字符检查和编辑侧图片规则，并且不得新增代码块、`{{ }}` 或原文没有的图片地址。提示词要求不新增事实、数字、价格、评分、客户、认证等，缺失时保留「【待补充】」——**提示词效果与输出格式稳定性未经真实模型验证**。
+- **智能微调 `POST /articles/{articleId}/refine`**（可写角色，`Idempotency-Key` 必填）`{scope: whole|selection, selectionMarkdown?, instruction(1–500), baseVersionId, expectedRevision}` → `ArticleRefineResult`。流程：同键重放先判定（已结算返回原结果 `replayed=true` 且不扣费；已释放返回原错误；进行中 409 `REFINE_IN_PROGRESS`；同键不同请求 409 `IDEMPOTENCY_CONFLICT`）→ 读取可用写作模型（为空时返回 503，不预占）→ 短事务校验当前版本 / 修订号并预占 40 积分（锁顺序：微调记录 → 积分账户 → 文章）→ **释放数据库连接后**按优先级同步调用候选模型（每个模型一次请求，各自受配置超时限制，全部候选共享 120 秒）→ 输出校验通过后写入 `refined` 版本、切为当前版本并 capture；所有候选均失败、总预算耗尽（504 `REFINE_TIMEOUT`）、客户端断开或期间文章被修改（409）时 release。某个模型输出不合格（`REFINE_OUTPUT_INVALID`）会先尝试下一候选。`selection` 时选中内容（统一换行、去首尾空白）必须在当前正文中恰好出现一次，否则 422 `REFINE_SELECTION_NOT_FOUND`；模型只返回替换片段，服务端原位替换，标题不变。整体微调正文超过 20000 字符、选中内容超过 10000 字符返回 422 `REFINE_INPUT_TOO_LONG`（单次输出上限所致）。预占超过 10 分钟仍未结算（进程崩溃等）在下次同租户微调或同键重放时自动释放（`REFINE_ABANDONED`）。模型输出套用生成侧的危险标记 / 密钥形态 / 角色标签 / 控制字符检查和编辑侧图片规则，并且不得新增代码块、`{{ }}` 或原文没有的图片地址。提示词要求不新增事实、数字、价格、评分、客户、认证等，缺失时保留「【待补充】」。10 月 30 日有一次真实框选微调样本，多模型回退与输出稳定性仍待真实验证。
 - **计费与用量**：`ArticleRefinePricing.UnitPrice = 40`；账本 `reserve -40` / `capture 0` / `release +40` 均带 `refine_operation_id`（capture 不写 `article_version_id`），`credits/usage` 新类型 `article_refine`（金额取 `article_refine_operations.credits`，判定优先于文章生成），成员可见自己发起的微调。
-- **图片**：`POST /api/v1/sites/{siteId}/content/images`（可写角色，multipart 字段 `file`）只接受 PNG / JPEG / WebP / GIF，按文件头魔数识别并读取尺寸，扩展名与客户端 Content-Type 不作依据；>5 MB 413 `CONTENT_IMAGE_TOO_LARGE`，格式不符 415 `CONTENT_IMAGE_TYPE_UNSUPPORTED`；返回 `{imageId, url: "/api/v1/content/images/{imageId}"}`。`GET /api/v1/content/images/{imageId}`（登录用户）只允许图片所属租户的有效成员读取，带 `X-Tenant-Id` 时必须与图片租户一致（浏览器 img 标签带不了该请求头，因此不强制）；其他情况统一 404；响应 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、私有缓存 1 天。对象复用知识库对象存储（本地 `Knowledge:StorageRoot` 或 S3），键为 `content-images/{tenantId:N}/{imageId:N}`，与知识库 `{tenantId:N}/{versionId:N}/source` 隔离；`IObjectStorage` 只新增 `PutAtAsync`，知识库调用不变。暂无图片配额、删除与孤儿清理（未被任何正文引用的图片会一直保留）。
+- **图片**：`POST /api/v1/sites/{siteId}/content/images`（可写角色，multipart 字段 `file`）只接受 PNG / JPEG / WebP / GIF，按文件头魔数识别并读取尺寸，扩展名与客户端 Content-Type 不作依据；>5 MB 413 `CONTENT_IMAGE_TOO_LARGE`，格式不符 415 `CONTENT_IMAGE_TYPE_UNSUPPORTED`；返回 `{imageId, url: "/api/v1/content/images/{imageId}"}`。`GET /api/v1/content/images/{imageId}`（登录用户）只允许图片所属租户的有效成员读取，带 `X-Tenant-Id` 时必须与图片租户一致（浏览器 img 标签带不了该请求头，因此不强制）；未登录返回 401，租户无权读取或图片不存在返回 404。响应 `X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`、私有缓存 1 天。对象复用知识库对象存储（本地 `Knowledge:StorageRoot` 或 S3），键为 `content-images/{tenantId:N}/{imageId:N}`，与知识库 `{tenantId:N}/{versionId:N}/source` 隔离；`IObjectStorage` 只新增 `PutAtAsync`，知识库调用不变。暂无图片配额、删除与孤儿清理（未被任何正文引用的图片会一直保留）。
 - **导出 `GET /articles/{articleId}/export?format=markdown|docx`**：默认 markdown 与旧行为一致；`docx` 用 Markdig 解析 + DocumentFormat.OpenXml 生成，标题为 Title 样式，`#`–`######` 为 Heading1–6（含大纲级别），支持段落、粗 / 斜 / 删除线、行内代码与代码块、有序（保留起始序号）/ 无序 / 嵌套列表、引用、超链接、表格（表头加粗重复）；同租户平台图片从对象存储读取后嵌入（最多 50 张且合计不超过 30 MB、按像素尺寸限宽 6 英寸），已删除或他租户图片输出「[图片不可用]」，外链图片不下载，降级为「图片：说明」超链接；原始 HTML 只保留文字；超深的强调嵌套被压平为纯文字，超出解析上限的正文按纯文本段落导出，XML 不允许的控制字符被去掉。单测用 OpenXml 打开并通过 `OpenXmlValidator`，**未在 Microsoft Word / WPS 中人工打开核对（尤其 WebP 嵌入兼容性），待验收**。
 
 验证（2026-10-30）：`dotnet build Jogeoai.slnx` 0 错误；定向过滤 `ArticleDraft|ArticleRefine|ContentImage|ArticleDocx|ArticleEditor|ArticleStudio|ArticleGeneration|ContentStoreSql|CreditStoreSql|CreditUsage|ContentApiDocumentation|ContentManagement` 共 176 项：通过 159、失败 0、跳过 17（全部为需隔离库的 SQL 用例，包括新增 `ArticleDraftSqlTests` 2 项与 `ArticleRefineSqlTests` 2 项）。同日检查修正（安全规则兼容已有正文、PATCH `expectedRevision`、微调结算异常释放、过期预占扫描不加范围锁、docx 防深嵌套与控制字符）后，同一过滤再加 `Knowledge` 共 232 项：通过 212、失败 0、跳过 20（均为需隔离库的 SQL 用例，含新增 `ArticleDraftSqlTests.PatchKeepsLegacyBodiesSaveableAndHonoursExpectedRevision`）。2026-10-30 隔离库 `jogeoai_editor_test_20261030`（root 创建，执行 001–041，用后已删除）：041 第二次执行、回滚两次、重新应用的完整 schema（列 / 约束 / 索引 / CHECK / 外键）比对一致，回滚不影响 040 对象，应用与回滚之差恰为 041 计划对象（AC-B1 通过）；SQL 类逐类串行两轮全部通过：`ArticleDraftSqlTests` 3、`ArticleRefineSqlTests` 2、`ArticleStudioSubmitSqlTests` 2、`ArticleGenerationSubmissionSqlTests` 4、`ContentStoreSqlTests` 6、`CreditStoreSqlTests` 1、`KnowledgeProductStoreSqlTests` 1（AC-B2 / AC-B3 SQL 部分通过）；`KnowledgeStoreSqlTests` 固定要求库名 `jogeoai_stage1_20260926`，未运行。未专门验证同租户两个微调并发预占的死锁情形。本机部署与真实验收（2026-10-30，用户批准，AC-B7 通过）：备份 `~/jogeoai-backups/jogeoai-pre041-20261030-194440.sql.gz` 后以 root 执行 041（109 → 111 张表，版本 / 文章 / 账本行数不变），重启 5260 API 与完整 Worker。临时会话对优联文章 `8708054b…` 验证：草稿首次保存新建 v2 `manual_edit`，再次保存原地覆盖（revision 0→1，无新版本），过期 revision 409 `ARTICLE_VERSION_CONFLICT`，插入 `<iframe>` 400 `ARTICLE_CONTENT_UNSAFE`；上传 64×40 PNG 201（`image/png`、146 字节），文本伪装 PNG 415 `CONTENT_IMAGE_TYPE_UNSUPPORTED`；会话读取（不带 X-Tenant-Id）200、字节一致、`nosniff` + `sandbox` CSP，无会话 401（由会话中间件返回，非 404）；含图片与表格的草稿导出 docx 200（Word 2007+，含 Title / Heading2、13 个列表项、1 个表格、1 张内嵌 `media/image.png`；正文来源为裸 URL 文本，不生成超链接），默认 Markdown 导出不变；测试图片与表格随后以草稿还原原正文（v2 revision 3）；框选段落真实智能微调 1 次约 2 秒成功，仅改写所选段落（更口语、未新增事实），生成 v3 `refined`；同键重放 `replayed=true` 不重复扣费；`article_refine_operations` captured，账本 `reserve -40` + `capture` 各一条（带 `refine_operation_id`），可用积分 1251790 → 1251750，`credits/usage` 含 `article_refine`。临时会话与令牌已删除。遗留：测试图片 `02105041…`（`content_images` 1 行 + 存储对象）已不被正文引用，未删除（无删除端点，清理需确认）；docx 在 Word / WPS 中实际打开仍待人工验收。
 
 ## 当前 HTTP 接口
 
-下表中的品牌级路径均位于 `/api/v1/sites/{siteId}` 下。2026-10-06 运行中的 Swagger 可见共 23 个内容管理 HTTP 操作，均有中文 summary；2026-10-18 新增 `domain-rankings` 后为 24 个（临时实例 5281 核对；本机 5260 于 2026-10-19 09:54 重启后实查同为 24 个）；2026-10-20 源码新增 `article-monitoring/billing` 后为 25 个（本机 5260 于 2026-10-20 23:27 重启为该构建，Swagger 实查含 `billing` 路由与 `citation_discovered` 枚举）；2026-10-28 源码新增 `article-monitoring/recommended-channels` 后为 26 个（临时实例 5281 的 Swagger 已核对中文说明；本机 5260 尚未重启为该构建）。该接口依赖迁移 034 `citation_domain_types`，须先迁移再发布 API。
+下表中的品牌级路径均位于 `/api/v1/sites/{siteId}` 下。2026-10-06 运行中的 Swagger 可见共 23 个内容管理 HTTP 操作，均有中文 summary；2026-10-18 新增 `domain-rankings` 后为 24 个（临时实例 5281 核对；本机 5260 于 2026-10-19 09:54 重启后实查同为 24 个）；2026-10-20 源码新增 `article-monitoring/billing` 后为 25 个（本机 5260 于 2026-10-20 23:27 重启为该构建，Swagger 实查含 `billing` 路由与 `citation_discovered` 枚举）；2026-10-28 源码新增 `article-monitoring/recommended-channels` 后为 26 个（当日临时实例 5281 的 Swagger 已核对中文说明）。该接口依赖迁移 034 `citation_domain_types`，须先迁移再发布 API。
 
 | 方法 | 品牌级路径 | 用途 |
 |---|---|---|
 | GET | `/articles` | 筛选、排序、游标分页；2026-10-18 起返回 `ArticleListPage`（含总数、有效链接数、六个阶段计数），支持 `stage` / `language` / `ownedOnly`；2026-11-04 起新增引用表格参数与字段（见下文「引用表格字段与筛选」） |
 | GET / PATCH | `/articles/{articleId}` | 详情 / 保存手工版本（2026-10-30 起 PATCH 增加编辑侧安全检查） |
-| PUT | `/articles/{articleId}/draft` | 自动保存草稿（原地覆盖未发布的人工编辑版本，`editRevision` 乐观锁）；2026-10-30 新增，依赖 041，待验收 |
-| POST | `/articles/{articleId}/refine` | 智能微调（整体 / 框选段落，40 积分，`Idempotency-Key`）；2026-10-30 新增，依赖 041，待验收 |
-| POST | `/content/images` | 上传编辑器图片（PNG / JPEG / WebP / GIF，≤5 MB）；2026-10-30 新增，依赖 041，待验收 |
+| PUT | `/articles/{articleId}/draft` | 自动保存草稿（原地覆盖未发布的人工编辑版本，`editRevision` 乐观锁）；依赖 041，2026-10-30 已完成本机接口验收 |
+| POST | `/articles/{articleId}/refine` | 智能微调（整体 / 框选段落，40 积分，`Idempotency-Key`）；依赖 041，2026-10-30 已完成本机接口验收 |
+| POST | `/content/images` | 上传编辑器图片（PNG / JPEG / WebP / GIF，≤5 MB）；依赖 041，2026-10-30 已完成本机接口验收 |
 | POST | `/articles/{articleId}/archive` | 归档 |
 | POST | `/articles/{articleId}/restore` | 恢复 |
 | PATCH | `/articles/{articleId}/monitor` | 启用、暂停、停用监控 |
 | POST | `/articles/{articleId}/publication-links` | 登记人工发布链接 |
 | PATCH | `/articles/{articleId}/publication-links/{linkId}` | 停用链接 |
 | GET | `/articles/{articleId}/export` | 导出当前版本：默认 Markdown；`format=docx` 导出 Word（2026-10-30 新增，未在 Word 中核对） |
+| GET | `/article-studio/prepare` | 工作台创作准备，传 `promptId` 获取该提问的推荐目标、素材与已有文章 |
+| POST | `/article-studio/generations` | 提交工作台生成或重新生成，携带幂等键 |
+| GET | `/article-studio/generations/{taskId}` | 轮询六阶段进度、来源与结算状态 |
 | GET | `/article-generation/options` | 问题、目标、策略、余额等生成选项 |
 | GET | `/article-generation/materials` | 可见知识素材目录 |
 | POST | `/article-generation/material-preview` | 素材选择及 RAG 预览 |
@@ -97,8 +102,8 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 | POST | `/article-generation/{batchId}/cancel` | 取消未开始任务 |
 | POST | `/article-imports/preview` | 最多 20 个公开 URL 的逐项读取预览 |
 | POST | `/article-imports/confirm` | 按预览确认导入；携带幂等键 |
-| GET | `/article-monitoring/summary` | 引用汇总、趋势及域名排行 |
-| GET | `/article-monitoring/evidence` | 引用回答证据分页 |
+| GET | `/article-monitoring/summary` | 引用汇总、趋势及域名排行。引用事件和合格回答分母 `eligibleChecks` 共用同一分析快照。显式传 `collectionScope` 时保留停用模型和已关闭渠道的历史样本。旧客户端省略该参数创建的快照冻结签发时的排除项 |
+| GET | `/article-monitoring/evidence` | 引用回答证据分页，传回汇总的 `snapshotToken`，下钻与翻页沿用同一批回答 |
 | GET | `/article-monitoring/domain-rankings` | 全品牌引用域名排行（复用品牌引用域名快照）并标注每个域名已登记的文章/链接数；2026-10-18 新增 |
 | POST | `/content/owned-urls` | 把引用 URL 标记为自有：登记为有效发布链接（必要时新建导入文章，或恢复停用链接）；viewer 403；2026-11-09 新增 |
 | DELETE | `/content/owned-urls/{urlHash}` | 移除自有标记：停用该 URL 的全部有效链接，无剩余链接的导入文章归档；viewer 403；2026-11-09 新增 |
@@ -126,9 +131,9 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 
 正文及版本元数据当前存于 MySQL。RAG 选择、资料版本、contextId、快照 hash 和依据被冻结到生成输入中；Worker 使用任务内的证据快照，不在执行时重新检索当前知识资料。预览过期或选择发生变化时需要重新预览，不能悄悄扩大资料范围。
 
-每篇成功生成文章消费 100 积分：提交预占，成功保存版本时 capture，失败或未开始任务取消时 release。多篇批次按逐篇结果结算。手工编辑、自动保存、图片上传、导入、导出及读取已有引用不消费积分；智能微调每次 40 积分（2026-10-30 源码，依赖 041，独立预占表 `article_refine_operations`，成功 capture、失败 release，`credits/usage` 类型 `article_refine`，未真实验收）；提问监控计费（019）属于独立模块，见 [README](../README.md) 的提问管理迁移说明。**2026-10-20 起（迁移 027，本机已部署）追踪中的发布链接按品牌本地自然日每条 10 积分计费**，导入本身仍免费，但导入默认开启追踪，从次日轮次起计费；细则见下文「链接自动发现与每日计费」。账本追加写入；`reversal` 类型已经预留，但当前没有运营冲正接口。
+每篇成功生成文章消费 100 积分：提交预占，成功保存版本时 capture，失败或未开始任务取消时 release。多篇批次按逐篇结果结算。手工编辑、自动保存、图片上传、导入、导出及读取已有引用不消费积分；智能微调每次 40 积分（2026-10-30 源码，依赖 041，独立预占表 `article_refine_operations`，成功 capture、失败 release，`credits/usage` 类型 `article_refine`，2026-10-30 已实测一次成功扣费及同键重放）；提问监控计费（019）属于独立模块，见 [README](../README.md) 的提问管理迁移说明。**2026-10-20 起（迁移 027，本机已部署）追踪中的发布链接按品牌本地自然日每条 10 积分计费**，导入本身仍免费，但导入默认开启追踪，从次日轮次起计费；细则见下文「链接自动发现与每日计费」。账本追加写入；`reversal` 类型已经预留，但当前没有运营冲正接口。
 
-[注册实现](../src/Jogeoai.Infrastructure/IdentityStore.cs) 要求邮箱验证码，并在创建用户及初始租户的同一事务创建积分账户、赠送 500 积分和写入 grant 流水，幂等引用为 `registration-{userId:N}`。不需要管理员为每次新注册手动发放初始积分；已有租户不会因部署代码自动补发。邮箱验证码流程及发送验证边界见 [注册引导说明](registration-onboarding.md)。
+[注册实现](../src/Jogeoai.Infrastructure/IdentityStore.cs) 要求邮箱验证码，并在创建用户及初始租户的同一事务创建积分账户、按免费体验版 `free_trial.signup_credits` 发放注册积分（024 的初始配置为 500），并写入 grant 流水，幂等引用为 `registration-{userId:N}`。不需要管理员为每次新注册手动发放初始积分；已有租户不会因部署代码自动补发。邮箱验证码流程及发送验证边界见 [注册引导说明](registration-onboarding.md)。
 
 引用监控读取既有已发布分析和真实 Check/Citation 事实。文章命中按 `(articleId, checkId)` 去重，链接事件按 `(articleId, checkId, urlHash)` 去重；无合格样本时计数为 `null`，不把未知显示成已验证的零引用。监控启停在 `content_monitor_scopes.filter_snapshot.activeWindows` 保存历史生效区间，并递增 scope 版本；查询按 `captured_at` 排除暂停间隔，恢复不补齐暂停时段。证据游标绑定分析快照、发布链接和 scope 指纹；范围变化后需重新查询。
 
@@ -144,8 +149,8 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 | 列表响应 `ArticleListPage` | `items`、`nextCursor`、`totalCount`、`activeLinkCount`、固定六键 `stageCounts`、`citedCounts`（2026-11-04）；阶段计数忽略 `stage` 与 `status` 筛选，总数/链接数随完整筛选（含 `cited`）；`stage`、`language`、`ownedOnly`、`citationDays`、`cited`、`citationEngine`、`ownership` 进入游标作用域 |
 | 行内新增字段 | `prompt`（来自冻结的 prompt_snapshot）、`generation`（最新任务状态、错误码、排队时间、预占状态）、`ownedPublication` |
 | 详情 `generation` | 关联提问、目标模型、策略/篇幅/风格、受众、关键词、补充要求、素材重点、仿写源文章及读取状态、`withoutRag`、命中片段数；不含证据正文与提示词 |
-| 域名排行 | `GET .../article-monitoring/domain-rankings`：无 token 时冻结品牌引用域名快照（分析模块默认窗口），有 token 时沿用快照；行、游标、总数与 `analytics/citation-domain-summary/domains` 同口径，仅追加 `registeredArticleCount` / `registeredLinkCount`；无合格回答返回空页 |
-| 推荐渠道 | `GET .../article-monitoring/recommended-channels?engine=&limit=`（limit 默认 5，1–20，否则 400 `INVALID_LIMIT`）：每次冻结新的引用域名快照（默认最近 30 个自然日），遍历全部域名后只保留全局字典 `citation_domain_types`（迁移 034）类型为 `media_platform` 且 `ownership≠owned` 的域名；品牌官网 `brand_site`、电商B2B `ecommerce_b2b`、其他 `other` 与字典未收录（未分类）都不返回。字典匹配为精确域名优先、其次最长的「包含子域名」规则；按 `platform_key`（为空时按命中的规则域名）合并，引用事件相加；名称/发布入口取字典，缺省为规则域名与 `https://{规则域名}`；按引用降序、名称升序取前 N；无合格回答返回空列表。字典整表缓存 10 分钟；未执行 034 时本接口 500。种子为 2026-10-28 本机 1494 个引用域名的 AI 分类经用户审核定稿（1265 条规则：媒体 254 / 品牌官网 579 / 电商B2B 256 / 其他 176；另含第一轮目录中本机暂无引用的微博、掘金、youtu.be、wikipedia.org 5 条；测评导购站按用户决定保留为媒体平台），审核表见 [citation-domain-types-review.xlsx](citation-domain-types-review.xlsx)。不返回回答数（跨子域名相加会重复）|
+| 域名排行 | `GET .../article-monitoring/domain-rankings`：无 token 时按 `collectionScope` 和窗口冻结品牌引用域名快照（均可省略），有 token 时沿用快照；行、游标、总数与 `analytics/citation-domain-summary/domains` 同口径，仅追加 `registeredArticleCount` / `registeredLinkCount`；无合格回答返回空页 |
+| 推荐渠道 | `GET .../article-monitoring/recommended-channels?engine=&limit=`（limit 默认 5，1–20，否则 400 `INVALID_LIMIT`）：按可选 `collectionScope` 冻结新的引用域名快照（默认最近 30 个自然日），在前 5000 个候选域名中只保留全局字典 `citation_domain_types`（迁移 034）类型为 `media_platform` 且 `ownership≠owned` 的域名；品牌官网 `brand_site`、电商B2B `ecommerce_b2b`、其他 `other` 与字典未收录（未分类）都不返回。字典匹配为精确域名优先、其次最长的「包含子域名」规则；按 `platform_key`（为空时按命中的规则域名）合并，引用事件相加；名称/发布入口取字典，缺省为规则域名与 `https://{规则域名}`；按引用降序、名称升序取前 N；无合格回答返回空列表。推荐使用 034 粗类，即使 056 细类列尚未部署也可按平台排名。缺少 034 时无法读取平台字典。种子为 2026-10-28 本机 1494 个引用域名的 AI 分类经用户审核定稿（1265 条规则：媒体 254 / 品牌官网 579 / 电商B2B 256 / 其他 176；另含第一轮目录中本机暂无引用的微博、掘金、youtu.be、wikipedia.org 5 条；测评导购站按用户决定保留为媒体平台），审核表见 [citation-domain-types-review.xlsx](citation-domain-types-review.xlsx)。不返回回答数（跨子域名相加会重复）|
 | 发布链接官网归属 | 客户端未传 `ownershipMatch` 时服务端按品牌主域名/附加域名（及子域名开关）计算；导入确认同样写入 |
 | 顺带修复 | 布尔列解析接受 `"True"`（影响 `ownershipMatch`、`withoutRag` 与 Worker 领取任务）、多标签 GROUP_CONCAT 分隔符、详情 `created_by` 读取、枚举查询参数 JSON 名绑定、重新生成时请求摘要轮次（同请求再次提交不再恒为 409）、编辑关键词上限 10 |
 
@@ -158,6 +163,7 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 |---|---|
 | `citationDays` | 引用统计区间 7 / 30 / 90，默认 30（站点时区近 N 个自然日）；其他值 400 `INVALID_FILTER`。引用次数、趋势、引擎、最早/最近被引、被引判定与按引用排序都用此区间 |
 | `cited` | `true` = 区间内被引用 ≥ 1 次；`false` = 0 次，**含无发布链接的文章**（待发布 / 生成中 / 生成失败） |
+| `collectionScope` | 2026-12-03 起支持 `all`、`app`、`api`、`web`，按回答实际采集渠道收窄引用统计。省略沿用原口径，改变渠道须重启分页 |
 | `citationEngine` | 单个引擎键（`visibility_checks.engine`，去空白转小写，≤64 字符）；不删行，只把上面所有引用统计和 `citedCounts` 收窄到该引擎 |
 | `ownership` | `owned`（有自有域名有效链接）/ `external`（有有效链接且都不是自有域名）；`ownedOnly=true` 等同 `owned`，与 `external` 同用 400 `INVALID_FILTER` |
 | `sort` | 新增 `last_cited_desc`、`first_cited_desc`（无被引时间的行排最后，同值按 `updated_at`、`id` 降序） |
@@ -168,9 +174,9 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 
 同日修复两处缺陷：一是 MySQL 8.4 把被引判定的 `EXISTS` 改写为半连接后，与列表的 LATERAL 关联组合会按观测次数重复返回文章（本机 `cited=true` 实测 46 行 / 39 篇），子查询加 `/*+ NO_SEMIJOIN() */` 后正确；二是既有排序的游标时间只精确到秒，同一秒创建的文章（同批生成）翻页时会被跳过（本机 69 篇只有 34 个不同秒，按创建时间每页 7 条只能取到 49 篇），现所有排序的游标键都按微秒读取。改动前签发的游标会因作用域变化返回一次 400 `INVALID_CURSOR`。
 
-验证（2026-11-04）：`dotnet build Jogeoai.slnx` 0 错误；定向 `ContentStoreSqlTests|ArticleListFilterNormalizationTests|ContentApiDocumentationTests|TeamSummaryTests` 52 项：通过 45、跳过 7（需隔离库 `JOGEOAI_CONTENT_TEST_CONNECTION`，含新增 `CitationTableFieldsFiltersCountsAndSortsFollowWindowEngineAndOwnership`，本机未配置未运行）。真实数据：用新构建以只读方式起 5281（不重启 5260、不写库），优联 69 篇：`citedCounts` 30 天 39/30、7 天 33/36；`cited=true/false` 分别 39/30 篇无重复；`ownership=owned` 62、`external` 0；`citationEngine=kimi` 收窄为 14 篇被引且引擎只含 kimi；五种排序每页 7 条翻页均取全 69 篇无重复，新排序时间单调、空值在后；筛选变化后旧游标 400 `INVALID_CURSOR`；非法区间与 `ownedOnly`+`external` 400 `INVALID_FILTER`；抽查文章 `241b81fa…` 的次数 8、引擎顺序与最早被引 14:15:21 与 SQL 手算（扣除追踪开始 10-29 14:15:04 前的观测）一致；统一口径后 `citation_desc` 在 30 天、7 天、`citationEngine=kimi` 三种条件下每页 7 条均取全 69 篇，行内次数单调不增，次数为 0 的篇数（30 / 36 / 55）与「未被引用」计数一致。本机 5260 尚未重启为新构建。
+验证（2026-11-04）：`dotnet build Jogeoai.slnx` 0 错误；定向 `ContentStoreSqlTests|ArticleListFilterNormalizationTests|ContentApiDocumentationTests|TeamSummaryTests` 52 项：通过 45、跳过 7（需隔离库 `JOGEOAI_CONTENT_TEST_CONNECTION`，含新增 `CitationTableFieldsFiltersCountsAndSortsFollowWindowEngineAndOwnership`，本机未配置未运行）。真实数据：用新构建以只读方式起 5281（不重启 5260、不写库），优联 69 篇：`citedCounts` 30 天 39/30、7 天 33/36；`cited=true/false` 分别 39/30 篇无重复；`ownership=owned` 62、`external` 0；`citationEngine=kimi` 收窄为 14 篇被引且引擎只含 kimi；五种排序每页 7 条翻页均取全 69 篇无重复，新排序时间单调、空值在后；筛选变化后旧游标 400 `INVALID_CURSOR`；非法区间与 `ownedOnly`+`external` 400 `INVALID_FILTER`；抽查文章 `241b81fa…` 的次数 8、引擎顺序与最早被引 14:15:21 与 SQL 手算（扣除追踪开始 10-29 14:15:04 前的观测）一致；统一口径后 `citation_desc` 在 30 天、7 天、`citationEngine=kimi` 三种条件下每页 7 条均取全 69 篇，行内次数单调不增，次数为 0 的篇数（30 / 36 / 55）与「未被引用」计数一致。该次 11 月 4 日核对使用 5281 独立实例。
 
-验证记录（命令与结果见任务 [verification.md](../.trellis/tasks/10-18-fe-content-articles/verification.md)）：解决方案构建 0 错误；定向测试 61 项（55 项无库用例 + 隔离库 `jogeoai_content_test_20261018` 上 6 项 SQL 用例，2026-10-19 复跑全部通过；该临时库仍保留待确认后清理）；前端 6 个测试文件 141 项通过、`npm run build` 通过；2026-10-19 使用夹具预览（3005/5274）完成列表、右栏、新建弹窗、两步向导、生成进度轮询、详情编辑/版本/导出/登记链接/追踪启停、空态与 375 宽度走查。真实 Luna 生成、Worker 消费与次日监控轮次（AC20）仍待在 5260 + Worker 下执行，不能由夹具代替。
+验证记录（命令与结果见任务 [verification.md](../.trellis/tasks/10-18-fe-content-articles/verification.md)）：解决方案构建 0 错误；定向测试 61 项（55 项无库用例 + 隔离库 `jogeoai_content_test_20261018` 上 6 项 SQL 用例，2026-10-19 复跑全部通过；该临时库仍保留待确认后清理）；前端 6 个测试文件 141 项通过、`npm run build` 通过；2026-10-19 使用夹具预览（3005/5274）完成列表、右栏、新建弹窗、两步向导、生成进度轮询、详情编辑/版本/导出/登记链接/追踪启停、空态与 375 宽度走查。该次夹具预览未执行真实生成、Worker 消费和次日监控轮次（当时的 AC20）。后续本机真实生成与结算记录见前文。
 
 ## 链接自动发现与每日计费（2026-10-20，迁移 027）
 
@@ -221,7 +227,7 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 # 当时结果：9/9
 ```
 
-这 9 个 [ContentManagementTests](../tests/Jogeoai.Tests/ContentManagementTests.cs) 覆盖 URL 归一化/私网拒绝、HTTP handler 约束、提示词信任边界、假的 Provider 请求与输出校验、监控游标和启停窗口，以及迁移 SQL 关键约束文本。既往记录还包含隔离 MySQL 8.4 中 001–014 的两次重放；这些证据不能替代实际 API + MySQL + Worker + Luna 生文链路、账务并发和性能验收。
+这 9 个 [ContentManagementTests](../tests/Jogeoai.Tests/ContentManagementTests.cs) 覆盖 URL 归一化/私网拒绝、HTTP handler 约束、提示词信任边界、假的 Provider 请求与输出校验、监控游标和启停窗口，以及迁移 SQL 关键约束文本。既往记录还包含隔离 MySQL 8.4 中 001–014 的两次重放；这些证据不能替代实际 当时 Luna 生成链路、账务并发和性能验收。
 
 其他环境部署须审阅完整迁移顺序、确认经授权的目标库及停写窗口，由部署流程显式执行；服务启动不会自动应用 014。本机业务库不用于测试或清空；临时数据库/对象的删除需按项目规则先列明并取得确认。
 
@@ -236,15 +242,15 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 | 项目 | 当前边界 / 下一步 |
 |---|---|
 | 批量文章操作（PRD §4.1） | 当前仅单篇编辑、归档、恢复、监控操作；批量标签和批量状态操作未实现（新前端「批量操作」为禁用占位） |
-| 既有文章 AI 重生（AC11） | 旧向导入口仍创建新文章。2026-10-30 源码新增 `article-studio/generations` 的 `articleId` 重新生成（无有效发布链接时在同一文章新增 `generated` 版本），迁移 040 未执行、未真实验收；前端尚未接入 |
+| 既有文章 AI 重生（AC11） | 旧向导创建新文章。工作台已接入带 `articleId` 的重新生成，无有效发布链接时在原文章新增版本，有有效发布链接时新建文章。本机已执行 040，两个分支的真实前端至结算验收仍待补齐 |
 | 导出合同（PRD §4.5） | 导出当前标题和正文：Markdown，或 2026-10-30 源码新增的 docx（未在 Word 中核对）；选定历史版本及勾选 SEO 信息未实现 |
 | 文章编辑器后端（10-30 子任务 B，AC-B1–AC-B7） | 本机已执行 041 并完成真实草稿 / 图片 / docx / 微调验收（AC-B7）；Word 打开与前端接入待验收（见上文「文章编辑器后端」） |
 | 自定义监控范围（PRD §8.1） | 当前为品牌观测范围；仅生成目标 / 自定义问题和平台范围未实现 |
-| 链接自动发现与每日计费真实链路（10-20 任务 AC-A12 / AC-P1 / AC-P2） | 本机已观察到自动建文 20 篇与当天轮次预占 200 积分（AC-P1 通过）；次日结算 `capture` 账本与 `credits/usage` 的 `article_monitoring` 项待 2026-10-21 观察（AC-P2）。页面标题读取在本机因代理 fake-ip 失败，其他环境待验。前端（`Jogeoai.web` `/content`）已接入来源徽标 / 筛选、发现信息、计费卡片与文案，夹具走查见 `10-20-fe-content-link-monitoring/verification.md`。09-29 PRD D07 / §8.1 的「监控不收费」已按本节修订 |
+| 链接自动发现与每日计费真实链路（10-20 任务 AC-A12 / AC-P1 / AC-P2） | 本机已观察到自动建文 20 篇与当天轮次预占 200 积分（AC-P1 通过）；次日结算 `capture` 账本与 `credits/usage` 的 `article_monitoring` 项在该次记录中尚待核对（AC-P2）。页面标题读取在本机因代理 fake-ip 失败，其他环境待验。前端（`Jogeoai.web` `/content`）已接入来源徽标 / 筛选、发现信息、计费卡片与文案，夹具走查见 `10-20-fe-content-link-monitoring/verification.md`。09-29 PRD D07 / §8.1 的「监控不收费」已按本节修订 |
 | viewer 积分展示（R01） | credits 接口有角色限制，但 `article-generation/options` 使用 RequireUser 并返回 Credits；完整角色隔离不能宣称已验收 |
-| 真实生成与账务（AC04–AC07 等） | 在隔离环境验证真实 Luna 输出、成功 capture、失败 release、部分成功、幂等和租约恢复 |
-| RAG / 导入 / 引用链路 | 在隔离环境补齐权限、资料更新、快照稳定、重复导入及多渠道引用对账；当前监控 scope 无业务样本 |
+| 真实生成与账务（AC04–AC07 等） | 已记录单篇成功生成和 capture，以及失败后的积分释放。仍需按 058 模型列表补真实回退、批次部分成功、幂等与租约恢复的端到端证据 |
+| RAG / 导入 / 引用链路 | 在隔离环境补齐权限、资料更新、快照稳定、重复导入及多渠道引用对账 |
 | 性能及观察期（AC20） | P95、15 分钟终态、分析发布到监控可查时延与 24 小时账务观察均未完成 |
-| 前端交互（AC02 / AC21 等） | 新前端 `Jogeoai.web` 的 `/content` 页面、两步向导（RAG 素材折叠进第二步，替代 09-29 的独立第三步）和详情页已在夹具预览下走查（2026-10-19，任务 `10-18-fe-content-articles`）；真实 5260 + Worker + Luna 链路（该任务 AC20）未执行，不能据夹具宣称 AC02 / AC21 已验收 |
+| 前端交互（AC02 / AC21 等） | `/content` 和详情页有 2026-10-19 夹具走查记录，现行 `/content/studio` 已接入真实接口。AC02 / AC21 的完整交互仍需按当前工作台与编辑器逐项验收 |
 
 PRD 的 AC01–AC30 仍是验收目标；没有逐项通过凭证，不能汇总成“全部验收通过”。后续验证优先覆盖上述受影响行为及对应测试，不默认运行全局套件。任务实施与知识收尾记录见 [implement.md](../.trellis/tasks/09-29-content-management/implement.md)。

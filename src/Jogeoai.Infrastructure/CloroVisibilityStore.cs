@@ -34,12 +34,25 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
     private const int MaxRawBytes = 1_048_576;
     private static readonly HashSet<string> CheckStatuses = ["pending", "running", "succeeded", "failed", "cancelled"];
     private static readonly AnswerProviderDefinition CloroDefinition = AnswerProviderDefinition.Cloro;
+    // v3 起 answer 已优先保存原文。历史记录从已脱敏的响应取 text，Google 搜索只有 aioverview 是回答。
+    internal const string LegacyOriginalTextSql = """
+        CASE WHEN c.provider = 'cloro' AND (c.parser_version IS NULL OR c.parser_version IN ('cloro-v1','cloro-v2')) THEN
+            CASE WHEN c.engine = 'google-ai-overview' THEN
+                IF(JSON_TYPE(c.raw_response->'$.aioverview.text') = 'STRING', c.raw_response->>'$.aioverview.text', NULL)
+            ELSE IF(JSON_TYPE(c.raw_response->'$.text') = 'STRING', c.raw_response->>'$.text', NULL) END
+        END
+        """;
+
+    internal static VisibilityAnswer ReadAnswer(string stored, string? original)
+        => new(stored, string.IsNullOrWhiteSpace(stored) || string.IsNullOrWhiteSpace(original) || original == stored
+            ? null : original);
+
     // Registered provider identifiers are code constants validated to [a-z0-9_] before being quoted into SQL.
     private static readonly string RegisteredProviderList = string.Join(", ", AnswerProviderDefinition.All
         .Select(definition => definition.Provider.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '_')
             ? $"'{definition.Provider}'" : throw new InvalidOperationException("Provider 标识只允许小写字母、数字和下划线。")));
-    // The answer mode is projected last (index 34); before 047 it reads as NULL (historical).
-    private static string CheckProjection(bool answerModeMigrated) => $"""
+    // Mode (34) and device (35) read as NULL on older schemas.
+    private static string CheckProjection(bool answerModeMigrated, bool deviceMigrated) => $"""
         SELECT BIN_TO_UUID(c.id), BIN_TO_UUID(c.run_id), BIN_TO_UUID(c.prompt_id), c.prompt_snapshot,
                c.provider, c.engine, c.capture_mode, c.evidence_class, c.locale, c.country, c.status,
                c.answer_present, c.answer, c.search_queries, c.model_version, c.captured_at, c.duration_ms,
@@ -47,7 +60,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
                c.created_at, t.state, t.external_task_id, BIN_TO_UUID(c.run_target_id), c.sample_index,
                BIN_TO_UUID(c.prompt_version_id), c.prompt_tags_snapshot, c.branded_status_snapshot,
                c.subject_config_version, c.snapshot_missing, c.query_availability, c.result_metadata,
-               {(answerModeMigrated ? "c.answer_mode" : "NULL")}
+               {(answerModeMigrated ? "c.answer_mode" : "NULL")}, {(deviceMigrated ? "c.device" : "NULL")}, {LegacyOriginalTextSql}
         FROM visibility_checks c
         JOIN visibility_runs r ON r.id = c.run_id AND r.tenant_id = c.tenant_id
         LEFT JOIN provider_tasks t ON t.check_id = c.id AND t.run_id = c.run_id AND t.provider = c.provider
@@ -99,6 +112,8 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         await GeminiResultSchema.RequireAsync(connection, transaction, cancellationToken);
         // Before 047 a run can only use default modes: checks have no column to carry another mode to the Worker.
         var answerModeMigrated = await AnswerModeSchema.IsMigratedAsync(connection, transaction, cancellationToken);
+        var hasDevice = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
+        if (!hasDevice && command.Targets.Any(t => t.Device is not null)) throw DeviceSchema.Missing();
         if (!answerModeMigrated && command.Targets.Any(t => t.AnswerMode is not null)) throw AnswerModeSchema.Missing();
         var parameters = new List<(string, object?)> { ("@tenant", command.TenantId.ToString()), ("@site", command.SiteId.ToString()) };
         parameters.AddRange(command.PromptIds.Select((id, i) => ($"@p{i}", (object?)id.ToString())));
@@ -208,18 +223,21 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             var definition = RequireDefinition(target.Provider);
             var checkId = Guid.NewGuid();
             var locale = target.Locale ?? prompt[2];
-            var request = JsonSerializer.Serialize(new { engine = target.Engine, country = target.Country, locale, promptSha256 = Sha256(prompt[1]) });
+            var promptSha256 = Sha256(prompt[1]);
+            var request = target.Device is null
+                ? JsonSerializer.Serialize(new { engine = target.Engine, country = target.Country, locale, promptSha256 })
+                : JsonSerializer.Serialize(new { engine = target.Engine, country = target.Country, locale, promptSha256, device = target.Device });
             // New checks always record the resolved, non-null mode (target mode, or the provider default).
             await ExecuteAsync(connection, transaction, $"""
                 INSERT INTO visibility_checks (id, tenant_id, site_id, run_id, prompt_id, engine, provider, status, prompt_snapshot,
                     capture_mode, evidence_class, locale, country, answer_present, parser_version, run_target_id, sample_index,
                     prompt_version_id, prompt_tags_snapshot, branded_status_snapshot, branded_source_snapshot, subject_config_version,
-                    snapshot_missing, {(answerModeMigrated ? "answer_mode, " : "")}created_at, updated_at)
+                    snapshot_missing, {(hasDevice ? "device, " : "")}{(answerModeMigrated ? "answer_mode, " : "")}created_at, updated_at)
                 VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), UUID_TO_BIN(@run), UUID_TO_BIN(@prompt),
                     @engine, @provider, 'pending', @snapshot, @capture, @evidence, @locale, @country, FALSE, @parser,
                     UUID_TO_BIN(@target), @sample, UUID_TO_BIN(@version_id), @tags, @branded, @source, @config_version,
-                    FALSE, {(answerModeMigrated ? "@answer_mode, " : "")}@now, @now);
-                """, cancellationToken, ("@answer_mode", AnswerModeSchema.ResolveStorage(definition, target.AnswerMode)), ("@id", checkId.ToString()), ("@tenant", command.TenantId.ToString()), ("@site", command.SiteId.ToString()),
+                    FALSE, {(hasDevice ? "@device, " : "")}{(answerModeMigrated ? "@answer_mode, " : "")}@now, @now);
+                """, cancellationToken, ("@device", target.Device), ("@answer_mode", AnswerModeSchema.ResolveStorage(definition, target.AnswerMode)), ("@id", checkId.ToString()), ("@tenant", command.TenantId.ToString()), ("@site", command.SiteId.ToString()),
                 ("@run", runId.ToString()), ("@prompt", prompt[0]), ("@engine", target.Engine), ("@snapshot", prompt[1]),
                 ("@provider", definition.Provider), ("@capture", definition.CaptureMode), ("@evidence", definition.EvidenceClass),
                 ("@parser", definition.ParserVersion),
@@ -306,7 +324,8 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await GeminiResultSchema.RequireAsync(connection, null, cancellationToken);
-        var sql = new StringBuilder(CheckProjection(await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken)))
+        var sql = new StringBuilder(CheckProjection(await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken),
+            await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken)))
             .Append(" AND c.run_id = UUID_TO_BIN(@run)");
         var parameters = new List<(string, object?)> { ("@tenant", tenantId.ToString()), ("@run", runId.ToString()), ("@limit", limit + 1) };
         if (engine is not null) { sql.Append(" AND c.engine = @engine"); parameters.Add(("@engine", engine)); }
@@ -332,7 +351,8 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         await connection.OpenAsync(cancellationToken);
         await GeminiResultSchema.RequireAsync(connection, null, cancellationToken);
         var row = await QuerySingleAsync(connection, null,
-            CheckProjection(await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken)) + " AND c.id = UUID_TO_BIN(@id);", cancellationToken,
+            CheckProjection(await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken),
+                await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken)) + " AND c.id = UUID_TO_BIN(@id);", cancellationToken,
             ("@tenant", tenantId.ToString()), ("@id", checkId.ToString()));
         return row is null ? null : await ReadViewAsync(connection, row, cancellationToken);
     }
@@ -351,6 +371,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         // Synchronous API providers (doubao_api) do not use the pool and are leased without it.
         if (definition.Provider == CloroDefinition.Provider)
             await CloroKeyPoolSchema.RequireAsync(connection, null, cancellationToken);
+        var hasDevice = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken);
         // Historical checks (NULL, or any check before 047) are collected with the provider default mode.
         var answerModeMigrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
@@ -359,7 +380,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
                    c.prompt_snapshot, c.engine, c.locale, c.country, t.state, t.external_task_id,
                    t.attempt_count, t.lease_version, t.created_at, t.submitted_at, t.started_at,
                    BIN_TO_UUID(t.cloro_key_id), t.credit_resubmit_count, t.pool_exhausted_since,
-                   {(answerModeMigrated ? "c.answer_mode" : "NULL")}
+                   {(answerModeMigrated ? "c.answer_mode" : "NULL")}, {(hasDevice ? "c.device" : "NULL")}
             FROM provider_tasks t JOIN visibility_checks c ON c.id = t.check_id AND c.run_id = t.run_id
             WHERE t.provider = @provider AND t.state IN ('pending','retryable_failed','queued','running')
               AND t.next_attempt_at <= UTC_TIMESTAMP(6) AND t.lease_owner IS NULL AND t.lease_until IS NULL
@@ -380,7 +401,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             result.Add(new CloroTaskLease(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), row[4], row[5], row[6], row[7],
                 row[8], NullIfEmpty(row[9]), int.Parse(row[10]) + 1, until, int.Parse(row[11]) + 1, ToUtc(row[12]), NullableUtc(row[13]), NullableUtc(row[14]),
                 Guid.TryParse(row[15], out var keyId) ? keyId : null, int.Parse(row[16], CultureInfo.InvariantCulture), NullableUtc(row[17]),
-                AnswerModeSchema.ResolveStorage(definition, NullIfEmpty(row[18]))));
+                AnswerModeSchema.ResolveStorage(definition, NullIfEmpty(row[18])), NullIfEmpty(row[19])));
         }
         await transaction.CommitAsync(cancellationToken);
         return result;
@@ -1041,7 +1062,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             WHERE check_id = UUID_TO_BIN(@id) ORDER BY position, id;
             """, ct, ("@id", row[0]));
         return new CloroVisibilityCheckView(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), row[3], row[4], row[5], row[6], row[7], row[8], row[9],
-            row[10], ReadBool(row[11]), row[10] == "succeeded" ? new VisibilityAnswer(row[12]) : null,
+            row[10], ReadBool(row[11]), row[10] == "succeeded" ? ReadAnswer(row[12], row[36]) : null,
             string.IsNullOrEmpty(row[13]) ? [] : JsonSerializer.Deserialize<string[]>(row[13]) ?? [], NullIfEmpty(row[14]),
             citations.Select(c => new CloroCitationView(Guid.Parse(c[0]), c[1], NullIfEmpty(c[2]), NullIfEmpty(c[3]), int.Parse(c[4]))).ToArray(),
             NullableUtc(row[15]), int.TryParse(row[16], out var duration) ? duration : null, NullIfEmpty(row[17]), NullIfEmpty(row[18]),
@@ -1051,7 +1072,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             string.IsNullOrEmpty(row[28]) ? null : JsonSerializer.Deserialize<string[]>(row[28]),
             NullIfEmpty(row[29]), int.TryParse(row[30], out var configVersion) ? configVersion : null,
             ReadBool(row[31]), QueryAvailability: row[32], ResultQuality: ResultQualityCodec.Decode(row[33]),
-            AnswerMode: AnswerModeSchema.ParseStored(NullIfEmpty(row[34])));
+            AnswerMode: AnswerModeSchema.ParseStored(NullIfEmpty(row[34])), Device: CloroDeviceRules.ViewDevice(row[4], row[35]));
     }
 
     private static CreateCloroVisibilityRunCommand ValidateAndNormalize(CreateCloroVisibilityRunCommand command)
@@ -1104,14 +1125,15 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             }
             // The answer mode is kept (default folded to null so keys and hashes are unchanged); an invalid or unsupported
             // mode is rejected with 400 ANSWER_MODE_UNSUPPORTED.
-            targets.Add(AnswerModeRules.Normalize(new CloroVisibilityTarget(definition.Provider, engine, locale, country, "{}", target.AnswerMode)));
+            targets.Add(AnswerModeRules.Normalize(new CloroVisibilityTarget(definition.Provider, engine, locale, country, "{}", target.AnswerMode,
+                CloroDeviceRules.Normalize(definition.Provider, engine, target.Device))));
         }
         if (targets.Select(CollectionIdentity.TargetKey).Distinct().Count() != targets.Count) throw Error("DUPLICATE_TARGET", "同一目标不可重复选择。", 400);
         // Cloro-only runs keep the historical engine/country/locale order (and therefore their request hash); the mode is
         // the last sort key, so runs with default modes only keep their byte-identical order and request hash.
         var normalized = command with { PromptIds = command.PromptIds.Order().ToArray(), Targets = targets.OrderBy(t => t.Provider, StringComparer.Ordinal)
             .ThenBy(t => t.Engine, StringComparer.Ordinal).ThenBy(t => t.Country, StringComparer.Ordinal).ThenBy(t => t.Locale, StringComparer.Ordinal)
-            .ThenBy(t => t.AnswerMode ?? "", StringComparer.Ordinal).ToArray() };
+            .ThenBy(t => t.AnswerMode ?? "", StringComparer.Ordinal).ThenBy(t => t.Device, StringComparer.Ordinal).ToArray() };
         // Per-prompt targets (daily monitoring only): every key must be one of this Run's normalized targets, and the
         // 1000-check limit counts the allowed prompt × target × sample pairs. Empty lists normalize to null (cartesian).
         if (!MonitoringMatrix.TryNormalizePromptTargets(command.PromptTargetKeys, normalized.PromptIds, normalized.Targets, out var promptTargets))

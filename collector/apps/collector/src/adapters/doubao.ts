@@ -185,8 +185,23 @@ export async function readDoubaoSources(
   };
   const finish = async (urls: string[]): Promise<CompletedSources> => {
     const titles = await readCitationTitles(message, contract, urls, until);
-    const searchQueries = await readSearchQueries(message, contract, caption, until);
-    return { urls, titles, ...(searchQueries ? { searchQueries } : {}) };
+    const count = claimedSearchQueries(caption);
+    const searchQueries =
+      count === 0 ? [] : await readSearchQueries(message, contract, caption, until);
+    const queryAvailability = searchQueries?.length
+      ? "available"
+      : count === 0
+        ? "empty"
+        : selectors.searchQueries && count !== undefined
+          ? "unreadable"
+          : undefined;
+    return {
+      urls,
+      titles,
+      reportedCitationCount: claimed,
+      ...(searchQueries ? { searchQueries } : {}),
+      ...(queryAvailability ? { queryAvailability } : {}),
+    };
   };
   await toggle.click({ timeout: Math.min(5_000, remaining()) });
   // 在采集截止前留出余量；稳定判定窗口按剩余时间缩放，正式运行为 1.5 秒。

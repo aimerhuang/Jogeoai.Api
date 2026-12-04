@@ -83,7 +83,7 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
                 request.TenantId, request.TaskId, request.NodeId, region, request.LeaseVersion, request.IdempotencyKey,
                 request.EgressCountry, request.CollectorBuildRevision, request.AnswerText,
                 urls.Select((url, index) => new CollectorCitationInput(url, titles?[index], index + 1)).ToArray(),
-                request.CompletedAt, request.ProviderMetadata?.GetRawText(), request.SearchQueries), cancellationToken);
+                request.CompletedAt, request.ProviderMetadata?.GetRawText(), request.SearchQueries, request.QueryAvailability, request.ReportedCitationCount), cancellationToken);
             return Ok(result);
         }
         catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
@@ -357,7 +357,10 @@ public sealed record CollectorHeartbeatResponse(string LeaseExpiresAt);
 /// <param name="ProviderMetadata">平台元数据 JSON。</param>
 /// <param name="CitationTitles">可选，引用标题，与 citations 按位对齐且长度必须一致；单项可为 null，去除首尾空白后最多 512 个字符，空白视为无标题。</param>
 /// <param name="SearchQueries">可选，页面展示的搜索关键词，最多 32 个，每个去除首尾空白后为 1–500 个字符；省略时保持关键词状态未知，空数组表示页面未展示关键词。</param>
+/// <param name="QueryAvailability">网页搜索词读取状态：available、empty、not_exposed、unreadable 或 unknown。</param>
+/// <param name="ReportedCitationCount">网页明确公布的来源总数，未公布时为空。</param>
 public sealed record CollectorResultRequest(Guid TenantId, Guid TaskId, string NodeId, string Region, int LeaseVersion,
     string IdempotencyKey, string EgressCountry, string CollectorBuildRevision, string AnswerText,
     IReadOnlyList<string>? Citations, DateTimeOffset CompletedAt, JsonElement? ProviderMetadata = null,
-    IReadOnlyList<string?>? CitationTitles = null, IReadOnlyList<string>? SearchQueries = null);
+    IReadOnlyList<string?>? CitationTitles = null, IReadOnlyList<string>? SearchQueries = null,
+    string? QueryAvailability = null, int? ReportedCitationCount = null);

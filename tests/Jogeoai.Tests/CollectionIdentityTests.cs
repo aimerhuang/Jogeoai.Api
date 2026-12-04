@@ -23,6 +23,17 @@ public sealed class CollectionIdentityTests
         Assert.Equal(expected, CollectionIdentity.TargetKey(target with { Provider = "Cloro" }));
     }
 
+    [Theory]
+    [InlineData("google-ai-overview", "bbf1bf978cceba3ecc272d9467af87b53ae7b83d4f960b03a723684f07262725")]
+    [InlineData("google-ai-mode", "bb0488e66b4e4df5ebdfd5103a247756d3ba5c185e7e651c7331be7724d27fc2")]
+    public void GoogleDeviceKeysMatchBackfillAndKeepDesktopIdentity(string engine, string androidKey)
+    {
+        var desktop = new CloroVisibilityTarget("cloro", engine, "en-US", "US");
+        Assert.Equal(CollectionIdentity.TargetKey(desktop), CollectionIdentity.TargetKey(desktop with { Device = "desktop" }));
+        Assert.Equal(androidKey, CollectionIdentity.TargetKey(desktop with { Device = "android" }));
+        Assert.DoesNotContain("Device", System.Text.Json.JsonSerializer.Serialize(desktop));
+    }
+
     [Fact]
     public void CloroChatGptKeyMatchesThePreChangeSha256()
     {
@@ -56,7 +67,7 @@ public sealed class CollectionIdentityTests
     {
         Assert.Equal(["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao"], AnswerProviderDefinition.All.Select(d => d.Provider));
         var cloro = AnswerProviderDefinition.TryGet(" CLORO ")!;
-        Assert.Equal(("scraped", "observed_surface", "cloro-v2", "cloro_call", "cloro:", "US", "en-US"),
+        Assert.Equal(("scraped", "observed_surface", "cloro-v3", "cloro_call", "cloro:", "US", "en-US"),
             (cloro.CaptureMode, cloro.EvidenceClass, cloro.ParserVersion, cloro.UsageEntryType, cloro.UsageReferencePrefix, cloro.DefaultCountry, cloro.DefaultLocale));
         Assert.Equal(["chatgpt", "perplexity", "copilot", "gemini", "google-ai-mode", "google-ai-overview"], cloro.Engines);
         var doubao = AnswerProviderDefinition.TryGet("doubao_api")!;

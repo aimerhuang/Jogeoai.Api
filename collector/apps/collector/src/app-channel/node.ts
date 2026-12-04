@@ -12,6 +12,7 @@ import {
   appDeviceReportRejectionCodeSchema,
   appPlatformCodeSchema,
   estimatedJsonBytes,
+  isUsableAppSourceUrl,
 } from "@aivc/contracts";
 import type { AttemptRunner } from "./adapter.ts";
 import type { ResolvedBinding } from "./bindings.ts";
@@ -135,7 +136,7 @@ export function resultSubmission(
   const citations = record.citations
     .slice(0, APP_RESULT_LIMITS.citations)
     .map((source) => ({
-      title: source.title.trim().slice(0, APP_RESULT_LIMITS.titleChars),
+      title: blank(source.title)?.trim().slice(0, APP_RESULT_LIMITS.titleChars) ?? null,
       site: blank(source.site)?.slice(0, APP_RESULT_LIMITS.siteChars) ?? null,
       url:
         source.url !== null && source.url.length <= APP_RESULT_LIMITS.urlChars
@@ -143,7 +144,7 @@ export function resultSubmission(
           : null,
       list: source.list ?? null,
     }))
-    .filter((source) => source.title.length > 0);
+    .filter((source) => !!source.title || !!source.site || isUsableAppSourceUrl(source.url));
   while (
     citations.length > 1 &&
     estimatedJsonBytes(citations) > APP_RESULT_LIMITS.citationsEstimatedBytes
@@ -171,6 +172,11 @@ export function resultSubmission(
     answerText: record.answerText ?? "",
     citations: status === "read" ? citations : [],
     citationsStatus: status,
+    ...(record.citationsPartial ||
+    citations.length < record.citations.length ||
+    (record.citationLists?.some((list) => list.status === "unreadable") && citations.length > 0)
+      ? { citationsPartial: true }
+      : {}),
     citationsIssue:
       status === "unreadable"
         ? (record.citationsIssue ?? (record.citationsStatus === "read" ? "too_large" : "unknown"))
@@ -179,7 +185,13 @@ export function resultSubmission(
       ? {
           webSearch: record.searchState.webSearch,
           deepThinking: record.searchState.deepThinking,
-          searchQueries: queries ?? null,
+          searchQueries:
+            queries?.length || record.searchState.queryAvailability === "empty"
+              ? (queries ?? [])
+              : null,
+          queryAvailability: queries?.length
+            ? "available"
+            : (record.searchState.queryAvailability ?? "unknown"),
         }
       : null,
     device: {
@@ -821,10 +833,21 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       // The control plane decides whether a task is asked again: a newer lease supersedes the
       // earlier attempt whatever its send state was, and an earlier answer that was not
       // accepted stays with its own lease as stale. Still refused, because the control plane
-      // never grants them: the same device again, and a task whose answer was accepted.
+      // never grants them: a task whose answer was accepted, and the same device again after
+      // an attempt that sent, may have sent, or was never delivered as a failure report. The
+      // same device may take a task back after an attempt that certainly did not send and
+      // whose report was delivered without a conflict: the control plane grants that, up to a
+      // few times, since a failure before the send says nothing about the question here
+      // (Jogeoai.Api 12-02-app-not-sent-retry-and-coverage).
       // A task that a verification or rate-limit stop closed is never moved to another
       // device; only the stopped binding itself may take it up again, once its report was
       // delivered and nothing can have been sent.
+      const retriableHere =
+        saved.state === "reported" &&
+        saved.sendState === "not_sent" &&
+        saved.sentAt === undefined &&
+        saved.failure?.pending === false &&
+        saved.deliveryConflicts === undefined;
       const refused = closing
         ? saved.state !== "reported" ||
           closing.pending ||
@@ -833,7 +856,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           !sameDevice ||
           saved.bindingKey !== binding.key ||
           closing.bindingId.toLowerCase() !== task.bindingId.toLowerCase()
-        : sameDevice || saved.state === "submitted";
+        : (sameDevice && !retriableHere) || saved.state === "submitted";
       if (refused) {
         // A refused new lease has its own accurately not-sent attempt; it cannot modify the
         // earlier send fact.

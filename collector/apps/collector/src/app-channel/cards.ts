@@ -56,8 +56,9 @@ export const cardsSchema = z
   })
   .strict()
   .refine(
-    (cards) => cards.layout.filter((slot) => slot.name === "title" && !slot.optional).length === 1,
-    "layout needs exactly one required slot named title",
+    (cards) =>
+      cards.layout.some((slot) => ["title", "site", "url"].includes(slot.name) && !slot.optional),
+    "layout needs a required title, site or url",
   )
   .refine(
     (cards) => new Set(cards.layout.map((slot) => slot.name)).size === cards.layout.length,

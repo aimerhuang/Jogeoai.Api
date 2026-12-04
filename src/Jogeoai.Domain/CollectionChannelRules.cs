@@ -1,0 +1,172 @@
+namespace Jogeoai.Domain;
+
+/// <summary>
+/// 国内官方接口、国内原生 App 和 Cloro 安卓移动网页的全局开关。与模型可见性叠加，控制新采集、配置可见性及指标统计。
+/// </summary>
+public static class CollectionChannelRules
+{
+    /// <summary>写入试图新启用已关闭渠道的目标（站点目标、提问平台范围、团队默认单元格、手动运行只选了该渠道）：400。</summary>
+    public const string DisabledCode = "CHANNEL_DISABLED";
+
+    /// <summary>管理接口里的渠道不存在或不可开关（包括 web）：404。</summary>
+    public const string ChannelNotFoundCode = "CHANNEL_NOT_FOUND";
+
+    /// <summary>管理接口带的 expectedUpdatedAt 与当前最后修改时间不一致：409。</summary>
+    public const string VersionConflictCode = "COLLECTION_CHANNEL_CONFLICT";
+
+    /// <summary>迁移 060 未执行时管理接口返回的错误码（503）；其余读取视同两个渠道都开启。</summary>
+    public const string SchemaNotMigratedCode = "COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED";
+
+    /// <summary>时隙说明码（非错误）：已关闭渠道的目标被剔除，其余目标照常采集，时隙状态为 completed。</summary>
+    public const string TargetsSkippedCode = "CHANNEL_TARGETS_SKIPPED";
+
+    /// <summary>可开关的渠道，按后台展示顺序。</summary>
+    public static IReadOnlyList<CollectionChannelSwitch> Switchable { get; } = [CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid];
+
+    /// <summary>是否为已注册的全局开关。</summary>
+    /// <param name="channel">渠道。</param>
+    public static bool IsSwitchable(CollectionChannelSwitch channel) => Switchable.Contains(channel);
+
+    /// <summary>渠道的存储代码（collection_channel_switches.channel）：api、app、cloro_android。</summary>
+    /// <param name="channel">渠道。</param>
+    public static string Code(CollectionChannelSwitch channel) => channel switch
+    {
+        CollectionChannelSwitch.Api => "api",
+        CollectionChannelSwitch.App => "app",
+        CollectionChannelSwitch.CloroAndroid => "cloro_android",
+        _ => throw new ArgumentOutOfRangeException(nameof(channel)),
+    };
+
+    /// <summary>按代码解析可开关的渠道（忽略首尾空白与大小写）；web 或未知代码返回 false。</summary>
+    /// <param name="code">渠道代码。</param>
+    /// <param name="channel">解析出的渠道。</param>
+    public static bool TryParseSwitchable(string? code, out CollectionChannelSwitch channel)
+    {
+        switch (code?.Trim().ToLowerInvariant())
+        {
+            case "api": channel = CollectionChannelSwitch.Api; return true;
+            case "app": channel = CollectionChannelSwitch.App; return true;
+            case "cloro_android": channel = CollectionChannelSwitch.CloroAndroid; return true;
+            default: channel = default; return false;
+        }
+    }
+
+    /// <summary>采集开关的中文显示名。</summary>
+    /// <param name="channel">渠道。</param>
+    public static string DisplayName(CollectionChannelSwitch channel) => channel switch
+    {
+        CollectionChannelSwitch.Api => "国内 API 提问",
+        CollectionChannelSwitch.App => "App 采集",
+        CollectionChannelSwitch.CloroAndroid => "Cloro 手机 App（安卓）",
+        _ => throw new ArgumentOutOfRangeException(nameof(channel)),
+    };
+
+    /// <summary>渠道的中文说明（后台卡片的副标题）。</summary>
+    /// <param name="channel">渠道。</param>
+    public static string Description(CollectionChannelSwitch channel) => channel switch
+    {
+        CollectionChannelSwitch.Api => "豆包、DeepSeek、千问、智谱清言、Kimi、元宝的官方接口提问；不含经 Cloro 接入的国际模型。",
+        CollectionChannelSwitch.App => "在手机 App 中提问采集。",
+        CollectionChannelSwitch.CloroAndroid => "经 Cloro 在安卓手机上访问 Google AI Overview、Google AI Mode 的移动版页面采集。",
+        _ => throw new ArgumentOutOfRangeException(nameof(channel)),
+    };
+
+    /// <summary>
+    /// Provider 受哪个渠道开关控制：app_collector 为 App；已注册的国内官方接口 Provider（不含 Cloro）为 API；
+    /// Cloro 移动网页单独受 CloroAndroid 控制；桌面网页、国内网页与未注册的 Provider 返回空。
+    /// </summary>
+    /// <param name="provider">Provider 标识（忽略首尾空白与大小写）。</param>
+    /// <param name="device">Cloro 设备；桌面为默认。</param>
+    public static CollectionChannelSwitch? SwitchChannel(string? provider, string? device = null)
+    {
+        if (CloroDeviceRules.IsAndroid(device) && string.Equals(provider?.Trim(), "cloro", StringComparison.OrdinalIgnoreCase))
+            return CollectionChannelSwitch.CloroAndroid;
+        if (MonitoringProviders.IsApp(provider)) return CollectionChannelSwitch.App;
+        return AnswerProviderDefinition.TryGet(provider) is { } definition && definition != AnswerProviderDefinition.Cloro
+            ? CollectionChannelSwitch.Api
+            : null;
+    }
+
+    /// <summary>整组 Provider 都受此开关控制的标识；仅作用于特定设备的开关返回空。</summary>
+    /// <param name="channel">渠道。</param>
+    public static IReadOnlyList<string> ProvidersOf(CollectionChannelSwitch channel) => channel switch
+    {
+        CollectionChannelSwitch.Api => AnswerProviderDefinition.All.Where(d => d != AnswerProviderDefinition.Cloro).Select(d => d.Provider).ToArray(),
+        CollectionChannelSwitch.App => [AppChannelDefinition.Provider],
+        _ => [],
+    };
+
+    /// <summary>Provider 所属已关闭渠道的中文名称列表（用于错误与说明文案）。</summary>
+    /// <param name="targets">目标的 Provider 和设备。</param>
+    public static string DisplayNames(IEnumerable<(string? Provider, string? Device)> targets)
+        => string.Join("、", targets.Select(t => SwitchChannel(t.Provider, t.Device)).OfType<CollectionChannelSwitch>().Distinct().Order().Select(DisplayName));
+
+    /// <summary>保留未被排除的条目；没有任何条目被去掉时原样返回同一个列表实例。</summary>
+    /// <param name="items">条目。</param>
+    /// <param name="engine">取条目的引擎代码。</param>
+    /// <param name="provider">取条目的 Provider 标识。</param>
+    /// <param name="exclusion">排除判定；为空表示没有。</param>
+    /// <param name="device">取条目的设备。</param>
+    public static IReadOnlyList<T> Visible<T>(IReadOnlyList<T> items, Func<T, string?> engine, Func<T, string?> provider,
+        CollectionExclusion? exclusion, Func<T, string?>? device = null)
+    {
+        if (exclusion is null || exclusion.IsEmpty || !items.Any(item => exclusion.IsExcluded(engine(item), provider(item), device?.Invoke(item)))) return items;
+        return items.Where(item => !exclusion.IsExcluded(engine(item), provider(item), device?.Invoke(item))).ToArray();
+    }
+
+    /// <summary>
+    /// 从冻结选择中剔除被排除的目标（规则同 <see cref="MonitoringMatrix.WithoutTargets"/>）；没有命中任何目标时原样返回同一个选择实例，
+    /// 冻结快照与选择哈希逐字节不变。
+    /// </summary>
+    /// <param name="selection">冻结选择。</param>
+    /// <param name="exclusion">排除判定；为空表示没有。</param>
+    public static CollectionScheduleSelection WithoutExcluded(CollectionScheduleSelection selection, CollectionExclusion? exclusion)
+        => exclusion is null || exclusion.IsEmpty ? selection : MonitoringMatrix.WithoutTargets(selection, exclusion.IsExcluded);
+
+    /// <summary>
+    /// 时隙 / 立即采集的剔除决定（先模型、后渠道）：没有命中时选择不变、没有说明；只有模型被剔除时与
+    /// <see cref="ModelVisibilityRules.Trim"/> 完全一致；有渠道目标被剔除且仍有检测时附 <see cref="TargetsSkippedCode"/> 说明
+    /// （同时有模型被剔除时说明文字依次拼接两段）；什么都不剩时返回 <see cref="ModelVisibilityRules.SelectionEmptyCode"/> 跳过
+    /// （不提交、不预留积分）。剔除必须发生在 Provider 可用性判定之前。
+    /// </summary>
+    /// <param name="selection">冻结选择。</param>
+    /// <param name="exclusion">排除判定；为空表示没有。</param>
+    /// <param name="subject">说明里的主语（如「本时隙」）。</param>
+    public static ModelSelectionTrim Trim(CollectionScheduleSelection selection, CollectionExclusion? exclusion, string subject = "本时隙")
+    {
+        if (exclusion is null || exclusion.IsEmpty) return new(selection, null, null, null, null);
+        var byModel = ModelVisibilityRules.WithoutDisabled(selection, exclusion.DisabledEngines);
+        var byChannel = exclusion.DisabledChannels.Count == 0 ? byModel
+            : MonitoringMatrix.WithoutTargets(byModel, t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device));
+        if (ReferenceEquals(byChannel, byModel)) return ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject);
+        var modelDropped = !ReferenceEquals(byModel, selection);
+        var models = ModelVisibilityRules.DisplayNames(selection.Targets.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => t.Engine));
+        var channels = DisplayNames(byModel.Targets.Where(t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device)).Select(t => ((string?)t.Provider, t.Device)));
+        if (byChannel.Targets.Count == 0 || byChannel.PromptIds.Count == 0 || MonitoringMatrix.CountChecks(byChannel) == 0)
+            return new(selection, ModelVisibilityRules.SelectionEmptyCode, modelDropped
+                ? $"所选模型（{models}）已在全系统停用、采集渠道（{channels}）已在全系统关闭，{subject}没有可采集的模型，未提交，也未预留积分。"
+                : $"所选采集渠道（{channels}）已在全系统关闭，{subject}没有可采集的模型，未提交，也未预留积分。", null, null);
+        var modelNote = modelDropped ? ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject).NoteMessage : null;
+        return new(byChannel, null, null, TargetsSkippedCode,
+            modelNote + $"采集渠道（{channels}）已在全系统关闭，{subject}跳过该渠道的目标（未提交、未预留其积分），其余目标照常采集。");
+    }
+
+    /// <summary>
+    /// 新启用被排除目标时的 400：其中任一目标的模型已停用时报 <see cref="ModelVisibilityRules.DisabledCode"/>（只列这些模型），
+    /// 否则报 <see cref="DisabledCode"/>（列出已关闭的渠道）。<paramref name="refused"/> 为空时返回空。
+    /// </summary>
+    /// <param name="refused">被拒绝的目标（引擎、Provider）。</param>
+    /// <param name="exclusion">排除判定。</param>
+    /// <param name="action">动作说明（如「不能新启用」）。</param>
+    public static CollectorStoreException? NewlyEnabledError(IEnumerable<(string? Engine, string? Provider, string? Device)> refused, CollectionExclusion exclusion,
+        string action = "不能新启用")
+    {
+        var items = refused.ToArray();
+        if (items.Length == 0) return null;
+        var models = items.Where(i => exclusion.IsModelDisabled(i.Engine)).Select(i => i.Engine).ToArray();
+        if (models.Length > 0)
+            return new(ModelVisibilityRules.DisabledCode, $"模型（{ModelVisibilityRules.DisplayNames(models)}）已在全系统停用，{action}。", 400);
+        var channels = DisplayNames(items.Where(i => exclusion.IsTargetChannelDisabled(i.Provider, i.Engine, i.Device)).Select(i => (i.Provider, i.Device)));
+        return new(DisabledCode, $"采集渠道（{channels}）已在全系统关闭，{action}该渠道的目标。", 400);
+    }
+}

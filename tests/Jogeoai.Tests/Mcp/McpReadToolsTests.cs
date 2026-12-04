@@ -77,6 +77,16 @@ public sealed class McpReadToolsTests
         Assert.Equal(0, limited.Management.Count(nameof(IManagementStore.ListBrandsAsync)));
     }
 
+    [Fact]
+    public async Task CollectionAnalyticsRefusesUnauthorizedSitesAndUnknownScopesBeforeReadingMetrics()
+    {
+        var fixture = new Fixture();
+        await Assert.ThrowsAsync<McpToolException>(() => fixture.Tools.GetCollectionAnalytics(Guid.NewGuid()));
+        var error = await Assert.ThrowsAsync<McpToolException>(() => fixture.Tools.GetCollectionAnalytics(fixture.Site, "desktop"));
+        Assert.Equal("invalid_argument", error.Outcome);
+        Assert.Empty(fixture.Analytics.Calls);
+    }
+
     [Theory]
     [InlineData(0)]
     [InlineData(51)]
@@ -100,7 +110,7 @@ public sealed class McpReadToolsTests
             Assert.Equal(20, args[5]);
             Assert.Equal("推荐", args[6]);
             Assert.Equal("mentioned", args[7]);
-            return Task.FromResult(new MonitoringRecordPage(McpFixtures.Meta(), [McpFixtures.Record(Guid.NewGuid())], "cursor-2", 7));
+            return Task.FromResult(new MonitoringRecordPage(McpFixtures.Meta(), [McpFixtures.Record(Guid.NewGuid()) with { Provider = "cloro", Engine = "google-ai-mode", Device = "android" }], "cursor-2", 7));
         };
 
         var page = await f.Tools.ListMonitoringRecords(f.Site, search: " 推荐 ", mention: "mentioned");
@@ -115,6 +125,8 @@ public sealed class McpReadToolsTests
         Assert.Equal(TimeSpan.Zero, localFrom.TimeOfDay);
         Assert.Equal(DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(filter.To!.Value, zone).DateTime).AddDays(-6),
             DateOnly.FromDateTime(localFrom.DateTime));
+        Assert.Null(filter.Devices);
+        Assert.Equal("android", Assert.Single(page.Items).Device);
         Assert.Equal("cursor-2", page.NextCursor);
         Assert.Equal(7, page.TotalCount);
         Assert.Equal("snapshot-token-0123456789abcdef", page.Window.SnapshotToken);
@@ -211,6 +223,58 @@ public sealed class McpReadToolsTests
         Assert.Equal("回答", (await f.Tools.GetMonitoringRecord(f.Site, web, "default-token-0123456789")).Answer);
     }
 
+    // Cloro 安卓（12-02）审计 m3：网页端按设备冻结的快照令牌（device=desktop / android）传给 MCP 工具时，在 Store 解析出冻结筛选后
+    // 拒绝，与 App 口径的令牌相同；MCP 只按合并全部设备的口径统计，McpWindow 不带设备。
+    [Theory]
+    [InlineData("android")]
+    [InlineData("desktop")]
+    public async Task ASnapshotTokenFilteredByDeviceIsRefusedByEveryToolThatAcceptsAToken(string device)
+    {
+        var f = new Fixture();
+        const string token = "device-view-token-0123456789";
+        var meta = McpFixtures.Meta(token);
+        meta = meta with { Filters = meta.Filters with { Devices = [device] } };
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
+            => Task.FromResult(new MonitoringRecordPage(meta, [McpFixtures.Record(Guid.NewGuid()) with { Provider = "cloro", Engine = "google-ai-mode", Device = device }], null, 1));
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.PromptsAsync)] = _
+            => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(meta, [], null));
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.CitationDomainsAsync)] = _
+            => Task.FromResult(new AnalyticsPage<CitationDomainRow>(meta, [], null));
+        foreach (var call in new Func<Task>[]
+        {
+            () => f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token),
+            () => f.Tools.ListPrompts(f.Site, snapshotToken: token),
+            () => f.Tools.ListCitationDomains(f.Site, snapshotToken: token),
+        })
+        {
+            var error = await Assert.ThrowsAsync<McpToolException>(call);
+            Assert.Equal(("invalid_argument", McpReadTools.DeviceScopeRefused), (error.Outcome, error.Message));
+            Assert.Contains("未按设备筛选的快照", error.Message);
+        }
+        Assert.All(f.Analytics.Calls, call => Assert.Contains(token, call.Args));
+        Assert.Equal(3, f.Analytics.Calls.Count);
+        Assert.Equal(3, f.Audit().Count(entry => entry.State.Any(pair => pair.Key == "Outcome" && Equals(pair.Value, "invalid_argument"))));
+    }
+
+    // A token without a device filter (Devices omitted) keeps working on every token-accepting tool.
+    [Fact]
+    public async Task ASnapshotTokenWithoutADeviceFilterIsReadAsBefore()
+    {
+        var f = new Fixture();
+        const string token = "merged-device-token-0123456789";
+        var meta = McpFixtures.Meta(token);
+        Assert.Null(meta.Filters.Devices);
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
+            => Task.FromResult(new MonitoringRecordPage(meta, [McpFixtures.Record(Guid.NewGuid()) with { Provider = "cloro", Engine = "google-ai-mode", Device = "android" }], null, 1));
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.PromptsAsync)] = _
+            => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(meta, [], null));
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.CitationDomainsAsync)] = _
+            => Task.FromResult(new AnalyticsPage<CitationDomainRow>(meta, [], null));
+        Assert.Equal("android", Assert.Single((await f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token)).Items).Device);
+        Assert.Equal(token, (await f.Tools.ListPrompts(f.Site, snapshotToken: token)).Window.SnapshotToken);
+        Assert.Equal(token, (await f.Tools.ListCitationDomains(f.Site, snapshotToken: token)).Window.SnapshotToken);
+    }
+
     private static AnalyticsMeta MetaWithSources(string token, IReadOnlyList<string> providers, IReadOnlyList<string> modes)
     {
         var meta = McpFixtures.Meta(token);
@@ -305,7 +369,8 @@ public sealed class McpReadToolsTests
     {
         var f = new Fixture();
         var check = Guid.NewGuid();
-        var view = McpFixtures.Detail(f.Site, check, "柯丽尔吹风机风速快，详见 https://news.example/1。", citations: 3);
+        var view = McpFixtures.Detail(f.Site, check, "柯丽尔吹风机风速快，详见 https://news.example/1。", citations: 3)
+            with { Provider = "cloro", Engine = "google-ai-mode", Device = "android" };
         f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringAnswerDetailAsync)] = args =>
         {
             Assert.Equal(check, args[2]);
@@ -318,6 +383,7 @@ public sealed class McpReadToolsTests
         Assert.Equal(view.Answer!.Text, detail.Answer);
         Assert.False(detail.AnswerTruncated);
         Assert.Equal(view.Answer.Text.Length, detail.AnswerLength);
+        Assert.Equal("android", detail.Device);
         Assert.Equal(view.CheckId, detail.CheckId);
         Assert.Equal(view.RunId, detail.RunId);
         Assert.Equal(view.PromptSnapshot, detail.Prompt);

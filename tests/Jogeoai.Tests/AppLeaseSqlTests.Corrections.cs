@@ -65,7 +65,8 @@ public sealed partial class AppLeaseSqlTests
 
     // A lease that ran out with no result and no failure report counts as that attempt's failure when another device asks
     // for work: the task moves on under the next lease version, each time to a device that has not attempted it. There is
-    // no cap on how often that happens; a task is bounded by "each device attempts it once" and by its deadline.
+    // no cap on how often that happens; a task is bounded by "an unresolved attempt keeps that device away" and by its deadline.
+    // (A not_sent failure does not keep the device away: AppLeaseSqlTests.NotSentRetry.)
     [AppChannelMySqlFact]
     public Task AnExpiredLeaseCountsAsAFailedAttemptEachTimeWithoutACapUntilTheDeadline() => PoolAsync(async (pool, seedTenant) =>
     {

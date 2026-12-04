@@ -2,7 +2,7 @@
 
 > **2026-11-03 起页面已被替代**：「品牌信息」页改为按维度的 [品牌知识库](brand-knowledge.md)，「文件资料 / 产品信息」两页签和对应前端已删除；本机 `jogeoai` 已执行 043，3188DH 已迁为「产品/服务」条目。下列产品与文件上传接口保留但在 OpenAPI 中标记为 deprecated，已迁移产品的写操作返回 409 `PRODUCT_MIGRATED`。本文保留为历史记录。
 
-核对日期：2026-10-19。本文是素材库「文件资料 / 产品信息」当前接口、机制和本机状态的现役入口；[PRD](../.trellis/tasks/10-19-knowledge-product-library/prd.md)、[技术设计](../.trellis/tasks/10-19-knowledge-product-library/design.md) 与 [验证记录](../.trellis/tasks/10-19-knowledge-product-library/verification.md) 保留完整目标和证据。源码已实现；本机 `jogeoai` 已于 2026-10-19 执行 023，5260 API 与完整 Worker 已重启为新构建，并于同日完成真实 `completion` 与 `url` 识别验收（见下表）。
+以下为 2026-10-19 时「文件资料 / 产品信息」的接口、识别流程和本机验收记录。[PRD](../.trellis/tasks/archive/2026-11/10-19-knowledge-product-library/prd.md)、[技术设计](../.trellis/tasks/archive/2026-11/10-19-knowledge-product-library/design.md) 与 [验证记录](../.trellis/tasks/archive/2026-11/10-19-knowledge-product-library/verification.md) 保留完整目标和证据。源码已实现；本机 `jogeoai` 已于 2026-10-19 执行 023，5260 API 与完整 Worker 已重启为新构建，并于同日完成真实 `completion` 与 `url` 识别验收（见下表）。
 
 ## 当前实现与使用
 

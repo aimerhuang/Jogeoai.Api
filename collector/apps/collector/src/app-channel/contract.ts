@@ -239,6 +239,8 @@ const sourcePathSchema = z
         selector: selectorSchema.optional(),
         after: viewSelectorSchema.optional(),
         exclude: z.array(viewSelectorSchema).max(5).optional(),
+        // An explicit empty-keyword message, separate from a missing selector.
+        emptyMarker: selectorSchema.optional(),
         separator: z.string().min(1).max(8).optional(),
       })
       .strict()
@@ -432,6 +434,8 @@ export const appContractSchema = z
         webSearchOff: selectorSchema.optional(),
         deepThinkingOn: selectorSchema.optional(),
         deepThinkingOff: selectorSchema.optional(),
+        // Declared only when this reviewed platform/version does not expose search terms.
+        queriesNotExposed: z.literal(true).optional(),
       })
       .strict()
       .optional(),

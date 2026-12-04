@@ -51,7 +51,7 @@ public sealed class LocalObjectStorage : IObjectStorage
     /// <inheritdoc />
     public async Task PutAtAsync(string objectKey, Stream content, CancellationToken cancellationToken = default)
     {
-        if (!ContentImageKeys.IsValid(objectKey)) throw new InvalidOperationException("Invalid object key.");
+        if (!ServerObjectKeys.IsValid(objectKey)) throw new InvalidOperationException("Invalid object key.");
         var path = Resolve(objectKey);
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         try
@@ -75,6 +75,31 @@ public sealed class LocalObjectStorage : IObjectStorage
         Stream result = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read,
             128 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         return Task.FromResult<Stream?>(result);
+    }
+
+    /// <inheritdoc />
+    public async Task<Stream?> OpenReadRangeAsync(string objectKey, long offset, long length, CancellationToken cancellationToken = default)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(length);
+        var stream = await OpenReadAsync(objectKey, cancellationToken);
+        if (stream is null) return null;
+        try
+        {
+            // 对象比请求的范围短（库内长度与文件漂移）时视同缺失：否则写出的字节少于已声明的 Content-Length，连接会被中断。
+            if (stream.Length < offset + length)
+            {
+                await stream.DisposeAsync();
+                return null;
+            }
+            stream.Seek(offset, SeekOrigin.Begin);
+            return new ObjectRangeStream(stream, length);
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
     }
 
     /// <inheritdoc />

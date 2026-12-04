@@ -10,8 +10,9 @@ public sealed partial class AnalyticsQueryStore
     {
         var data = await PrepareDetailedAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         var queries = await LoadQueriesAsync(data.Snapshot, data.Facts, cancellationToken);
-        var metrics = QueryMetrics(data.Facts, queries, data.Configuration.BrandId);
-        var engines = data.Facts.GroupBy(f => f.Engine).OrderBy(g => g.Key, StringComparer.Ordinal)
+        var facts = DetailedPopulation(data.Snapshot, data.Facts).ToArray();
+        var metrics = QueryMetrics(facts, queries, data.Configuration.BrandId);
+        var engines = facts.GroupBy(f => f.Engine).OrderBy(g => g.Key, StringComparer.Ordinal)
             .Select(g => new FanOutEngineView(g.Key, QueryMetrics(g.ToArray(),
                 queries.Where(q => q.Check.Engine == g.Key).ToArray(), data.Configuration.BrandId))).ToArray();
         return new FanOutView(data.Meta, metrics, engines, DetailedAnalyticsRules.QueryVersion,

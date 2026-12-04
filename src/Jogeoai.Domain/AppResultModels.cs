@@ -6,11 +6,11 @@ using System.Text.RegularExpressions;
 namespace Jogeoai.Domain;
 
 /// <summary>App 回答里的一条引用来源，只含界面上展示的内容；站点名和 URL 在界面没有展示时为空，不推测、不补全。</summary>
-/// <param name="Title">来源标题，1–512 个字符。</param>
+/// <param name="Title">可选来源标题，最多 512 个字符。只显示站点名或可用链接时可留空。</param>
 /// <param name="Site">站点名；界面没有展示时为空。</param>
 /// <param name="Url">来源 URL；界面没有展示时为空。没有 URL 的来源不进入引用表。</param>
 /// <param name="List">来源所在的列表（例如 cited）；界面只有一个列表时可以为空。</param>
-public sealed record AppResultCitation(string Title, string? Site, string? Url, string? List);
+public sealed record AppResultCitation(string? Title, string? Site, string? Url, string? List);
 
 /// <summary>App 采集器提交的一条结果（contract.md 9.6）。绑定、账号代号不在其中：控制面从任务的租约取。</summary>
 /// <param name="NodeId">令牌对应的节点。</param>
@@ -33,15 +33,33 @@ public sealed record AppResultCitation(string Title, string? Site, string? Url, 
 /// <param name="AppPackage">App 包名。</param>
 /// <param name="AppVersion">采集时的 App 版本。</param>
 /// <param name="ScreenshotSha256">完成截图文件的 SHA-256（64 位十六进制）；截图本身不上传。没有截图时为空。</param>
+/// <param name="QueryAvailability">搜索词读取状态，available、empty、not_exposed、unreadable 或 unknown。旧节点可省略。</param>
+/// <param name="CitationsPartial">采集节点已知仅取得部分来源。</param>
 public sealed record AppResultCommand(string NodeId, Guid TaskId, int LeaseVersion, string IdempotencyKey, string CollectorBuildRevision,
     DateTimeOffset SentAt, DateTimeOffset CompletedAt, string AnswerText, IReadOnlyList<AppResultCitation> Citations,
     AppCitationsStatus CitationsStatus, string? CitationsIssue, AppVisibleState WebSearch, AppVisibleState DeepThinking,
     IReadOnlyList<string>? SearchQueries, string DeviceId, string AndroidVersion, string? Abi, string AppPackage, string AppVersion,
-    string? ScreenshotSha256);
+    string? ScreenshotSha256, string? QueryAvailability = null, bool CitationsPartial = false);
 
 /// <summary>App 结果提交的纯规则（contract.md 9.6）：校验与上限、回显判定、幂等用的内容哈希。不访问数据库。</summary>
 public static partial class AppResultRules
 {
+    /// <summary>
+    /// 与网页结果入库（DomesticCollectorStore.NormalizeUrl）相同的规则：只接受不带用户信息的 http / https 绝对地址，
+    /// 主机必须是带点的域名（不是 IP、不是本机或内网名称），整个地址不超过 750 个字符；域名去掉 www. 前缀。
+    /// </summary>
+    public static (string Url, string Domain)? NormalizeCitationUrl(string value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https") || !string.IsNullOrEmpty(uri.UserInfo)) return null;
+        var host = uri.Host.TrimEnd('.').ToLowerInvariant();
+        if (host.Contains(':') || !host.Contains('.', StringComparison.Ordinal) || System.Net.IPAddress.TryParse(host, out _)) return null;
+        if (host is "localhost" or "0.0.0.0" || host.EndsWith(".local", StringComparison.Ordinal)
+            || host.EndsWith(".localhost", StringComparison.Ordinal) || host.EndsWith(".internal", StringComparison.Ordinal)
+            || host.EndsWith(".intranet", StringComparison.Ordinal) || host.EndsWith(".invalid", StringComparison.Ordinal)) return null;
+        if (uri.AbsoluteUri.Length > 750) return null;
+        return (uri.AbsoluteUri, host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host);
+    }
+
     /// <summary>校验失败的错误码（400）。</summary>
     public const string InvalidCode = "INVALID_RESULT";
 
@@ -104,8 +122,10 @@ public static partial class AppResultRules
         for (var i = 0; i < citations.Length; i++)
         {
             var citation = command.Citations[i] ?? throw Invalid("citations 不能包含空项。");
-            var (title, site, url, list) = (citation.Title?.Trim(), Optional(citation.Site), Optional(citation.Url), Optional(citation.List));
-            if (title is not { Length: >= 1 and <= MaxTitleLength }) throw Invalid($"引用的 title 必须为 1–{MaxTitleLength} 个字符。");
+            var (title, site, url, list) = (Optional(citation.Title), Optional(citation.Site), Optional(citation.Url), Optional(citation.List));
+            if (title is { Length: > MaxTitleLength }) throw Invalid($"引用的 title 最多 {MaxTitleLength} 个字符。");
+            if (title is null && site is null && (url is null || NormalizeCitationUrl(url) is null))
+                throw Invalid("每条来源至少提供标题、站点名或可用的公开 URL。");
             if (site is { Length: > MaxSiteLength }) throw Invalid($"引用的 site 最多 {MaxSiteLength} 个字符。");
             if (url is { Length: > MaxUrlLength }) throw Invalid($"引用的 url 最多 {MaxUrlLength} 个字符。");
             if (list is not null && !ListLabel().IsMatch(list)) throw Invalid("引用的 list 必须是小写字母开头的 1–20 个小写字母、数字或下划线。");
@@ -127,6 +147,14 @@ public static partial class AppResultRules
                 queries[i] = submitted[i]?.Trim() is { Length: >= 1 and <= MaxSearchQueryLength } query
                     ? query
                     : throw Invalid($"每条搜索词必须为 1–{MaxSearchQueryLength} 个非空白字符。");
+        }
+
+        if (command.QueryAvailability is { } availability)
+        {
+            if (availability is not ("available" or "empty" or "not_exposed" or "unreadable" or "unknown")
+                || (availability == "available") != (queries is { Length: > 0 })
+                || (availability == "empty" && queries is null))
+                throw Invalid("queryAvailability 必须是有效的读取状态，并与 searchQueries 一致。");
         }
 
         var (device, android, abi) = (command.DeviceId?.Trim(), command.AndroidVersion?.Trim(), Optional(command.Abi));

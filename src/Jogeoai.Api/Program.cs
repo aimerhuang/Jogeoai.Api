@@ -49,6 +49,18 @@ builder.Services.AddSingleton<IFreeCheckReportService, FreeCheckReportService>()
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 // 采集模型的全系统可见性开关（迁移 057）：后台 /api/v1/admin/model-visibility 读写；未迁移时读取视同全部启用、管理接口返回 503。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
+// 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
+builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
+// 官网文章（迁移 061、065）：后台 /api/v1/admin/blog-articles、/api/v1/admin/blog-categories，首页 /api/v1/public/blog-articles，
+// 以及服务端输出的 /blog、/blog/category/{slug}、/blog/{slug}.md、/blog/rss.xml、/blog/videos/、/sitemap.xml、/robots.txt、/llms.txt。
+// 缺 061 时对外页面视同没有文章；缺 061 或 065 时管理接口返回 503。Blog 配置无效时应用不启动。
+builder.Services.AddOptions<BlogSiteOptions>()
+    .Bind(builder.Configuration.GetSection(BlogSiteOptions.SectionName))
+    .Validate(options => options.IsValid(),
+        "Blog 配置无效：SiteUrl 必须是不带查询或片段的绝对 http(s) 地址，StylesheetUrl 与 SiteName 不能为空，SiteDescription 最多 300 字。")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IBlogStore, BlogStore>();
+builder.Services.AddSingleton<IBlogCategoryStore, BlogCategoryStore>();
 // 采集计划参数：Collection:Schedules:MaxCustomPerSite（每个站点的自定义计划数量上限，默认 20）。
 builder.Services.Configure<CollectionScheduleOptions>(builder.Configuration.GetSection(CollectionScheduleOptions.SectionName));
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
@@ -257,7 +269,8 @@ builder.Services.AddCors(options =>
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 // [Obsolete] 接口在 /openapi/v1.json 中标记为 deprecated（Swashbuckle 文档自带该行为）。
 builder.Services.AddOpenApi(options => options.AddOperationTransformer<ObsoleteOpenApiOperationTransformer>()
-    .AddSchemaTransformer<AppUtcTimestampSchemaTransformer>());
+    .AddSchemaTransformer<AppUtcTimestampSchemaTransformer>()
+    .AddOperationTransformer<Jogeoai.Api.Blog.BlogVideoUploadOperationTransformer>());
 
 var swaggerEnabled = builder.Configuration.GetValue("Swagger:Enabled", builder.Environment.IsDevelopment());
 

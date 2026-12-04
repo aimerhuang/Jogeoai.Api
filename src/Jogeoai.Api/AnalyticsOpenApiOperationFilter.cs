@@ -9,6 +9,7 @@ namespace Jogeoai.Api;
 /// <summary>公开分析 Controller 手工解析的实际查询参数。</summary>
 public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
 {
+    private const string DeviceDescription = "设备筛选：省略时合并全部设备，android 只统计 Cloro 安卓移动网页，desktop 统计同口径其余回答。";
     private static readonly HashSet<string> PagedActions =
     [
         nameof(AnalyticsController.Leaderboard), nameof(AnalyticsController.Prompts),
@@ -38,6 +39,7 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
     };
 
     // 回答记录列表恒排除 failed / cancelled；其他分析接口继续使用 Common 中的通用状态说明。
+    private const string CollectionScopeDescription = "按实际采集面统计：all 全部、app 原生 App、api 模型接口、web 网页（含 Cloro 安卓）。历史样本保留，省略沿用原接口口径。";
     private const string MonitoringRecordsStatusDescription =
         "Check 状态筛选；可重复或用逗号分隔。回答记录列表永不包含采集失败（failed）与未采集/已取消（cancelled）的检测，只筛这两种状态时返回空列表，总数也不计入；按 id 读取详情不受影响。";
 
@@ -47,6 +49,8 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         ("to", "不包含的终点：带时区的 ISO 时间；默认当前时间，最长三百六十六个当地自然日。", JsonSchemaType.String, "date-time"),
         ("timeZone", "用于按日统计的 IANA 时区；默认工作区时区。", JsonSchemaType.String, null),
         ("provider", "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；可重复或用逗号分隔，默认 cloro。App 口径须显式传 app_collector。", JsonSchemaType.String, null),
+        ("collectionScope", CollectionScopeDescription, JsonSchemaType.String, null),
+        ("device", DeviceDescription, JsonSchemaType.String, null),
         ("engine", "引擎筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("country", "两位国家代码筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("locale", "语言地区筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
@@ -134,12 +138,16 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
             or nameof(AnalyticsController.CitationDomainSummaryUrlPrompts))
         {
             var summary = action == nameof(AnalyticsController.CitationDomainSummary);
+            Add(operation, "collectionScope", CollectionScopeDescription, JsonSchemaType.String);
+            SetEnum(operation, "collectionScope", ["all", "app", "api", "web"]);
             Add(operation, "snapshotToken", "统一母集快照；缺少返回 SNAPSHOT_REQUIRED，过期返回 SNAPSHOT_EXPIRED，规则不支持返回 SNAPSHOT_REFRESH_REQUIRED。",
                 JsonSchemaType.String, required: !summary);
             Add(operation, "channel", summary
                 ? "采集渠道，默认 api：全来源口径，与不传时相同；app 只统计 App 渠道的回答。两个渠道不会合并统计。其他取值返回 INVALID_FILTER。"
                 : "采集渠道，默认 api；必须与生成 snapshotToken 的摘要请求相同，不一致返回 INVALID_FILTER。", JsonSchemaType.String);
             SetEnum(operation, "channel", ["api", "app"]);
+            Add(operation, "device", DeviceDescription + " 与摘要快照不一致时返回 INVALID_FILTER。", JsonSchemaType.String);
+            SetEnum(operation, "device", ["desktop", "android"]);
             if (action == nameof(AnalyticsController.CitationDomainSummaryUrlPrompts))
             {
                 Add(operation, "urlHash", "必填的 URL 摘要（取自引用文章榜行的 urlHash，六十四位十六进制，忽略大小写）；格式错误返回 INVALID_FILTER，快照内没有该 URL 返回 RESOURCE_NOT_FOUND。",
@@ -186,12 +194,18 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
             return;
         }
 
+        if (action is nameof(AnalyticsController.BrandDashboard) or nameof(AnalyticsController.Prompts) or nameof(AnalyticsController.MonitoringRecords))
+            Add(operation, "parentSnapshotToken", "从当前品牌已冻结的新版快照创建下钻或对比快照；继承版本及取数水位。", JsonSchemaType.String);
+        if (action is nameof(AnalyticsController.BrandDashboard) or nameof(AnalyticsController.Prompts))
+            Add(operation, "compareWindow", "previous 表示父快照之前等长的对比期。", JsonSchemaType.String);
         var allSources = AllSourceActions.Contains(action);
         foreach (var (name, description, type, format) in Common)
             Add(operation, name, action == nameof(AnalyticsController.MonitoringRecords) && name == "status"
                 ? MonitoringRecordsStatusDescription
                 : allSources && AllSourceDescriptions.TryGetValue(name, out var defaults)
                 ? defaults : description, type, format);
+        SetEnum(operation, "device", ["desktop", "android"]);
+        SetEnum(operation, "collectionScope", ["all", "app", "api", "web"]);
         if (action == nameof(AnalyticsController.FanOut))
             SetSuccessExample(operation, FanOutExample(), "成功：四个有效回答的搜索词固定算例。", "搜索词指标示例");
         else if (action == nameof(AnalyticsController.Citations))

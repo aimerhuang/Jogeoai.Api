@@ -27,6 +27,45 @@ public static class ContentImageKeys
     }
 }
 
+/// <summary>官网文章图片对象键：blog/images/{imageId:N}（迁移 061），与租户的 content-images/ 与知识库对象键不重叠。</summary>
+public static class BlogImageKeys
+{
+    /// <summary>对象键前缀。</summary>
+    public const string Prefix = "blog/images/";
+
+    /// <summary>生成对象键。</summary>
+    /// <param name="imageId">图片标识。</param>
+    public static string For(Guid imageId) => $"{Prefix}{imageId:N}";
+
+    /// <summary>是否为服务端生成的文章图片对象键。</summary>
+    /// <param name="key">对象键。</param>
+    public static bool IsValid(string? key)
+        => key is not null && key.StartsWith(Prefix, StringComparison.Ordinal) && key.Length == Prefix.Length + 32
+            && Guid.TryParseExact(key[Prefix.Length..], "N", out _);
+}
+
+/// <summary>官网文章视频对象键（blog/videos/{videoId:N}）。</summary>
+public static class BlogVideoKeys
+{
+    private const string Prefix = "blog/videos/";
+
+    /// <summary>以视频标识生成存储键。</summary>
+    public static string For(Guid videoId) => $"{Prefix}{videoId:N}";
+
+    /// <summary>校验文章视频键的前缀与标识。</summary>
+    public static bool IsValid(string? key)
+        => key is not null && key.StartsWith(Prefix, StringComparison.Ordinal) && key.Length == Prefix.Length + 32
+            && Guid.TryParseExact(key.AsSpan(Prefix.Length), "N", out _);
+}
+
+/// <summary>由服务端生成、可经 <see cref="IObjectStorage.PutAtAsync"/> 写入的非知识库对象键：编辑器图片及官网文章的图片、视频。</summary>
+public static class ServerObjectKeys
+{
+    /// <summary>是否为编辑器图片或官网文章媒体的对象键。</summary>
+    /// <param name="key">对象键。</param>
+    public static bool IsValid(string? key) => ContentImageKeys.IsValid(key) || BlogImageKeys.IsValid(key) || BlogVideoKeys.IsValid(key);
+}
+
 /// <summary>按文件头魔数识别 PNG / JPEG / WebP / GIF 并读取像素尺寸；不信任文件扩展名或客户端 Content-Type。</summary>
 public static class ContentImageSniffer
 {

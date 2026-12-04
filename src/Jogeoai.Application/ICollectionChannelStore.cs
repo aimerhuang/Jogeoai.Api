@@ -1,0 +1,27 @@
+using Jogeoai.Domain;
+
+namespace Jogeoai.Application;
+
+/// <summary>
+/// 采集渠道全局开关（迁移 060 / 062 的 collection_channel_switches）的管理读写。运行侧的读取（含 057 模型开关的叠加判定）统一经
+/// <see cref="IModelVisibilityStore.GetExclusionAsync"/>；本存储写入后使同一进程缓存失效。未执行迁移时读取视同两个渠道都开启，
+/// 管理读写抛 503 <see cref="CollectionChannelRules.SchemaNotMigratedCode"/>。
+/// </summary>
+public interface ICollectionChannelStore
+{
+    /// <summary>列出已迁移渠道的开关、最后修改人与时间，以及已启用该渠道目标的活动品牌数；未迁移时 503。</summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<CollectionChannelListView> ListAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 开启或关闭一个渠道并返回新视图。不可开关的渠道（含 web）404 <see cref="CollectionChannelRules.ChannelNotFoundCode"/>；
+    /// <paramref name="expectedUpdatedAt"/> 与当前最后修改时间不一致时 409 <see cref="CollectionChannelRules.VersionConflictCode"/>；未迁移时 503。
+    /// </summary>
+    /// <param name="channel">渠道代码：api 或 app。</param>
+    /// <param name="enabled">是否开启。</param>
+    /// <param name="expectedUpdatedAt">可选的预期最后修改时间。</param>
+    /// <param name="actor">操作的系统管理员用户标识。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
+        CancellationToken cancellationToken = default);
+}

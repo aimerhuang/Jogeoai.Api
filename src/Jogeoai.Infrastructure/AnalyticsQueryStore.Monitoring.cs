@@ -10,7 +10,7 @@ public sealed partial class AnalyticsQueryStore
         string? Answer, IReadOnlyList<string> WebQueries, string? Country, string? Locale,
         string? ErrorCode, string? ErrorMessage, DateTimeOffset CreatedAt,
         long? ArrivalId, DateTimeOffset? ArrivedAt, ResultQualityView? ResultQuality = null, string? AnswerMode = null,
-        string? ResultMetadata = null);
+        string? ResultMetadata = null, string? OriginalText = null);
 
     internal static string? NormalizeMonitoringSearch(string? search)
     {
@@ -146,7 +146,7 @@ public sealed partial class AnalyticsQueryStore
         return new MonitoringAnswerDetailView(row.SiteId, fact.CheckId, fact.RunId, fact.PromptId,
             fact.PromptSnapshot ?? "", fact.Provider, fact.Engine, fact.ModelVersion,
             row.Country, row.Locale, fact.Status, arrived && fact.AnswerPresent,
-            arrived && row.Answer is not null ? new VisibilityAnswer(row.Answer) : null,
+            arrived && row.Answer is not null && (filter.CollectionScope is null || fact.AnswerPresent) ? CloroVisibilityStore.ReadAnswer(row.Answer, row.OriginalText) : null,
             arrived ? row.WebQueries : [], fact.QueryAvailability, arrived ? citations : [],
             fact.CapturedAt, fact.DurationMs, row.ErrorCode, row.ErrorMessage,
             arrived ? analysis : null, arrived && MonitoringMatchesListFilters(fact, filter, normalizedSearch)
@@ -154,7 +154,10 @@ public sealed partial class AnalyticsQueryStore
             ResultQuality: arrived ? row.ResultQuality : null,
             ModelVersionUnavailable: ModelVersionUnavailable(fact) || arrived && row.ResultQuality?.ModelVersionProvided == false,
             BrandMetrics: brandMetrics, AnswerMode: AnswerModeSchema.ParseStored(row.AnswerMode),
-            CaptureMode: fact.CaptureMode, App: app, SourcesWithoutUrl: sourcesWithoutUrl);
+            CaptureMode: fact.CaptureMode, App: app, SourcesWithoutUrl: sourcesWithoutUrl,
+            Device: CloroDeviceRules.ViewDevice(fact.Provider, fact.Device),
+            WebCitationsTotal: arrived && filter.CollectionScope is not null && fact.Provider == "domestic_collector"
+                ? AppAnswerMetadataCodec.WebCitationTotal(row.ResultMetadata) : null);
     }
 
     /// <inheritdoc />
@@ -176,6 +179,7 @@ public sealed partial class AnalyticsQueryStore
         await connection.OpenAsync(cancellationToken);
         await GeminiResultSchema.RequireAsync(connection, null, cancellationToken);
         // 与列表行读取同一列；047 未执行时为空（历史）。
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "c.device" : "NULL";
         var answerModeMigrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, cancellationToken);
         await using var command = new MySqlCommand($"""
@@ -183,11 +187,11 @@ public sealed partial class AnalyticsQueryStore
                    BIN_TO_UUID(c.prompt_id), BIN_TO_UUID(c.prompt_version_id), BIN_TO_UUID(c.run_target_id),
                    c.sample_index, c.prompt_snapshot, c.provider, c.engine, c.model_version,
                    c.country, c.locale, c.capture_mode, c.evidence_class, c.status, c.answer,
-                   COALESCE(c.answer_present, c.answer IS NOT NULL AND TRIM(c.answer) <> ''),
-                   c.captured_at, c.duration_ms, c.search_queries, c.query_availability,
+                   {AnalyticsChannelSql.AnswerPresent("c", snapshot.Filter.CollectionScope)},
+                   c.captured_at, c.duration_ms, c.search_queries, {AppAnswerMetadataCodec.QueryAvailabilitySql(snapshot.Filter.CollectionScope)},
                    c.prompt_tags_snapshot, c.branded_status_snapshot, c.snapshot_missing,
                    c.error_code, c.error_message, c.created_at, ar.id, ar.arrived_at, c.result_metadata,
-                   {(answerModeMigrated ? "c.answer_mode" : "NULL")}
+                   {(answerModeMigrated ? "c.answer_mode" : "NULL")}, {deviceColumn}, {CloroVisibilityStore.LegacyOriginalTextSql}
             FROM visibility_checks c
             LEFT JOIN analytics_check_arrivals ar ON ar.check_id = c.id
               AND ar.tenant_id = c.tenant_id AND ar.site_id = c.site_id
@@ -211,13 +215,13 @@ public sealed partial class AnalyticsQueryStore
                 country ?? "unknown", locale ?? "unknown", NullString(reader, 13) ?? "unknown",
                 NullString(reader, 14) ?? "unknown", ParseArray(NullString(reader, 22)),
                 NullString(reader, 23), reader.GetString(7), reader.GetString(21), NullString(reader, 10),
-                reader.IsDBNull(19) ? null : reader.GetInt32(19));
+                reader.IsDBNull(19) ? null : reader.GetInt32(19), Device: NullString(reader, 32));
             row = new MonitoringStoredAnswer(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)),
                 fact, NullString(reader, 16), ParseArray(NullString(reader, 20)), country, locale,
                 NullString(reader, 25), NullString(reader, 26), Utc(reader.GetDateTime(27)),
                 reader.IsDBNull(28) ? null : reader.GetInt64(28),
                 reader.IsDBNull(29) ? null : Utc(reader.GetDateTime(29)), ResultQualityCodec.Decode(NullString(reader, 30)),
-                NullString(reader, 31), NullString(reader, 30));
+                NullString(reader, 31), NullString(reader, 30), NullString(reader, 33));
         }
         ValidateMonitoringRecordSnapshot(row, tenantId, siteId, snapshot.AsOf, snapshot.ArrivalWatermark);
         var citations = new List<AnalysisCitationView>();
@@ -239,6 +243,17 @@ public sealed partial class AnalyticsQueryStore
                 citations.Add(new AnalysisCitationView(reader.GetString(0), NullString(reader, 1),
                     NullString(reader, 2), reader.GetInt32(3)));
         }
+        CollectorSubmissionEvidence? recovered = null;
+        if (row.ArrivalId is not null && snapshot.Filter.CollectionScope is not null && CollectorEvidenceRecovery.Supports(row.Fact.Provider))
+        {
+            recovered = await CollectorEvidenceRecovery.ReadAsync(connection, transaction, tenantId, siteId, checkId, snapshot.AsOf, cancellationToken);
+            if (recovered is not null)
+            {
+                recovered.CompleteCitations(citations);
+                row = row with { WebQueries = recovered.CompleteQueries(row.WebQueries),
+                    Fact = row.Fact with { QueryAvailability = recovered.EffectiveAvailability(row.Fact.QueryAvailability) } };
+            }
+        }
         await transaction.CommitAsync(cancellationToken);
         var analysis = row.ArrivalId is null ? null
             : await analysisStore.GetCheckAnalysisAsync(tenantId, checkId, snapshot.ReleaseId,
@@ -246,6 +261,14 @@ public sealed partial class AnalyticsQueryStore
         var configuration = SubjectConfiguration.Parse(siteId, snapshot.SubjectConfigVersion, snapshot.SubjectSnapshot);
         var detail = BuildMonitoringAnswerDetail(row, citations, analysis, snapshot.Filter, search, mention,
             MonitoringBrandMetrics(row, citations, analysis, configuration));
+        if (recovered?.App is { } submittedApp)
+        {
+            // An accepted submission can still contain the full list after the 16 KB metadata budget truncated it.
+            var app = detail.App ?? submittedApp;
+            if (recovered.UnlinkedSources.Count > (detail.SourcesWithoutUrl?.Count ?? 0) || detail.App is null)
+                detail = detail with { App = app with { SourcesWithoutUrlTruncated = recovered.UnlinkedSources.Count < app.CitationsTotal - app.CitationsWithUrl },
+                    SourcesWithoutUrl = recovered.UnlinkedSources };
+        }
         // 情感判定与列表使用同一状态归并；038 未执行时为空，详情其余内容不受影响。
         return detail with
         {

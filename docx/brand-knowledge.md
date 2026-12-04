@@ -1,6 +1,6 @@
 # 品牌知识库（品牌信息）：使用、实现与验收状态
 
-核对日期：2026-11-03。本文是「品牌信息」页（品牌知识库）当前接口、机制和本机状态的现役入口；[PRD](../.trellis/tasks/11-03-brand-knowledge-dimensions/prd.md)、[技术设计](../.trellis/tasks/11-03-brand-knowledge-dimensions/design.md) 与 [验证记录](../.trellis/tasks/11-03-brand-knowledge-dimensions/verification.md) 保留完整目标和证据。源码已实现；本机 `jogeoai` 已于 2026-11-03 执行 043，5260 API 与完整 Worker 已重启为新构建并完成真实链路验收（网址识别成功路径除外，见文末）。它替代了 [素材库产品信息](knowledge-product-library.md) 的「文件资料 / 产品信息」两页签。
+核对日期：2026-11-03。本文是「品牌信息」页（品牌知识库）当前接口、机制和本机状态的现役入口；[PRD](../.trellis/tasks/archive/2026-11/11-03-brand-knowledge-dimensions/prd.md)、[技术设计](../.trellis/tasks/archive/2026-11/11-03-brand-knowledge-dimensions/design.md) 与 [验证记录](../.trellis/tasks/archive/2026-11/11-03-brand-knowledge-dimensions/verification.md) 保留完整目标和证据。源码已实现；本机 `jogeoai` 已于 2026-11-03 执行 043，5260 API 与完整 Worker 已重启为新构建并完成真实链路验收。网址识别当晚补验，样本和限制见文末。它替代了 [素材库产品信息](knowledge-product-library.md) 的「文件资料 / 产品信息」两页签。
 
 ## 当前实现与使用
 
@@ -112,4 +112,4 @@ Trellis `11-07-sec-pdf-budget`（[PRD](../.trellis/tasks/11-07-sec-pdf-budget/pr
 
 **网址识别（2026-11-03 晚补充）**：本机 Clash fake-ip 曾使所有域名解析到 198.18.x、被网页读取器按内网地址拒绝。现有两层处理：① 开发环境专用开关 `ArticleSource:AllowFakeIpRange`（仅 `Development` 生效，API 与 Worker 的 `appsettings.Development.json` 已打开，照搬 `SiteIcons:AllowFakeIpRange`；10.x、127.x 等真实内网仍拒绝），本机可直接读取网页，同时修复写稿工作室与品牌研究在本机抓取网页失败；② 上述 AI 联网读取兜底，用于正式环境被站点拦截的情况。真实验收：4188KH 产品页直接读取 1509 字，28 秒完成，得到 2 条带原文依据的「产品/服务」候选（未替用户保存）。此前仅开 AI 兜底时，模型 `open_page` 对该站点间歇性超时、无引用，任务按规则失败，因此兜底不保证成功。真实文章生成（扣积分）未执行。其他运行库未执行 043。
 
-本机当前状态：优联只有 3188DH 一条知识；`sites.description` 为空，所以真实环境中「从品牌资料导入」对优联为禁用状态。验收数据、临时会话和隔离库已于同日清理。
+2026-11-03 验收结束时，优联只有 3188DH 一条知识；`sites.description` 为空，所以真实环境中「从品牌资料导入」对优联为禁用状态。验收数据、临时会话和隔离库已于同日清理。

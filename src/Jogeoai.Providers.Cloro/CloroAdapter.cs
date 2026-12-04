@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Jogeoai.Domain;
 using Jogeoai.Providers.Abstractions;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -102,6 +103,8 @@ public sealed class CloroAdapter(
         // Google surfaces accept an interface language independent of country; the locale is sent unchanged (e.g. zh-CN).
         if (definition.SendsInterfaceLanguage && !string.IsNullOrWhiteSpace(request.Locale))
             payload["hl"] = request.Locale;
+        if (CloroDeviceRules.Normalize("cloro", request.Engine, request.Device) is not null)
+            payload["device"] = CloroDeviceRules.RequestValue(request.Engine);
         var requestJson = JsonSerializer.Serialize(new { taskType = definition.TaskType, payload });
         var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(requestJson))).ToLowerInvariant();
         var excluded = new List<Guid>();
@@ -168,7 +171,7 @@ public sealed class CloroAdapter(
                 "CLORO_TASK_FAILED", "Cloro task failed.", ProviderFailureCode: ReadFailureCode(payload));
         var safe = Sanitize(payload, key.ApiKey);
         return new CloroTaskStatusSnapshot(externalTaskId, status, safe,
-            AnswerRedacted: AnswerFieldsChanged(payload, safe), SourcesRedacted: SourceFieldsChanged(payload, safe));
+            AnswerRedacted: ResponseAnswerText(payload) != ResponseAnswerText(safe), SourcesRedacted: SourceFieldsChanged(payload, safe));
     }
 
     /// <inheritdoc />
@@ -231,7 +234,7 @@ public sealed class CloroAdapter(
             }
             else if (answer.ValueKind != JsonValueKind.Object) throw InvalidResponse();
         }
-        var text = FirstString(answer, "markdown", "text") ?? string.Empty;
+        var text = AnswerText(answer);
         var providedModel = FirstString(answer, "model", "modelVersion") ?? FirstString(output, "model", "modelVersion");
         var model = BoundString(providedModel ?? requestedEngine, 128);
         var (queries, availability) = ExtractQueries(answer);
@@ -239,8 +242,8 @@ public sealed class CloroAdapter(
             completed.SourcesRedacted || SourceFieldsChanged(completed.Payload, safe));
         return new CloroAnswerSnapshot("cloro", requestedEngine, "scraped", "observed_surface", model, text,
             !string.IsNullOrWhiteSpace(text), citations, queries, output.Clone(), DateTimeOffset.UtcNow,
-            ParserVersion: "cloro-v2", QueryAvailability: availability,
-            ResultQuality: new(completed.AnswerRedacted || AnswerFieldsChanged(completed.Payload, safe),
+            ParserVersion: AnswerProviderDefinition.Cloro.ParserVersion, QueryAvailability: availability,
+            ResultQuality: new(completed.AnswerRedacted || ResponseAnswerText(completed.Payload) != ResponseAnswerText(safe),
                 providedModel is not null && !string.Equals(model, requestedEngine, StringComparison.OrdinalIgnoreCase)
                     && !model.Contains("redacted", StringComparison.OrdinalIgnoreCase), quality, answerAbsence));
     }
@@ -665,9 +668,16 @@ public sealed class CloroAdapter(
             citations.Count, filtered, invalid, truncated, reasons.Order(StringComparer.Ordinal).ToArray()));
     }
 
-    // Carry only boolean evidence across the security boundary, never the original content.
-    private static bool AnswerFieldsChanged(JsonElement original, JsonElement safe)
-        => FieldsChanged(original, safe, ["markdown", "text"]);
+    // Cloro's text preserves the answer itself. Its optional markdown can also contain injected source titles.
+    private static string AnswerText(JsonElement answer) => FirstString(answer, "text", "markdown") ?? string.Empty;
+
+    // Compare only the selected body before and after sanitization. Only the boolean crosses the poll boundary.
+    private static string ResponseAnswerText(JsonElement payload)
+    {
+        if (payload.ValueKind != JsonValueKind.Object || !payload.TryGetProperty("response", out var response)
+            || response.ValueKind != JsonValueKind.Object) return string.Empty;
+        return AnswerText(response.TryGetProperty("aioverview", out var overview) ? overview : response);
+    }
 
     private static bool SourceFieldsChanged(JsonElement original, JsonElement safe)
         => FieldsChanged(original, safe, ["sources", "citationPills"]);

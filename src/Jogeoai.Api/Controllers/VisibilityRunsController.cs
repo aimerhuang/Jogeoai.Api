@@ -49,6 +49,8 @@ public sealed class VisibilityRunsController(
     /// 已在全系统停用的模型（后台模型可见性开关）不会被采集：所选目标或平台中的这些模型被剔除、只采集其余模型并按其余模型预占积分；
     /// 所选全部为已停用模型时返回 400 <c>MODEL_DISABLED</c>，不创建运行。使用 <c>previewId</c> 时预览按整体冻结、不能只运行其中一部分：
     /// 预览中任一模型已停用即返回 400 <c>MODEL_DISABLED</c>（请在该模型重新启用后或取消选择后重新预览），不创建运行。
+    /// 已关闭的采集渠道（后台采集渠道开关；「国内 API 提问」不含经 Cloro 接入的国际模型）同样被剔除：所选全部属于已关闭渠道时返回 400
+    /// <c>CHANNEL_DISABLED</c>；预览中任一目标属于已关闭渠道时返回 400 <c>CHANNEL_DISABLED</c>。模型停用与渠道关闭同时命中时报 <c>MODEL_DISABLED</c>。
     /// </summary>
     /// <param name="request">站点、Prompt 和平台入口。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -71,9 +73,11 @@ public sealed class VisibilityRunsController(
         var key = Request.Headers["Idempotency-Key"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(key))
             return BadRequest(new { error = new { code = "IDEMPOTENCY_KEY_REQUIRED", message = "Idempotency-Key is required." } });
-        var httpRequestHash = HashRequest(request);
         // The initiator is decided here, never by the client: request.RequestedBy only stays in HashRequest so that
         // idempotency keys used before this change keep replaying.
+        string httpRequestHash;
+        try { httpRequestHash = HashRequest(request); }
+        catch (CollectorStoreException e) { return StatusCode(e.StatusCode, new { error = new { code = e.Code, message = e.Message } }); }
         var requestedBy = ServerRequestedBy();
         try
         {
@@ -90,13 +94,14 @@ public sealed class VisibilityRunsController(
                 var resolved = await managementStore.ResolveRunAsync(tenantId, request.SiteId,
                     new CollectionSelection(request.PromptIds, request.TagIds, request.TargetIds, request.SampleCount ?? 1),
                     request.PreviewId, cancellationToken);
-                // Disabled models leave before the provider check: their connection state never refuses the rest.
-                var resolvedTargets = await VisibleTargetsAsync(resolved.Targets, cancellationToken);
+                // Disabled models and closed channels leave before the provider check: their connection state never refuses the rest.
+                var exclusion = await ExclusionAsync(cancellationToken);
+                var resolvedTargets = VisibleTargets(resolved.Targets, exclusion);
                 // A preview is frozen as a whole (selection hash, expected checks and price): a subset of it can never be run
                 // from that preview, so a dropped target means "re-preview", not the store's 409 PREVIEW_EXPIRED.
                 if (request.PreviewId is not null && resolvedTargets.Count < resolved.Targets.Count)
-                    return PreviewModelDisabled(resolved.Targets.Where(t => !resolvedTargets.Contains(t)).Select(t => t.Engine));
-                if (resolvedTargets.Count == 0) return ModelDisabled(resolved.Targets.Select(t => t.Engine));
+                    return PreviewExcluded(resolved.Targets.Where(t => !resolvedTargets.Contains(t)).ToArray(), exclusion);
+                if (resolvedTargets.Count == 0) return Excluded(resolved.Targets, exclusion);
                 if (await ProviderUnavailableAsync(resolvedTargets, cancellationToken) is { } unavailable) return unavailable;
                 var planned = await cloroStore.CreateRunAsync(new CreateCloroVisibilityRunCommand(
                     tenantId, request.SiteId, resolved.PromptIds, resolvedTargets, key, requestedBy,
@@ -111,8 +116,9 @@ public sealed class VisibilityRunsController(
                 var requestedTargets = request.Targets.Select(ToTarget).ToArray();
                 // App targets are only expanded by the App plans; naming one in a manual run is refused, not ignored.
                 if (requestedTargets.Any(target => MonitoringProviders.IsApp(target.Provider))) return AppTargetNotAllowed();
-                var targets = await VisibleTargetsAsync(requestedTargets, cancellationToken);
-                if (targets.Count == 0) return ModelDisabled(requestedTargets.Select(t => t.Engine));
+                var exclusion = await ExclusionAsync(cancellationToken);
+                var targets = VisibleTargets(requestedTargets, exclusion);
+                if (targets.Count == 0) return Excluded(requestedTargets, exclusion);
                 if (await ProviderUnavailableAsync(targets, cancellationToken) is { } unavailable) return unavailable;
                 var cloroResult = await cloroStore.CreateRunAsync(new CreateCloroVisibilityRunCommand(
                     tenantId, request.SiteId, request.PromptIds ?? [], targets, key, requestedBy,
@@ -200,29 +206,48 @@ public sealed class VisibilityRunsController(
         throw ReplayConflict();
     }
 
-    // 057: targets of models disabled system-wide are dropped from a manual run (same instance when none is disabled).
-    private async Task<IReadOnlyList<CloroVisibilityTarget>> VisibleTargetsAsync(IReadOnlyList<CloroVisibilityTarget> targets,
-        CancellationToken cancellationToken)
-        => modelVisibility is null ? targets
-            : ModelVisibilityRules.Visible(targets, t => t.Engine, await modelVisibility.GetDisabledEnginesAsync(cancellationToken));
+    // 057 / 060: the current exclusion (disabled models + closed channels, process cache); none without the store.
+    private async Task<CollectionExclusion> ExclusionAsync(CancellationToken cancellationToken)
+        => modelVisibility is null ? CollectionExclusion.None : await modelVisibility.GetExclusionAsync(cancellationToken);
 
-    private BadRequestObjectResult ModelDisabled(IEnumerable<string?> engines) => BadRequest(new
-    {
-        error = new
-        {
-            code = ModelVisibilityRules.DisabledCode,
-            message = $"所选模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，未创建运行。",
-        },
-    });
+    // Targets of models disabled system-wide or of closed channels are dropped from a manual run (same instance when none is excluded).
+    private static IReadOnlyList<CloroVisibilityTarget> VisibleTargets(IReadOnlyList<CloroVisibilityTarget> targets, CollectionExclusion exclusion)
+        => CollectionChannelRules.Visible(targets, t => t.Engine, t => t.Provider, exclusion, t => t.Device);
 
-    private BadRequestObjectResult PreviewModelDisabled(IEnumerable<string?> engines) => BadRequest(new
+    // Every selected target is excluded: MODEL_DISABLED when one of them belongs to a disabled model, otherwise CHANNEL_DISABLED.
+    private BadRequestObjectResult Excluded(IReadOnlyList<CloroVisibilityTarget> targets, CollectionExclusion exclusion)
     {
-        error = new
+        var models = targets.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => (string?)t.Engine).ToArray();
+        return BadRequest(new
         {
-            code = ModelVisibilityRules.DisabledCode,
-            message = $"预览中的模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，未创建运行。请在该模型重新启用后重新预览，或取消选择这些目标后重新预览。",
-        },
-    });
+            error = models.Length > 0
+                ? new { code = ModelVisibilityRules.DisabledCode, message = $"所选模型（{ModelVisibilityRules.DisplayNames(models)}）已在全系统停用，未创建运行。" }
+                : new
+                {
+                    code = CollectionChannelRules.DisabledCode,
+                    message = $"所选目标的采集渠道（{CollectionChannelRules.DisplayNames(targets.Select(t => ((string?)t.Provider, t.Device)))}）已在全系统关闭，未创建运行。",
+                },
+        });
+    }
+
+    private BadRequestObjectResult PreviewExcluded(IReadOnlyList<CloroVisibilityTarget> dropped, CollectionExclusion exclusion)
+    {
+        var models = dropped.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => (string?)t.Engine).ToArray();
+        return BadRequest(new
+        {
+            error = models.Length > 0
+                ? new
+                {
+                    code = ModelVisibilityRules.DisabledCode,
+                    message = $"预览中的模型（{ModelVisibilityRules.DisplayNames(models)}）已在全系统停用，未创建运行。请在该模型重新启用后重新预览，或取消选择这些目标后重新预览。",
+                }
+                : new
+                {
+                    code = CollectionChannelRules.DisabledCode,
+                    message = $"预览中的采集渠道（{CollectionChannelRules.DisplayNames(dropped.Select(t => ((string?)t.Provider, t.Device)))}）已在全系统关闭，未创建运行。请在该渠道重新开启后重新预览，或取消选择这些目标后重新预览。",
+                },
+        });
+    }
 
     private BadRequestObjectResult AppTargetNotAllowed() => BadRequest(new
     {
@@ -231,9 +256,17 @@ public sealed class VisibilityRunsController(
 
     private static CloroVisibilityTarget ToTarget(CloroTargetRequest? target) => new(target?.Provider ?? string.Empty,
         target?.Engine ?? string.Empty, target?.Locale, target?.Country, target?.Options?.GetRawText(),
-        target?.AnswerMode is { } mode ? Enum.IsDefined(mode) ? AnswerModeRules.ToStorage(mode) : mode.ToString() : null);
+        target?.AnswerMode is { } mode ? Enum.IsDefined(mode) ? AnswerModeRules.ToStorage(mode) : mode.ToString() : null, CloroDeviceRules.ToStorage(target?.Device));
 
     private static CollectorStoreException ReplayConflict() => new("RUN_IDEMPOTENCY_CONFLICT", "幂等键已用于不同的运行请求。", 409);
+
+    private static string? HttpEngineSegment(CloroTargetRequest? target)
+    {
+        var engine = target?.Engine?.Trim().ToLowerInvariant();
+        if (target?.AnswerMode is { } mode) engine += $"|{mode.ToString().ToLowerInvariant()}";
+        return CloroDeviceRules.Normalize(target?.Provider?.Trim(), target?.Engine?.Trim(), CloroDeviceRules.ToStorage(target?.Device)) is null
+            ? engine : engine + "|device=android";
+    }
 
     private static string HashRequest(CreateVisibilityRunRequest request)
     {
@@ -248,7 +281,7 @@ public sealed class VisibilityRunsController(
             // A requested answer mode is appended to the engine segment only when present, so requests without it keep
             // their historical HTTP request hash.
             Targets = (request.Targets ?? []).Select(t => new { Provider = t?.Provider?.Trim().ToLowerInvariant(),
-                Engine = t?.AnswerMode is { } mode ? $"{t.Engine?.Trim().ToLowerInvariant()}|{mode.ToString().ToLowerInvariant()}" : t?.Engine?.Trim().ToLowerInvariant(),
+                Engine = HttpEngineSegment(t),
                 Country = t?.Country?.Trim().ToUpperInvariant() ?? "US",
                 Locale = t?.Locale?.Trim().ToLowerInvariant(), Options = NormalizeOptions(t?.Options) })
                 .OrderBy(t => t.Provider, StringComparer.Ordinal).ThenBy(t => t.Engine, StringComparer.Ordinal)
@@ -486,10 +519,12 @@ public sealed record PlatformSelectionRequest(
 /// <param name="Country">可选的 ISO 国家代码。</param>
 /// <param name="Options">可选的脱敏 Provider 选项。</param>
 /// <param name="AnswerMode">可选的回答模式（快速回答 / 深度思考）；省略为 Provider 默认模式。必须是采集目标目录中该 Provider 支持的模式，否则返回 400 ANSWER_MODE_UNSUPPORTED。</param>
+/// <param name="Device">Cloro 设备 desktop 或 android；省略时使用桌面。</param>
 public sealed record CloroTargetRequest(
     string Provider,
     string Engine,
     string? Locale = null,
     string? Country = null,
     System.Text.Json.JsonElement? Options = null,
-    AnswerMode? AnswerMode = null);
+    AnswerMode? AnswerMode = null,
+    CollectionDevice? Device = null);

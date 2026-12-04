@@ -106,6 +106,29 @@ public sealed class CollectionScheduleTests
     }
 
     [Fact]
+    public async Task ClosedApiChannelIsTrimmedBeforeTheProviderCheckSoAnUnconfiguredDomesticProviderNeverSkipsTheSlot()
+    {
+        // 060 (AC2): Doubao's connection is off. Without the channel trim the whole slot would skip as TARGET_UNAVAILABLE.
+        var unconfigured = new FakeProviderSettings(Configured: false);
+        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi], 1);
+        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.PreflightAsync(selection, null, unconfigured, default)).Skip?.Code);
+
+        // The slot trims with the exclusion first (ProcessSlotAsync order) and pre-flights only what is left: Cloro keeps running.
+        var trim = CollectionChannelRules.Trim(selection, CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]));
+        Assert.Equal(CollectionChannelRules.TargetsSkippedCode, trim.NoteCode);
+        var preflight = await CollectionScheduleStore.PreflightAsync(trim.Selection, null, unconfigured, default);
+        Assert.Null(preflight.Skip);
+        Assert.Equal([CloroChatGpt], preflight.Selection.Targets);
+        Assert.Equal(CollectionChannelRules.TargetsSkippedCode, CollectionScheduleStore.SlotNote(trim, preflight.Note)?.Code);
+
+        // The App switch never touches API targets: the unconfigured provider still skips the slot as before.
+        var appClosed = CollectionChannelRules.Trim(selection, CollectionExclusion.Create(null, [CollectionChannelSwitch.App]));
+        Assert.Same(selection, appClosed.Selection);
+        Assert.Equal("TARGET_UNAVAILABLE",
+            (await CollectionScheduleStore.PreflightAsync(appClosed.Selection, null, unconfigured, default)).Skip?.Code);
+    }
+
+    [Fact]
     public async Task HealthyOrBusyCloroPoolLeavesTheSelectionUntouched()
     {
         var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi]);

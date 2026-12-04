@@ -236,9 +236,11 @@ public sealed record TagView(Guid TagId, string Name, string Status, uint Versio
 /// App 目标（provider=app_collector）同样接受这五种频率，省略同样为 daily；App 周期随频率变化：twice_daily 为半天（本地 09:11 与 21:11），
 /// daily / every_other_day / every_three_days / weekly 分别为 1 / 2 / 3 / 7 天（本地 09:11）。
 /// App 目标的 captureMode 必须为 app，国家 / 语言必须为 CN / zh-CN。</param>
+/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record SiteTargetWrite(string Provider, string Engine, string CaptureMode = "scraped",
     string Country = "US", string Locale = "en-US", bool Enabled = true,
-    AnswerMode? AnswerMode = null, MonitoringFrequency Frequency = MonitoringFrequency.Daily);
+    AnswerMode? AnswerMode = null, MonitoringFrequency Frequency = MonitoringFrequency.Daily,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>站点目标替换范围。</summary>
 public enum SiteTargetsScope
@@ -293,6 +295,7 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="Channel">采集渠道，由 Provider 推导：Cloro 与各 API Provider 为 api，App 目标（app_collector）为 app，自研国内网页采集（domestic_collector）为 web。</param>
 /// <param name="FixedFrequency">固定的采集频率，非空时表示该目标的频率不可修改。目前所有目标都为空（App 目标也支持全部五种频率）；保留字段以兼容旧客户端。</param>
 /// <param name="UnavailableReason">不可用且原因已知时的原因：App 目标为平台的 App 入口被停用；国外模型（Cloro）目录项为停用、未配置、额度已用完或凭证失效（CLORO_*）。可用或原因未知时为空。</param>
+/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record CollectionTargetView(Guid? TargetId, string Provider, string Engine, string DisplayName,
     string CaptureMode, string EvidenceClass, string Country, string Locale, bool Enabled,
     string Availability, string AnswerCapability, string CitationCapability, string SearchQueryCapability,
@@ -300,7 +303,8 @@ public sealed record CollectionTargetView(Guid? TargetId, string Provider, strin
     IReadOnlyList<AnswerMode>? SupportedAnswerModes = null, AnswerMode DefaultAnswerMode = Domain.AnswerMode.Fast,
     AnswerMode? AnswerMode = null, MonitoringFrequency? Frequency = null, DateOnly? FrequencyAnchor = null,
     CollectionChannel? Channel = null, MonitoringFrequency? FixedFrequency = null,
-    CollectionTargetUnavailableReason? UnavailableReason = null);
+    CollectionTargetUnavailableReason? UnavailableReason = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>采集目标不可用的原因。</summary>
 /// <param name="Code">稳定的原因码，例如 APP_CONTENT_UNREADABLE（App 内容无法读取）、APP_EMULATOR_REJECTED（App 拒绝在模拟器上运行）。</param>

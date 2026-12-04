@@ -16,7 +16,8 @@ public sealed record AnalyticsCheckFact(Guid CheckId, Guid RunId, Guid PromptId,
     string CaptureMode, string EvidenceClass, IReadOnlyList<string> Tags, string? BrandedStatus,
     string? PromptSnapshot = null, string QueryAvailability = "unknown",
     string? ModelVersion = null, int? DurationMs = null, long ProviderRetries = 0,
-    long CitationCount = 0, string? PromptLocale = null);
+    long CitationCount = 0, string? PromptLocale = null, string? Device = null,
+    bool HasLinkedSource = false, bool HasUnlinkedSource = false);
 
 /// <summary>同一有效 Check 集合的核心计数和比率。</summary>
 public sealed record CoreMetrics(long RunCount, long CheckCount, long PromptCount, long SuccessfulChecks,

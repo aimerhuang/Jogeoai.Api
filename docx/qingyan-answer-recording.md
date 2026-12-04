@@ -29,7 +29,7 @@
 
 代码范围仅为相邻Collector的 `qingyan.ts`、`qingyan.test.ts` 和智谱运行说明。69/69定向测试通过（智谱13、来源35、共享Markdown21）；TypeScript、所改TS的ESLint及3文件Prettier通过；独立审查无遗留问题。正式应用前核对源文件基线，应用后3文件SHA-256与已验证副本一致。
 
-精确命令及环境记录见 `.trellis/tasks/10-23-qingyan-markdown-collection/` 的 implement-report.md、check-report.md、source-application.json。未改后端业务源码、公开DTO或数据库，未运行.NET、全局或数据库测试，未回填历史回答。
+精确命令及环境记录见 `.trellis/tasks/archive/2026-11/10-23-qingyan-markdown-collection/` 的 implement-report.md、check-report.md、source-application.json。未改后端业务源码、公开DTO或数据库，未运行.NET、全局或数据库测试，未回填历史回答。
 
 ## 真实采集验收
 
@@ -55,4 +55,4 @@
 
 恢复时，原对话直链未通过页面就绪检查；改从站内历史进入后，一次来源读取仍触发结构校验。最终在保持原有来源读取器和全部校验的情况下，读取到15条来源，重新核对原对话ID、完整问题、双正文哈希和来源读取后的正文稳定性，再正常重领第9题过期租约并提交。恢复前后账本逐字不变；最终入库Markdown的SHA-256与捕获证据一致。第9题控制面`attempt_count=2`、`lease_version=2`，浏览器仍仅发问1次。未确定之前结构校验停止的具体根因，未放宽校验或修改来源实现。
 
-非敏感逐条验收数据见 [live-verification.json](../.trellis/tasks/10-23-qingyan-markdown-collection/live-verification.json)，操作与验收命令见同任务的 [acceptance-report.md](../.trellis/tasks/10-23-qingyan-markdown-collection/acceptance-report.md)。会话链接、登录资料、批准清单、完整账本与本轮外置配置保留在原私有目录。Run汇总中的旧分析常量不作为完成证据；本轮以回答记录和只读SQL为准。
+非敏感逐条验收数据见 [live-verification.json](../.trellis/tasks/archive/2026-11/10-23-qingyan-markdown-collection/live-verification.json)，操作与验收命令见同任务的 [acceptance-report.md](../.trellis/tasks/archive/2026-11/10-23-qingyan-markdown-collection/acceptance-report.md)。会话链接、登录资料、批准清单、完整账本与本轮外置配置保留在原私有目录。Run汇总中的旧分析常量不作为完成证据；本轮以回答记录和只读SQL为准。

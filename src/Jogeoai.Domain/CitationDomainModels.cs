@@ -106,8 +106,14 @@ public sealed record CitationCategoryBasis(string RuleId, string Description);
 /// <param name="UnknownOwnershipEvents">归属待确认事件数。</param>
 /// <param name="OwnedEventShare">已确认自有事件除以全部有效事件。</param>
 /// <param name="DistinctUrls">完整集合有效外部引用事件中不同规范化 URL 的数量（排除非法、Google 内部与占位链接，同一回答内同一 URL 只计一次）。</param>
+/// <param name="AnswersWithSources">新版口径中至少有一个原始来源（包含仅有标题的来源）的合格回答数。</param>
+/// <param name="AnswersWithOnlyUnlinkedSources">新版口径中只有无链接来源的合格回答数。</param>
 public sealed record CitationDomainMetrics(long EligibleAnswers, long CitationEvents, long DistinctDomains,
-    long OwnedCitationEvents, long UnknownOwnershipEvents, CitationDomainRatio OwnedEventShare, long DistinctUrls);
+    long OwnedCitationEvents, long UnknownOwnershipEvents, CitationDomainRatio OwnedEventShare, long DistinctUrls,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    long? AnswersWithSources = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    long? AnswersWithOnlyUnlinkedSources = null);
 
 /// <summary>完整网站类型分布中的一项，零值也返回。</summary>
 /// <param name="WebsiteCategory">网站类别。</param>

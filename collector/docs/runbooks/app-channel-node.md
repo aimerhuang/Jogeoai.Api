@@ -152,9 +152,9 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   Switches an operator or a safety stop has set still apply, each to its own binding or
   platform only: a stopped binding, a binding cooling down after a rate limit, a paused platform
   and a disabled platform entry.
-- A device attempts a given task once. After a failure the task goes back to the queue for
-  another device; with no other device it waits until its deadline. The same question can
-  therefore really be sent once per device that has the App.
+- The API decides whether to issue a newer lease after a failed attempt. The same device
+  can take an ordinary failure again only with confirmed, acknowledged evidence that it
+  never sent the question. See [Restart without asking twice](#restart-without-asking-twice).
 - Respect empty leases and their `retryAfterSeconds`. A busy or cooling device cannot switch
   Apps to start sooner; it does not delay another device. Without the control plane, do not send.
 - Each answer is submitted with the screenshot hash. If the control plane is unreachable, the answer
@@ -174,10 +174,8 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
 ## Failures
 
 A failure report carries the task ID, lease version, binding, failure code and send state. It
-ends that one attempt. The task goes back to the queue and another device may ask it under a new
-lease, whether the failure came before the send, after a confirmed send, or with the send state
-unknown. The device that failed carries on with other tasks. A failure does not stop the device,
-the platform or the batch, and a stale report must not release a newer lease.
+ends that attempt. After an ordinary failure, the API can requeue the task under a new lease.
+The original device can continue with other tasks. A stale report cannot release a newer lease.
 
 The safety stops are the only exceptions:
 
@@ -194,7 +192,7 @@ A stopped binding is never resumed automatically, and nothing here permits handl
 CAPTCHA or device verification by automation.
 
 There is no breaker for repeated ordinary failures. If an App's UI changes, that binding keeps
-taking tasks and failing before send while the tasks move to other devices. The alerts view
+taking tasks and failing before send until an operator intervenes. The alerts view
 (`GET /api/v1/admin/collector-app/alerts`) and the daily report list a binding whose last three
 attempts all failed before send; disable it by hand. Nothing stops it automatically.
 
@@ -207,12 +205,12 @@ time, failure code and whether its answer was the accepted one.
 Keep the node's private task states, answer records and send ledger together. Recover by
 **task ID and lease version**, not task ID alone:
 
-| Local evidence                                               | Recovery                                                                                                                                                                                                         |
-| ------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Full answer, upload not acknowledged                         | Replay the saved result with the original answer ID, lease and source. Do not ask again or put it under another device's lease. If the task has been leased again in the meantime the replay comes back `stale`. |
-| Confirmed failure before send                                | Report `not_sent`. A different device may ask under a **new** lease of the same task.                                                                                                                            |
-| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease from the API can authorize another device to ask.                                                                                                     |
-| Click may have happened, no confirmation                     | Report `unknown`. Do not click again in this attempt and do not report it as `not_sent`. The API may lease the task to another device.                                                                           |
+| Local evidence                                               | Recovery                                                                                                                                                                                                          |
+| ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Full answer, upload not acknowledged                         | Replay the saved result with the original answer ID, lease and source. Do not ask again or put it under another device's lease. If the task has been leased again in the meantime the replay comes back `stale`.  |
+| Confirmed failure before send                                | Report `not_sent`. A newer lease may return an ordinary failure to the same device only when the prior state is `reported`, no `sentAt` exists, the failure was acknowledged and there are no delivery conflicts. |
+| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease from the API can authorize another device to ask.                                                                                                      |
+| Click may have happened, no confirmation                     | Report `unknown`. Do not click again in this attempt and do not report it as `not_sent`. The API may lease the task to another device.                                                                            |
 
 A lease that runs out with no report counts as a failed attempt: the API may lease the task to
 another device. Lease expiry is not evidence that no question was sent, so the device's interval
@@ -271,3 +269,17 @@ inspect.
 different timestamps or a previous `not_sent` report. Check the saved task state, original
 record and lease version. The node records the conflict in `deliveryConflicts` and keeps the
 original evidence. The server uses its own timestamps for lease decisions.
+
+### Search evidence in an accepted result
+
+Deploy a Jogeoai API that accepts `searchState.queryAvailability` and `citationsPartial`
+before upgrading nodes. The node submits observed terms with `available`, an empty array
+with confirmed `empty`, and `null` terms for `unknown`, `not_exposed` or `unreadable`.
+An older record with an empty keyword array and no availability is `unknown`.
+The [local trial runbook](app-channel-local.md#sources-are-best-effort) describes the
+private contract rules.
+
+A citation may contain a title, a site alone or a usable public URL alone. The node keeps
+observed sources and sets `citationsPartial: true` when the record flags an incomplete
+list, other lists succeeded alongside a failed one, or the node drops entries to meet
+submission limits or validation rules.

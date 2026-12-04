@@ -11,9 +11,9 @@ public sealed partial class AnalysisStore
     private async Task WriteDetailedFactsAsync(MySqlConnection connection, MySqlTransaction transaction,
         Lease lease, bool configurationMissing, CancellationToken cancellationToken)
     {
-        string prompt, locale, searchJson;
+        string prompt, locale, searchJson, provider;
         await using (var check = new MySqlCommand("""
-            SELECT prompt_snapshot, locale, search_queries FROM visibility_checks
+            SELECT prompt_snapshot, locale, search_queries, provider FROM visibility_checks
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)
               AND id = UUID_TO_BIN(@check);
             """, connection, transaction))
@@ -24,8 +24,13 @@ public sealed partial class AnalysisStore
             prompt = reader.GetString(0);
             locale = reader.IsDBNull(1) ? "" : reader.GetString(1);
             searchJson = reader.IsDBNull(2) ? "[]" : reader.GetString(2);
+            provider = reader.IsDBNull(3) ? "" : reader.GetString(3);
         }
-        var queries = JsonSerializer.Deserialize<string[]>(searchJson) ?? [];
+        var recovered = CollectorEvidenceRecovery.Supports(provider)
+            ? await CollectorEvidenceRecovery.ReadAsync(connection, transaction, lease.TenantId, lease.SiteId, lease.CheckId, null, cancellationToken)
+            : null;
+        IReadOnlyList<string> queries = JsonSerializer.Deserialize<string[]>(searchJson) ?? [];
+        if (recovered is not null) queries = recovered.CompleteQueries(queries);
         foreach (var query in DetailedAnalyticsRules.Queries(queries, prompt))
         {
             var hash = DetailHash(query.Key);
@@ -72,10 +77,11 @@ public sealed partial class AnalysisStore
             WHERE check_id = UUID_TO_BIN(@check) ORDER BY position, id;
             """, connection, transaction);
         citations.Parameters.AddWithValue("@check", lease.CheckId.ToString());
-        var raw = new List<(string Url, string? Title, int Position)>();
+        var raw = new List<AnalysisCitationView>();
         await using (var reader = await citations.ExecuteReaderAsync(cancellationToken))
             while (await reader.ReadAsync(cancellationToken))
-                raw.Add((reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetInt32(2)));
+                raw.Add(new(reader.GetString(0), null, reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetInt32(2)));
+        recovered?.CompleteCitations(raw);
         foreach (var item in raw)
         {
             var url = DetailedAnalyticsRules.NormalizeUrl(item.Url, lease.UrlVersion);

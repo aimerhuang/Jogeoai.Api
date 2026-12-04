@@ -10,14 +10,16 @@ public sealed partial class AppCollectionStore
     internal static async Task<FreeCheckPlatform[]> FreeCheckPlatformsAsync(MySqlConnection c, MySqlTransaction? t,
         CancellationToken ct)
     {
-        var disabled = await ModelVisibilityStore.ReadDisabledAsync(c, t, ct);
+        // 057 / 060: a model disabled system-wide, or the whole App channel when it is closed, leaves no platform (an empty list
+        // takes the existing "temporarily unavailable" branch).
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(c, t, ct);
         var enabled = (await QueryRowsAsync(c, t, """
             SELECT DISTINCT e.platform_code FROM collector_platform_entries e
             LEFT JOIN collector_app_platform_states s ON s.platform_code = e.platform_code
             WHERE e.channel = 'consumer_app' AND e.region = 'cn' AND e.enabled = TRUE AND s.paused_at IS NULL;
             """, ct)).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
         return AppChannelDefinition.Platforms
-            .Where(p => FreeCheckDefinition.EligibleEngines.Contains(p.Code) && enabled.Contains(p.Code) && !ModelVisibilityRules.IsDisabled(disabled, p.Code))
+            .Where(p => FreeCheckDefinition.EligibleEngines.Contains(p.Code) && enabled.Contains(p.Code) && !exclusion.IsExcluded(p.Code, AppChannelDefinition.Provider))
             .Select(p => new FreeCheckPlatform(p.Code, p.DisplayName)).ToArray();
     }
 

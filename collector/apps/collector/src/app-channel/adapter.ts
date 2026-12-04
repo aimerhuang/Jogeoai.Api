@@ -1,3 +1,4 @@
+import type { AppQueryAvailability } from "@aivc/contracts";
 import { cardNodes, cardTexts, fitCard, wholeCards } from "./cards.ts";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -243,6 +244,8 @@ const MAX_LINK_SCREENS = 30;
 interface Sources {
   citations: Citation[];
   searchQueries: string[];
+  queryAvailability?: AppQueryAvailability;
+  partial?: boolean;
   status: CitationList["status"];
   issue?: string;
   links?: LinkRead;
@@ -301,14 +304,10 @@ function citationItems(root: UiNode, contract: SourcePath): Citation[] {
     return sourceCards(root, contract).flatMap((card) => {
       const fields = fitCard(cardTexts(card, cards.from), cards);
       if (!fields) return [];
-      const url = fields.url ?? null;
-      return [
-        {
-          title: fields.title!,
-          site: fields.site ?? null,
-          url: url !== null && /^https?:\/\/\S+$/u.test(url) ? url : null,
-        },
-      ];
+      const title = fields.title ?? null;
+      const site = fields.site ?? null;
+      const url = fields.url && /^https?:\/\/\S+$/u.test(fields.url) ? fields.url : null;
+      return title || site || url ? [{ title, site, url }] : [];
     });
   }
   return titleItems(root, contract).map(({ item }) => item);
@@ -316,7 +315,7 @@ function citationItems(root: UiNode, contract: SourcePath): Citation[] {
 // The title views of one export of the open panel with the source each of them shows, in screen
 // order (a source path with `itemTitle`).
 function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: Citation }[] {
-  const titles = findNodes(root, contract.itemTitle!).filter((node) => node.text.trim() !== "");
+  const titles = findNodes(root, contract.itemTitle!);
   const inItem = (title: UiNode, selector: Selector | undefined): string | null => {
     if (selector === undefined) return null;
     let scope = title.parent;
@@ -329,18 +328,20 @@ function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: C
     if (!scope || titles.some((other) => other !== title && isInside(other, scope))) return null;
     return findNodes(scope, selector)[0]?.text.trim() || null;
   };
-  return titles.map((title) => {
-    const url = inItem(title, contract.itemUrl);
-    return {
-      node: title,
-      item: {
-        title: title.text.trim(),
-        site: inItem(title, contract.itemSite),
-        // Only what is shown as a link; nothing is completed.
-        url: url !== null && /^https?:\/\/\S+$/u.test(url) ? url : null,
-      },
-    };
-  });
+  return titles
+    .map((title) => {
+      const url = inItem(title, contract.itemUrl);
+      return {
+        node: title,
+        item: {
+          title: title.text.trim() || null,
+          site: inItem(title, contract.itemSite),
+          // Only what is shown as a link; nothing is completed.
+          url: url !== null && /^https?:\/\/\S+$/u.test(url) ? url : null,
+        },
+      };
+    })
+    .filter(({ item }) => item.title || item.site || item.url);
 }
 // Of the title views of one export, those that the list does not cut. A view that an edge of the
 // list cuts is reported with the part that shows, so it is shorter than the others where it
@@ -378,9 +379,14 @@ function alignWindow(
       if (fits(offset)) return offset;
   return undefined;
 }
-function searchQueries(root: UiNode, contract: SourcePath): string[] {
+function searchQueries(
+  root: UiNode,
+  contract: SourcePath,
+): { queries: string[]; queryAvailability: AppQueryAvailability } {
   const rule = contract.searchQueries;
-  if (!rule) return [];
+  if (!rule) return { queries: [], queryAvailability: "unknown" };
+  if (rule.emptyMarker && findNodes(root, rule.emptyMarker).length)
+    return { queries: [], queryAvailability: "empty" };
   let node: UiNode | undefined;
   if (rule.selector) node = findNodes(root, rule.selector)[0];
   else {
@@ -395,11 +401,21 @@ function searchQueries(root: UiNode, contract: SourcePath): string[] {
       node = undefined;
   }
   const line = node?.text.trim();
-  if (!line) return [];
-  return (rule.separator ? line.split(rule.separator) : [line])
+  if (!line) return { queries: [], queryAvailability: "unreadable" };
+  const queries = (rule.separator ? line.split(rule.separator) : [line])
     .map((part) => part.trim())
     .filter(Boolean);
+  return { queries, queryAvailability: queries.length ? "available" : "unreadable" };
 }
+
+function combinedAvailability(
+  states: readonly (AppQueryAvailability | undefined)[],
+): AppQueryAvailability {
+  if (states.includes("available")) return "available";
+  if (states.includes("unreadable")) return "unreadable";
+  return states.length > 0 && states.every((state) => state === "empty") ? "empty" : "unknown";
+}
+
 function unionBounds(nodes: readonly UiNode[]): Bounds | undefined {
   const boxes = nodes.flatMap((node) => (node.bounds ? [node.bounds] : []));
   if (boxes.length === 0) return undefined;
@@ -772,6 +788,7 @@ class Screen {
     const read: Sources = {
       citations,
       searchQueries: list.queries,
+      queryAvailability: list.queryAvailability,
       status: citations.length > 0 ? "read" : "absent",
       ...(linked ? { links: linked.read } : {}),
     };
@@ -940,7 +957,10 @@ class Screen {
             return await finish();
           }
           seen.waited = true;
-          await this.waitForTitle(contract, new Set(items.slice(next).map(({ title }) => title)));
+          await this.waitForTitle(
+            contract,
+            new Set(items.slice(next).flatMap(({ title }) => (title ? [title] : []))),
+          );
           const after = halt();
           if (after) {
             stop(next, after);
@@ -1287,7 +1307,7 @@ class Screen {
   private async readOpenList(
     contract: SourcePath,
     entryText: string,
-  ): Promise<{ items: Citation[]; queries: string[] }> {
+  ): Promise<{ items: Citation[]; queries: string[]; queryAvailability: AppQueryAvailability }> {
     let root = await this.snapshot();
     let items = citationItems(root, contract);
     // A panel can show its title before its list. An entry that opened a panel leads to sources:
@@ -1300,7 +1320,7 @@ class Screen {
       items = citationItems(root, contract);
     }
     if (items.length === 0 && !contract.count) throw changed("source_list_empty");
-    const queries = searchQueries(root, contract);
+    const evidence = searchQueries(root, contract);
     // The stated number is read while the panel is still at its top: where the App shows it in
     // a row of the list itself, that row has scrolled away by the time the list is read to its
     // end (real device, Doubao 15.7.0).
@@ -1349,7 +1369,7 @@ class Screen {
           read: items.length,
         });
     }
-    return { items, queries };
+    return { items, ...evidence };
   }
   // The source entry opened a screen in between (the tool steps of the answer) whose rows lead
   // to one source list each: every such row is opened, its list read to its end and left again,
@@ -1381,13 +1401,14 @@ class Screen {
     // its rows, as a source panel can, so the rows are taken from an export of the screen at
     // rest: read from the first look, rows that were not there yet would be left out, and with
     // none there the answer would be recorded as showing no sources.
-    const rows = [
+    const allRows = [
       ...new Set(
         findNodes(await this.snapshotAtRest(), via.item)
           .map((node) => node.text)
           .filter((text) => text.trim() !== ""),
       ),
-    ].slice(0, via.maxItems ?? VIA_ITEMS);
+    ];
+    const rows = allRows.slice(0, via.maxItems ?? VIA_ITEMS);
     // Steps, but none that leads to sources: this answer shows none.
     if (rows.length === 0) {
       await close(via);
@@ -1398,6 +1419,7 @@ class Screen {
     this.sourceRowSeen = true;
     const citations: Citation[] = [];
     const queries: string[] = [];
+    const states: AppQueryAvailability[] = [];
     const keep = (query: string) => {
       if (query !== "" && !queries.includes(query)) queries.push(query);
     };
@@ -1412,6 +1434,7 @@ class Screen {
         throw changed("source_panel_not_opened");
       const list = await this.readOpenList(contract, "");
       list.queries.forEach(keep);
+      states.push(list.queryAvailability);
       // A source that several lists show is kept once.
       for (const item of list.items)
         if (!citations.some((kept) => sameCitation(kept, item))) citations.push(item);
@@ -1419,7 +1442,13 @@ class Screen {
     }
     await close(via);
     // Every opened list held at least one source, or its read would have thrown.
-    return { citations, searchQueries: queries, status: "read" };
+    return {
+      citations,
+      searchQueries: queries,
+      queryAvailability: queries.length ? "available" : combinedAvailability(states),
+      status: citations.length ? "read" : "absent",
+      partial: allRows.length > rows.length,
+    };
   }
   // One export of a screen that has just opened, taken once it has stopped changing: two
   // exports one lookup interval apart that show the same views at the same places. When the
@@ -1530,7 +1559,11 @@ class Screen {
     return false;
   }
 
-  searchState(roots: readonly UiNode[], queries: string[]): NonNullable<AppRecord["searchState"]> {
+  searchState(
+    roots: readonly UiNode[],
+    queries: string[],
+    availability: AppQueryAvailability,
+  ): NonNullable<AppRecord["searchState"]> {
     const markers = this.contract.searchState;
     const shown = (selector: Selector | undefined) =>
       selector !== undefined && roots.some((root) => findNodes(root, selector).length > 0);
@@ -1540,6 +1573,8 @@ class Screen {
       webSearch: this.sourceRowSeen ? "on" : state(markers?.webSearchOn, markers?.webSearchOff),
       deepThinking: state(markers?.deepThinkingOn, markers?.deepThinkingOff),
       searchQueries: queries,
+      queryAvailability:
+        availability === "unknown" && markers?.queriesNotExposed ? "not_exposed" : availability,
     };
   }
 
@@ -1644,6 +1679,8 @@ interface Progress {
   answerText: string | null;
   citations: Citation[];
   searchQueries: string[];
+  queryAvailability: AppQueryAvailability;
+  citationsPartial: boolean;
   // How the source read ended; null until it has ended. `lists` only where the contract
   // declares several source paths: how each of them ended, in the order they were read.
   // `failed`: the read of a path, or of one of several, did not get through.
@@ -1811,6 +1848,8 @@ export class AppAdapter {
       answerText: null,
       citations: [],
       searchQueries: [],
+      queryAvailability: "unknown",
+      citationsPartial: false,
       sources: null,
       snapshots: [],
     };
@@ -1963,11 +2002,13 @@ export class AppAdapter {
             : screen.searchState(
                 captured.root ? [...progress.snapshots, captured.root] : progress.snapshots,
                 progress.searchQueries,
+                progress.queryAvailability,
               ),
         // How the sources were read belongs to a collected answer; a failure does not carry it.
         ...(status !== "failed" && progress.sources
           ? {
               citationsStatus: progress.sources.status,
+              ...(progress.citationsPartial ? { citationsPartial: true } : {}),
               ...(progress.sources.issue !== undefined
                 ? { citationsIssue: progress.sources.issue }
                 : {}),
@@ -2119,7 +2160,13 @@ export class AppAdapter {
         // are still in the hierarchy: nothing is tapped or copied through it, no further path
         // is started under it, and no sample is saved with it on screen.
         if (await screen.sourcePanelOpen()) throw changed("answer_end_not_visible");
-        return { citations: [], searchQueries: [], status: "unreadable", issue };
+        return {
+          citations: [],
+          searchQueries: [],
+          queryAvailability: path.searchQueries || path.via?.queryPrefix ? "unreadable" : "unknown",
+          status: "unreadable",
+          issue,
+        };
       }
       if (sources.links) {
         logLinks(path, sources.citations, sources.links);
@@ -2229,6 +2276,12 @@ export class AppAdapter {
       // keywords as it gave them; a panel that names a keyword twice is recorded as it is.
       const queries = lists.flatMap((list) => list.searchQueries);
       progress.searchQueries = several ? [...new Set(queries)] : queries;
+      progress.queryAvailability = combinedAvailability(
+        lists.map((list) => list.queryAvailability),
+      );
+      progress.citationsPartial =
+        lists.some((list) => list.partial) ||
+        (progress.citations.length > 0 && lists.some((list) => list.status === "unreadable"));
       progress.sources = {
         ...(paths.length === 0 ? { status: "not_declared" as const } : overallCitations(lists)),
         ...(several

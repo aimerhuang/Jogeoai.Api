@@ -1,0 +1,136 @@
+using System.Data;
+using Jogeoai.Application;
+using Jogeoai.Domain;
+using MySqlConnector;
+
+namespace Jogeoai.Infrastructure;
+
+/// <summary>
+/// 采集渠道全局开关（迁移 060 collection_channel_switches）的 MySQL 实现。缺行视同开启；未迁移时读取为「全部开启」。
+/// 运行侧不直接用本类读开关：<see cref="ModelVisibilityStore.ExclusionAsync"/>（缓存）与 <see cref="ModelVisibilityStore.ReadExclusionAsync"/>
+/// （事务内直读）把它与 057 模型开关合成一个 <see cref="CollectionExclusion"/>；这里的写入使同一进程缓存失效。
+/// </summary>
+/// <param name="database">业务数据库。</param>
+public sealed class CollectionChannelStore(MySqlDatabase database) : ICollectionChannelStore
+{
+    /// <summary>不走缓存，直接读当前已关闭的渠道（可在调用方事务内使用；普通一致性读，不加锁）；未迁移时为空集合。</summary>
+    internal static async Task<IReadOnlyList<CollectionChannelSwitch>> ReadDisabledChannelsAsync(MySqlConnection connection,
+        MySqlTransaction? transaction, CancellationToken ct)
+    {
+        if (!await CollectionChannelSchema.IsMigratedAsync(connection, transaction, ct)) return [];
+        try
+        {
+            await using var command = new MySqlCommand("SELECT channel FROM collection_channel_switches WHERE enabled = FALSE;",
+                connection, transaction);
+            var channels = new List<CollectionChannelSwitch>();
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+                if (CollectionChannelRules.TryParseSwitchable(reader.GetString(0), out var channel)) channels.Add(channel);
+            return channels;
+        }
+        // The table was dropped by the 060 rollback after a positive probe: the rollback is equivalent to "both enabled".
+        catch (MySqlException exception) when (exception.Number == 1146) { return []; }
+    }
+
+    /// <inheritdoc />
+    public async Task<CollectionChannelListView> ListAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await CollectionChannelSchema.RequireAsync(connection, null, cancellationToken);
+        return new(await ReadViewsAsync(connection, null, cancellationToken));
+    }
+
+    /// <inheritdoc />
+    public async Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
+        CancellationToken cancellationToken = default)
+    {
+        if (!CollectionChannelRules.TryParseSwitchable(channel, out var parsed))
+            throw new CollectorStoreException(CollectionChannelRules.ChannelNotFoundCode, "采集渠道不存在。", 404);
+        var code = CollectionChannelRules.Code(parsed);
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await CollectionChannelSchema.RequireAsync(connection, null, cancellationToken);
+        if (parsed == CollectionChannelSwitch.CloroAndroid) await DeviceSchema.RequireAsync(connection, null, cancellationToken);
+        await using (var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken))
+        {
+            bool? current = null;
+            DateTimeOffset? currentAt = null;
+            await using (var read = new MySqlCommand(
+                "SELECT enabled, updated_at FROM collection_channel_switches WHERE channel = @channel FOR UPDATE;", connection, transaction))
+            {
+                read.Parameters.AddWithValue("@channel", code);
+                await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken))
+                {
+                    current = reader.GetBoolean(0);
+                    currentAt = Utc(reader.GetDateTime(1));
+                }
+            }
+            if (expectedUpdatedAt is { } expected && (currentAt is null || Microseconds(currentAt.Value) != Microseconds(expected)))
+                throw new CollectorStoreException(CollectionChannelRules.VersionConflictCode, "采集渠道开关已被其他管理员修改，请刷新后重试。", 409);
+            // Re-sending the current state changes nothing (no new audit stamp); a missing row is written so the change is recorded.
+            if (current != enabled)
+            {
+                await using var write = new MySqlCommand("""
+                    INSERT INTO collection_channel_switches (channel, enabled, updated_by, updated_at)
+                    VALUES (@channel, @enabled, UUID_TO_BIN(@actor), UTC_TIMESTAMP(6))
+                    ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), updated_by = VALUES(updated_by), updated_at = VALUES(updated_at);
+                    """, connection, transaction);
+                write.Parameters.AddWithValue("@channel", code);
+                write.Parameters.AddWithValue("@enabled", enabled);
+                write.Parameters.AddWithValue("@actor", actor.ToString());
+                await write.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken);
+        }
+        // Shared process cache with the model switches (one exclusion read for every reader of this process).
+        ModelVisibilityStore.Invalidate(database);
+        return (await ReadViewsAsync(connection, null, cancellationToken)).First(view => view.Channel == parsed);
+    }
+
+    private static async Task<IReadOnlyList<CollectionChannelView>> ReadViewsAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        CancellationToken ct)
+    {
+        var rows = new Dictionary<CollectionChannelSwitch, (bool Enabled, DateTimeOffset UpdatedAt, Guid? UpdatedBy, string? UpdatedByName)>();
+        await using (var command = new MySqlCommand("""
+            SELECT v.channel, v.enabled, v.updated_at, BIN_TO_UUID(v.updated_by), COALESCE(NULLIF(TRIM(u.display_name), ''), u.email)
+            FROM collection_channel_switches v LEFT JOIN auth_users u ON u.id = v.updated_by;
+            """, connection, transaction))
+        await using (var reader = await command.ExecuteReaderAsync(ct))
+            while (await reader.ReadAsync(ct))
+                if (CollectionChannelRules.TryParseSwitchable(reader.GetString(0), out var channel))
+                    rows[channel] = (reader.GetBoolean(1), Utc(reader.GetDateTime(2)),
+                        reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3)), reader.IsDBNull(4) ? null : reader.GetString(4));
+        // Active brands with an enabled target of the channel's providers (the API channel never counts Cloro targets).
+        var affected = new Dictionary<CollectionChannelSwitch, int>();
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, ct);
+        var switches = CollectionChannelRules.Switchable.Where(c => deviceSchema || c != CollectionChannelSwitch.CloroAndroid).ToArray();
+        foreach (var channel in switches)
+        {
+            var providers = CollectionChannelRules.ProvidersOf(channel);
+            var predicate = channel == CollectionChannelSwitch.CloroAndroid ? "t.provider = 'cloro' AND t.device = 'android'"
+                : $"t.provider IN ({string.Join(", ", providers.Select((_, i) => $"@p{i}"))})";
+            await using var command = new MySqlCommand($"""
+                SELECT COUNT(DISTINCT t.site_id) FROM site_targets t
+                JOIN sites s ON s.id = t.site_id AND s.tenant_id = t.tenant_id
+                WHERE t.enabled = TRUE AND s.status = 'active'
+                  AND {predicate};
+                """, connection, transaction);
+            for (var i = 0; i < providers.Count; i++) command.Parameters.AddWithValue($"@p{i}", providers[i]);
+            affected[channel] = Convert.ToInt32(await command.ExecuteScalarAsync(ct));
+        }
+        return switches.Select(channel =>
+        {
+            var found = rows.TryGetValue(channel, out var row);
+            return new CollectionChannelView(channel, CollectionChannelRules.DisplayName(channel), CollectionChannelRules.Description(channel),
+                !found || row.Enabled, found ? row.UpdatedAt : null, found ? row.UpdatedBy : null, found ? row.UpdatedByName : null,
+                affected.GetValueOrDefault(channel));
+        }).ToArray();
+    }
+
+    private static DateTimeOffset Utc(DateTime value) => new(DateTime.SpecifyKind(value, DateTimeKind.Utc));
+
+    // DATETIME(6) keeps microseconds: compare at that precision (a client may echo the value with or without the 7th digit).
+    private static long Microseconds(DateTimeOffset value) => value.UtcTicks / 10;
+}

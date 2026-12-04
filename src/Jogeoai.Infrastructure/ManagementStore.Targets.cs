@@ -32,6 +32,7 @@ public sealed partial class ManagementStore
         var provider = target.Provider?.Trim().ToLowerInvariant() ?? "";
         var engine = target.Engine?.Trim().ToLowerInvariant() ?? "";
         var capture = target.CaptureMode?.Trim().ToLowerInvariant() ?? "";
+        var device = CloroDeviceRules.Normalize(provider, engine, target.Device);
         var country = ValidateCountry(target.Country);
         var locale = ValidateLocale(target.Locale);
         var definition = AnswerProviderDefinition.TryGet(provider);
@@ -62,8 +63,8 @@ public sealed partial class ManagementStore
         // The default mode is stored as NULL so the key stays byte-identical to the pre-047 key.
         var stored = target.AnswerMode is { } explicitMode && explicitMode != defaultMode ? AnswerModeRules.ToStorage(explicitMode) : null;
         var write = new SiteTargetWrite(provider, engine, capture, country, locale, target.Enabled,
-            stored is null ? null : target.AnswerMode, target.Frequency);
-        return new NormalizedSiteTarget(write, stored, MonitoringTargetKey(provider, engine, capture, country, locale, stored),
+            stored is null ? null : target.AnswerMode, target.Frequency, device);
+        return new NormalizedSiteTarget(write, stored, MonitoringTargetKey(provider, engine, capture, country, locale, stored, device),
             definition is not null);
     }
 
@@ -166,7 +167,7 @@ public sealed partial class ManagementStore
         if (!Enum.IsDefined(request!.Scope)) throw Error("INVALID_TARGETS", "scope 只支持 all 或 monitoring。", 400);
         var normalized = targets.Select(NormalizeTarget).ToArray();
         if (normalized.Select(t => t.Key).Distinct(StringComparer.Ordinal).Count() != normalized.Length)
-            throw Error("DUPLICATE_TARGET", "同一 Target（含回答模式）不可重复。", 400);
+            throw Error("DUPLICATE_TARGET", "同一 Target（含回答模式、设备）不可重复。", 400);
         if (request.Scope == SiteTargetsScope.Monitoring && normalized.Any(t => !t.Eligible && !t.App))
             throw Error("TARGET_NOT_ALLOWED", "scope=monitoring 只能提交可参与每日监控的目标。", 400);
         // Both scopes end with exactly the request's eligible targets enabled (monitoring scope disables omitted eligible rows).
@@ -196,9 +197,9 @@ public sealed partial class ManagementStore
     /// 运行展开和 prompt_target_scopes 一致），其他 Provider 按原始五元组；<paramref name="storedMode"/> 为空（默认模式）时与旧键逐字节一致。
     /// </summary>
     internal static string MonitoringTargetKey(string provider, string engine, string captureMode, string country, string locale,
-        string? storedMode = null)
+        string? storedMode = null, string? device = null)
         => AnswerProviderDefinition.IsRegistered(provider)
-            ? CollectionIdentity.TargetKey(new CloroVisibilityTarget(provider, engine, locale, country, null, storedMode))
+            ? CollectionIdentity.TargetKey(new CloroVisibilityTarget(provider, engine, locale, country, null, storedMode, device))
             // App targets have one fixed key per platform (no region or mode segment of their own).
             : MonitoringProviders.IsApp(provider) ? CollectionIdentity.AppTargetKey(engine)
             : CollectionIdentity.TargetKey(provider, engine, captureMode, country, locale, storedMode);
@@ -209,7 +210,7 @@ public sealed partial class ManagementStore
     /// </summary>
     internal static CloroVisibilityTarget MonitoringTarget(CollectionTargetView target)
         => AnswerModeRules.Normalize(new CloroVisibilityTarget(target.Provider, target.Engine, target.Locale, target.Country, "{}",
-            target.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : null));
+            target.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : null, CloroDeviceRules.Normalize(target.Device)));
 
     private static string EngineDisplayName(string engine) => engine switch
     {
@@ -289,26 +290,37 @@ public sealed partial class ManagementStore
     }
 
     /// <summary>
-    /// 目标目录。已在全系统禁用的模型（迁移 057，进程内缓存 30 秒）的所有行都被剔除，对所有调用者一致（包括管理员的用户视角）。
+    /// 目标目录。已在全系统禁用的模型（迁移 057）与已关闭渠道（迁移 060）的行都被剔除（进程内缓存 30 秒），对所有调用者一致
+    /// （包括管理员的用户视角）。
     /// </summary>
     public async Task<IReadOnlyList<CollectionTargetView>> GetTargetCatalogAsync(CancellationToken cancellationToken = default,
         Guid? tenantId = null)
-        => await TargetCatalogAsync(await ModelVisibilityStore.DisabledAsync(database, cancellationToken), cancellationToken, tenantId);
+        => await TargetCatalogAsync(await ModelVisibilityStore.ExclusionAsync(database, cancellationToken), cancellationToken, tenantId);
 
-    /// <summary>当前被禁用的模型，不走缓存（写路径用它拆分请求，并原样传给 <see cref="ApplySiteTargetsAsync"/>，保证校验与写入同一口径）。</summary>
-    private async Task<IReadOnlySet<string>> CurrentDisabledAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// 当前的排除判定（禁用模型 + 关闭渠道），不走缓存（写路径用它拆分请求，并原样传给 <see cref="ApplySiteTargetsAsync"/>，
+    /// 保证校验与写入同一口径）。
+    /// </summary>
+    private async Task<CollectionExclusion> CurrentExclusionAsync(CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        return await ModelVisibilityStore.ReadDisabledAsync(connection, null, cancellationToken);
+        return await ModelVisibilityStore.ReadExclusionAsync(connection, null, cancellationToken);
     }
 
     /// <summary>新启用已禁用模型时的 400 <see cref="ModelVisibilityRules.DisabledCode"/>。</summary>
     internal static CollectorStoreException ModelDisabled(IEnumerable<string?> engines)
         => new(ModelVisibilityRules.DisabledCode, $"模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，不能新启用。", 400);
 
-    /// <summary>按给定的禁用集合构造目标目录（剔除已禁用模型的行）。</summary>
-    private async Task<IReadOnlyList<CollectionTargetView>> TargetCatalogAsync(IReadOnlySet<string> disabled,
+    /// <summary>
+    /// 新启用被排除目标时的 400：模型已禁用优先报 <see cref="ModelVisibilityRules.DisabledCode"/>，否则报
+    /// <see cref="CollectionChannelRules.DisabledCode"/>。
+    /// </summary>
+    internal static CollectorStoreException ExcludedError(IEnumerable<(string? Engine, string? Provider, string? Device)> refused, CollectionExclusion exclusion)
+        => CollectionChannelRules.NewlyEnabledError(refused, exclusion)!;
+
+    /// <summary>按给定的排除判定构造目标目录（剔除已禁用模型与已关闭渠道的行）。</summary>
+    private async Task<IReadOnlyList<CollectionTargetView>> TargetCatalogAsync(CollectionExclusion exclusion,
         CancellationToken cancellationToken, Guid? tenantId)
     {
         await using var connection = database.CreateConnection();
@@ -329,7 +341,14 @@ public sealed partial class ManagementStore
         var result = CloroEngines.Select(engine => new CollectionTargetView(null, "cloro", engine, engine,
             "scraped", "observed_surface", "US", "en-US", true, cloroReason is null ? "available" : "unavailable",
             "supported", "conditional", "conditional", MonitoringTargetKey("cloro", engine, "scraped", "US", "en-US"), true,
-            cloro.SupportedAnswerModes, cloro.DefaultAnswerMode, UnavailableReason: cloroReason)).ToList();
+            cloro.SupportedAnswerModes, cloro.DefaultAnswerMode, UnavailableReason: cloroReason, Device: "desktop")).ToList();
+        if (!exclusion.CloroAndroidDisabled && await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken))
+        {
+            result = result.SelectMany(row => CloroDeviceRules.SupportsAndroid(row.Provider, row.Engine)
+                ? new[] { row, row with { Device = "android",
+                    TargetKey = MonitoringTargetKey(row.Provider, row.Engine, row.CaptureMode, row.Country, row.Locale, device: "android") } }
+                : new[] { row }).ToList();
+        }
         // Settings-backed API providers (doubao_api, deepseek_api) follow answer_provider_settings instead of the Cloro key pool.
         foreach (var definition in AnswerProviderDefinition.All.Where(d => d.Provider != AnswerProviderDefinition.Cloro.Provider))
         {
@@ -352,8 +371,9 @@ public sealed partial class ManagementStore
             result.AddRange(AppChannelDefinition.Platforms.Where(platform => entries.ContainsKey(platform.Code))
                 .Select(platform => AppCatalogRow(platform, entries[platform.Code])));
         }
-        // 057: a model disabled system-wide is hidden on every channel (API, web, App).
-        return result.Where(row => !ModelVisibilityRules.IsDisabled(disabled, row.Engine)).Select(row => WithChannel(row)).ToList();
+        // 057: a model disabled system-wide is hidden on every channel (API, web, App). 060: a closed channel (domestic API
+        // providers, or App) is hidden as well; 062 adds a switch for mobile Cloro rows.
+        return result.Where(row => !exclusion.IsExcluded(row.Engine, row.Provider, row.Device)).Select(row => WithChannel(row)).ToList();
     }
 
     public async Task<SiteTargetsView> GetSiteTargetsAsync(Guid tenantId, Guid siteId,
@@ -366,17 +386,19 @@ public sealed partial class ManagementStore
             cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
         // Before 047 every target reads as the provider default mode with daily frequency (the pre-047 behaviour).
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken);
         var rows = await Rows(connection, null, $"""
             SELECT BIN_TO_UUID(id), provider, engine, capture_mode, country, locale, enabled,
-                   {(migrated ? "answer_mode, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')" : "NULL, 'daily', NULL")}
+                   {(migrated ? "answer_mode, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')" : "NULL, 'daily', NULL")}, {(deviceSchema ? "device" : "NULL")}
             FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site)
-            ORDER BY provider, engine, country, locale{(migrated ? ", answer_mode" : "")};
+            ORDER BY provider, engine, country, locale{(migrated ? ", answer_mode" : "")}{(deviceSchema ? ", device" : "")};
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
         // design 6.1: a tenant the App channel is not open for never sees App rows, even when such rows are stored.
         if (!AppOpen(tenantId)) rows.RemoveAll(row => MonitoringProviders.IsApp(row[1]));
-        // 057: rows of a model disabled system-wide are hidden but kept as stored; every save keeps them (ApplySiteTargetsAsync).
-        var disabled = await ModelVisibilityStore.DisabledAsync(database, cancellationToken);
-        rows.RemoveAll(row => ModelVisibilityRules.IsDisabled(disabled, row[2]));
+        // 057 / 060: rows of a model disabled system-wide or of a closed channel are hidden but kept as stored; every save keeps
+        // them (ApplySiteTargetsAsync).
+        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        rows.RemoveAll(row => exclusion.IsExcluded(row[2], row[1], row[10]));
         // Before 048 every brand reads as an individual configuration (followsTeamDefault = false).
         var follows = await TeamMonitoringSchema.IsMigratedAsync(connection, null, cancellationToken)
             && await Row(connection, null, "SELECT monitoring_follows_default FROM site_brand_settings WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);",
@@ -394,12 +416,13 @@ public sealed partial class ManagementStore
             return WithChannel(new CollectionTargetView(Guid.Parse(row[0]), row[1], row[2], EngineDisplayName(row[2]), row[3],
                 AnswerProviderDefinition.TryGet(row[1])?.EvidenceClass ?? "observed_surface", row[4], row[5], Bool(row[6]), Bool(row[6]) ? "available" : "disabled",
                 "supported", "conditional", AnswerProviderDefinition.IsRegistered(row[1]) ? "conditional" : "unknown",
-                MonitoringTargetKey(row[1], row[2], row[3], row[4], row[5], stored),
+                MonitoringTargetKey(row[1], row[2], row[3], row[4], row[5], stored, row[10]),
                 // Same rule as AutomaticMonitoringSelection.Targets: every registered API answer provider joins daily monitoring.
                 AnswerProviderDefinition.IsRegistered(row[1]), supported, defaultMode,
                 AnswerModeSchema.ParseStored(stored) ?? defaultMode,
                 MonitoringFrequencyRules.TryParse(row[8], out var frequency) ? frequency : MonitoringFrequency.Daily,
-                DateOnly.TryParseExact(row[9], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var anchor) ? anchor : null),
+                DateOnly.TryParseExact(row[9], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var anchor) ? anchor : null,
+                Device: CloroDeviceRules.ViewDevice(row[1], row[10])),
                 appEntries);
         }).ToArray(), follows);
     }
@@ -409,12 +432,13 @@ public sealed partial class ManagementStore
     {
         var normalized = ValidateSiteTargetsWrite(request);
         var appOpen = AppOpen(tenantId);
-        // 057: one uncached read decides which request rows belong to a disabled model. Those rows are never written (the stored
-        // row is kept as it is) and are only checked for being newly enabled (400 MODEL_DISABLED, inside the transaction), so the
-        // catalog checks below run on the visible rows only, against a catalog built from the same set.
-        var disabled = await CurrentDisabledAsync(cancellationToken);
-        var visible = normalized.Where(t => !ModelVisibilityRules.IsDisabled(disabled, t.Write.Engine)).ToArray();
-        var catalog = await TargetCatalogAsync(disabled, cancellationToken, tenantId);
+        // 057 / 060: one uncached read decides which request rows belong to a disabled model or a closed channel. Those rows are
+        // never written (the stored row is kept as it is) and are only checked for being newly enabled (400 MODEL_DISABLED, or
+        // CHANNEL_DISABLED, inside the transaction), so the catalog checks below run on the visible rows only, against a catalog
+        // built from the same exclusion.
+        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var visible = normalized.Where(t => !exclusion.IsExcluded(t.Write.Engine, t.Write.Provider, t.Write.Device)).ToArray();
+        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         // App targets first: 400 for a tenant the App channel is not open for, 503 before 049, 400 with the reason when an
         // App target is newly enabled on a platform whose App entry is unavailable (one enabled before this save is kept).
         var appTargets = visible.Where(t => t.App).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
@@ -427,6 +451,7 @@ public sealed partial class ManagementStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await GeminiResultSchema.RequireAsync(connection, transaction, cancellationToken);
+        if (normalized.Any(t => t.Write.Device is not null)) await DeviceSchema.RequireAsync(connection, transaction, cancellationToken);
         // Before 047 only the legacy shape (default mode, daily) can be written; anything else needs the new columns.
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         if (!migrated && normalized.Any(t => t.StoredMode is not null || t.Write.Frequency != MonitoringFrequency.Daily))
@@ -443,7 +468,7 @@ public sealed partial class ManagementStore
         var today = BrandLocalDate(await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(connection, transaction, tenantId, siteId,
             cancellationToken) ?? site[5], DateTimeOffset.UtcNow);
         await ApplySiteTargetsAsync(connection, transaction, tenantId, siteId, normalized, request.Scope, today, migrated, appOpen,
-            disabled, rejectNewlyEnabledHidden: true, cancellationToken);
+            exclusion, rejectNewlyEnabledHidden: true, cancellationToken);
         // A public save makes the brand an individual configuration; the internal first-monitoring write keeps the flag.
         if (markIndividual && await TeamMonitoringSchema.IsMigratedAsync(connection, transaction, cancellationToken))
             await Exec(connection, transaction, "UPDATE site_brand_settings SET monitoring_follows_default = 0 WHERE site_id = UUID_TO_BIN(@site);",
@@ -479,20 +504,22 @@ public sealed partial class ManagementStore
     /// （锚点、monitoring_enabled_at 按 047 语义）→ 目标配置版本加 1。调用方已持有该品牌的行锁（LockSite）并完成校验；
     /// <paramref name="today"/> 为该品牌时隙时区（主计划时区，没有主计划时为品牌时区）的本地日期。
     /// <paramref name="appOpen"/> 为 false（租户未开放 App 渠道）时不停用任何 App 行：这些行对该租户不可见，请求里也不可能带着它们。
-    /// 已在全系统禁用的模型（<paramref name="disabled"/>，迁移 057）的行对用户隐藏、原样保留：被省略时不停用，请求里带上时也不写入；
-    /// <paramref name="rejectNewlyEnabledHidden"/> 为 true（品牌公开保存）时，请求里新启用（保存前未启用）的这类行返回 400
-    /// <see cref="ModelVisibilityRules.DisabledCode"/>，原本就启用的行被旧页面重放不算错误，并且保留的隐藏启用行计入 20 个目标的上限
+    /// 被排除的行（<paramref name="exclusion"/>：迁移 057 已禁用的模型、迁移 060 已关闭的渠道）对用户隐藏、原样保留：被省略时不停用，
+    /// 请求里带上时也不写入；<paramref name="rejectNewlyEnabledHidden"/> 为 true（品牌公开保存）时，请求里新启用（保存前未启用）的这类行返回 400
+    /// <see cref="ModelVisibilityRules.DisabledCode"/>（模型已禁用时优先）或 <see cref="CollectionChannelRules.DisabledCode"/>，
+    /// 原本就启用的行被旧页面重放不算错误，并且保留的隐藏启用行计入 20 个目标的上限
     /// （<see cref="BrandHiddenLimitError"/>）；团队下发与恢复跟随为 false，静默略过，也不做品牌级的隐藏行上限检查（团队上限在团队保存时检查）。
     /// </summary>
     private static async Task ApplySiteTargetsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
         NormalizedSiteTarget[] normalized, SiteTargetsScope scope, DateOnly today, bool migrated, bool appOpen,
-        IReadOnlySet<string> disabled, bool rejectNewlyEnabledHidden, CancellationToken cancellationToken)
+        CollectionExclusion exclusion, bool rejectNewlyEnabledHidden, CancellationToken cancellationToken)
     {
         // Keep pre-PUT enablement intact until the upserts decide activation boundaries.
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         var existing = await Rows(connection, transaction,
-            "SELECT target_key, provider, engine, enabled FROM site_targets WHERE site_id=UUID_TO_BIN(@site) FOR UPDATE;",
+            $"SELECT target_key, provider, engine, enabled, {(deviceSchema ? "device" : "NULL")} FROM site_targets WHERE site_id=UUID_TO_BIN(@site) FOR UPDATE;",
             cancellationToken, ("@site", siteId.ToString()));
-        var hidden = normalized.Where(t => ModelVisibilityRules.IsDisabled(disabled, t.Write.Engine)).ToArray();
+        var hidden = normalized.Where(t => exclusion.IsExcluded(t.Write.Engine, t.Write.Provider, t.Write.Device)).ToArray();
         if (hidden.Length > 0)
         {
             if (rejectNewlyEnabledHidden)
@@ -500,27 +527,28 @@ public sealed partial class ManagementStore
                 var newly = ModelVisibilityRules.NewlyEnabledHidden(hidden.Where(t => t.Write.Enabled).Select(t => t.Key),
                     existing.Where(row => Bool(row[3])).Select(row => row[0]), hidden.Select(t => t.Key).ToHashSet(StringComparer.Ordinal));
                 if (newly.Count > 0)
-                    throw ModelDisabled(hidden.Where(t => newly.Contains(t.Key, StringComparer.Ordinal)).Select(t => (string?)t.Write.Engine));
+                    throw ExcludedError(hidden.Where(t => newly.Contains(t.Key, StringComparer.Ordinal))
+                        .Select(t => ((string?)t.Write.Engine, (string?)t.Write.Provider, t.Write.Device)), exclusion);
             }
-            normalized = normalized.Where(t => !ModelVisibilityRules.IsDisabled(disabled, t.Write.Engine)).ToArray();
+            normalized = normalized.Where(t => !exclusion.IsExcluded(t.Write.Engine, t.Write.Provider, t.Write.Device)).ToArray();
         }
         // The kept hidden rows still belong to the brand's daily plan (the slots only drop them at run time), so the brand's own
         // public save counts them toward the 20-target limit. Team propagation and follow-default (rejectNewlyEnabledHidden =
         // false) never run this brand-level check: the team limit is enforced on the team save itself (kept hidden team cells
         // included), and a brand-level message there would point at a brand the user did not edit.
-        if (rejectNewlyEnabledHidden && disabled.Count > 0
+        if (rejectNewlyEnabledHidden && !exclusion.IsEmpty
             && BrandHiddenLimitError(normalized.Count(t => t.Eligible && t.Write.Enabled),
-                existing.Count(row => ModelVisibilityRules.IsDisabled(disabled, row[2])
+                existing.Count(row => exclusion.IsExcluded(row[2], row[1], row[4])
                     && AnswerProviderDefinition.IsRegistered(row[1]) && Bool(row[3]))) is { } tooLarge)
             throw tooLarge;
         var keys = normalized.Select(t => t.Key).ToArray();
         // scope=monitoring replaces API rows and App rows; every other row (domestic web collector) stays untouched.
         // App rows of a tenant the App channel is not open for are invisible to it and are left exactly as stored.
-        // Rows of a model disabled system-wide are hidden from the user and are left exactly as stored as well.
+        // Rows of a model disabled system-wide or of a closed channel are hidden from the user and are left exactly as stored as well.
         foreach (var omitted in existing.Where(row => !keys.Contains(row[0], StringComparer.Ordinal)
                      && (scope == SiteTargetsScope.All || MonitoringProviders.IsEligible(row[1]))
                      && (appOpen || !MonitoringProviders.IsApp(row[1]))
-                     && !ModelVisibilityRules.IsDisabled(disabled, row[2])))
+                     && !exclusion.IsExcluded(row[2], row[1], row[4])))
             await Exec(connection, transaction, "UPDATE site_targets SET enabled = FALSE, updated_at = UTC_TIMESTAMP(6) WHERE site_id = UUID_TO_BIN(@site) AND target_key=@key;",
                 cancellationToken, ("@site", siteId.ToString()), ("@key", omitted[0]));
         foreach (var target in normalized)
@@ -535,7 +563,7 @@ public sealed partial class ManagementStore
                 ("@site", siteId.ToString()), ("@provider", write.Provider), ("@engine", write.Engine),
                 ("@capture", write.CaptureMode), ("@country", write.Country), ("@locale", write.Locale),
                 ("@key", target.Key), ("@enabled", write.Enabled), ("@mode", target.StoredMode),
-                ("@frequency", MonitoringFrequencyRules.ToStorage(write.Frequency)), ("@today", anchor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))];
+                ("@device", write.Device), ("@frequency", MonitoringFrequencyRules.ToStorage(write.Frequency)), ("@today", anchor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))];
             // ON DUPLICATE KEY UPDATE assigns left to right, so the anchor and the activation boundary read the old
             // enabled / frequency before they are overwritten. The anchor moves to today when the target is newly enabled
             // or its frequency changes to an anchored one (MonitoringFrequencyRules.IsAnchored: every_other_day /
@@ -543,10 +571,10 @@ public sealed partial class ManagementStore
             await Exec(connection, transaction, migrated
                 ? $"""
                 INSERT INTO site_targets (id, tenant_id, site_id, provider, engine, capture_mode, country, locale,
-                    target_key, enabled, monitoring_enabled_at, answer_mode, frequency, frequency_anchor, created_at, updated_at)
+                    target_key, enabled, monitoring_enabled_at, answer_mode, frequency, frequency_anchor{(deviceSchema ? ", device" : "")}, created_at, updated_at)
                 VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @provider, @engine, @capture,
                     @country, @locale, @key, @enabled, IF(@enabled, UTC_TIMESTAMP(6), NULL), @mode, @frequency,
-                    IF(@enabled, @today, NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                    IF(@enabled, @today, NULL){(deviceSchema ? ", @device" : "")}, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 ON DUPLICATE KEY UPDATE
                     frequency_anchor = IF((NOT enabled AND VALUES(enabled))
                         OR (VALUES(frequency) IN ({AnchoredFrequenciesSql}) AND frequency <> VALUES(frequency)),
@@ -577,7 +605,7 @@ public sealed partial class ManagementStore
     internal static CollectorStoreException? BrandHiddenLimitError(int visibleEnabled, int hiddenEnabled)
         => hiddenEnabled > 0 && visibleEnabled + hiddenEnabled > MonitoringMatrix.MaxTargets
             ? Error("MONITORING_TOO_LARGE",
-                $"每日监控最多启用 {MonitoringMatrix.MaxTargets} 个目标（含 {hiddenEnabled} 个已在全系统停用、暂时隐藏但仍保留的目标）。", 400)
+                $"每日监控最多启用 {MonitoringMatrix.MaxTargets} 个目标（含 {hiddenEnabled} 个因模型停用或渠道关闭而暂时隐藏、仍保留的目标）。", 400)
             : null;
 
     /// <summary>
@@ -640,10 +668,11 @@ public sealed partial class ManagementStore
         var targets = new List<SiteTargetWrite>();
         // A non-default mode is part of the target identity (deep and fast of one engine are two targets).
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, transaction, cancellationToken);
+        var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         foreach (var targetId in selection.TargetIds.Distinct())
         {
             var row = await Row(connection, transaction, $"""
-                SELECT provider, engine, capture_mode, country, locale, enabled, {(migrated ? "answer_mode" : "NULL")} FROM site_targets
+                SELECT provider, engine, capture_mode, country, locale, enabled, {(migrated ? "answer_mode" : "NULL")}, {(deviceSchema ? "device" : "NULL")} FROM site_targets
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND id = UUID_TO_BIN(@target) FOR SHARE;
                 """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
                 ("@target", targetId.ToString()));
@@ -651,7 +680,7 @@ public sealed partial class ManagementStore
             // App targets are only expanded by the App plans: an explicit App target is refused, never silently dropped.
             if (MonitoringProviders.IsApp(row[0])) throw Error(AppChannelDefinition.TargetNotAllowedCode, AppChannelDefinition.TargetNotAllowedMessage, 400);
             if (!AnswerProviderDefinition.IsRegistered(row[0])) throw Error("TARGET_NOT_ALLOWED", "新编排仅支持 API 回答 Provider（Cloro、豆包）Target。", 400);
-            targets.Add(new SiteTargetWrite(row[0], row[1], row[2], row[3], row[4], AnswerMode: AnswerModeSchema.ParseStored(row[6])));
+            targets.Add(new SiteTargetWrite(row[0], row[1], row[2], row[3], row[4], AnswerMode: AnswerModeSchema.ParseStored(row[6]), Device: CloroDeviceRules.Normalize(row[7])));
         }
         if (targets.Select(SelectionTargetKey).Distinct().Count() != targets.Count)
             throw Error("DUPLICATE_TARGET", "同一 Target 不可重复。", 400);
@@ -661,7 +690,8 @@ public sealed partial class ManagementStore
         return (new FrozenSelection(promptIds.Order().ToArray(), frozenPrompts.ToArray(),
             targets.OrderBy(t => t.Engine, StringComparer.Ordinal).ThenBy(t => t.Country, StringComparer.Ordinal)
                 .ThenBy(t => t.Locale, StringComparer.Ordinal)
-                .ThenBy(t => t.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : "", StringComparer.Ordinal).ToArray(),
+                .ThenBy(t => t.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : "", StringComparer.Ordinal)
+                .ThenBy(t => t.Device, StringComparer.Ordinal).ToArray(),
             selection.SampleCount), uint.Parse(site[6]), uint.Parse(site[9]));
     }
 
@@ -670,11 +700,24 @@ public sealed partial class ManagementStore
     /// <see cref="ModelVisibilityRules.DisabledCode"/>（列出这些模型），否则为空。
     /// </summary>
     internal static CollectorStoreException? PreviewDisabledError(IEnumerable<SiteTargetWrite> targets, IReadOnlySet<string> disabled)
+        => PreviewExcludedError(targets, CollectionExclusion.FromEngines(disabled));
+
+    /// <summary>
+    /// 采集预览不能冻结被排除的目标：<paramref name="targets"/> 中有已禁用模型的目标时返回 400 <see cref="ModelVisibilityRules.DisabledCode"/>
+    /// （列出这些模型，优先），否则有已关闭渠道的目标时返回 400 <see cref="CollectionChannelRules.DisabledCode"/>（列出渠道），都没有时为空。
+    /// </summary>
+    internal static CollectorStoreException? PreviewExcludedError(IEnumerable<SiteTargetWrite> targets, CollectionExclusion exclusion)
     {
-        var engines = targets.Where(t => ModelVisibilityRules.IsDisabled(disabled, t.Engine)).Select(t => (string?)t.Engine).ToArray();
-        return engines.Length == 0 ? null
-            : new(ModelVisibilityRules.DisabledCode,
+        var all = targets.ToArray();
+        var engines = all.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => (string?)t.Engine).ToArray();
+        if (engines.Length > 0)
+            return new(ModelVisibilityRules.DisabledCode,
                 $"所选目标中的模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，不能加入采集预览；请取消选择这些目标后重新预览。", 400);
+        var providers = all.Where(t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device))
+            .Select(t => ((string?)t.Provider, t.Device)).ToArray();
+        return providers.Length == 0 ? null
+            : new(CollectionChannelRules.DisabledCode,
+                $"所选目标中的采集渠道（{CollectionChannelRules.DisplayNames(providers)}）已在全系统关闭，不能加入采集预览；请取消选择这些目标后重新预览。", 400);
     }
 
     public async Task<CollectionPreviewView> CreatePreviewAsync(Guid tenantId, Guid siteId, CollectionSelection selection,
@@ -684,11 +727,12 @@ public sealed partial class ManagementStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var (frozen, version, targetVersion) = await ResolveSelection(connection, transaction, tenantId, siteId, selection, cancellationToken);
-        // 057: a preview is frozen as a whole and a run from it can never drop a target, so a target of a model disabled
-        // system-wide (uncached read, same transaction) is refused here instead of being frozen into a preview that cannot run.
-        if (PreviewDisabledError(frozen.Targets,
-                await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, cancellationToken)) is { } disabledModels)
-            throw disabledModels;
+        // 057 / 060: a preview is frozen as a whole and a run from it can never drop a target, so a target of a model disabled
+        // system-wide or of a closed channel (uncached read, same transaction) is refused here instead of being frozen into a
+        // preview that cannot run.
+        if (PreviewExcludedError(frozen.Targets,
+                await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, cancellationToken)) is { } excluded)
+            throw excluded;
         var cloroTargets = frozen.Targets.Select(SelectionTarget).ToArray();
         var hash = CollectionIdentity.SelectionHash(frozen.PromptIds, cloroTargets, frozen.SampleCount);
         var previewId = Guid.NewGuid();
@@ -745,7 +789,7 @@ public sealed partial class ManagementStore
     // Stored site-target rows carry the non-default mode (or none); the default folds to null so hashes stay unchanged.
     private static CloroVisibilityTarget SelectionTarget(SiteTargetWrite target)
         => AnswerModeRules.Normalize(new CloroVisibilityTarget(target.Provider, target.Engine, target.Locale, target.Country, "{}",
-            target.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : null));
+            target.AnswerMode is { } mode ? AnswerModeRules.ToStorage(mode) : null, CloroDeviceRules.Normalize(target.Device)));
 
     private static string SelectionTargetKey(SiteTargetWrite target) => CollectionIdentity.TargetKey(SelectionTarget(target));
 }

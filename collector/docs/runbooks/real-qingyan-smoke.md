@@ -82,26 +82,12 @@ task identity and approval-list comparisons use the same text.
 New-conversation and approved-mode checks still apply to each question. Verify
 observed source metadata separately.
 
-## Current approved collection (2026-10-23)
+## Recorded collection on 2026-10-23
 
-The Jogeoai API task `.trellis/tasks/10-23-qingyan-markdown-collection` owns the
-approved collection for 优联科技. Before creating its Run, read the site's
-currently enabled questions and require exact equality with the approved list
-(expected ten questions); report any change before proceeding. Use this Run's
-dedicated node and encrypted spool. Before each lease, check the nonterminal
-queue read-only and require the next task to belong to this Run with no prior
-attempt. Bound each process to one explicit task with
-`COLLECTOR_RETRY_TASK_ID`, `COLLECTOR_MAX_TASKS_PER_RUN=1` and
-`COLLECTOR_RUN_ONCE=true`; leave at least thirty seconds between questions.
-
-Send each task once in a new conversation. Preserve the attempt ledger on a
-post-send failure and recover only from that task's original conversation after
-matching its complete outgoing question and finished answer. Do not backfill
-historical answers into this Run. Verify stored Markdown and sources through
-the API, then correlate Run, Check, answer and analysis status before recording
-live acceptance.
-
-### Verified result
+The Jogeoai API task `10-23-qingyan-markdown-collection` scoped this Ulinktek round
+to ten questions. Its operator used a dedicated node and spool, checked queue ownership
+before each lease, and bound each process to one named task. This round used the Web
+prefix in effect on that date.
 
 Run `84c9650d-0060-449b-bac5-7e074fa7f671` completed on 2026-10-23: 10/10 checks
 and analyses succeeded, with 140 citation URLs across 98 domains. The stored
@@ -127,10 +113,8 @@ profile evidence remains external.
 
 ## Historical four-question smoke
 
-`09-07-real-ai-search-e2e/qingyan-next.md` (a Trellis task in the sibling
-`Ai-visiblility-api` repository) owns the earlier smoke's existing API/project and four unchanged questions: 管道内窥镜, 优联科技, ulinktek,
-下水道内窥镜制造商. Its bound is at most four tasks. Run one controlled question
-first and verify its accepted body through the API before the remaining three.
-Disable that smoke's matrix immediately after scheduling its exact four tasks
-and confirm all terminal results before restoring competing Collector/scheduler
-processes. Its four-question scope does not define later authorized runs.
+`09-07-real-ai-search-e2e/qingyan-next.md` in the sibling `Ai-visiblility-api`
+repository recorded the earlier smoke procedure. Its scope was four questions
+(管道内窥镜, 优联科技, ulinktek, 下水道内窥镜制造商), with the first answer checked
+through the API before proceeding to the other three. Each new run needs its own
+approved list and isolated queue.

@@ -19,7 +19,7 @@ public sealed class CloroAdapterTests
                 {"position":2,"url":"https://example.org/b","label":"第二条"}],
              "citationPills":[{"position":1,"url":"https://example.com/a","label":"第一条","citationPillId":1}]}
             """);
-        Assert.Equal("回答 [1]", result.AnswerText);
+        Assert.Equal("回答", result.AnswerText);
         Assert.Equal(new[] { 1, 2, 3 }, result.Citations.Select(c => c.CitationIndex));
         Assert.Equal(result.Citations[0].Url, result.Citations[2].Url);
         Assert.Equal("gemini", result.ModelVersion);
@@ -29,7 +29,7 @@ public sealed class CloroAdapterTests
         Assert.Equal(3, result.ResultQuality.Citations.ReceivedCount);
         Assert.Equal(3, result.ResultQuality.Citations.RetainedCount);
         Assert.Empty(result.ResultQuality.Citations.Reasons);
-        Assert.Equal("cloro-v2", result.ParserVersion);
+        Assert.Equal("cloro-v3", result.ParserVersion);
     }
 
     [Theory]
@@ -100,6 +100,42 @@ public sealed class CloroAdapterTests
     private static CloroAnswerSnapshot NormalizeGemini(string response)
         => Create(new FakeHandler(_ => Json("{}"))).Normalize(new("gemini-fixture", "COMPLETED",
             JsonSerializer.SerializeToElement(new { task = new { status = "COMPLETED" }, response = JsonSerializer.Deserialize<JsonElement>(response) })), "gemini");
+
+    [Theory]
+    [InlineData("chatgpt")]
+    [InlineData("perplexity")]
+    [InlineData("copilot")]
+    [InlineData("gemini")]
+    [InlineData("google-ai-mode")]
+    [InlineData("google-ai-overview")]
+    public async Task OriginalTextKeepsFormattingAndLiteralSourceNames(string engine)
+    {
+        const string original = "## 品牌推荐\n\n- **品牌名称**\n- 详见品牌手册 [1]。  \n";
+        var body = new
+        {
+            text = original,
+            markdown = "## 品牌推荐\n\n- **品牌名称品牌手册**\n- 详见品牌手册 [1]。\nBearer private-value",
+            sources = new[] { new { url = "https://example.org/manual", title = "品牌手册" } },
+        };
+        var response = engine == "google-ai-overview" ? JsonSerializer.Serialize(new { aioverview = body }) : JsonSerializer.Serialize(body);
+
+        var result = await NormalizeAsync(response, engine);
+
+        Assert.Equal(original, result.AnswerText);
+        Assert.True(result.AnswerPresent);
+        Assert.False(result.ResultQuality!.AnswerRedacted);
+        Assert.Equal("品牌手册", Assert.Single(result.Citations).Title);
+        Assert.DoesNotContain("private-value", result.RawOutput.GetRawText());
+    }
+
+    [Fact]
+    public async Task BlankTextFallsBackToVerbatimMarkdown()
+    {
+        var result = await NormalizeAsync("""{"text":" \n ","markdown":"  **保留格式**\n"}""", "google-ai-mode");
+
+        Assert.Equal("  **保留格式**\n", result.AnswerText);
+        Assert.True(result.AnswerPresent);
+    }
 
     [Theory]
     [InlineData("chatgpt", "CHATGPT", "prompt")]

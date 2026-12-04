@@ -153,15 +153,16 @@ public sealed class AppEstimateSqlTests
         Assert.Equal(apiOnly.Cells.Select(cell => cell with { Channel = CollectionChannel.Api }), estimate.Cells.Take(1));
 
         // Doubao demand: two prompts here and three from tenant b; capacity: one full device-week.
-        // kimi: the two plain prompts and the kimi-only one (3), no binding, so none of them is expected to be collected.
+        // kimi: the two plain prompts and the kimi-only one (3), no binding, so none of them is expected to be collected; they are
+        // still costed (the cost is the whole demand).
         Assert.Equal([(CollectionIdentity.AppTargetKey("doubao"), 2), (CollectionIdentity.AppTargetKey("kimi"), 3)],
             estimate.Cells.Skip(1).Select(cell => (cell.TargetKey, cell.PromptCount)));
         var app = estimate.Channels.App;
         Assert.Equal([new AppPlatformEstimate("doubao", 6048, 5, 0), new AppPlatformEstimate("kimi", 0, 3, 3)], app.Platforms);
-        Assert.Equal((2, 2m, 20m), (app.Targets, app.WeeklyChecks, app.WeeklyCredits));
+        Assert.Equal((2, 5m, 50m), (app.Targets, app.WeeklyChecks, app.WeeklyCredits));
         Assert.Equal([new AppReasonCount(AppPromptRules.ReasonExcludedByOperator, 1), new AppReasonCount(AppPromptRules.ReasonTooLong, 1)],
             app.ExcludedPrompts);
-        Assert.Equal((30m, 300m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
+        Assert.Equal((33m, 330m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
         // The targets were enabled today and no cycle covers them yet, so their first cycle starts at once through an instant
         // slot (11-27-app-first-cycle-now): the first result is expected now.
         Assert.InRange(app.FirstResultAt!.Value, before, after);
@@ -279,7 +280,9 @@ public sealed class AppEstimateSqlTests
         Assert.Equal([("doubao", MonitoringFrequency.TwiceDaily, 14m, 2), ("kimi", MonitoringFrequency.EveryThreeDays, 7m / 3m, 2)],
             estimate.Cells.Select(cell => (cell.Engine, cell.Frequency, cell.WeeklyRuns, cell.PromptCount)));
         Assert.Equal([new AppPlatformEstimate("doubao", 0, 28, 28), new AppPlatformEstimate("kimi", 0, 5, 5)], estimate.Channels!.App.Platforms);
-        // No capacity anywhere: nothing is expected to be collected.
-        Assert.Equal((0m, (DateTimeOffset?)null), (estimate.Channels.App.WeeklyChecks, estimate.Channels.App.FirstResultAt));
+        // No capacity anywhere: nothing is expected to be collected (no first result), but the whole demand is costed:
+        // 2 × 14 + 2 × 7/3 = 32.67 a week.
+        Assert.Equal((32.67m, 326.70m, (DateTimeOffset?)null),
+            (estimate.Channels.App.WeeklyChecks, estimate.Channels.App.WeeklyCredits, estimate.Channels.App.FirstResultAt));
     });
 }

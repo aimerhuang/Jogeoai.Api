@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { appQueryAvailabilitySchema } from "./app-channel.ts";
 
 export const regionSchema = z.enum(["cn", "overseas"]);
 export const platformCodeSchema = z.enum([
@@ -76,12 +77,30 @@ export const resultSubmissionSchema = z
     citationTitles: z.array(z.string().min(1).max(512).nullable()).max(100).optional(),
     // Optional search keywords shown by the platform. Omitted when not exposed or unparseable.
     searchQueries: z.array(z.string().min(1).max(500)).max(32).optional(),
+    queryAvailability: appQueryAvailabilitySchema.optional(),
+    reportedCitationCount: z.number().int().nonnegative().max(2147483647).optional(),
     completedAt: z.iso.datetime(),
   })
   .refine(
     (value) =>
       value.citationTitles === undefined || value.citationTitles.length === value.citations.length,
     { message: "citationTitles must align with citations", path: ["citationTitles"] },
+  )
+  .refine(
+    (value) =>
+      value.reportedCitationCount === undefined ||
+      value.reportedCitationCount >= new Set(value.citations).size,
+    {
+      message: "reportedCitationCount must cover submitted citations",
+      path: ["reportedCitationCount"],
+    },
+  )
+  .refine(
+    (value) =>
+      value.queryAvailability === undefined ||
+      ((value.queryAvailability === "available") === (value.searchQueries?.length ?? 0) > 0 &&
+        (value.queryAvailability !== "empty" || value.searchQueries !== undefined)),
+    { message: "queryAvailability must match searchQueries", path: ["queryAvailability"] },
   );
 
 export const resultSubmissionResponseSchema = z.object({

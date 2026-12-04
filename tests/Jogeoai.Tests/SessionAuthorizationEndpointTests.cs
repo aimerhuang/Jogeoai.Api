@@ -45,6 +45,19 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("FreeCheckController", "Availability"),
         ("FreeCheckController", "Create"),
         ("FreeCheckController", "Get"),
+        // 官网首页「最新文章」：只返回已发布文章的公开字段。
+        ("PublicBlogArticlesController", "Latest"),
+        // 官网文章的对外页面（不在 /api/v1 下）：服务端输出的 HTML、图片、sitemap 与 robots，对所有访客相同。
+        ("BlogPagesController", "List"),
+        ("BlogPagesController", "Article"),
+        ("BlogPagesController", "Image"),
+        ("BlogPagesController", "Sitemap"),
+        ("BlogPagesController", "Robots"),
+        ("BlogPagesController", "Category"),
+        ("BlogPagesController", "Markdown"),
+        ("BlogPagesController", "Rss"),
+        ("BlogPagesController", "Llms"),
+        ("BlogVideoController", "Video"),
         ("CollectorController", "Lease"),
         ("CollectorController", "Heartbeat"),
         ("CollectorController", "Result"),
@@ -194,6 +207,9 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         { "GET", "/api/v1/onboarding" },
         { "GET", "/api/v1/knowledge/folders" },
         { "GET", "/api/v1/auth/me" },
+        { "GET", "/api/v1/admin/blog-articles" },
+        { "POST", "/api/v1/admin/blog-articles" },
+        { "POST", "/api/v1/admin/blog-articles/{guid}/publish" },
     };
 
     [Theory]

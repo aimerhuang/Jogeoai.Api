@@ -161,6 +161,10 @@ public sealed partial class AppCycleRunSqlTests
         await ExecAsync(cs, "UPDATE schedule_slots SET local_slot_key = @key WHERE schedule_id = UUID_TO_BIN(@plan) AND status = 'pending';",
             ("@key", instantKey), ("@plan", plan.ToString()));
         var instantRun = await ProcessInstantAsync(rig, plan);
+        // The slot is simulated tomorrow at 08:00 but processed now: give its tasks the creation time they would have had, since
+        // coverage only counts tasks created in the current cycle (12-02-app-not-sent-retry-and-coverage R3).
+        await ExecAsync(cs, "UPDATE collector_tasks SET created_at = @at WHERE run_id = UUID_TO_BIN(@run);",
+            ("@at", Sql(Local(day, new TimeOnly(8, 0)))), ("@run", instantRun.ToString()));
         // doubao (twice_daily) ends at 21:11 the same day; kimi (daily) the next morning, as before.
         Assert.Equal([$"doubao|{Sql(eveningAt)}", $"kimi|{Sql(Local(day.AddDays(1), AppCycleRules.MorningSlotTime))}"],
             await DeadlinesAsync(cs, instantRun));
@@ -262,5 +266,29 @@ public sealed partial class AppCycleRunSqlTests
         // Lowering back to weekly re-anchors to today (the real date): the year-2000 slots are before it and never due again.
         await rig.PutAsync(site, App("doubao"));
         Assert.Equal(("skipped", AutomaticMonitoringSelection.NotDueCode), await NotDueAsync(rig, plan, 10));
+    });
+
+    // 12-02-app-not-sent-retry-and-coverage R3, the 12-02 case: the weekly task queued Monday ends next Monday 09:11, which is
+    // exactly the deadline the daily slot of Sunday gives. It was still counted as covering Sunday (deadline after the slot and
+    // not after the bound), so the whole day was skipped as MONITORING_ALREADY_COLLECTED. A task created before the current
+    // cycle (two daily periods before the bound) no longer counts.
+    [AppChannelMySqlFact]
+    public Task AnOldWeeklyTaskEndingExactlyAtTheDailyBoundDoesNotCoverTheDay() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    {
+        var rig = Build(cs, await seedTenant());
+        var site = await SeedAppBrandAsync(rig, "旧周任务", App("doubao"));
+        await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
+        var plan = await StartAsync(rig, site);
+        var weekly = await RunSlotAsync(rig, plan, 3);
+        Assert.Equal(["doubao|2000-01-10 01:11:00"], await DeadlinesAsync(cs, weekly.RunId!.Value));
+        // The weekly task was queued at its own slot (the test runs at the real date, so give it the slot's time).
+        await ExecAsync(cs, "UPDATE collector_tasks SET created_at = '2000-01-03 01:11:00' WHERE run_id = UUID_TO_BIN(@run);",
+            ("@run", weekly.RunId.Value.ToString()));
+
+        await rig.PutAsync(site, App("doubao", MonitoringFrequency.Daily));
+        // Sunday 2000-01-09 09:11: its daily deadline is Monday 2000-01-10 09:11, the weekly task's deadline.
+        var sunday = await RunSlotAsync(rig, plan, 9);
+        Assert.Equal("completed", sunday.Status);
+        Assert.Equal(["doubao|2000-01-10 01:11:00"], await DeadlinesAsync(cs, sunday.RunId!.Value));
     });
 }

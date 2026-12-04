@@ -2,7 +2,11 @@ import { createHash, randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
-import { appControlPlaneFailureCodeSchema, platformCodeSchema } from "@aivc/contracts";
+import {
+  appControlPlaneFailureCodeSchema,
+  appQueryAvailabilitySchema,
+  platformCodeSchema,
+} from "@aivc/contracts";
 import { z } from "zod";
 import { lockProfile } from "../session-profile.ts";
 import {
@@ -101,7 +105,7 @@ export type CitationLink = z.infer<typeof citationLinkSchema>;
 // they are never guessed or completed.
 export const citationSchema = z
   .object({
-    title: z.string().min(1),
+    title: z.string().min(1).nullable(),
     site: z.string().min(1).nullable(),
     url: z.string().min(1).nullable(),
     // Which of the answer's source lists this source was read from. Only where the contract
@@ -112,6 +116,10 @@ export const citationSchema = z
     link: citationLinkSchema.optional(),
   })
   .strict()
+  .refine(
+    (source) => !!source.title || !!source.site || !!source.url,
+    "source has no visible identity",
+  )
   // A copied link is the source's `url`: restored from it, or the text itself.
   .refine(
     (source) =>
@@ -126,6 +134,7 @@ export const searchStateSchema = z
     webSearch: visibleStateSchema,
     deepThinking: visibleStateSchema,
     searchQueries: z.array(z.string().min(1)),
+    queryAvailability: appQueryAvailabilitySchema.optional(),
   })
   .strict();
 
@@ -236,6 +245,7 @@ export const appRecordSchema = z
     citations: z.array(citationSchema),
     // Absent on a failed record and on records written before v1.1.
     citationsStatus: citationsStatusSchema.optional(),
+    citationsPartial: z.boolean().optional(),
     // Only with `unreadable`: the fixed cause word of the check that failed.
     citationsIssue: citationsIssueSchema.optional(),
     // Only where the contract declares several source lists, and like `citationsStatus` absent

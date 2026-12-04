@@ -390,7 +390,7 @@ public sealed class AppAnalyticsTests
             Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller(query, calls))).StatusCode);
             var plain = Assert.Single(calls);
             Assert.Equal(method, plain.Method);
-            // One argument fewer than the channel overload: the original signature.
+            // The original overload ends at the cancellation token.
             Assert.Equal(channelIndex + 1, plain.Args.Length);
             if (before.Length > 0) Assert.Equal(before, plain.Args);
 
@@ -399,11 +399,45 @@ public sealed class AppAnalyticsTests
                 calls.Clear();
                 Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller($"{query}&channel={channel}", calls))).StatusCode);
                 var forwarded = Assert.Single(calls);
-                Assert.Equal((method, channelIndex + 2, channel), (forwarded.Method, forwarded.Args.Length, forwarded.Args[channelIndex]));
+                Assert.Equal((method, channel), (forwarded.Method, forwarded.Args[channelIndex]));
                 // Everything before the channel is what the original call passes.
                 Assert.Equal(plain.Args[..channelIndex].Select(Text), forwarded.Args[..channelIndex].Select(Text));
             }
+
+            calls.Clear();
+            Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller($"{query}&device=android", calls))).StatusCode);
+            var args = Assert.Single(calls).Args;
+            var devices = args[2] is AnalyticsFilterRequest request ? request.Devices : Assert.IsType<string[]>(args[^2]);
+            Assert.Equal(["android"], devices);
         }
+    }
+
+    [Fact]
+    public void DeviceIsIndependentOfTheNativeAppChannelAndOnlyCloroAndroidIsExcluded()
+    {
+        var desktop = Stored("cloro", "scraped", null).Fact with { Engine = "google-ai-mode" };
+        var android = desktop with { Device = "android" };
+        var domestic = desktop with { Provider = "domestic_collector" };
+        var app = desktop with { Provider = "app_collector", CaptureMode = "app" };
+        var request = new AnalyticsFilterRequest(Providers: [], CaptureModes: [], EvidenceClasses: []);
+        var all = Normalize(request);
+        Assert.DoesNotContain("devices", JsonSerializer.Serialize(all, Api));
+        Assert.DoesNotContain("devices", JsonSerializer.Serialize(request, Api));
+
+        var web = Normalize(request with { Devices = ["desktop"] });
+        var mobile = Normalize(request with { Devices = [" ANDROID "] });
+        AnalyticsCheckFact[] facts = [desktop, android, domestic, app];
+        Assert.All(facts, f => Assert.True(AnalyticsQueryStore.MatchesFilter(f, all)));
+        Assert.Equal(new[] { desktop, domestic, app }, facts.Where(f => AnalyticsQueryStore.MatchesFilter(f, web)));
+        Assert.Equal(android, Assert.Single(facts, f => AnalyticsQueryStore.MatchesFilter(f, mobile)));
+        Assert.False(AnalyticsQueryStore.MatchesFilter(android, Normalize(request with { Providers = ["app_collector"], CaptureModes = ["app"] })));
+        var closed = AnalyticsQueryStore.WithExclusion(all, CollectionExclusion.Create(null, [CollectionChannelSwitch.CloroAndroid]));
+        Assert.Equal(["cloro_android"], closed.ExcludedChannels);
+        Assert.Equal(new[] { desktop, domestic, app }, AnalyticsQueryStore.Exclude(facts, closed));
+        Assert.True(AnalyticsQueryStore.MatchesFilter(android, closed));
+
+        foreach (var invalid in new string[][] { [], ["ios"], ["desktop", "android"] })
+            Assert.Equal(("INVALID_FILTER", 400), Code(Assert.Throws<CollectorStoreException>(() => Normalize(request with { Devices = invalid }))));
     }
 
     private static string Text(object? value) => value is AnalyticsFilterRequest request ? JsonSerializer.Serialize(request) : value?.ToString() ?? "∅";
@@ -585,8 +619,9 @@ public sealed class AppAnalyticsTests
         {
             Assert.Equal(nameof(IAnalyticsQueryStore.ShareOfVoiceAsync), method);
             var request = (AnalyticsFilterRequest)args![2]!;
-            Assert.Equal(EightProviders, request.Providers);
-            Assert.Equal(["api", "scraped"], request.CaptureModes);
+            Assert.Equal("all", request.CollectionScope);
+            Assert.Null(request.Providers);
+            Assert.Null(request.CaptureModes);
             return Task.FromResult(StudioFakes.Sov());
         });
         var service = new ArticleStudioService(management, StudioFakes.Unused<ICreditStore>(), research, materials, StudioFakes.Unused<IContentStore>(), studio,

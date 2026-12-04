@@ -21,13 +21,9 @@ Since v1.1 (2026-11-16) the goal is to get "ask, answer, collect" working first:
   allows, and a source read that fails does not fail the sample (see "Sources are best effort");
 - screen recording is off by default (`APP_COLLECTOR_RECORD_SCREEN`).
 
-Platform status as of 2026-11-16 (details and evidence:
-`.trellis/tasks/11-15-local-emulator-app-collection/research/driver-spike.md`, sections 18 and 19).
-"Collected" means attended v1.1 runs on real devices with the bare question and recording
-off: batch `smoke-v11-20261116` (one question per binding) and batch `full-v11-20261116` (the
-four built-in questions on every platform), together 24 questions sent and 24 valid samples,
-six per platform. The runs lasted minutes; nothing is known yet about a day-long success rate
-or about a run with the project's own approved question list.
+The attended batches `smoke-v11-20261116` and `full-v11-20261116` recorded 24 valid
+samples on 2026-11-16, six each for Doubao, DeepSeek, Tencent Yuanbao and Qwen. Kimi and
+Qingyan were checked in separate batches. The table summarizes the collection and source behavior observed in those trials. [Device trial records](../../.trellis/tasks/11-15-local-emulator-app-collection/research/driver-spike.md)
 
 | Platform        | Status               | Note                                                                                                                                                                                                  |
 | --------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -162,9 +158,8 @@ pnpm collector:app:run --batch <id> [--platform <code>]... [--device <avd>]... [
 Runs or resumes a batch. A question × platform cell that already has a valid record is not
 asked again. Questions come from `COLLECTOR_APPROVED_QUESTIONS_FILE` (with
 `COLLECTOR_TENANT_ID` and `COLLECTOR_EXPECTED_PROJECT_ID`), or the built-in four smoke
-questions when the file is unset. The sent text is the question itself: the Web channel's
-prefix is not added, and `sentText` in a record equals `questionText` (records of v1.0 hold the
-prefixed text).
+questions when the file is unset. The script sends the question verbatim and records it in both `sentText` and
+`questionText`. Older v1.0 records retain the prefix used at collection time.
 
 ```bash
 pnpm collector:app:report --batch <id>
@@ -186,19 +181,18 @@ attempted; 3 `run` was stopped by a signal.
 
 ## Limits
 
-Changed on 2026-11-17 (total PRD KD-21, values set by the user). Counted from the send ledger,
-so across restarts.
+`collector:app:run` uses the persistent local send ledger to enforce the following defaults
+across restarts.
 
 | Level                      | Minimum interval | Hourly          | Daily           |
 | -------------------------- | ---------------- | --------------- | --------------- |
 | one binding (device × App) | 100 s            | none by default | none by default |
 | one platform, both devices | 30 s             | -               | none by default |
 
-`app-bindings.json` may set a longer interval (`minIntervalSeconds`, at least 60 s per binding
-and 10 s per platform) and optional counts (`hourlyQuota`, `dailyQuota` per binding, `dailyCap`
-per platform). The earlier rule that App limits may not be looser than the Web channel's no
-longer applies to the App channel. In `serve` the control plane decides first; the larger of its
-interval and this file's applies.
+`app-bindings.json` accepts `minIntervalSeconds` (minimum 60 s per binding and 10 s per
+platform), optional `hourlyQuota` and `dailyQuota` per binding, and `dailyCap` per platform.
+For `collector:app:serve`, the API enforces the interval per device. See the
+[resident node runbook](app-channel-node.md).
 
 A question counts as sent from the moment before the send tap, also when the attempt then
 fails. A rate-limit notice stops the binding for the rest of that day.
@@ -302,7 +296,8 @@ only synthetic fixtures.
   the screen in between, and no sample is saved while one of them is still on screen. Once
   the screen in between was opened, the end of the answer must be back on screen whatever the
   source status, else the attempt fails `answer_end_not_visible`. With `via`
-  the record's sources are what the opened rows list, not what the answer cites inline.
+  the record holds the sources in the opened rows. When `maxItems` leaves rows unopened,
+  the record marks `citationsPartial: true`.
 - Where one answer shows several source lists behind different entries (the sources it cites
   at its end, the pages its search steps returned at its start), `citations` can be an array of
   2 to 3 paths instead of one object. Each path is a whole `citations` object (its own `entry`,
@@ -320,6 +315,8 @@ only synthetic fixtures.
   path, in the same order. The search keywords of all paths are merged, each once. A contract
   with a single `citations` object writes neither `list` nor `citationLists`, and keeps its
   keyword line as the panel shows it, a repeated keyword included.
+- In a card template, require at least one `title`, `site` or `url` slot. A source can have
+  a site or URL and a null title.
 - In a card template, `cards.sameHeight: true` states that the cards of the list have one
   usual height. A card less than nine tenths as tall as the height most cards of the same
   export have (counted among the cards that have a card on either side; all of them when the
@@ -473,15 +470,22 @@ in the hierarchy under it), or the answer cannot be read. A login, verification,
 emulator notice that shows during the source read keeps its own class and stops the binding as
 before; the back key is not pressed once such a notice is on screen.
 
-Search keywords are read with the sources, so a list that is `unreadable` contributes none.
-With several lists the keywords of the lists that were read are kept.
+A reviewed `citations.searchQueries` rule uses exactly one of `selector` and `after`.
+Its optional `emptyMarker` identifies an explicit zero-keyword message. The local record
+keeps the observed terms in `searchState.searchQueries`. Its `queryAvailability` records
+`available` for observed terms, `empty` for confirmed zero and `unreadable` for terms the
+configured rule could not read. Set `searchState.queriesNotExposed: true` in the private
+contract only after confirming that the App version does not expose terms. Otherwise
+missing evidence remains `unknown`. With several lists, terms read from one survive a
+failure in another.
 
 Where the contract declares several source lists (an array of `citations` paths), each list has
 its own status in `citationLists`: `read`, `absent` or `unreadable`, with the cause in `issue`
 and `count` 0 for a list that was not read. `citationsStatus` then describes all of them
 together: `read` when any list was read, else `unreadable` when any was (`citationsIssue` is
 the cause of the first such list), else `absent`. So a `read` record can still have a list that
-is `unreadable`: look at `citationLists` before comparing source counts. The
+is `unreadable`. If other lists yielded sources, `citationsPartial: true` flags that gap.
+Check `citationLists` before comparing source counts. The
 `app_citations_unreadable` log line names the list in `list`. The clean-up after a failed list
 closes that list's screens only, and the checks above hold for the screens of every list: a
 crash or blocker fails the attempt and stops the remaining lists, and no sample is saved while

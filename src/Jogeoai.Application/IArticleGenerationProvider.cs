@@ -36,15 +36,15 @@ public sealed record ArticleSourceReadResult(string UrlOriginal, string UrlNorma
 /// <summary>文章监控查询边界。</summary>
 public interface IArticleMonitoringQuery
 {
-    /// <summary>读取文章引用汇总。</summary>
+    /// <summary>读取文章引用汇总。devices 限定统计设备；省略时合并全部。</summary>
     Task<ArticleMonitoringSummaryView> SummaryAsync(Guid tenantId, Guid siteId, Guid? articleId,
         DateTimeOffset from, DateTimeOffset to, string? snapshotToken,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null);
 
     /// <summary>分页读取文章引用证据。</summary>
     Task<CursorPage<ArticleMonitoringEvidenceView>> EvidenceAsync(Guid tenantId, Guid siteId,
         Guid? articleId, DateTimeOffset from, DateTimeOffset to, string? cursor, int limit,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default, string? collectionScope = null, string? snapshotToken = null);
 
     /// <summary>读取全品牌引用域名排行（品牌引用域名汇总同一快照母集），并附带每个域名下已登记的有效发布链接计数。</summary>
     /// <param name="tenantId">租户标识。</param>

@@ -42,10 +42,11 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         await connection.OpenAsync(cancellationToken);
         // READ COMMITTED：INSERT ... SELECT 对来源表做一致性读，不加锁，不阻塞提及分析写入。
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
+        int expired;
         await using (var expire = new MySqlCommand(ExpireExhaustedSql, connection, transaction))
         {
             expire.Parameters.AddWithValue("@max", maxAttempts);
-            await expire.ExecuteNonQueryAsync(cancellationToken);
+            expired = await expire.ExecuteNonQueryAsync(cancellationToken);
         }
         await using var insert = new MySqlCommand($"""
             INSERT IGNORE INTO reputation_check_work (release_id, check_id, tenant_id, site_id, status, created_at, updated_at)
@@ -59,6 +60,7 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         insert.Parameters.AddWithValue("@limit", limit);
         var inserted = await insert.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (expired > 0) await new AnalysisStore(database).PublishReadyHistoryReleasesAsync(cancellationToken);
         return inserted;
     }
 
@@ -80,7 +82,9 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         await connection.OpenAsync(cancellationToken);
         await using var command = new MySqlCommand(ExpireExhaustedSql, connection);
         command.Parameters.AddWithValue("@max", maxAttempts);
-        return await command.ExecuteNonQueryAsync(cancellationToken);
+        var expired = await command.ExecuteNonQueryAsync(cancellationToken);
+        if (expired > 0) await new AnalysisStore(database).PublishReadyHistoryReleasesAsync(cancellationToken);
+        return expired;
     }
 
     /// <inheritdoc />
@@ -180,8 +184,10 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         await using (var connection = database.CreateConnection())
         {
             await connection.OpenAsync(cancellationToken);
-            await using var command = new MySqlCommand("""
-                SELECT BIN_TO_UUID(release_id), state, confidence, rationale_code, model_version, evidence_start, evidence_end
+            var hasQuote = await ReputationSchema.ModelQuoteColumnExistsAsync(connection, null, cancellationToken);
+            await using var command = new MySqlCommand($"""
+                SELECT BIN_TO_UUID(release_id), state, confidence, rationale_code, model_version, evidence_start, evidence_end,
+                       {(hasQuote ? "model_quote" : "NULL")}
                 FROM reputation_check_sentiments
                 WHERE check_id = UUID_TO_BIN(@check) AND brand_subject_id = UUID_TO_BIN(@brand) AND input_hash = @hash
                   AND classifier_version = @version AND release_id <> UUID_TO_BIN(@release)
@@ -206,7 +212,8 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
                 reused = new ReputationClassification(ReputationRules.ParseState(reader.GetString(1))!.Value,
                     reader.IsDBNull(2) ? null : (double)reader.GetDecimal(2), reader.GetString(3),
                     reader.IsDBNull(5) ? null : reader.GetInt32(5), reader.IsDBNull(6) ? null : reader.GetInt32(6), [],
-                    ReputationRules.ClassifierVersion, reader.IsDBNull(4) ? null : reader.GetString(4));
+                    ReputationRules.ClassifierVersion, reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(7) ? null : reader.GetString(7));
             }
             var terms = new List<ReputationFactTerm>();
             await using (var termCommand = new MySqlCommand("""
@@ -338,7 +345,26 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
             await done.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
+        await PublishHistoryIfReadyAsync(lease, cancellationToken);
         return true;
+    }
+
+    /// <summary>
+    /// 历史补算 release（064）在口碑到终态后才发布：本版本仍在构建时，每次判定完成或终态失败后再检查一次。
+    /// 非补算或已发布的版本由 AnalysisStore 判定为无需处理。
+    /// </summary>
+    private async Task PublishHistoryIfReadyAsync(ReputationWorkLease lease, CancellationToken cancellationToken)
+    {
+        await using (var connection = database.CreateConnection())
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new MySqlCommand(
+                "SELECT status FROM analysis_releases WHERE id = UUID_TO_BIN(@release) AND site_id = UUID_TO_BIN(@site);", connection);
+            command.Parameters.AddWithValue("@release", lease.ReleaseId.ToString());
+            command.Parameters.AddWithValue("@site", lease.SiteId.ToString());
+            if (await command.ExecuteScalarAsync(cancellationToken) is not "building") return;
+        }
+        await new AnalysisStore(database).TryPublishHistoryReleaseAsync(lease.SiteId, lease.ReleaseId, false, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -378,7 +404,8 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         command.Parameters.AddWithValue("@code", Limit(errorCode, 64));
         command.Parameters.AddWithValue("@worker", workerId);
         command.Parameters.AddWithValue("@version", lease.LeaseVersion);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) > 0 && terminal)
+            await PublishHistoryIfReadyAsync(lease, cancellationToken);
     }
 
     /// <inheritdoc />

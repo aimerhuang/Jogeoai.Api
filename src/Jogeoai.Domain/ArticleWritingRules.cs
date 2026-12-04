@@ -19,7 +19,10 @@ public static class ArticleWritingRules
     /// <summary>判断篇幅档位是否受支持。</summary>
     public static bool IsSupportedLength(string? profile) => profile is not null && LengthProfiles.Contains(profile);
 
-    /// <summary>返回所选类型的正文长度范围；中文按非空白字符，英文按词。</summary>
+    /// <summary>
+    /// 返回所选类型的正文目标长度范围；中文按非空白字符，英文按词。该范围只写进提示词引导模型，
+    /// 不作为硬校验：模型普遍数不准字数，硬卡上下限会让正常文章被反复拒绝。
+    /// </summary>
     public static (int Min, int Max) LengthRange(string language, string profile, string strategy)
     {
         if (language == "en-US")
@@ -32,4 +35,11 @@ public static class ArticleWritingRules
             _ => (1500, 2200)
         };
     }
+
+    /// <summary>
+    /// 返回可接受正文的最低长度：目标下限的一半。低于它视为模型没有完整生成（空答、截断或只写了提纲），
+    /// 触发修复重试；高于目标上限不再拒绝。
+    /// </summary>
+    public static int MinimumAcceptableLength(string language, string profile, string strategy)
+        => LengthRange(language, profile, strategy).Min / 2;
 }

@@ -236,4 +236,32 @@ public sealed class AppInstantSlotRulesTests
             Assert.Equal(AppCycleRules.NominalUtc("20261128T0911", Shanghai),
                 AppCycleRules.SlotDeadlineUtc(key, MonitoringFrequency.TwiceDaily, Friday.AddDays(1), Shanghai));
     }
+
+    // 12-02-app-not-sent-retry-and-coverage R3: the creation floor of a covering task is the bound moved back two periods, so
+    // every task of the current cycle (an instant slot ends at most one period after its next due slot) is at or after it, and
+    // a task left by an earlier cycle under another frequency is before it.
+    [Theory]
+    [InlineData(MonitoringFrequency.Daily, "20261203T0911", "20261201T0911")]
+    [InlineData(MonitoringFrequency.EveryOtherDay, "20261203T0911", "20261129T0911")]
+    [InlineData(MonitoringFrequency.EveryThreeDays, "20261203T0911", "20261127T0911")]
+    [InlineData(MonitoringFrequency.TwiceDaily, "20261203T0911", "20261202T0911")]
+    [InlineData(MonitoringFrequency.TwiceDaily, "20261203T2111", "20261202T2111")]
+    [InlineData(MonitoringFrequency.Weekly, "20261203T0911", "20261119T0911")]
+    public void TheCoverCreationFloorIsTwoPeriodsBeforeTheBound(MonitoringFrequency frequency, string bound, string floor)
+        => Assert.Equal(AppCycleRules.NominalUtc(floor, Shanghai),
+            AppCycleRules.CoverCreatedFromUtc(frequency, AppCycleRules.NominalUtc(bound, Shanghai), Shanghai));
+
+    // Every task of the current cycle is at or after the floor: an instant slot at 08:00 whose deadline is the bound (the
+    // same-day rule pushes it one period past the 09:11 slot) and the regular slot one period before the bound.
+    [Theory]
+    [InlineData(MonitoringFrequency.Daily)]
+    [InlineData(MonitoringFrequency.TwiceDaily)]
+    [InlineData(MonitoringFrequency.EveryOtherDay)]
+    [InlineData(MonitoringFrequency.EveryThreeDays)]
+    public void AnEarlyInstantSlotOfTheCurrentCycleIsNotBeforeTheFloor(MonitoringFrequency frequency)
+    {
+        var instant = Friday.ToDateTime(new TimeOnly(8, 0));
+        var bound = AppCycleRules.InstantDeadlineUtc(instant, Friday, Shanghai, frequency);
+        Assert.True(AppCycleRules.LocalToUtc(instant, Shanghai) >= AppCycleRules.CoverCreatedFromUtc(frequency, bound, Shanghai));
+    }
 }

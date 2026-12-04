@@ -41,18 +41,24 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         {
             "from", "to", "timeZone", "provider", "engine", "country", "locale", "captureMode",
             "evidenceClass", "promptId", "promptVersionId", "tag", "tagMode", "brandedStatus",
-            "aggregationMode", "modelVersion", "modelVersionUnavailable", "subjectId", "competitorId", "status", "snapshotToken"
+            "device", "collectionScope", "aggregationMode", "modelVersion", "modelVersionUnavailable", "subjectId", "competitorId", "status", "snapshotToken"
         };
         allowed.UnionWith(extra);
         foreach (var key in Request.Query.Keys)
             if (!allowed.Contains(key)) throw new CollectorStoreException("INVALID_FILTER", $"不支持的筛选参数：{key}。", 400);
-        RequireSingleChannelSources();
+        var scope = ReadCollectionScope();
+        if (scope is null) RequireSingleChannelSources();
+        var parentToken = One("parentSnapshotToken");
+        var window = One("compareWindow");
+        if ((parentToken is not null && (scope is null || One("snapshotToken") is not null))
+            || (window is not null && (parentToken is null || window != "previous")))
+            throw new CollectorStoreException("INVALID_FILTER", "派生快照需要新版渠道范围与父快照；比较窗口只支持 previous。", 400);
         return new AnalyticsFilterRequest(ParseTime("from"), ParseTime("to"), One("timeZone"),
             Many("provider"), Many("engine"), Many("country"), Many("locale"),
             Many("captureMode"), Many("evidenceClass"), ManyGuid("promptId"),
             ManyGuid("promptVersionId"), Many("tag"), One("tagMode"), One("brandedStatus"),
             One("aggregationMode"), Many("modelVersion"), OptionalBool("modelVersionUnavailable"),
-            MergeIds(ManyGuid("subjectId"), ManyGuid("competitorId")), Many("status"));
+            MergeIds(ManyGuid("subjectId"), ManyGuid("competitorId")), Many("status"), Many("device"), scope, parentToken, window == "previous");
     }
 
     // An explicitly empty captureMode= is an empty list, which the Store reads as "every capture mode". Together with a
@@ -70,11 +76,22 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
                 "captureMode 为空表示全部采集模式，此时 provider 不能为空或包含 app_collector；App 口径请显式传 captureMode=app 与 provider=app_collector。", 400);
     }
 
+    private string? ReadCollectionScope()
+    {
+        if (!Request.Query.TryGetValue("collectionScope", out var value)) return null;
+        if (value.Count != 1) throw new CollectorStoreException("INVALID_FILTER", "collectionScope 只接受单个值。", 400);
+        return AnalyticsCollectionScope.Normalize(value[0]);
+    }
+
     private string? One(string key) => Request.Query.TryGetValue(key, out var values) ? values.FirstOrDefault() : null;
     // 未显式筛选来源时覆盖全部 Provider、采集模式与证据类别；其余旧分析入口仍沿用 Store 的 cloro scraped/observed_surface 默认。
     private AnalyticsFilterRequest AllSourcesFilter(params string[] extra)
     {
         var filter = Filter(extra);
+        // A v2 token already freezes its source selection. Legacy tokens retain the original controller defaults.
+        if (filter.CollectionScope is not null ||
+            One("snapshotToken")?.StartsWith(AnalyticsCollectionScope.SnapshotTokenPrefix, StringComparison.Ordinal) == true)
+            return filter;
         return filter with
         {
             Providers = Request.Query.ContainsKey("provider") ? filter.Providers : AnalyticsSourceDefaults.Providers,
@@ -153,7 +170,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         => Execute(async () =>
         {
             var filter = AllSourcesFilter("cursor", "limit", "search", "mention", "citedDomain", "sentiment", "term",
-                "termPolarity");
+                "termPolarity", "parentSnapshotToken");
             // 不带口碑筛选时仍走原有入口，旧调用的参数与游标作用域保持不变；单独的 termPolarity 也走口碑入口，由其返回 400。
             if (One("sentiment") is null && One("term") is null && One("termPolarity") is null)
                 return await queries.MonitoringRecordsAsync(Tenant(), siteId, filter, One("snapshotToken"), One("cursor"),
@@ -237,7 +254,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [ProducesResponseType(typeof(BrandDashboardView), StatusCodes.Status200OK)]
     public Task<IActionResult> BrandDashboard(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () => await queries.BrandDashboardAsync(Tenant(), siteId,
-            AllSourcesFilter(), One("snapshotToken"), cancellationToken));
+            AllSourcesFilter("parentSnapshotToken", "compareWindow"), One("snapshotToken"), cancellationToken));
 
     /// <summary>品牌概览提问分组（按提问当前所属分组统计，「未分组」在最后），按稳定游标分页。</summary>
     [HttpGet("analytics/brand-dashboard/breakdowns")]
@@ -276,7 +293,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [HttpGet("analytics/prompts")]
     [ProducesResponseType(typeof(AnalyticsPage<PromptPerformanceView>), StatusCodes.Status200OK)]
     public Task<IActionResult> Prompts(Guid siteId, CancellationToken cancellationToken)
-        => Execute(async () => await queries.PromptsAsync(Tenant(), siteId, AllSourcesFilter("cursor", "limit", "sort"),
+        => Execute(async () => await queries.PromptsAsync(Tenant(), siteId, AllSourcesFilter("cursor", "limit", "sort", "parentSnapshotToken", "compareWindow"),
             One("snapshotToken"), One("cursor"), Number("limit", 50), One("sort"), cancellationToken));
 
     /// <summary>查看 Prompt 的历史版本、引擎表现、趋势、运行及证据摘要。</summary>

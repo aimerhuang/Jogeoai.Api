@@ -241,7 +241,8 @@ public interface ICloroAdapter
 /// <param name="Locale">区域语言。</param>
 /// <param name="Country">国家/地区代码。</param>
 /// <param name="ProviderTaskId">本地 Provider Task 标识，用于 key 事件审计；诊断请求为空。</param>
-public sealed record CloroTaskRequest(string Engine, string Prompt, string Locale, string Country, Guid? ProviderTaskId = null);
+/// <param name="Device">Cloro 采集设备；空值为桌面。</param>
+public sealed record CloroTaskRequest(string Engine, string Prompt, string Locale, string Country, Guid? ProviderTaskId = null, string? Device = null);
 
 /// <summary>Cloro Submit 的安全返回值。</summary>
 /// <param name="ExternalTaskId">Cloro 外部任务 ID。</param>

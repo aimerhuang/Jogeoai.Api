@@ -66,6 +66,7 @@ public sealed record MonitoringModelView(string DisplayName, string Provider, st
 /// <param name="AnswerMode">本条回答实际使用的回答模式（快速回答 / 深度思考），与详情取自同一列 visibility_checks.answer_mode；迁移 047 之前的历史回答为空（显示为「历史」）。</param>
 /// <param name="CaptureMode">本条回答保存的采集模式（api、scraped 或 app）；没有保存时为 unknown。渠道不能只由它判断，见 <see cref="Channel"/>。</param>
 /// <param name="ErrorCode">安全的采集错误代码；App 渠道未采集的检测（状态 cancelled）在这里给出未采集原因码。没有错误时为空。</param>
+/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
 public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? CapturedAt,
     string DisplayName, string Provider, string Engine, string? ModelVersion,
     bool ModelVersionUnavailable, string Country, string Locale, string PromptId, string PromptSnapshot,
@@ -74,7 +75,7 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
     long? ProviderRetries, long CitationCount, string QueryAvailability, string DetailsPath,
     string MentionState = "unknown", ResultQualityView? ResultQuality = null,
     CheckBrandMetrics? BrandMetrics = null, ReputationSentimentView? ReputationSentiment = null,
-    AnswerMode? AnswerMode = null, string? CaptureMode = null, string? ErrorCode = null)
+    AnswerMode? AnswerMode = null, string? CaptureMode = null, string? ErrorCode = null, string? Device = null)
 {
     /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
@@ -113,9 +114,11 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
 /// <param name="CaptureMode">本条回答保存的采集模式（api、scraped 或 app），与列表行取值一致；没有保存时为 unknown。渠道不能只由它判断，见 <see cref="Channel"/>。</param>
 /// <param name="App">App 回答的采集环境与引用读取情况（不含账号代号）；不是 App 回答、或记录尚未到达快照时为空。</param>
 /// <param name="SourcesWithoutUrl">
-/// App 回答里没有可用 URL 的引用来源，按界面上的顺序排列；它们不在 citations 里，也不进入任何引用统计。
+/// App 回答里没有可用 URL 的引用来源，按界面上的顺序排列；它们计入新版有来源回答覆盖，且不进入域名和 URL 排名。
 /// 因元数据 16 KB 上限被截断时 app.sourcesWithoutUrlTruncated 为 true。不是 App 回答、或记录尚未到达快照时为空。
 /// </param>
+/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
+/// <param name="WebCitationsTotal">国内网页明确公布的来源总数；和返回的链接条数可用于区分部分来源，未公布时为空。</param>
 public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid RunId,
     Guid PromptId, string PromptSnapshot, string Provider, string Engine, string? ModelVersion,
     string? Country, string? Locale, string Status, bool AnswerPresent, VisibilityAnswer? Answer,
@@ -126,7 +129,8 @@ public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid 
     ResultQualityView? ResultQuality = null, bool ModelVersionUnavailable = true,
     CheckBrandMetrics? BrandMetrics = null, ReputationSentimentView? ReputationSentiment = null,
     AnswerMode? AnswerMode = null, string? CaptureMode = null, AppAnswerView? App = null,
-    IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl = null)
+    IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl = null, string? Device = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? WebCitationsTotal = null)
 {
     /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);

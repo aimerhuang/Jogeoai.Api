@@ -73,6 +73,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 // There is no delete endpoint for plans, so the message must not suggest deleting one.
                 throw new CollectorStoreException("SCHEDULE_LIMIT_REACHED", $"每个品牌最多 {limit} 个自定义采集计划，请修改并复用已有计划。", 409);
         }
+        if (!automatic)
+            await ValidateNewAndroidTargetsAsync(connection, tx, definition.Selection.Targets, [], cancellationToken);
         await EnsureSelectionOwnerAsync(connection, tx, command.TenantId, command.SiteId, definition.Selection, cancellationToken);
         if (!await AreTargetsEnabledAsync(connection, tx, command.TenantId, command.SiteId,
                 definition.Selection.Targets, cancellationToken))
@@ -184,6 +186,10 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         // CreateCoreAsync this is the first pass in C#; MySQL compares the updated row itself before the commit below.
         var renamed = !automatic && command.Name is not null && definition.Name != old.Name;
         if (renamed && PromptMonitoringIdentity.IsReservedScheduleName(definition.Name)) throw NameReserved();
+        // Android targets already in the plan are kept, also when a paused plan resumes (as with closed api / app channels,
+        // the slot trims them at run time through CollectionChannelRules.Trim); only newly selected ones are refused.
+        if (!automatic && command.Selection is not null)
+            await ValidateNewAndroidTargetsAsync(connection, tx, definition.Selection.Targets, old.Selection.Targets, cancellationToken);
         // A stale Prompt or Target must not prevent an operator from pausing a plan.
         if (definition.Enabled || command.Selection is not null)
         {
@@ -289,6 +295,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             var slotSelection = due.SelectionJson;
             var planSelection = due.SelectionJson;
             string? skip = null;
+            string? slotMessage = null;
             if (PromptMonitoringIdentity.SlotKind(due.Name) is { } kind)
             {
                 var previous = ReadSelection(due.SelectionJson);
@@ -300,8 +307,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 var prompts = await AutomaticMonitoringSelection.Prompts(connection, tx, due.TenantId, due.SiteId, cancellationToken);
                 // Frequency is decided by the slot's original local date (brand time zone), not by the materialization time.
                 var slotDate = AutomaticMonitoringSelection.SlotLocalDate(window.LocalSlotKey);
-                var plan = AutomaticMonitoringSelection.PlanSlot(kind, reference, prompts, targets, slotDate, window.LatestDueAt);
+                var exclusion = targets.Any(t => CloroDeviceRules.IsAndroid(t.Value.Device))
+                    ? await ModelVisibilityStore.ReadExclusionAsync(connection, tx, cancellationToken) : null;
+                var plan = AutomaticMonitoringSelection.PlanSlot(kind, reference, prompts, targets, slotDate, window.LatestDueAt, exclusion);
                 skip = plan.SkipCode;
+                slotMessage = plan.ChannelMessage;
                 planSelection = JsonSerializer.Serialize(plan.Current, SnapshotJson);
                 var selected = plan.Selected;
                 // Main slot only: prompt × cell pairs already instantly collected on the slot's local day (pending, running or
@@ -315,7 +325,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                     if (collected.Count > 0)
                     {
                         var remaining = MonitoringMatrix.Without(selected, collected);
-                        if (MonitoringMatrix.CountChecks(remaining) == 0) skip = AutomaticMonitoringSelection.AlreadyCollectedCode;
+                        if (MonitoringMatrix.CountChecks(remaining) == 0)
+                        {
+                            skip = AutomaticMonitoringSelection.AlreadyCollectedCode;
+                            slotMessage = null;
+                        }
                         else selected = remaining;
                     }
                 }
@@ -323,12 +337,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             }
             // App plan or App evening plan slot (design 4.1): planned by its own rules and never by the main / night branch
             // above. A skipped slot is final; a due slot stays pending for ProcessSlotAsync, which never builds an API run for it.
-            string? appSkipMessage = null;
             if (PromptMonitoringIdentity.AppSlotKind(due.Name) is { } appKind)
             {
                 (slotSelection, skip) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
                     AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken, appKind);
-                appSkipMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip);
+                slotMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip);
             }
             await using (var insert = Command(connection, tx, """
                 INSERT INTO schedule_slots
@@ -342,7 +355,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 insert.Parameters.AddWithValue("@key", window.LocalSlotKey);
                 insert.Parameters.AddWithValue("@selection", slotSelection);
                 insert.Parameters.AddWithValue("@skip", skip);
-                insert.Parameters.AddWithValue("@message", appSkipMessage ?? skip switch
+                insert.Parameters.AddWithValue("@message", slotMessage ?? skip switch
                 {
                     null => null,
                     AutomaticMonitoringSelection.NotDueCode => "本时隙没有按采集频率到期的监控目标，未提交，也未预留积分。",
@@ -416,8 +429,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         Guid scheduleId;
         string keyPart;
         CollectionScheduleSelection selection;
+        string? plannedChannelMessage;
         await using (var lockSlot = Command(connection, tx, """
-            SELECT BIN_TO_UUID(schedule_id), local_slot_key, selection_snapshot
+            SELECT BIN_TO_UUID(schedule_id), local_slot_key, selection_snapshot, skip_message
             FROM schedule_slots WHERE id=UUID_TO_BIN(@slot) AND status='pending' AND run_id IS NULL
             FOR UPDATE SKIP LOCKED;
             """))
@@ -428,6 +442,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             scheduleId = Guid.Parse(reader.GetString(0));
             keyPart = reader.GetString(1);
             selection = ReadSelection(reader.GetString(2));
+            // A pending main/night slot can carry the channel note from freezing its Android-free selection.
+            plannedChannelMessage = reader.IsDBNull(3) ? null : reader.GetString(3);
         }
         Guid tenantId;
         Guid siteId;
@@ -497,20 +513,23 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         var command = SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, selection);
         try
         {
-            // 057: models disabled system-wide, read in this transaction without the process cache (a plain consistent read: no
-            // lock, so the site → slot → schedule lock order is unchanged). Every reservation below follows this read.
-            var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, tx, cancellationToken);
+            // 057 / 060: models disabled system-wide and closed collection channels, read in this transaction without the process
+            // cache (plain consistent reads: no lock, so the site → slot → schedule lock order is unchanged). Every reservation
+            // below follows this read.
+            var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, cancellationToken);
             // A committed Run is linked even if the plan, site, or tenant was disabled after a crash.
             var existing = await FindSlotRunAsync(runs, command, tenantId, siteId, scheduleId, scheduleName, keyPart, selection,
-                cancellationToken, disabled);
+                cancellationToken, exclusion);
             if (existing is not null)
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "completed", existing, cancellationToken);
+                await FinishSlotAsync(connection, tx, slot.Id, "completed", existing, cancellationToken,
+                    plannedChannelMessage is null ? null : CollectionChannelRules.TargetsSkippedCode, plannedChannelMessage);
                 await tx.CommitAsync(cancellationToken);
                 return true;
             }
+            var activeTargets = CollectionChannelRules.WithoutExcluded(selection, exclusion.CloroAndroidOnly).Targets;
             if (!enabled || !await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken)
-                || !await AreTargetsEnabledAsync(connection, tx, tenantId, siteId, selection.Targets, cancellationToken))
+                || activeTargets.Count > 0 && !await AreTargetsEnabledAsync(connection, tx, tenantId, siteId, activeTargets, cancellationToken))
             {
                 await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken,
                     "SCHEDULE_DISABLED", "监控计划、品牌或目标已停用。");
@@ -534,10 +553,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 await tx.CommitAsync(cancellationToken);
                 return false;
             }
-            // 057: targets of models disabled system-wide leave the frozen selection first, before the provider availability
-            // check below, so a disabled model whose connection is off never skips the whole slot as TARGET_UNAVAILABLE. The
-            // rest runs normally (completed with the MODEL_TARGETS_SKIPPED note); nothing left skips as MONITORING_SELECTION_EMPTY.
-            var visibility = ModelVisibilityRules.Trim(selection, disabled);
+            // 057 / 060: targets of models disabled system-wide, then targets of closed channels (including Cloro Android), leave the frozen selection first, before the provider availability
+            // check below, so an excluded target whose connection is off never skips the whole slot as TARGET_UNAVAILABLE. The
+            // rest runs normally (completed with the MODEL_TARGETS_SKIPPED / CHANNEL_TARGETS_SKIPPED note); nothing left skips as
+            // MONITORING_SELECTION_EMPTY.
+            var visibility = CollectionChannelRules.Trim(selection, exclusion);
             if (visibility.SkipCode is { } emptyCode)
             {
                 await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken, emptyCode, visibility.SkipMessage);
@@ -560,8 +580,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             // If either transaction is interrupted, the pending slot retries its frozen request (FindSlotRunAsync accepts the
             // Run under either the full or the Cloro-trimmed request).
             var run = await runs.CreateRunAsync(command, cancellationToken);
-            // A completed slot keeps a note code when disabled models or Cloro targets were dropped; only 'skipped' slots are read as skips.
-            var note = SlotNote(visibility, preflight.Note);
+            // A completed slot keeps a note code when disabled models, closed channels or Cloro targets were dropped; only 'skipped'
+            // slots are read as skips.
+            var note = SlotNote(visibility, preflight.Note, plannedChannelMessage);
             await FinishSlotAsync(connection, tx, slot.Id, "completed", run.RunId, cancellationToken, note?.Code, note?.Message);
             await tx.CommitAsync(cancellationToken);
             return true;
@@ -685,27 +706,30 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         => string.Equals(target.Provider, AnswerProviderDefinition.Cloro.Provider, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
-    /// The note left on a completed slot: the disabled-model note (<see cref="ModelVisibilityRules.TargetsSkippedCode"/>), the Cloro
-    /// note (<see cref="CloroTargetsSkippedCode"/>), or both messages under the Cloro code when both trimmed the selection.
+    /// The note left on a completed slot: the exclusion note (<see cref="ModelVisibilityRules.TargetsSkippedCode"/>, or
+    /// <see cref="CollectionChannelRules.TargetsSkippedCode"/> when a closed channel was dropped, see <see cref="CollectionChannelRules.Trim"/>),
+    /// the Cloro note (<see cref="CloroTargetsSkippedCode"/>), or both messages under the Cloro code when both trimmed the selection.
     /// </summary>
-    internal static (string Code, string Message)? SlotNote(ModelSelectionTrim visibility, (string Code, string Message)? preflightNote)
+    internal static (string Code, string Message)? SlotNote(ModelSelectionTrim visibility, (string Code, string Message)? preflightNote,
+        string? plannedChannelMessage = null)
     {
-        if (visibility.NoteCode is not { } code) return preflightNote;
-        return preflightNote is { } cloro ? (cloro.Code, visibility.NoteMessage + cloro.Message) : (code, visibility.NoteMessage!);
+        var code = preflightNote?.Code ?? (plannedChannelMessage is null ? visibility.NoteCode : CollectionChannelRules.TargetsSkippedCode);
+        return code is null ? null : (code, visibility.NoteMessage + plannedChannelMessage + preflightNote?.Message);
     }
 
     // A committed slot Run was created from the full frozen request or from a trimmed one: without the targets of models disabled
-    // system-wide (057) and/or without the Cloro targets (when the pool was exhausted at the time). Either may have changed since,
-    // so a hash mismatch on the full request retries each trimmed request under the unchanged idempotency key. A model whose
-    // visibility changed between the crash and the retry cannot be matched; the slot then ends as RUN_IDEMPOTENCY_CONFLICT.
+    // system-wide (057) or of closed channels (060), and/or without the Cloro targets (when the pool was exhausted at the time).
+    // Either may have changed since, so a hash mismatch on the full request retries each trimmed request under the unchanged
+    // idempotency key. A model or channel whose switch changed between the crash and the retry cannot be matched; the slot then
+    // ends as RUN_IDEMPOTENCY_CONFLICT.
     internal static async Task<Guid?> FindSlotRunAsync(ICloroVisibilityStore runs, CreateCloroVisibilityRunCommand command, Guid tenantId,
         Guid siteId, Guid scheduleId, string scheduleName, string keyPart, CollectionScheduleSelection selection, CancellationToken ct,
-        IReadOnlySet<string>? disabled = null)
+        CollectionExclusion? exclusion = null)
     {
         try { return await runs.GetExistingRunByKeyAsync(command, ct); }
         catch (CollectorStoreException exception) when (exception.Code == "RUN_IDEMPOTENCY_CONFLICT")
         {
-            var visible = ModelVisibilityRules.WithoutDisabled(selection, disabled);
+            var visible = CollectionChannelRules.WithoutExcluded(selection, exclusion);
             var seen = new HashSet<string>(StringComparer.Ordinal) { CollectionIdentity.SelectionHash(selection) };
             var candidates = new[] { visible, MonitoringMatrix.WithoutTargets(selection, IsCloroTarget), MonitoringMatrix.WithoutTargets(visible, IsCloroTarget) }
                 .Where(candidate => seen.Add(CollectionIdentity.SelectionHash(candidate))).ToArray();
@@ -917,15 +941,16 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             }
             // Keep the answer mode (default folded to null, unsupported → 400 ANSWER_MODE_UNSUPPORTED); fast and deep of
             // one engine are two targets with different keys.
-            targets.Add(AnswerModeRules.Normalize(new CloroVisibilityTarget(definition.Provider, engine, locale, country, "{}", target.AnswerMode)));
+            targets.Add(AnswerModeRules.Normalize(new CloroVisibilityTarget(definition.Provider, engine, locale, country, "{}", target.AnswerMode,
+                CloroDeviceRules.Normalize(definition.Provider, engine, target.Device))));
         }
-        if (targets.Select(t => $"{t.Provider}|{t.Engine}|{t.Country}|{t.Locale ?? ""}|{t.AnswerMode ?? ""}").Distinct(StringComparer.Ordinal).Count() != targets.Count)
+        if (targets.Select(CollectionIdentity.TargetKey).Distinct(StringComparer.Ordinal).Count() != targets.Count)
             throw Bad("DUPLICATE_TARGET", "同一目标不可重复选择。");
         // The mode is the last sort key, so selections with default modes only keep their historical order and hash.
         var normalizedSelection = new CollectionScheduleSelection(selection.PromptIds.Order().ToArray(),
             targets.OrderBy(t => t.Provider, StringComparer.Ordinal).ThenBy(t => t.Engine, StringComparer.Ordinal)
                 .ThenBy(t => t.Country, StringComparer.Ordinal).ThenBy(t => t.Locale, StringComparer.Ordinal)
-                .ThenBy(t => t.AnswerMode ?? "", StringComparer.Ordinal).ToArray(), selection.SampleCount);
+                .ThenBy(t => t.AnswerMode ?? "", StringComparer.Ordinal).ThenBy(t => t.Device, StringComparer.Ordinal).ToArray(), selection.SampleCount);
         if (scoped)
         {
             if (!MonitoringMatrix.TryNormalizePromptTargets(selection.PromptTargets, normalizedSelection.PromptIds,
@@ -970,9 +995,30 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             throw new CollectorStoreException("RESOURCE_NOT_FOUND", "所选 Prompt 不存在、未启用或不属于当前站点。", 404);
     }
 
+    // Existing selections stay editable, and a paused plan stays resumable, while the switch is closed: Android targets
+    // already in the plan are kept (the slot trims them), only Android targets new to the plan are refused.
+    private static async Task ValidateNewAndroidTargetsAsync(MySqlConnection connection, MySqlTransaction tx,
+        IReadOnlyList<CloroVisibilityTarget> targets, IReadOnlyList<CloroVisibilityTarget> previous, CancellationToken ct)
+    {
+        var added = NewAndroidTargets(targets, previous);
+        if (added.Length == 0) return;
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, ct);
+        if (exclusion.CloroAndroidDisabled)
+            throw CollectionChannelRules.NewlyEnabledError(added.Select(t => ((string?)t.Engine, (string?)t.Provider, t.Device)),
+                exclusion)!;
+    }
+
+    /// <summary>Android targets of <paramref name="targets"/> whose target key is not already in <paramref name="previous"/>.</summary>
+    internal static CloroVisibilityTarget[] NewAndroidTargets(IReadOnlyList<CloroVisibilityTarget> targets,
+        IReadOnlyList<CloroVisibilityTarget> previous)
+        => targets.Where(t => CloroDeviceRules.IsAndroid(t.Device))
+            .ExceptBy(previous.Select(CollectionIdentity.TargetKey), CollectionIdentity.TargetKey).ToArray();
+
     private static async Task<bool> AreTargetsEnabledAsync(MySqlConnection connection, MySqlTransaction tx,
         Guid tenantId, Guid siteId, IReadOnlyList<CloroVisibilityTarget> targets, CancellationToken ct)
     {
+        if (targets.Any(t => CloroDeviceRules.IsAndroid(t.Device)))
+            await DeviceSchema.RequireAsync(connection, tx, ct);
         var keys = targets.Select(CollectionIdentity.TargetKey).ToArray();
         await using var sql = Command(connection, tx, $"""
             SELECT target_key FROM site_targets

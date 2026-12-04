@@ -37,6 +37,50 @@ public sealed class AppResultContractTests
     }
 
     [Fact]
+    public void SearchEvidenceRequiresConsistentPayloadAndPreservesLegacyCompatibility()
+    {
+        var valid = Command();
+        AssertInvalid(valid with { QueryAvailability = "empty" });
+        AssertInvalid(valid with { QueryAvailability = "available", SearchQueries = [] });
+        AssertInvalid(valid with { QueryAvailability = "empty", SearchQueries = null });
+        AssertInvalid(valid with { QueryAvailability = "other", SearchQueries = null });
+        Assert.Equal("available", AppResultRules.Validate(valid with { QueryAvailability = "available" }).QueryAvailability);
+        foreach (var status in new[] { "empty", "unreadable", "not_exposed", "unknown", null })
+            Assert.Equal(status, AppResultRules.Validate(valid with { QueryAvailability = status, SearchQueries = [] }).QueryAvailability);
+        var (links, app) = AppCollectorPoolStore.AppMetadata(valid with { QueryAvailability = "available", CitationsPartial = true },
+            "device", "private", 1, 16000);
+        using var metadata = JsonDocument.Parse(app);
+        Assert.Equal("available", metadata.RootElement.GetProperty("queryAvailability").GetString());
+        var decoded = AppAnswerMetadataCodec.Decode("{\"app\":" + app + "}");
+        Assert.True(decoded.App!.CitationsPartial);
+        Assert.Single(decoded.SourcesWithoutUrl!);
+        Assert.Single(links);
+    }
+
+    [Fact]
+    public void AcceptedSubmissionCompletesOnlyObservedQueriesAndValidLinkedSources()
+    {
+        var raw = CollectorEvidenceRecovery.Decode("app_collector", """
+            [{"url":"https://news.test/a","title":"甲"},{"url":"https://news.test/a","title":"甲"},{"url":null,"title":"乙","site":"报社","list":"cited"}]
+            """, """{"citationsStatus":"read","searchState":{"webSearch":"on","searchQueries":["词甲","词乙"]}}""");
+        Assert.Equal("available", raw.QueryAvailability);
+        Assert.Equal(["词甲", "词乙"], raw.CompleteQueries(["词甲"]));
+        var links = new List<AnalysisCitationView> { new("https://news.test/a", "news.test", "甲", 1) };
+        raw.CompleteCitations(links);
+        Assert.Single(links);
+        Assert.Equal("报社", Assert.Single(raw.UnlinkedSources).Site);
+        Assert.Equal(3, raw.App!.CitationsTotal);
+        Assert.Equal("unknown", CollectorEvidenceRecovery.Decode("app_collector", null,
+            """{"searchState":{"searchQueries":[]}}""").QueryAvailability);
+        Assert.Equal("empty", CollectorEvidenceRecovery.Decode("app_collector", null,
+            """{"searchState":{"searchQueries":[],"queryAvailability":"empty"}}""").QueryAvailability);
+        var web = CollectorEvidenceRecovery.Decode("domestic_collector", """[{"Url":"https://site.test/a","Title":"原文","Position":3}]""",
+            """{"searchState":{"searchQueries":["unverified provider metadata"]}}""");
+        Assert.Equal(3, Assert.Single(web.LinkedSources).Position);
+        Assert.Empty(web.Queries);
+    }
+
+    [Fact]
     public void TheRequestBindsFromTheContractFieldNamesAndTheResponseWritesSampleIdAsNull()
     {
         var request = JsonSerializer.Deserialize<AppResultRequest>($$"""
@@ -147,6 +191,9 @@ public sealed class AppResultContractTests
         AppResultCommand One(AppResultCitation citation) => valid with { Citations = [citation] };
         AppResultRules.Validate(One(new(new string('题', 512), new string('s', 255), "https://a.example/" + new string('u', 2030), "list_2")));
         foreach (var title in new[] { "", "   ", null, new string('题', 513) }) AssertInvalid(One(new(title!, null, null, null)));
+        Assert.Null(AppResultRules.Validate(One(new(null, "日报", null, null))).Citations[0].Title);
+        Assert.Null(AppResultRules.Validate(One(new(null, null, "https://a.example/article", null))).Citations[0].Title);
+        AssertInvalid(One(new(null, null, "weixin://internal", null)));
         AssertInvalid(One(new("T", new string('s', 256), null, null)));
         AssertInvalid(One(new("T", null, "https://a.example/" + new string('u', 2031), null)));
         foreach (var list in new[] { "Cited", "1st", "a-b", new string('l', 21) }) AssertInvalid(One(new("T", null, null, list)));
@@ -254,7 +301,7 @@ public sealed class AppResultContractTests
         Assert.Equal(new[] { ("https://www.sspai.com/post/1?x=1", "sspai.com", "带链接"), ("http://news.example.com/a", "news.example.com", "第二个链接") }, withUrl);
         var app = JsonSerializer.Deserialize<JsonElement>(json);
         Assert.Equal(["deviceId", "androidVersion", "appPackage", "appVersion", "accountLabel", "webSearch", "deepThinking", "citationsStatus",
-            "citationsIssue", "citationsTotal", "citationsWithUrl", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "screenshotSha256", "promptRuleVersion"],
+            "citationsIssue", "queryAvailability", "citationsPartial", "citationsTotal", "citationsWithUrl", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "screenshotSha256", "promptRuleVersion"],
             app.EnumerateObject().Select(member => member.Name));
         // implement 7.2: the block says explicitly whether the list of URL-less sources was cut; here all four are kept.
         Assert.Equal(JsonValueKind.False, app.GetProperty(AppAnswerMetadataCodec.TruncatedMember).ValueKind);
@@ -345,10 +392,10 @@ public sealed class AppResultContractTests
     public void TheUrlRuleIsTheWebIntakesRule(string value)
     {
         var web = typeof(DomesticCollectorStore).GetMethod("NormalizeUrl", BindingFlags.NonPublic | BindingFlags.Static)!;
-        Assert.Equal(((string, string)?)web.Invoke(null, [value]), AppCollectorPoolStore.NormalizeCitationUrl(value));
+        Assert.Equal(((string, string)?)web.Invoke(null, [value]), AppResultRules.NormalizeCitationUrl(value));
         var tooLong = "https://example.com/" + new string('a', 731);
-        Assert.Equal(((string, string)?)web.Invoke(null, [tooLong]), AppCollectorPoolStore.NormalizeCitationUrl(tooLong));
-        Assert.Null(AppCollectorPoolStore.NormalizeCitationUrl(tooLong));
-        Assert.NotNull(AppCollectorPoolStore.NormalizeCitationUrl(tooLong[..750]));
+        Assert.Equal(((string, string)?)web.Invoke(null, [tooLong]), AppResultRules.NormalizeCitationUrl(tooLong));
+        Assert.Null(AppResultRules.NormalizeCitationUrl(tooLong));
+        Assert.NotNull(AppResultRules.NormalizeCitationUrl(tooLong[..750]));
     }
 }

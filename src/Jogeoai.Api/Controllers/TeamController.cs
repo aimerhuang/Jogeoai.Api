@@ -24,15 +24,18 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <param name="engine">可选引擎；省略时统计全部。</param>
     /// <param name="siteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="device">设备筛选：desktop 或 android，省略时统计全部设备。</param>
+    /// <param name="collectionScope">实际采集渠道 all、app、api 或 web。</param>
     [HttpGet("summary")]
     [ProducesResponseType(typeof(TeamSummaryView), StatusCodes.Status200OK)]
     public Task<IActionResult> Summary([FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? timeZone,
-        [FromQuery] string? provider, [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default)
+        [FromQuery] string? provider, [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default,
+        [FromQuery] string? device = null, [FromQuery] string? collectionScope = null)
         => Execute(async () =>
         {
             var user = RequireUser();
             var request = new TeamSummaryRequest(ParseTime(from, "from"), ParseTime(to, "to"),
-                string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(), provider, engine, siteId);
+                string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(), provider, engine, siteId, device, AnalyticsCollectionScope.Normalize(collectionScope));
             return Ok(await summary.SummaryAsync(user.TenantId, user.UserId, request, cancellationToken));
         });
 

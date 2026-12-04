@@ -98,11 +98,17 @@ public sealed class CitationDomainApiDocumentationTests(ITestOutputHelper output
                 Assert.Contains(parameter.GetProperty("description").GetString()!, character => character is >= '一' and <= '鿿');
                 Assert.Equal(name != "engine", parameter.TryGetProperty("required", out var required) && required.GetBoolean());
             }
-            // 三个原有参数加 App 渠道任务（11-16）新增的可选 channel。
-            Assert.Equal(4, urlPrompts.GetProperty("parameters").EnumerateArray().Count(p => p.GetProperty("in").GetString() == "query"));
+            // URL 问题下钻同时接受渠道与设备筛选。
+            Assert.Equal(6, urlPrompts.GetProperty("parameters").EnumerateArray().Count(p => p.GetProperty("in").GetString() == "query"));
             // 引用域名汇总一族的六个入口都有可选的 channel：枚举只有 api 与 app，带中文说明。
             foreach (var suffix in new[] { "", "/domains", "/evidence", "/urls", "/domain-detail", "/url-prompts" })
             {
+                var device = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
+                    .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "device");
+                Assert.Equal(["desktop", "android"], device.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(v => v.GetString()));
+                var scope = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
+                    .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "collectionScope");
+                Assert.Equal(["all", "app", "api", "web"], scope.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(v => v.GetString()));
                 var channel = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
                     .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "channel");
                 Assert.False(channel.TryGetProperty("required", out var channelRequired) && channelRequired.GetBoolean());
@@ -168,6 +174,7 @@ public sealed class CitationDomainApiDocumentationTests(ITestOutputHelper output
             foreach (var schema in new[] { "MonitoringRecordView", "MonitoringAnswerDetailView", "CloroVisibilityCheckView" })
             {
                 Assert.True(schemas.GetProperty(schema).GetProperty("properties").TryGetProperty("resultQuality", out _));
+                Assert.Contains("Cloro", swaggerSchemas.GetProperty(schema).GetProperty("properties").GetProperty("device").GetProperty("description").GetString());
                 var qualityProperty = swaggerSchemas.GetProperty(schema).GetProperty("properties").GetProperty("resultQuality");
                 Assert.Contains(qualityProperty.GetProperty("description").GetString()!, character => character is >= '\u4e00' and <= '\u9fff');
             }

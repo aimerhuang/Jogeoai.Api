@@ -2,6 +2,32 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-03 本机服务与迁移核对
+
+本次只读核对本机 5260、Worker 和 Compose 开发库 `jogeoai`（MySQL 8.4.11）。`curl` 请求 `/health/live`、`/health/ready` 均返回 200；`docker compose ps --status running --services` 列出 `mysql`，进程表中可见本仓库的 Worker。
+
+| 迁移 | 本机查到的结构 |
+|---|---|
+| 054 · App 设备状态 | `collector_app_nodes` 有 `process_run_id`、`process_started_at`、`device_detail_supported`，`collector_app_devices` 有 `detail_state`、`detail_changed_at`。 |
+| 061 · 公开博客 | 未查到 `blog_articles`、`blog_images` 两张表。 |
+| 062 · Cloro 设备 | 三张表的 `device` 列与四个 CHECK 均在，团队默认单元格主键为 `(tenant_id, provider, engine, answer_mode, device)`，渠道表中有 `cloro_android` 行。 |
+| 063 · 安卓历史回填 | 未查到一次性标记表 `cloro_android_rollout`。 |
+| 064 · 历史补算批次 | `analytics_history_batches`、`analytics_history_batch_items` 两表均在。 |
+
+12 月 2 日的记录包含执行 062、重启 API 和 Worker，以及从运行中的 API 读到两个 Google 引擎安卓目标的结果。付费 Cloro 冒烟、AI Mode 移动浏览器身份、真实首个到期时隙与账单仍待验证。见[部署凭证](../.trellis/tasks/12-02-cloro-web-android-channel/verification.md)和[设备发布顺序](cloro-device.md)。
+
+复核数据库时，在仓库根目录使用下列只读查询入口。表结构与约束分别对照 [054](../db/migrations/054_app_device_status.sql) 和 [062](../db/migrations/062_cloro_device.sql)。
+
+```bash
+docker compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysql --batch --skip-column-names -u "$MYSQL_USER" "$MYSQL_DATABASE"' <<'SQL'
+SELECT DATABASE(), VERSION();
+SELECT table_name FROM information_schema.tables
+ WHERE table_schema = DATABASE() AND table_name IN
+ ('blog_articles','blog_images','cloro_android_rollout','analytics_history_batches','analytics_history_batch_items')
+ ORDER BY table_name;
+SQL
+```
+
 ## 2026-11-27 安全修复的本机验证
 
 记录时间：2026-11-27 约 22:10（Asia/Taipei）。范围是当天六个安全子任务（受信转发头、采集接口鉴权前开销、知识库摄取重领上限与解析预算、品牌研究额度与公平领取、手动采集与采集计划计费、App 绑定审批与节点设备上限）的隔离库测试、迁移 052 和本机运行态核对；不是全项目功能验收或发布。

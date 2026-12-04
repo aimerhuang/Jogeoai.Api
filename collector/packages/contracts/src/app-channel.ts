@@ -292,6 +292,15 @@ export type AppFailureResponse = z.infer<typeof appFailureResponseSchema>;
 // ---- §9.6 POST results
 
 const sourceListLabel = z.string().regex(/^[a-z][a-z0-9_]{0,19}$/u);
+export const appQueryAvailabilitySchema = z.enum([
+  "available",
+  "empty",
+  "not_exposed",
+  "unreadable",
+  "unknown",
+]);
+export type AppQueryAvailability = z.infer<typeof appQueryAvailabilitySchema>;
+
 const visibleState = z.enum(["on", "off", "unknown"]);
 export const APP_RESULT_LIMITS = {
   answerBytes: 1024 * 1024,
@@ -303,14 +312,38 @@ export const APP_RESULT_LIMITS = {
   searchQueries: 32,
   searchQueryChars: 500,
 } as const;
+// A source without a name must still identify a publicly usable link.
+export function isUsableAppSourceUrl(value: string | null): boolean {
+  if (!value) return false;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.replace(/\.$/u, "");
+    return (
+      ["http:", "https:"].includes(url.protocol) &&
+      !url.username &&
+      !url.password &&
+      url.href.length <= 750 &&
+      host.includes(".") &&
+      !/^[0-9.]+$/u.test(host) &&
+      !/\.(?:local|localhost|internal|intranet|invalid)$/iu.test(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
 export const appResultCitationSchema = z
   .object({
-    title: z.string().trim().min(1).max(APP_RESULT_LIMITS.titleChars),
+    title: z.string().trim().min(1).max(APP_RESULT_LIMITS.titleChars).nullish().default(null),
     site: z.string().max(APP_RESULT_LIMITS.siteChars).nullable(),
     url: z.string().max(APP_RESULT_LIMITS.urlChars).nullable(),
     list: sourceListLabel.nullable(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (source) => !!source.title || !!source.site?.trim() || isUsableAppSourceUrl(source.url),
+    "source needs a title, site or public URL",
+  );
 export const appResultSubmissionSchema = z
   .object({
     nodeId,
@@ -322,6 +355,7 @@ export const appResultSubmissionSchema = z
     completedAt: utcInstant,
     answerText: z.string().refine((value) => value.trim().length > 0, "must not be blank"),
     citations: z.array(appResultCitationSchema).max(APP_RESULT_LIMITS.citations),
+    citationsPartial: z.boolean().optional(),
     citationsStatus: z.enum(["read", "absent", "unreadable", "not_declared"]),
     citationsIssue: z
       .string()
@@ -331,6 +365,7 @@ export const appResultSubmissionSchema = z
       .object({
         webSearch: visibleState,
         deepThinking: visibleState,
+        queryAvailability: appQueryAvailabilitySchema.optional(),
         searchQueries: z
           .array(z.string().trim().min(1).max(APP_RESULT_LIMITS.searchQueryChars))
           .max(APP_RESULT_LIMITS.searchQueries)
@@ -358,6 +393,17 @@ export const appResultSubmissionSchema = z
   })
   .strict()
   .superRefine((value, context) => {
+    const state = value.searchState;
+    if (
+      state?.queryAvailability !== undefined &&
+      ((state.queryAvailability === "available") !== (state.searchQueries?.length ?? 0) > 0 ||
+        (state.queryAvailability === "empty" && state.searchQueries === null))
+    )
+      context.addIssue({
+        code: "custom",
+        path: ["searchState", "queryAvailability"],
+        message: "inconsistent with the observed queries",
+      });
     if ((value.citationsStatus === "unreadable") !== (value.citationsIssue !== null))
       context.addIssue({
         code: "custom",

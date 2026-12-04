@@ -24,7 +24,7 @@ public sealed class ModelVisibilityLimitTests
         Assert.Null(ManagementStore.BrandHiddenLimitError(max - 2, 2));
         var error = ManagementStore.BrandHiddenLimitError(max - 1, 2);
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (error!.Code, error.StatusCode));
-        Assert.Contains("含 2 个已在全系统停用", error.Message);
+        Assert.Contains("含 2 个因模型停用或渠道关闭", error.Message);
         Assert.StartsWith("每日监控", error.Message);
     }
 
@@ -38,7 +38,7 @@ public sealed class ModelVisibilityLimitTests
         var error = ManagementStore.TeamHiddenLimitError(Many(max - 2, () => Api()), Many(3, () => Api("gemini")));
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (error!.Code, error.StatusCode));
         Assert.StartsWith("团队默认监控配置", error.Message);
-        Assert.Contains("含 3 个已在全系统停用、暂时隐藏但仍保留的单元格", error.Message);
+        Assert.Contains("含 3 个因模型停用或渠道关闭而暂时隐藏、仍保留的单元格", error.Message);
     }
 
     [Fact]

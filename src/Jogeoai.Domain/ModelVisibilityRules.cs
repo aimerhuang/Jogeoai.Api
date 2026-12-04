@@ -7,7 +7,7 @@ namespace Jogeoai.Domain;
 /// <param name="Selection">剔除后的冻结选择。</param>
 /// <param name="SkipCode">全部被剔除时的跳过代码（MONITORING_SELECTION_EMPTY）。</param>
 /// <param name="SkipMessage">跳过说明。</param>
-/// <param name="NoteCode">部分被剔除时的说明代码（MODEL_TARGETS_SKIPPED）。</param>
+/// <param name="NoteCode">部分被剔除时的说明代码（MODEL_TARGETS_SKIPPED；有已关闭渠道的目标被剔除时为 CHANNEL_TARGETS_SKIPPED，见 <see cref="CollectionChannelRules.Trim"/>）。</param>
 /// <param name="NoteMessage">说明文字。</param>
 public sealed record ModelSelectionTrim(CollectionScheduleSelection Selection, string? SkipCode, string? SkipMessage,
     string? NoteCode, string? NoteMessage);

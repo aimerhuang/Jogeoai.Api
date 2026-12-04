@@ -1,6 +1,7 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <ProjectReference Include="..\Jogeoai.Domain\Jogeoai.Domain.csproj" />
     <ProjectReference Include="..\Jogeoai.Providers.Abstractions\Jogeoai.Providers.Abstractions.csproj" />
   </ItemGroup>
 

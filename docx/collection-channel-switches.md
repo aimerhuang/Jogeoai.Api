@@ -1,0 +1,73 @@
+# 采集渠道全局开关
+
+Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](../db/migrations/060_collection_channel_switches.sql) 引入，Cloro 安卓开关由 [062](../db/migrations/062_cloro_device.sql) 引入。部署状态、已验证和未验证的事项见 README「采集渠道全局开关」。
+
+## 用户可见行为
+
+- **后台**：「模型配置」页顶部有一张「采集渠道」卡片，062 后包含三行开关：
+  - **国内 API 提问**：覆盖六个国内模型。豆包和 DeepSeek 直连各自的提供方，千问、智谱清言、Kimi、元宝通过 PackyAPI 接入。经 Cloro 接入的 6 个国际模型（ChatGPT、Perplexity、Copilot、Gemini、Google AI Mode、Google AI Overview）不受影响。
+  - **App 采集**：安卓模拟器采集器在手机 App 里提问，首页免费体检也走这个渠道。
+  - **Cloro 手机 App（安卓）**：仅控制 Google AI Overview 与 Google AI Mode 的移动网页。关闭后，从旧口径新签发的指标快照和待执行的采集中剔除安卓，桌面行继续可用。设备口径及 063 回填参见[设备说明](cloro-device.md)。
+
+  国内网页采集没有开关。只有系统管理员能看到和操作这张卡片。关闭前，确认框会显示受影响的品牌数。
+- **采集配置与旧版报表**：渠道关闭后，下面这些地方不再出现该渠道：
+  - 目标目录；品牌监控配置里对应的「官方接口」行或「手机 App」行；团队默认配置；提问平台范围；
+  - 概览、洞察、口碑、团队概览的模型筛选与指标；
+  - 回答记录的模型页签、品牌 App 采集状态、旧 MCP 汇总工具（如 `get_monitoring_summary`）的指标。
+
+  如果一个模型的可见渠道全部被关，这个模型整体不出现。
+- **新版历史数据**：新版 Web 显式传 `collectionScope`，在三个报表渠道均保留关闭前已采到的授权回答，可在概览、洞察、口碑和来源下钻中复查。只读 MCP 工具 `get_collection_analytics` 使用同一规则。见[全渠道统计说明](all-channel-analytics.md)。
+- **旧版报表**：回答记录「全部」列表与详情仍能看到旧回答。关闭后新签发的旧版指标快照剔除该渠道的历史样本，省略 `collectionScope` 的文章监控指标也按此计算。原有快照沿用签发时的范围，重新开启后新签发的快照恢复包含。
+- **品牌配置不变**：关闭渠道不会修改品牌已勾选的目标、团队默认单元格或提问的自定义范围。在关闭期间保存其他改动，服务端会保留这些隐藏行。重新开启后，各品牌按原配置自动恢复采集与扣费。
+
+## 叠加规则
+
+下面三个开关同时生效。只有同时满足「模型启用（057）」「对应渠道开启（060 / 062）」，并且是 App 目标时「租户在 `Collector:AppTenantIds` 名单内」，目标才会被显示、被采集：
+
+| 开关 | 粒度 | 关闭后 |
+|---|---|---|
+| 连接开关（Provider 编辑弹窗里的「启用」） | 单个 Provider | 目标标为不可用。已启用的目标会让每日时隙整轮 `TARGET_UNAVAILABLE`，行为与以前相同 |
+| 模型「全系统显示」（057） | 单个模型，覆盖全部渠道 | 隐藏并剔除，不会让时隙整轮跳过 |
+| 采集渠道（060 / 062） | 全局，国内 API、国内 App 或 Cloro 安卓 | 隐藏并剔除，不会让时隙整轮跳过 |
+
+## 采集与计费
+
+- **国内 API 关闭**：
+  - 每日主计划和凌晨计划在预留积分、判定 Provider 可用性之前，先剔除国内 API 目标；Cloro 目标照常采集。
+  - 剔除后还有目标：时隙为 `completed`，附说明码 `CHANNEL_TARGETS_SKIPPED`。如果同时有模型被剔除，模型的说明排在前面；如果同时有 Cloro 池耗尽剔除，沿用 Cloro 说明码，并合并全部说明。
+  - 全部被剔除：时隙按 `MONITORING_SELECTION_EMPTY` 跳过。
+- **App 关闭**：App 计划（包括即时时隙）不派发任务；首页免费体检按「暂不可用」处理。
+- **其他入口**：立即采集、手动 `POST /api/v1/visibility-runs` 和各类预估，都按同样的规则剔除。如果手动运行只选了已关闭渠道的目标，返回 400 `CHANNEL_DISABLED`。
+- **已建任务**：关闭前已经在途的任务不取消，照常结束。
+- **写入新启用已关闭渠道的目标**：返回 400 `CHANNEL_DISABLED`。如果模型本身也被禁用，优先返回 `MODEL_DISABLED`。把已启用的隐藏行原样重放，不会报错。
+- **不受影响的调用**：品牌研究、引导快速推荐、文章写作 / 联网搜索、管理员 Provider 测试，不受本开关影响。
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/api/v1/admin/collection-channels` | `{ items }`，`channel`（`api` / `app`，062 后还有 `cloro_android`）、`displayName`、`description`、`enabled`、`updatedAt`、`updatedBy`、`updatedByName`、`affectedBrands`（API 渠道不计 Cloro 目标） |
+| PUT | `/api/v1/admin/collection-channels/{channel}` | body `{ enabled, expectedUpdatedAt? }`，返回单行视图 |
+
+只有系统管理员能调用。未登录返回 401，非管理员返回 403 `ADMIN_REQUIRED`。
+
+| 错误码 | 状态码 | 含义 |
+|---|---|---|
+| `CHANNEL_NOT_FOUND` | 404 | 渠道不存在，`web` 也返回这个错误 |
+| `COLLECTION_CHANNEL_CONFLICT` | 409 | `expectedUpdatedAt` 已过期 |
+| `COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED` | 503 | 060 未执行 |
+| `DEVICE_SCHEMA_NOT_MIGRATED` | 503 | 已执行 060、尚未执行 062 时，GET 只列国内两个开关，PUT 写入 `cloro_android` 时返回此错误 |
+
+旧版分析响应的 `meta.filters` 可能带 `excludedChannels`（`"api"` / `"app"` / `"cloro_android"`）。这个值冻结在快照里，快照有效期内统计口径不变。没有关闭的渠道时不出现这个字段。
+
+## 迁移与部署
+
+- 060 新建全局表 `collection_channel_switches`，为国内 `api`、`app` 各写一条默认开启的种子。运行侧缺表或缺国内渠道行时按开启处理。
+- 062 扩展表约束并新增默认开启的 `cloro_android`。目标库先按迁移顺序执行到相应版本，再同时发布 API 与 Worker，最后发布前端。060 和 062 均可使用应用账号和 utf8mb4 客户端执行。
+- 启用 Cloro 安卓涉及设备列、自定义提问范围以及 063 回填。其冒烟验证、通知顺序和有历史设备数据时的回滚条件见[Cloro 设备说明](cloro-device.md)。
+- 仅部署 060 的环境，回滚时先退前端及 API / Worker，再按需执行 [060 回滚](../db/migrations/rollback/060_collection_channel_switches_rollback.sql)。已部署 062 / 063 的环境应先完成设备说明中的回滚步骤，保留 062 结构时也应保留开关表。
+- **生效时间**：开关状态和 057 共用一个进程内缓存，缓存 30 秒；写入后，本进程的缓存立即失效。Worker 处理时隙和 App 计划时在事务内直接读表。
+
+## 验证
+
+SQL 测试类 `CollectionChannelSqlTests` 需要设置环境变量 `JOGEOAI_COLLECTION_CHANNEL_TEST_CONNECTION`，指向一个执行过 001–060 的隔离库 `jogeoai_collection_channel_*`。

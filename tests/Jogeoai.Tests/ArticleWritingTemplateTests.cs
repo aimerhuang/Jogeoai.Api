@@ -20,16 +20,19 @@ public sealed class ArticleWritingTemplateTests
     [InlineData("product_selection", "en-US", "short", 600, 900)]
     [InlineData("product_selection", "en-US", "medium", 1000, 1400)]
     [InlineData("product_selection", "en-US", "long", 1600, 2200)]
-    public void SystemPromptAndValidatorUseTheSameInclusiveRange(string strategy, string language, string length, int min, int max)
+    public void PromptCarriesTargetRangeAndValidatorOnlyRejectsIncompleteBodies(string strategy, string language, string length, int min, int max)
     {
         var work = Work() with { Strategy = strategy, Language = language, LengthProfile = length };
         Assert.Equal((min, max), ArticleWritingRules.LengthRange(language, length, strategy));
+        Assert.Equal(min / 2, ArticleWritingRules.MinimumAcceptableLength(language, length, strategy));
         Assert.Contains($"{min}–{max}", ArticleGenerationProvider.BuildPrompt(work, [], []).System);
-        foreach (var count in new[] { min - 1, min, max, max + 1 })
+        // Outside the target range is accepted (e.g. a slightly long article); only a body
+        // under half the target minimum is treated as an unfinished generation.
+        foreach (var count in new[] { min / 2 - 1, min / 2, min - 1, max + 1, max * 2 })
         {
             var body = language == "en-US" ? string.Join(' ', Enumerable.Repeat("word", count)) : new string('字', count);
             var error = Record.Exception(() => ArticleGenerationProvider.Validate(Payload(body), work, new HashSet<string>(), "{}"));
-            if (count < min || count > max)
+            if (count < min / 2)
                 Assert.Equal("ARTICLE_GENERATION_LENGTH_INVALID", Assert.IsType<CollectorStoreException>(error).Code);
             else Assert.Null(error);
         }
@@ -160,8 +163,9 @@ public sealed class ArticleWritingTemplateTests
     [Fact]
     public async Task RepairUsesOriginalInputsExactRangeAndPreviousOutputWithoutRecursiveGrowth()
     {
-        var factory = new RecordingFactory(JsonSerializer.Serialize(Payload(new string('字', 1999)), Web),
-            JsonSerializer.Serialize(Payload(new string('字', 3001)), Web), JsonSerializer.Serialize(Payload(new string('字', 2000)), Web));
+        // product_selection medium targets 2000–3000; bodies under 1000 are incomplete and get repaired.
+        var factory = new RecordingFactory(JsonSerializer.Serialize(Payload(new string('字', 999)), Web),
+            JsonSerializer.Serialize(Payload(new string('字', 500)), Web), JsonSerializer.Serialize(Payload(new string('字', 2000)), Web));
         var work = Work();
         var result = await new ArticleGenerationProvider(factory).GenerateAsync(work, Configuration(), [Evidence(Product(work))], []);
         Assert.Equal(2000, result.BodyMarkdown.Length);
@@ -175,7 +179,7 @@ public sealed class ArticleWritingTemplateTests
             Assert.True(repair.RootElement.GetProperty("originalRequest").TryGetProperty("MAIN_QUESTION", out _));
             Assert.False(repair.RootElement.GetProperty("originalRequest").TryGetProperty("originalRequest", out _));
             using var previous = JsonDocument.Parse(repair.RootElement.GetProperty("previousOutput").GetString()!);
-            Assert.Equal(index == 1 ? 1999 : 3001, previous.RootElement.GetProperty("bodyMarkdown").GetString()!.Length);
+            Assert.Equal(index == 1 ? 999 : 500, previous.RootElement.GetProperty("bodyMarkdown").GetString()!.Length);
         }
     }
 

@@ -21,7 +21,7 @@ public sealed partial class AnalyticsQueryStore
 
     /// <inheritdoc />
     public async Task<CitationDomainDetailView> CitationDomainDetailAsync(Guid tenantId, Guid siteId,
-        string? snapshotToken, string? domain, string? engine, string? channel, CancellationToken cancellationToken = default)
+        string? snapshotToken, string? domain, string? engine, string? channel, CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         RequireMonitoringSnapshot(snapshotToken);
         // Same key space as domain rows, evidence and /urls: the emitted canonical host.
@@ -30,8 +30,8 @@ public sealed partial class AnalyticsQueryStore
         var engineKey = NormalizeCitationEngine(engine);
         // Collected inside the single streaming projection, so "all" is exactly the domain row's events.
         var counted = new List<CitationDomainCountedEvent>();
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(), snapshotToken,
-            CitationChannelSources.Parse(channel), cancellationToken, item => { if (item.Host == host) counted.Add(item); });
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(Devices: devices, CollectionScope: collectionScope), snapshotToken,
+            CitationChannelSources.Parse(channel, collectionScope), cancellationToken, item => { if (item.Host == host) counted.Add(item); });
         RequireSnapshotEngine(engineKey, data.Base.Snapshot.Filter);
         var links = await LoadPublicationLinkHashesAsync(data.Base.Snapshot, cancellationToken);
         var hashes = counted.Select(item => item.Event.Url).Distinct(StringComparer.Ordinal)
@@ -52,7 +52,7 @@ public sealed partial class AnalyticsQueryStore
     /// <inheritdoc />
     public async Task<CitationUrlSummaryPage> CitationDomainSummaryUrlsAsync(Guid tenantId, Guid siteId,
         string? snapshotToken, string? domain, string? engine, string? q, bool? mine, string? cursor, int limit,
-        string? channel, CancellationToken cancellationToken = default)
+        string? channel, CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         RequireMonitoringSnapshot(snapshotToken);
         ValidateLimit(limit);
@@ -68,8 +68,8 @@ public sealed partial class AnalyticsQueryStore
         if (host is null && (engineKey is not null || search is not null || mine is not null))
             throw Error("INVALID_FILTER", "engine、q、mine 只能与 domain 一起使用。", 400);
         var ranking = engineKey is null ? null : new CitationUrlEngineRanking(engineKey);
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(), snapshotToken,
-            CitationChannelSources.Parse(channel), cancellationToken, ranking is null ? null : ranking.Add);
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(Devices: devices, CollectionScope: collectionScope), snapshotToken,
+            CitationChannelSources.Parse(channel, collectionScope), cancellationToken, ranking is null ? null : ranking.Add);
         RequireSnapshotEngine(engineKey, data.Base.Snapshot.Filter);
         var snapshot = data.Base.Snapshot;
         var scope = CitationScope(data.Meta, CitationUrlScopeValue(host, engineKey, search, mine));
@@ -191,7 +191,7 @@ public sealed partial class AnalyticsQueryStore
             + $"  AND ce.url_hash IN ({string.Join(", ", Enumerable.Range(0, hashCount).Select(i => $"@h{i}"))});";
 
     /// <summary>Contributing checks of page URLs, with the same window/release/watermark scope as the event reader.</summary>
-    internal static string CitationUrlCheckSql(int hashCount) => $"""
+    internal static string CitationUrlCheckSql(int hashCount, string? collectionScope = null) => $"""
             SELECT e.url_hash, e.normalized_url, BIN_TO_UUID(c.id)
             FROM visibility_checks c
             JOIN analytics_check_arrivals ar ON ar.check_id = c.id
@@ -201,7 +201,7 @@ public sealed partial class AnalyticsQueryStore
               AND c.captured_at >= @from AND c.captured_at < @to
               AND ar.id <= @arrival AND a.completed_event_id <= @analysis
               AND c.status = 'succeeded' AND a.configuration_missing = FALSE
-              AND COALESCE(c.answer_present, c.answer IS NOT NULL AND TRIM(c.answer) <> '') = TRUE
+              AND {AnalyticsChannelSql.AnswerPresent("c", collectionScope)} = TRUE
               AND e.url_hash IN ({string.Join(", ", Enumerable.Range(0, hashCount).Select(i => $"@h{i}"))});
             """;
 
@@ -215,7 +215,7 @@ public sealed partial class AnalyticsQueryStore
         var urls = rows.ToDictionary(r => r.UrlHash, r => r.Url, StringComparer.Ordinal);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand(CitationUrlCheckSql(rows.Count), connection);
+        await using var command = new MySqlCommand(CitationUrlCheckSql(rows.Count, snapshot.Filter.CollectionScope), connection);
         AddDetailFilter(command, snapshot);
         for (var i = 0; i < rows.Count; i++) command.Parameters.AddWithValue($"@h{i}", rows[i].UrlHash);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

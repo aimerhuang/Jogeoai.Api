@@ -10,8 +10,10 @@ namespace Jogeoai.Domain;
 /// <param name="OptionsJson">Provider 选项；首期只允许空对象。</param>
 /// <param name="AnswerMode">回答模式 fast / deep；空值表示 Provider 默认模式。规范化（<see cref="AnswerModeRules.TryNormalize"/>）会把与默认相同的值折叠为空值，
 /// 为空时不参与 JSON 序列化，目标键、选择哈希与请求哈希与引入回答模式前逐字节一致。</param>
+/// <param name="Device">Cloro 设备，安卓为 android；默认桌面在快照中省略。</param>
 public sealed record CloroVisibilityTarget(string Provider, string Engine, string? Locale = null, string? Country = null, string? OptionsJson = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AnswerMode = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? AnswerMode = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
 
 /// <summary>创建 API 回答 Provider（Cloro、豆包、DeepSeek、PackyAPI）Visibility Run 的命令。</summary>
 /// <param name="TenantId">租户标识。</param>
@@ -76,15 +78,18 @@ public static class CloroTaskStates
 /// <param name="PoolExhaustedSince">首次因 key 池耗尽延后的时间；成功提交后清空。</param>
 /// <param name="AnswerMode">本检测要使用的回答模式存储值（fast / deep），已按 Provider 默认模式解析、不为空；
 /// 迁移 047 之前的历史检测（visibility_checks.answer_mode 为 NULL）解析为 Provider 默认模式。</param>
+/// <param name="Device">Cloro 采集设备；空值使用桌面。</param>
 public sealed record CloroTaskLease(Guid TaskId, Guid TenantId, Guid RunId, Guid CheckId, string Prompt,
     string Engine, string Locale, string Country, string State, string? ExternalTaskId, int AttemptCount,
     DateTimeOffset LeaseUntil, int LeaseVersion, DateTimeOffset CreatedAt, DateTimeOffset? SubmittedAt, DateTimeOffset? StartedAt,
     Guid? CloroKeyId = null, int CreditResubmitCount = 0, DateTimeOffset? PoolExhaustedSince = null,
-    string AnswerMode = AnswerModeRules.Fast);
+    string AnswerMode = AnswerModeRules.Fast, string? Device = null);
 
 /// <summary>规范化回答正文。</summary>
-/// <param name="Text">Markdown 或纯文本回答。</param>
-public sealed record VisibilityAnswer(string Text);
+/// <param name="Text">采集时保存的正文；分析证据的字符偏移以此为准。</param>
+/// <param name="OriginalText">旧版 Cloro 记录中与已存正文不同的上游原文。可用时供阅读和复制。</param>
+public sealed record VisibilityAnswer(string Text,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OriginalText = null);
 
 /// <summary>Cloro 回答中的公开引用。</summary>
 /// <param name="Id">引用标识。</param>
@@ -131,6 +136,7 @@ public sealed record CloroCitationView(Guid Id, string Url, string? Domain, stri
 /// <param name="QueryAvailability">Provider 搜索词字段的可用状态。</param>
 /// <param name="ResultQuality">回答和来源的保留质量；历史缺失或未知版本为空。</param>
 /// <param name="AnswerMode">本检测实际使用的回答模式（快速回答 / 深度思考）；迁移 047 之前的历史检测为空（显示为「历史」）。</param>
+/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
 public sealed record CloroVisibilityCheckView(Guid CheckId, Guid RunId, Guid PromptId, string PromptSnapshot,
     string Provider, string Engine, string CaptureMode, string EvidenceClass, string Locale, string Country,
     string Status, bool AnswerPresent, VisibilityAnswer? Answer, IReadOnlyList<string> WebQueries, string? ModelVersion,
@@ -141,4 +147,4 @@ public sealed record CloroVisibilityCheckView(Guid CheckId, Guid RunId, Guid Pro
     IReadOnlyList<string>? PromptTagsSnapshot = null, string? BrandedStatusSnapshot = null,
     int? SubjectConfigVersion = null, bool SnapshotMissing = false,
     CheckAnalysisView? Analysis = null, string QueryAvailability = "unknown", ResultQualityView? ResultQuality = null,
-    AnswerMode? AnswerMode = null);
+    AnswerMode? AnswerMode = null, string? Device = null);

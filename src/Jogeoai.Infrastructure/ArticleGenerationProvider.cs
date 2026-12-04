@@ -484,15 +484,17 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             workItem.PromptSnapshot.Length, rawResponse.Length);
     }
 
+    // The tier range only guides the prompt. Reject only bodies so short that the model
+    // evidently did not finish (empty, truncated or outline-only); longer is accepted.
     private static void ValidateLength(string body, string language, string profile, string strategy)
     {
         var normalizedLanguage = language.Trim();
-        var (min, max) = ArticleWritingRules.LengthRange(language, profile, strategy);
+        var minimum = ArticleWritingRules.MinimumAcceptableLength(language, profile, strategy);
         var count = normalizedLanguage.Equals("en-US", StringComparison.OrdinalIgnoreCase)
             ? Regex.Matches(body, @"[\p{L}\p{N}]+", RegexOptions.CultureInvariant).Count
             : body.Count(c => !char.IsWhiteSpace(c));
-        if (count < min || count > max)
-            throw new CollectorStoreException("ARTICLE_GENERATION_LENGTH_INVALID", "模型返回的文章长度未符合所选档位。", 502);
+        if (count < minimum)
+            throw new CollectorStoreException("ARTICLE_GENERATION_LENGTH_INVALID", "模型返回的文章正文过短，可能未完整生成。", 502);
     }
 
     private static bool IsRepairable(CollectorStoreException exception) => exception.Code is
@@ -605,7 +607,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
     {
         var (min, max) = ArticleWritingRules.LengthRange(workItem.Language, workItem.LengthProfile, workItem.Strategy);
         var unit = workItem.Language == "en-US" ? "words (letter/number word groups)" : "non-whitespace characters";
-        return $"Write bodyMarkdown in {workItem.Language}; it must contain {min}–{max} {unit}, inclusive, counting headings and the verification checklist but excluding other JSON fields.";
+        return $"Write bodyMarkdown in {workItem.Language}; aim for about {min}–{max} {unit}, counting headings and the verification checklist but excluding other JSON fields. This is a target length; write a complete article rather than padding or cutting content to hit an exact count.";
     }
 
     private sealed record ReferenceMaterial(string Url, string ReadStatus, string? Title, string? Body);

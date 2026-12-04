@@ -26,7 +26,7 @@ public sealed class CopilotAdapterTests
              "mapEntries":[{"url":"https://maps.example.org/"}]}
             """, "copilot");
 
-        Assert.Equal("回答 [1]，普通链接 https://body.example.org/", result.AnswerText);
+        Assert.Equal("回答", result.AnswerText);
         Assert.True(result.AnswerPresent);
         Assert.Equal(("cloro", "copilot", "scraped", "observed_surface"),
             (result.Provider, result.Engine, result.CaptureMode, result.EvidenceClass));
@@ -43,7 +43,7 @@ public sealed class CopilotAdapterTests
         var q = result.ResultQuality.Citations;
         Assert.Equal(("available", "complete", 4, 4), (q.Availability, q.Completeness, q.ReceivedCount, q.RetainedCount));
         Assert.Empty(q.Reasons);
-        Assert.Equal("cloro-v2", result.ParserVersion);
+        Assert.Equal("cloro-v3", result.ParserVersion);
     }
 
     [Theory]

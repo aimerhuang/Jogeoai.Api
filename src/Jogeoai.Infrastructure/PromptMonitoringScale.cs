@@ -20,8 +20,8 @@ internal static class PromptMonitoringScale
     /// <param name="EnabledPromptCount">品牌启用且未归档的提问数。</param>
     /// <param name="Targets">启用且可参与每日监控的目标，按目标键排序（与计划冻结顺序一致）。</param>
     /// <param name="SampleCount">自动监控计划的采样数；尚无计划时为首轮默认值 1。</param>
-    /// <param name="CapacityTargets">规模上限（20 个目标 / 每轮 1000 次检测）使用的目标：含已在全系统停用、暂时隐藏但仍在计划中的目标
-    /// （计划的规模校验也算它们）；为空时同 <paramref name="Targets"/>。检测数与积分只用 <paramref name="Targets"/>。</param>
+    /// <param name="CapacityTargets">时隙规模上限使用的目标。模型停用、国内 API 关闭仍占用原有容量，关闭的 Cloro 安卓不占用；
+    /// 为空时同 <paramref name="Targets"/>。检测数与积分只用 <paramref name="Targets"/>。</param>
     internal sealed record Snapshot(IReadOnlyList<MonitoringPromptScope> Prompts, int EnabledPromptCount,
         IReadOnlyList<CloroVisibilityTarget> Targets, int SampleCount, IReadOnlyList<CloroVisibilityTarget>? CapacityTargets = null);
 
@@ -41,15 +41,20 @@ internal static class PromptMonitoringScale
         IReadOnlyCollection<string>? stored = null)
     {
         CheckShape(keys);
-        // 057: keys of a model disabled system-wide (read in the caller's transaction, uncached). A hidden key already in the
-        // stored scope is kept (it may be omitted or replayed); a hidden key that is not stored is refused (400 MODEL_DISABLED).
-        // The visible keys are validated as before; the stored hidden keys are merged back into the result.
-        var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, ct);
-        var hidden = await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, disabled, ct);
+        // 057 / 060: keys of a model disabled system-wide or of a closed channel (read in the caller's transaction, uncached). A
+        // hidden key already in the stored scope is kept (it may be omitted or replayed); a hidden key that is not stored is refused
+        // (400 MODEL_DISABLED when one of them belongs to a disabled model, otherwise 400 CHANNEL_DISABLED). The visible keys are
+        // validated as before; the stored hidden keys are merged back into the result.
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
+        var hiddenKeys = await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, exclusion, ct);
+        var hidden = hiddenKeys.All;
         if (hidden.Count > 0)
         {
-            if (ModelVisibilityRules.NewlyEnabledHidden(keys, stored, hidden).Count > 0)
+            var newly = ModelVisibilityRules.NewlyEnabledHidden(keys, stored, hidden);
+            if (newly.Any(hiddenKeys.ByModel.Contains))
                 throw new CollectorStoreException(ModelVisibilityRules.DisabledCode, "所选 AI 平台中有模型已在全系统停用，不能新加入平台范围。", 400);
+            if (newly.Count > 0)
+                throw new CollectorStoreException(CollectionChannelRules.DisabledCode, "所选 AI 平台中有采集渠道已在全系统关闭，不能新加入平台范围。", 400);
             var visible = keys.Where(key => !hidden.Contains(key)).ToArray();
             var validated = visible.Length == 0 ? [] : await ValidateVisibleKeysAsync(connection, transaction, tenantId, siteId, visible, ct, appOpen);
             return MergeHiddenKeys(validated, stored, hidden);
@@ -128,11 +133,12 @@ internal static class PromptMonitoringScale
         count.Parameters.AddWithValue("@tenant", tenantId.ToString());
         count.Parameters.AddWithValue("@site", siteId.ToString());
         var enabled = Convert.ToInt32(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
-        // 057: checks and credits never count a model disabled system-wide (same set as the slot exclusion); the size limits still
-        // do, because its targets stay in the daily plan whose own size check counts them.
-        var disabled = await ModelVisibilityStore.ReadDisabledAsync(connection, transaction, ct);
+        // Match the automatic slot: Android added by 063 cannot block an otherwise valid desktop round while the switch is off.
+        // The pre-existing model and domestic API exclusions retain their reserved capacity.
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
         var allTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
-        var targets = ModelVisibilityRules.Visible(allTargets, t => t.Engine, disabled);
+        var targets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion, t => t.Device);
+        var capacityTargets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion.CloroAndroidOnly, t => t.Device);
         await using var plan = new MySqlCommand("""
             SELECT selection_snapshot FROM collection_schedules
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name;
@@ -143,7 +149,7 @@ internal static class PromptMonitoringScale
         var snapshot = await plan.ExecuteScalarAsync(ct) as string;
         // PromptMonitoringService creates the plan with one sample; reconcile keeps the plan's own sample count afterwards.
         var sampleCount = snapshot is null ? 1 : JsonSerializer.Deserialize<CollectionScheduleSelection>(snapshot, Json)?.SampleCount ?? 1;
-        return new(prompts, enabled, targets, sampleCount, ReferenceEquals(targets, allTargets) ? null : allTargets);
+        return new(prompts, enabled, targets, sampleCount, capacityTargets);
     }
 
     /// <summary>当前提问加上 <paramref name="added"/> 条使用 <paramref name="scope"/>（null 为 all）的假想新提问。</summary>
@@ -214,7 +220,7 @@ internal static class PromptMonitoringScale
         {
             var write = draft.Write;
             var definition = AnswerProviderDefinition.TryGet(write.Provider)!;
-            var target = AnswerModeRules.Normalize(new CloroVisibilityTarget(write.Provider, write.Engine, write.Locale, write.Country, "{}", draft.StoredMode));
+            var target = AnswerModeRules.Normalize(new CloroVisibilityTarget(write.Provider, write.Engine, write.Locale, write.Country, "{}", draft.StoredMode, write.Device));
             var key = CollectionIdentity.TargetKey(target);
             DateOnly? anchor = today;
             if (existing.TryGetValue(key, out var current)
@@ -241,7 +247,8 @@ internal static class PromptMonitoringScale
         var pairs = MonitoringMatrix.Expand(snapshot.Prompts, targets);
         var perKey = pairs.GroupBy(p => p.TargetKey, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var cellViews = cells.Select(c => new MonitoringTargetCellEstimate(c.Key, c.Engine, c.Mode, c.Frequency,
-            MonitoringFrequencyRules.WeeklyRuns(c.Frequency), perKey.GetValueOrDefault(c.Key))).ToArray();
+            MonitoringFrequencyRules.WeeklyRuns(c.Frequency), perKey.GetValueOrDefault(c.Key),
+            Device: CloroDeviceRules.ViewDevice(c.Target.Provider, c.Target.Device))).ToArray();
         // every_three_days runs 7/3 times a week: keep two decimals so 3 × 7/3 reads 7 and not 6.999…; every other frequency
         // yields multiples of 0.5 and is unchanged by the rounding.
         var weeklyChecks = Math.Round(cellViews.Sum(c => c.PromptCount * (decimal)Math.Max(0, sample) * c.WeeklyRuns), 2,

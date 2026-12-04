@@ -27,4 +27,12 @@ public interface IModelVisibilityStore
     /// <summary>当前被禁用的引擎代码（进程内缓存 30 秒）；未迁移时为空集合。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<IReadOnlySet<string>> GetDisabledEnginesAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 当前的全系统采集排除判定：已停用的模型（057）叠加已关闭的采集渠道（060），进程内缓存 30 秒；未迁移的部分视同全部启用。
+    /// 默认实现只含模型维度（供只关心 057 的替身实现使用）。
+    /// </summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    async Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
+        => CollectionExclusion.FromEngines(await GetDisabledEnginesAsync(cancellationToken));
 }

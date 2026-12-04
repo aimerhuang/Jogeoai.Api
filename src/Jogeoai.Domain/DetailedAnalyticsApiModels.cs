@@ -16,11 +16,12 @@ namespace Jogeoai.Domain;
 /// <param name="NotExposedChecks">未暴露搜索词字段的 Check 数。</param>
 /// <param name="UnknownChecks">搜索词可用状态未知的 Check 数。</param>
 /// <param name="PendingDetailedChecks">细分分析仍待完成的 Check 数。</param>
+/// <param name="UnreadableChecks">采集端尝试读取搜索词但失败的 Check 数。</param>
 public sealed record FanOutMetrics(long QueryEvents, long ChecksWithExpansion, long SuccessfulChecks,
     long EligibleChecks, long DistinctQueries, MetricRatio QueriesPerExpandedCheck, MetricRatio QueriesPerSuccessfulCheck,
     MetricRatio ExpansionRate, MetricRatio ExposedQueryRate, MetricRatio AssociatedBrandMentionRate,
     long AvailableChecks, long EmptyChecks, long NotExposedChecks, long UnknownChecks,
-    long PendingDetailedChecks);
+    long PendingDetailedChecks, long UnreadableChecks = 0);
 
 /// <summary>按引擎计算的搜索词事件与可用性。</summary>
 /// <param name="Engine">采集引擎。</param>

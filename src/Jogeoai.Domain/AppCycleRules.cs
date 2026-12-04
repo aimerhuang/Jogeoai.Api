@@ -143,6 +143,20 @@ public static class AppCycleRules
     };
 
     /// <summary>
+    /// 覆盖判定的创建时间下限（UTC）：本周期截止上限 <paramref name="deadlineBoundUtc"/> 按频率的节奏往前推两个周期（<see cref="PreviousPatternLocal"/>）。
+    /// 属于本周期的任务都不早于它：常规时隙的任务创建于上限前一个周期，即时时隙的截止最多比它的下一个到期时隙再晚一个周期。
+    /// 频率变化时，旧周期留下的任务即使截止时点恰好等于本周期上限，也早于这个下限，不再被算作覆盖。
+    /// </summary>
+    /// <param name="frequency">该平台目标的采集频率。</param>
+    /// <param name="deadlineBoundUtc">本时隙给该平台的截止时点（覆盖上限）。</param>
+    /// <param name="zone">计划的时区。</param>
+    public static DateTimeOffset CoverCreatedFromUtc(MonitoringFrequency frequency, DateTimeOffset deadlineBoundUtc, TimeZoneInfo zone)
+    {
+        var boundLocal = TimeZoneInfo.ConvertTime(deadlineBoundUtc, zone).DateTime;
+        return ResolveUtc(PreviousPatternLocal(frequency, PreviousPatternLocal(frequency, boundLocal)), zone);
+    }
+
+    /// <summary>
     /// <see cref="NextDueLocal"/> 换算成 UTC：App 周期的截止时点，即该频率下一个到期的 App 时隙。1次/周 的常规时隙结果与
     /// <see cref="DeadlineUtc"/> 相同（时隙 + 7 天）。
     /// </summary>

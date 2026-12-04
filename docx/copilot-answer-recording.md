@@ -45,7 +45,7 @@
 
 ## 3. 回答与引用质量
 
-结果身份为 `cloro/copilot/scraped/observed_surface`。正文与可保留 Markdown 来自提供方，版本缺失时标识版本不可用，不推测底层 GPT 型号。搜索词仅返回提供方暴露的内容及可用性。
+结果身份为 `cloro/copilot/scraped/observed_surface`。采集时优先将 `response.text` 原文保存为 `answer.text`，缺失或只有空白时取 `response.markdown`。旧记录保留当时用于分析的 `answer.text`，若留存的原始响应有不同的非空白原文，详情会附上 `answer.originalText` 供展示。版本缺失时标识版本不可用，不推测底层 GPT 型号。搜索词仅返回提供方暴露的内容及可用性。
 
 引用来自 `sources` 与 `citationPills`。无引用块时可省略 `citationPills`；同一引用块可有多个来源，来源标题可空。现役保存按两个数组展平的顺序赋予位置，因此保存位置并非上游位置或句子编号；两个数组重叠时，保存条数也不等于独立网站数。
 
@@ -65,7 +65,7 @@
 
 自动监控费用为“有效问题 × 目标 × 采样 × 10 项目积分”。5 个问题、ChatGPT/Gemini/Copilot 三目标、单采样预计每轮 150 积分，比两目标增加 50 积分。余额不足不开始新的收费提交。
 
-手动运行自 2026-11-27 起与自动监控同价预占项目积分（检测数 × 10），余额不足返回 402 `CREDIT_INSUFFICIENT` 且不创建运行（Trellis `11-27-sec-manual-run-charging`，代码已实现，本机 API / Worker 尚未用该构建重启；规则见[品牌监控配置说明](brand-monitoring-config.md) §4、§9）。在此之前手动运行不扣项目积分，只产生实际 Cloro 用量，本文记录的手动实测都属于这一时期。自动监控预留、结算和释放沿用现役规则，不保证外部任务受理后的失败退款。viewer 保持只读边界，Target PUT 与手动 Run POST 在写入前拒绝；手动 Run 返回 `403 CONTENT_FORBIDDEN`，拒绝发生在幂等查询和 Store/Provider 调用前。监控 POST 对 viewer 仅查询状态，Run/Check 的授权读入口保留。
+手动运行自 2026-11-27 起与自动监控同价预占项目积分（检测数 × 10），余额不足返回 402 `CREDIT_INSUFFICIENT` 且不创建运行（Trellis `11-27-sec-manual-run-charging`，11 月 27 日该项记录只覆盖源码，部署证据另见本机状态页；规则见[品牌监控配置说明](brand-monitoring-config.md) §4、§9）。在此之前手动运行不扣项目积分，只产生实际 Cloro 用量，本文记录的手动实测都属于这一时期。自动监控预留、结算和释放沿用现役规则，不保证外部任务受理后的失败退款。viewer 保持只读边界，Target PUT 与手动 Run POST 在写入前拒绝；手动 Run 返回 `403 CONTENT_FORBIDDEN`，拒绝发生在幂等查询和 Store/Provider 调用前。监控 POST 对 viewer 仅查询状态，Run/Check 的授权读入口保留。
 
 有外部任务 ID 的任务恢复后继续轮询原任务；提交结果不明保留 `submission_unknown`，不自动重新提交。正文、引用、质量、终态及分析入队保持原子保存，重复完成不产生第二份结果。
 
@@ -79,6 +79,6 @@
 
 2026-10-10 在本机 `jogeoai` 为品牌长期启用 Copilot（US/zh-CN），手动采集 5 个问题、单采样，5/5 成功，引用质量均为 `available/complete`，前端「回答记录」可按 Copilot 筛选查看，详见[实测记录](../.trellis/tasks/10-09-copilot-monitoring-integration/research/real-collection-2026-10-10.md)。
 
-同日修复了每日计划时隙的命名锁缺陷：`CollectionScheduleStore` 原先在事务连接上执行 `GET_LOCK`/`RELEASE_LOCK` 时未携带事务，自 10-09 起每日轮次没有建出 Run。修复后，10-09 积压时隙经用户确认以 `OPERATOR_SKIPPED_STALE_SLOT` 跳过；10-10 时隙补跑 ChatGPT+Gemini，10/10 成功，扣除 100 积分。**2026-10-11 已确认 09:00 轮次完成：三目标各 5/5 成功，15 条分析完成，结算 150 积分**；数据库、Run/Check 与监控列表一致，三个模型各抽查一条同快照详情，正文、质量和引用 URL/标题/顺序一致，详见 [本机状态核对](local-state-verification.md)。前端「采集任务」页新增「采集模型」区，可启用/停用海外模型；品牌概览新增「按模型对比」。2026-10-10 页面与开关验收仍见 [子任务运行态记录](../.trellis/tasks/10-10-copilot-auto-collection-frontend/research/runtime-verification.md)，本轮没有重验前端页面。
+同日修复了每日计划时隙的命名锁缺陷：`CollectionScheduleStore` 原先在事务连接上执行 `GET_LOCK`/`RELEASE_LOCK` 时未携带事务，自 10-09 起每日轮次没有建出 Run。修复后，10-09 积压时隙经用户确认以 `OPERATOR_SKIPPED_STALE_SLOT` 跳过；10-10 时隙补跑 ChatGPT+Gemini，10/10 成功，扣除 100 积分。**2026-10-11 已确认 09:00 轮次完成：三目标各 5/5 成功，15 条分析完成，结算 150 积分**；数据库、Run/Check 与监控列表一致，三个模型各抽查一条同快照详情，正文、质量和引用 URL/标题/顺序一致，详见 [本机状态核对](local-state-verification.md)。前端「采集任务」页新增「采集模型」区，可启用/停用海外模型；品牌概览新增「按模型对比」。2026-10-10 页面与开关验收仍见 [子任务运行态记录](../.trellis/tasks/archive/2026-11/10-10-copilot-auto-collection-frontend/research/runtime-verification.md)，本轮没有重验前端页面。
 
 规划与证据入口：[PRD](../.trellis/tasks/10-09-copilot-monitoring-integration/prd.md)、[技术设计](../.trellis/tasks/10-09-copilot-monitoring-integration/design.md)、[实施计划](../.trellis/tasks/10-09-copilot-monitoring-integration/implement.md)、[前置研究](../.trellis/tasks/10-09-copilot-monitoring-integration/research/repository-findings.md)。

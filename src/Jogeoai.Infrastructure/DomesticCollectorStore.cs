@@ -407,6 +407,8 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                 capture_mode = COALESCE(capture_mode, 'scraped'), evidence_class = COALESCE(evidence_class, 'observed_surface'),
                 search_queries = COALESCE(CAST(@queries AS JSON), search_queries),
                 query_availability = COALESCE(@query_availability, query_availability),
+                result_metadata = CASE WHEN @web_evidence IS NULL THEN result_metadata ELSE
+                    JSON_SET(COALESCE(result_metadata, JSON_OBJECT()), '$.webEvidence', CAST(@web_evidence AS JSON)) END,
                 collector_task_id = UUID_TO_BIN(@task_id),
                 collector_node_id = @node_id, collector_region = @region, egress_country = @egress,
                 collector_build_revision = @revision, captured_at = @completed_at, result_hash = @hash,
@@ -414,7 +416,10 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             WHERE id = UUID_TO_BIN(@check_id) AND tenant_id = UUID_TO_BIN(@tenant_id);
             """, cancellationToken, ("@answer", command.AnswerText), ("@task_id", command.TaskId.ToString()),
             ("@queries", queries is null ? null : SerializeSearchQueries(queries)),
-            ("@query_availability", queries is null ? null : queries.Count > 0 ? "available" : "empty"),
+            ("@query_availability", command.QueryAvailability == "unreadable" ? "unknown"
+                : command.QueryAvailability ?? (queries is null ? null : queries.Count > 0 ? "available" : "empty")),
+            ("@web_evidence", command.QueryAvailability is null && command.ReportedCitationCount is null ? null
+                : JsonSerializer.Serialize(new { queryAvailability = command.QueryAvailability, reportedCitationCount = command.ReportedCitationCount })),
             ("@node_id", command.NodeId), ("@region", RegionCode(command.Region)), ("@egress", command.EgressCountry),
             ("@revision", command.CollectorBuildRevision), ("@completed_at", command.CompletedAt.UtcDateTime),
             ("@hash", payloadHash), ("@check_id", checkId.ToString()), ("@tenant_id", command.TenantId.ToString()),
@@ -616,7 +621,15 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                 throw new CollectorStoreException("INVALID_RESULT", $"Citation titles must be at most {MaxCitationTitleLength} characters.", 400);
             return citation with { Title = string.IsNullOrEmpty(title) ? null : title };
         }).ToArray();
-        return command with { Citations = citations, SearchQueries = NormalizeSearchQueries(command.SearchQueries) };
+        var queries = NormalizeSearchQueries(command.SearchQueries);
+        if (command.QueryAvailability is { } status && (status is not ("available" or "empty" or "not_exposed" or "unreadable" or "unknown")
+            || (status == "available") != (queries is { Length: > 0 }) || (status == "empty" && queries is null)))
+            throw new CollectorStoreException("INVALID_RESULT", "Query availability must match the reported search queries.", 400);
+        // 页面显示的来源数只需覆盖最终会入库的链接：无效、内网或超长链接在写入时被丢弃，不计入下限，避免整条样本被拒。
+        if (command.ReportedCitationCount is { } count && (count < 0 || count < citations
+                .Select(c => NormalizeUrl(c.Url)?.Url).OfType<string>().Distinct(StringComparer.Ordinal).Count()))
+            throw new CollectorStoreException("INVALID_RESULT", "The reported citation count must cover the submitted sources.", 400);
+        return command with { Citations = citations, SearchQueries = queries };
     }
 
     private static string[]? NormalizeSearchQueries(IReadOnlyList<string>? queries)

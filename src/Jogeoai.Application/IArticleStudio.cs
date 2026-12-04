@@ -226,6 +226,7 @@ public partial interface IAnalyticsQueryStore
     /// <param name="to">结束时间（UTC，不含）。</param>
     /// <param name="limit">返回 URL 数，1–100。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="collectionScope">回答实际采集渠道，支持 all、app、api、web。</param>
     Task<PromptCitedSourcesView> TopCitedUrlsForPromptAsync(Guid tenantId, Guid siteId, Guid promptId,
-        DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken cancellationToken = default);
+        DateTimeOffset from, DateTimeOffset to, int limit, CancellationToken cancellationToken = default, string? collectionScope = null);
 }

@@ -21,4 +21,4 @@ This deletes local database data and is not a production recovery procedure.
 
 ## Collector spool
 
-Each collector has a separate persistent spool volume. Failed in-flight submissions are encrypted with AES-256-GCM using `COLLECTOR_SPOOL_KEY`. After API connectivity returns, the collector replays the submission; the central lease version decides whether it is accepted or retained only as a stale audit submission.
+Each collector has a separate persistent spool volume. Before the first result POST, the Web collector saves the submission with AES-256-GCM using `COLLECTOR_SPOOL_KEY`. If delivery fails, it replays the same payload before requesting another lease. It removes the file after the API acknowledges an accepted, duplicate or stale result. A stale result is retained by the API for audit.

@@ -150,8 +150,8 @@ public sealed partial class AppResultIntakeSqlTests
             node, "cn", "collector-rev-7", task.Id.ToString(), hash, binding.ToString(), null, null, null, "app_collector", "doubao"];
         Assert.Equal(expected.AsEnumerable(), await CheckAsync(pool, task.CheckId));
         var app = await AppBlockAsync(pool, task.CheckId);
-        Assert.Equal(["accountLabel", "androidVersion", "appPackage", "appVersion", "citationsIssue", "citationsStatus", "citationsTotal", "citationsWithUrl",
-            "deepThinking", "deviceId", "promptRuleVersion", "screenshotSha256", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "webSearch"],
+        Assert.Equal(["accountLabel", "androidVersion", "appPackage", "appVersion", "citationsIssue", "citationsPartial", "citationsStatus", "citationsTotal", "citationsWithUrl",
+            "deepThinking", "deviceId", "promptRuleVersion", "queryAvailability", "screenshotSha256", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "webSearch"],
             app.EnumerateObject().Select(member => member.Name).Order(StringComparer.Ordinal));
         // implement 7.2: all three sources without a URL are kept, and the block says so.
         Assert.Equal(JsonValueKind.False, app.GetProperty("sourcesWithoutUrlTruncated").ValueKind);

@@ -132,14 +132,15 @@ public sealed partial class AnalyticsQueryStore
                 var summary = string.IsNullOrWhiteSpace(answer) ? "" : answer.Trim();
                 var truncated = summary.Length > 240;
                 if (truncated) summary = summary[..240];
-                var visible = f.MentionedSubjects.Contains(data.Configuration.BrandId);
+                var visible = (data.Snapshot.Filter.CollectionScope is null || f.AnswerPresent) && f.MentionedSubjects.Contains(data.Configuration.BrandId);
                 return new MonitoringRecordView(f.CheckId, f.CapturedAt, f.Engine, f.Provider, f.Engine,
                     f.ModelVersion, ModelVersionUnavailable(f), f.Country, f.Locale, f.PromptId.ToString(),
                     f.PromptSnapshot ?? "", summary, truncated, f.AnswerPresent, visible,
                     visible ? "mentioned" : f.AnswerPresent ? "not_mentioned" : "no_answer",
                     f.Status, f.AnalysisStatus, f.DurationMs, op?.ProviderRetries, f.CitationCount,
                     f.QueryAvailability, $"/api/v1/visibility-checks/{f.CheckId}",
-                    MonitoringMentionState(f, data.Configuration.BrandId), CaptureMode: f.CaptureMode);
+                    MonitoringMentionState(f, data.Configuration.BrandId), CaptureMode: f.CaptureMode,
+                    Device: CloroDeviceRules.ViewDevice(f.Provider, f.Device));
             }).ToArray();
         var page = Page(data.Meta, rows, offset, limit, data.Snapshot, "monitoring-records", scope);
         var pageIds = page.Items.Select(row => row.CheckId).ToArray();
@@ -464,8 +465,9 @@ public sealed partial class AnalyticsQueryStore
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
-            SELECT provider, engine, country, locale, capture_mode, enabled
+        var deviceColumn = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken) ? "device" : "NULL";
+        await using var command = new MySqlCommand($"""
+            SELECT provider, engine, country, locale, capture_mode, enabled, {deviceColumn}
             FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);
             """, connection);
         command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
@@ -473,16 +475,23 @@ public sealed partial class AnalyticsQueryStore
         var targets = new List<TargetIdentity>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            targets.Add(new TargetIdentity(reader.GetString(0), reader.GetString(1), reader.GetString(2),
+        {
+            var device = NullString(reader, 6);
+            var provider = reader.GetString(0);
+            if (!MatchesDevice(provider, device, snapshot.Filter) || IsExcludedChannel(provider, device, snapshot.Filter)) continue;
+            targets.Add(new TargetIdentity(provider, reader.GetString(1), reader.GetString(2),
                 reader.GetString(3), alignCaptureModeWithAnswers ? AnswerCaptureMode(reader.GetString(4)) : reader.GetString(4),
                 reader.GetBoolean(5)));
+        }
         // 同一模型的快速 / 深度两种模式是两行站点目标，但模型卡片与口碑平台按 Provider + 引擎 + 地区计；合并为一行，任一启用即启用。
         targets = targets.GroupBy(t => t with { Enabled = false })
             .Select(g => g.First() with { Enabled = g.Any(t => t.Enabled) }).ToList();
         return targets.Where(target =>
-            (snapshot.Filter.Providers.Count == 0 || snapshot.Filter.Providers.Contains(target.Provider))
+            AnalyticsCollectionScope.Matches(snapshot.Filter.CollectionScope, target.Provider, target.CaptureMode)
+            && (snapshot.Filter.Providers.Count == 0 || snapshot.Filter.Providers.Contains(target.Provider))
             && (snapshot.Filter.Engines.Count == 0 || snapshot.Filter.Engines.Contains(target.Engine))
-            // 057: model cards and reputation platforms leave out the models the snapshot froze as disabled.
+            // 057 / 060: model cards and reputation platforms leave out the models the snapshot froze as disabled and the targets
+            // of the channels it froze as closed (the API channel never covers Cloro).
             && (snapshot.Filter.ExcludedEngines is not { Count: > 0 } || !snapshot.Filter.ExcludedEngines.Contains(target.Engine, StringComparer.Ordinal))
             && (snapshot.Filter.Countries.Count == 0 || snapshot.Filter.Countries.Contains(target.Country, StringComparer.OrdinalIgnoreCase))
             && (snapshot.Filter.Locales.Count == 0 || snapshot.Filter.Locales.Contains(target.Locale, StringComparer.OrdinalIgnoreCase))

@@ -14,7 +14,7 @@ public sealed partial class AnalyticsQueryStore
 
     /// <inheritdoc />
     public async Task<CitationUrlPromptBreakdown> CitationUrlPromptsAsync(Guid tenantId, Guid siteId,
-        string? snapshotToken, string? urlHash, string? engine, string? channel, CancellationToken cancellationToken = default)
+        string? snapshotToken, string? urlHash, string? engine, string? channel, CancellationToken cancellationToken = default, IReadOnlyList<string>? devices = null, string? collectionScope = null)
     {
         RequireMonitoringSnapshot(snapshotToken);
         var hash = NormalizeCitationUrlHash(urlHash);
@@ -22,8 +22,8 @@ public sealed partial class AnalyticsQueryStore
         // Collected inside the single streaming projection, so every item is one event of the URL row.
         var counted = new List<CitationDomainCountedEvent>();
         var hashes = new Dictionary<string, bool>(StringComparer.Ordinal);
-        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(), snapshotToken,
-            CitationChannelSources.Parse(channel), cancellationToken, item =>
+        var data = await PrepareCitationDomainsAsync(tenantId, siteId, new(Devices: devices, CollectionScope: collectionScope), snapshotToken,
+            CitationChannelSources.Parse(channel, collectionScope), cancellationToken, item =>
         {
             var url = item.Event.Url;
             if (!hashes.TryGetValue(url, out var matches))

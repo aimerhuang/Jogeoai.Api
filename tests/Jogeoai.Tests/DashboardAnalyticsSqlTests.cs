@@ -176,7 +176,10 @@ public sealed class DashboardAnalyticsSqlTests
         Assert.Equal(2, follows.BrandMetrics!.Ranking.Value);
         Assert.Equal(65, follows.BrandMetrics.Exposure.Value!.Value, 6);
         Assert.Equal("NO_ANSWER", all.Items.Single(i => i.CheckId == fixture.Checks[2]).BrandMetrics!.Ranking.UnavailableReason);
-        Assert.Equal("CHECK_NOT_SUCCEEDED", all.Items.Single(i => i.CheckId == fixture.Checks[3]).BrandMetrics!.Exposure.EligibilityReason);
+        Assert.DoesNotContain(all.Items, i => i.CheckId == fixture.Checks[3]);
+        var failedDetail = await analytics.MonitoringAnswerDetailAsync(fixture.Tenant, fixture.Site, fixture.Checks[3],
+            first.Meta.SnapshotToken, null);
+        Assert.Equal("CHECK_NOT_SUCCEEDED", failedDetail!.BrandMetrics!.Exposure.EligibilityReason);
 
         var detail = await analytics.CheckDetailAsync(fixture.Tenant, fixture.Checks[0], null);
         Assert.Equal("Acme is ahead of Beta", detail!.Answer);
@@ -235,6 +238,60 @@ public sealed class DashboardAnalyticsSqlTests
         {
             await CleanupFixtureAsync(connectionString, fixture);
         }
+    }
+
+    [DashboardMySqlFact]
+    public async Task DeviceFiltersSplitChecksAndFreezeRecordAndCitationPopulations()
+    {
+        var cs = ConnectionString();
+        var database = new MySqlDatabase(cs);
+        var analyzer = new AnalysisStore(database);
+        var analytics = new AnalyticsQueryStore(database, analyzer);
+        var fixture = await CreateFixtureAsync(cs, new ManagementStore(database), analyzer, false, false, false);
+        try
+        {
+            await ExecuteAsync(cs, """
+                UPDATE visibility_checks SET engine = 'google-ai-mode', device = 'android'
+                WHERE id = UUID_TO_BIN(@id);
+                """, ("@id", fixture.Checks[0].ToString()));
+            var mobile = new AnalyticsFilterRequest(Devices: ["android"]);
+            var web = new AnalyticsFilterRequest(Devices: ["desktop"]);
+            var all = await analytics.MonitoringSummaryAsync(fixture.Tenant, fixture.Site, new(), null);
+            var android = await analytics.MonitoringSummaryAsync(fixture.Tenant, fixture.Site, mobile, null);
+            var desktop = await analytics.MonitoringSummaryAsync(fixture.Tenant, fixture.Site, web, null);
+            Assert.Equal(1, android.TotalChecks);
+            Assert.Equal(0, android.Meta.MissingCapturedAtChecks);
+            Assert.Equal(all.TotalChecks - 1, desktop.TotalChecks);
+            var token = android.Meta.SnapshotToken;
+            var page = await analytics.MonitoringRecordsAsync(fixture.Tenant, fixture.Site, mobile, token, null, 20);
+            var row = Assert.Single(page.Items);
+            Assert.Equal((fixture.Checks[0], "android", CollectionChannel.Api), (row.CheckId, row.Device, row.Channel));
+            var detail = await analytics.MonitoringAnswerDetailAsync(fixture.Tenant, fixture.Site, row.CheckId, token, null);
+            Assert.Equal(row.Device, detail!.Device);
+            var checks = new CloroVisibilityStore(database);
+            Assert.Equal(row.Device, (await checks.GetCheckAsync(fixture.Tenant, row.CheckId))!.Device);
+            Assert.Equal("desktop", (await checks.GetCheckAsync(fixture.Tenant, fixture.Checks[1]))!.Device);
+            Assert.Equal("INVALID_FILTER", (await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                analytics.MonitoringSummaryAsync(fixture.Tenant, fixture.Site, web, token))).Code);
+
+            var citation = await analytics.CitationDomainSummaryAsync(fixture.Tenant, fixture.Site, mobile, null);
+            await analytics.CitationDomainSummaryDomainsAsync(fixture.Tenant, fixture.Site, citation.Meta.SnapshotToken,
+                null, null, null, null, 10, null, devices: ["android"]);
+            Assert.Equal("INVALID_FILTER", (await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                analytics.CitationDomainSummaryDomainsAsync(fixture.Tenant, fixture.Site, citation.Meta.SnapshotToken,
+                    null, null, null, null, 10))).Code);
+
+            // m4: the generic check detail carries the same device as the records view (Cloro desktop / android, null otherwise).
+            Assert.Equal("android", (await analytics.CheckDetailAsync(fixture.Tenant, fixture.Checks[0], token))!.Device);
+            Assert.Equal("android", (await analytics.CheckDetailAsync(fixture.Tenant, fixture.Checks[0], null))!.Device);
+            Assert.Equal("desktop", (await analytics.CheckDetailAsync(fixture.Tenant, fixture.Checks[1], null))!.Device);
+            await ExecuteAsync(cs, """
+                UPDATE visibility_checks SET provider = 'doubao_api', engine = 'doubao', capture_mode = 'api'
+                WHERE id = UUID_TO_BIN(@id);
+                """, ("@id", fixture.Checks[2].ToString()));
+            Assert.Null((await analytics.CheckDetailAsync(fixture.Tenant, fixture.Checks[2], null))!.Device);
+        }
+        finally { await CleanupFixtureAsync(cs, fixture); }
     }
 
     private static string ConnectionString()
@@ -398,6 +455,7 @@ public sealed class DashboardAnalyticsSqlTests
         // jogeoai_app, and cleanup must never use a broad table truncate.
         var statements = new[]
         {
+            "DELETE FROM analytics_snapshot_projections WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);",
             "DELETE FROM analytics_snapshots WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);",
             "DELETE FROM analysis_jobs WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);",
             "DELETE q FROM query_term_facts q JOIN check_query_events e ON e.release_id = q.release_id AND e.check_id = q.check_id AND e.query_hash = q.query_hash JOIN check_analysis a ON a.release_id = e.release_id AND a.check_id = e.check_id WHERE a.tenant_id = UUID_TO_BIN(@tenant) AND a.site_id = UUID_TO_BIN(@site);",

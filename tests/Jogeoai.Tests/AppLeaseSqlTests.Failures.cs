@@ -37,10 +37,15 @@ public sealed partial class AppLeaseSqlTests
             Assert.Equal(Result(null, CollectorTaskDisposition.Stale), await store.ReportFailureAsync(report));
             Assert.Equal("active|-|0|0", await pool.BindingAsync(binding));
             Assert.Equal("held|10.000|0|0", await AppCreditSqlTests.ItemAsync(pool, task.CheckId));
-            // Same device cannot pick up this task again. A confirmed send additionally cools down this VM only.
-            var empty = await store.LeaseAsync(new AppLeaseCommand(node, binding, 120));
-            Assert.Null(empty.Task);
-            if (sent) Assert.Equal(AppLeaseEmptyReason.DeviceCooldown, empty.Reason);
+            // After a confirmed send the same device cannot pick up this task again, and this VM alone cools down. A not_sent
+            // failure does not use up the device's chance (12-02-app-not-sent-retry-and-coverage); that is covered by
+            // AppLeaseSqlTests.NotSentRetry, so the two not_sent rounds here do not lease again and the next device takes over.
+            if (sent)
+            {
+                var empty = await store.LeaseAsync(new AppLeaseCommand(node, binding, 120));
+                Assert.Null(empty.Task);
+                Assert.Equal(AppLeaseEmptyReason.DeviceCooldown, empty.Reason);
+            }
         }
         var fourth = await pool.BindAsync(node, "AVD_4", "doubao");
         var next = (await store.LeaseAsync(new AppLeaseCommand(node, fourth, 120))).Task!;

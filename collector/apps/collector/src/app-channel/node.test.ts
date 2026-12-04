@@ -1,3 +1,4 @@
+import { appResultSubmissionSchema } from "@aivc/contracts";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { AppDeviceDetailState, AppLeasedTask, AppResultSubmission } from "@aivc/contracts";
@@ -1454,6 +1455,81 @@ describe("App collector node (serve)", () => {
     }
   });
 
+  // Jogeoai.Api 12-02-app-not-sent-retry-and-coverage: a failure that certainly did not send
+  // does not use up the device's chance at the task, so the control plane may lease it to the
+  // same device again; the node runs it instead of refusing it as app_crashed.
+  it("takes a task back on the same device after a delivered failure that did not send", async () => {
+    const binding = resolved()[0]!;
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      const attempted: AttemptRequest[] = [];
+      const options = {
+        store,
+        controlPlane: cp,
+        bindings: [binding],
+        attempt: recordingAttempt(
+          store,
+          () => (attempted.length === 1 ? "precheck_failed" : {}),
+          attempted,
+        ),
+      };
+      cp.queue.push(task);
+      await node(options, () => cp.routes("failures").length === 1);
+      expect(cp.routes("failures")[0]).toMatchObject({
+        failureCode: "device_offline",
+        phase: "pre_send",
+        sendState: "not_sent",
+        task: { taskId: task.id, leaseVersion: 1 },
+      });
+      cp.queue.push({ ...task, leaseVersion: 2 });
+      await node(options, () => cp.results.length === 1);
+      expect(attempted).toHaveLength(2);
+      expect(cp.routes("failures")).toHaveLength(1);
+      expect(cp.results[0]).toMatchObject({ taskId: task.id, leaseVersion: 2 });
+    } finally {
+      await store.close();
+    }
+  });
+
+  it("still refuses the same device when that not-sent failure report ended in a conflict", async () => {
+    const binding = resolved()[0]!;
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      const report = cp.reportFailure.bind(cp);
+      cp.reportFailure = async (body, signal) => {
+        if (body.task?.leaseVersion === 1) {
+          cp.calls.push({ route: "failures", body });
+          throw new AppControlPlaneError("stale", 409, "ATTEMPT_CONFLICT");
+        }
+        return report(body, signal);
+      };
+      const attempted: AttemptRequest[] = [];
+      const options = {
+        store,
+        controlPlane: cp,
+        bindings: [binding],
+        attempt: recordingAttempt(store, () => "precheck_failed", attempted),
+      };
+      cp.queue.push(task);
+      await node(options, () => cp.routes("failures").length === 1);
+      cp.queue.push({ ...task, leaseVersion: 2 });
+      await node(options, () => cp.routes("failures").length >= 2);
+      expect(attempted).toHaveLength(1);
+      expect(cp.routes("failures")[1]).toMatchObject({
+        failureCode: "app_crashed",
+        phase: "pre_send",
+        sendState: "not_sent",
+        task: { taskId: task.id, leaseVersion: 2 },
+      });
+    } finally {
+      await store.close();
+    }
+  });
+
   it("finishes an old outbox submission before writing the state of the new lease", async () => {
     const binding = resolved()[0]!;
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -1779,6 +1855,44 @@ describe("mapping to the control plane", () => {
       { nodeId: NODE, taskId: randomUUID(), leaseVersion: 1, revision: "r", now: new Date() },
     );
     expect(long.citations).toEqual([{ title: "标题", site: null, url: null, list: null }]);
+  });
+  it("keeps legacy empty lists unknown and carries confirmed empty, unreadable and partial sources", () => {
+    const context = {
+      nodeId: NODE,
+      taskId: randomUUID(),
+      leaseVersion: 1,
+      revision: "r",
+      now: new Date(),
+    };
+    const legacy = recordFixture({
+      searchState: { webSearch: "unknown", deepThinking: "off", searchQueries: [] },
+    });
+    expect(resultSubmission(legacy, context).searchState).toMatchObject({
+      searchQueries: null,
+      queryAvailability: "unknown",
+    });
+    const namedBySiteOrUrl = [
+      { title: null, site: "日报", url: null },
+      { title: null, site: null, url: "https://news.example/story" },
+    ];
+    expect(
+      resultSubmission({ ...legacy, citations: namedBySiteOrUrl, citationsStatus: "read" }, context)
+        .citations,
+    ).toEqual(namedBySiteOrUrl.map((source) => ({ ...source, list: null })));
+    for (const availability of ["empty", "not_exposed", "unreadable"] as const) {
+      const record = {
+        ...legacy,
+        citationsPartial: true,
+        searchState: { ...legacy.searchState!, queryAvailability: availability },
+      };
+      const result = resultSubmission(record, context);
+      expect(result.citationsPartial).toBe(true);
+      expect(result.searchState).toMatchObject({
+        searchQueries: availability === "empty" ? [] : null,
+        queryAvailability: availability,
+      });
+      expect(appResultSubmissionSchema.safeParse(result).success).toBe(true);
+    }
   });
   // Task 11-24 §12.2: the screen at a stop of the link read is local evidence only.
   it("submits the same result whether or not the record kept the screen at a stop of its link read", () => {

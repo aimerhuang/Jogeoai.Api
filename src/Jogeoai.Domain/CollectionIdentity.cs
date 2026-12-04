@@ -21,7 +21,7 @@ public static class CollectionIdentity
         // Unknown providers fall back to the Cloro defaults so legacy callers keep their key shape.
         var definition = AnswerProviderDefinition.TryGet(target.Provider);
         return TargetKey(definition?.Provider ?? target.Provider, target.Engine, definition?.CaptureMode ?? "scraped",
-            target.Country ?? definition?.DefaultCountry ?? "US", target.Locale, ModeSegment(definition, target.AnswerMode));
+            target.Country ?? definition?.DefaultCountry ?? "US", target.Locale, ModeSegment(definition, target.AnswerMode), target.Device);
     }
 
     /// <summary>
@@ -38,11 +38,14 @@ public static class CollectionIdentity
         => Hex($"{provider}|{engine}|{captureMode}|{country}|{locale ?? ""}");
 
     /// <summary>计算任意 Provider 的目标键；<paramref name="answerMode"/> 为空时与 5 参数重载相同，否则追加 <c>|answerMode</c>。
-    /// 调用方负责先把默认模式折叠为空值。</summary>
-    public static string TargetKey(string provider, string engine, string captureMode, string country, string? locale, string? answerMode)
-        => string.IsNullOrEmpty(answerMode)
-            ? TargetKey(provider, engine, captureMode, country, locale)
-            : Hex($"{provider}|{engine}|{captureMode}|{country}|{locale ?? ""}|{answerMode}");
+    /// 调用方负责先把默认模式折叠为空值。安卓设备在模式之后追加 <c>|device=android</c>。</summary>
+    public static string TargetKey(string provider, string engine, string captureMode, string country, string? locale, string? answerMode, string? device = null)
+    {
+        var key = $"{provider}|{engine}|{captureMode}|{country}|{locale ?? ""}";
+        if (!string.IsNullOrEmpty(answerMode)) key += $"|{answerMode}";
+        if (CloroDeviceRules.Normalize(provider, engine, device) is not null) key += "|device=android";
+        return Hex(key);
+    }
 
     // Default modes (and blanks) collapse to no segment; registered providers write the canonical lowercase value,
     // unknown providers have no capability table and keep any non-blank mode as a lowercase segment.
