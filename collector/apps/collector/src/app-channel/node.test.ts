@@ -1,4 +1,4 @@
-import { appResultSubmissionSchema } from "@aivc/contracts";
+import { appPlatformCodeSchema, appResultSubmissionSchema } from "@aivc/contracts";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { AppDeviceDetailState, AppLeasedTask, AppResultSubmission } from "@aivc/contracts";
@@ -202,6 +202,7 @@ function recordingAttempt(
       deviceId: request.binding.device.id,
       accountLabel: request.binding.accountLabel,
       video: null,
+      citations: [{ title: "合成来源", site: null, url: "https://source.example/1" }],
       ...outcome,
     });
     if (record.sentAt) {
@@ -1301,6 +1302,7 @@ describe("App collector node (serve)", () => {
           sampleClass: "control_plane",
           task: { taskId: task.id, leaseVersion: 1 },
           video: null,
+          citations: [{ title: "合成来源", site: null, url: "https://source.example/1" }],
         }),
       );
       await store.writeTaskState({
@@ -1328,6 +1330,63 @@ describe("App collector node (serve)", () => {
       await store.close();
     }
   });
+
+  it.each(["doubao", "kimi"] as const)(
+    "recovers an older %s outbox missing a link as a failure of its confirmed send",
+    async (platformCode) => {
+      const binding = resolved().find((candidate) => candidate.platformCode === platformCode)!;
+      const store = memoryStore();
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      const record = recordFixture({
+        sampleClass: "control_plane",
+        task: { taskId: task.id, leaseVersion: 1 },
+        platformCode,
+        deviceId: binding.device.id,
+        accountLabel: binding.accountLabel,
+        citations: [{ title: "缺少地址", site: null, url: null }],
+        video: null,
+      });
+      store.readRecord = async () => record;
+      await store.writeTaskState({
+        version: 1,
+        bindingKey: binding.key,
+        taskId: task.id,
+        leaseVersion: 1,
+        batchId: record.batchId,
+        answerId: record.answerId,
+        state: "collected",
+        pendingSubmit: true,
+        updatedAt: new Date().toISOString(),
+      });
+      const attempt = vi.fn<NonNullable<NodeOptions["attempt"]>>();
+      await node(
+        {
+          bindings: [binding],
+          controlPlane: cp,
+          store,
+          attempt,
+        },
+        () => cp.routes("failures").length > 0,
+      );
+      expect(cp.routes("results")).toHaveLength(0);
+      expect(attempt).not.toHaveBeenCalled();
+      expect(cp.routes("failures")).toMatchObject([
+        {
+          task: record.task,
+          phase: "post_send",
+          sendState: "sent",
+          sentAt: record.sentAt!.utc,
+          failureCode: "collection_timeout",
+        },
+      ]);
+      expect(await store.readTaskState(task.id)).toMatchObject({
+        state: "reported",
+        pendingSubmit: false,
+        failure: { pending: false },
+      });
+    },
+  );
 
   it("never asks again after a restart when the question may have been sent without a record", async () => {
     const bindings = resolved();
@@ -1811,6 +1870,30 @@ describe("App collector node (serve)", () => {
 });
 
 describe("mapping to the control plane", () => {
+  it.each(appPlatformCodeSchema.options)(
+    "requires a source URL throughout %s result submission",
+    (platformCode) => {
+      const record = recordFixture({ platformCode, citationsStatus: "read" });
+      const context = {
+        nodeId: NODE,
+        taskId: randomUUID(),
+        leaseVersion: 1,
+        revision: "test",
+        now: new Date(),
+      };
+      expect(() => resultSubmission(record, context)).toThrow("citation_incomplete");
+      const url = "https://offline.example/missing";
+      const withUrl = { ...record, citations: [{ ...record.citations[0]!, url }] };
+      expect(resultSubmission(withUrl, context).citations).toEqual([
+        { ...withUrl.citations[0], list: null },
+      ]);
+      const empty = resultSubmission(
+        { ...record, citations: [], citationsStatus: "absent" },
+        context,
+      );
+      expect(empty).toMatchObject({ citations: [], citationsStatus: "absent" });
+    },
+  );
   it("maps local failure codes (design §7)", () => {
     expect(controlPlaneFailureCode("device_config_mismatch")).toBe("device_offline");
     expect(controlPlaneFailureCode("app_contract_changed")).toBe("contract_changed");
@@ -1818,8 +1901,81 @@ describe("mapping to the control plane", () => {
     expect(controlPlaneFailureCode("recording_failed")).toBe("collection_timeout");
     expect(controlPlaneFailureCode("challenge_required")).toBe("challenge_required");
   });
-  it("builds a result the contract accepts, with unreadable sources and an incomplete screenshot", () => {
+  it.each([
+    { queries: null, availability: "unknown" },
+    { queries: [], availability: "empty" },
+    { queries: ["合成关键词"], availability: "available" },
+  ] as const)("preserves the keyword evidence for $availability", ({ queries, availability }) => {
     const record = recordFixture({
+      citations: [],
+      searchState: {
+        webSearch: "unknown",
+        deepThinking: "unknown",
+        searchQueries: queries ? [...queries] : null,
+        queryAvailability: availability,
+      },
+    });
+    const body = resultSubmission(record, {
+      nodeId: NODE,
+      taskId: randomUUID(),
+      leaseVersion: 1,
+      revision: "r",
+      now: new Date(),
+    });
+    expect(body.searchState).toMatchObject({
+      searchQueries: queries,
+      queryAvailability: availability,
+    });
+  });
+
+  it.each([
+    { status: "read", count: 4 },
+    { status: "absent", count: 0 },
+    { status: "unreadable", count: 0, issue: "citation_count" },
+  ] as const)("reports the cited list as $status independently of 36 search results", (cited) => {
+    const sources = (list: string, count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        title: list + (i + 1),
+        site: null,
+        url: list === "cited" ? `https://news.example/${i}` : null,
+        list,
+      }));
+    const record = recordFixture({
+      platformCode: "kimi",
+      citationsStatus: "read",
+      citations: [...sources("search", 36), ...sources("cited", cited.count)],
+      citationLists: [
+        { label: "search", count: 36, status: "read", searchResultsOnly: true, partial: true },
+        { label: "cited", ...cited },
+      ],
+      searchState: { webSearch: "on", deepThinking: "unknown", searchQueries: ["实际检索词"] },
+    });
+    const context = {
+      nodeId: NODE,
+      taskId: randomUUID(),
+      leaseVersion: 1,
+      revision: "r",
+      now: new Date(),
+    };
+    if (cited.status === "unreadable") {
+      expect(() => resultSubmission(record, context)).toThrow("citation_incomplete");
+      return;
+    }
+    const submission = resultSubmission(record, context);
+    expect(submission.citations).toEqual(sources("cited", cited.count));
+    expect(submission.citationsStatus).toBe(cited.status);
+    expect(submission.citationsPartial).toBeUndefined();
+    expect(submission.citationsIssue).toBeNull();
+    expect(submission.searchState?.searchQueries).toEqual(["实际检索词"]);
+    expect(record.citations).toHaveLength(36 + cited.count);
+    // Names alone in older records carry no role.
+    delete record.citationLists![0]!.searchResultsOnly;
+    expect(() => resultSubmission(record, context)).toThrow("citation_incomplete");
+  });
+
+  it("requires complete citations even where only the screenshot is unavailable", () => {
+    const record = recordFixture({
+      platformCode: "kimi",
       status: "evidence_incomplete",
       evidenceIssue: "screenshot_failed",
       phase: "post_send",
@@ -1830,33 +1986,39 @@ describe("mapping to the control plane", () => {
       citationsIssue: "driver_timeout",
       completedAt: timestampPair(new Date("2026-11-15T04:01:20.000Z")),
     });
-    const body = resultSubmission(record, {
+    const context = {
       nodeId: NODE,
       taskId: randomUUID(),
       leaseVersion: 3,
       revision: "r",
       now: new Date(),
-    });
+    };
+    expect(() => resultSubmission(record, context)).toThrow("citation_incomplete");
+    const body = resultSubmission(
+      { ...record, citationsStatus: "absent", citationsIssue: undefined },
+      context,
+    );
     expect(body).toMatchObject({
       citations: [],
-      citationsStatus: "unreadable",
-      citationsIssue: "driver_timeout",
+      citationsStatus: "absent",
+      citationsIssue: null,
       screenshotSha256: null,
       sentAt: "2026-11-15T04:00:20.000Z",
     });
-    // Over-long URLs are dropped, not cut; site and list become null when absent.
-    const long = resultSubmission(
-      recordFixture({
-        citations: [
-          { title: "  标题 ", site: " ", url: `https://example.com/${"a".repeat(2100)}` },
-        ],
-        citationsStatus: "read",
-      }),
-      { nodeId: NODE, taskId: randomUUID(), leaseVersion: 1, revision: "r", now: new Date() },
-    );
-    expect(long.citations).toEqual([{ title: "标题", site: null, url: null, list: null }]);
+    const long = () =>
+      resultSubmission(
+        recordFixture({
+          platformCode: "kimi",
+          citations: [
+            { title: "  标题 ", site: " ", url: `https://example.com/${"a".repeat(2100)}` },
+          ],
+          citationsStatus: "read",
+        }),
+        { nodeId: NODE, taskId: randomUUID(), leaseVersion: 1, revision: "r", now: new Date() },
+      );
+    expect(long).toThrow("citation_incomplete");
   });
-  it("keeps legacy empty lists unknown and carries confirmed empty, unreadable and partial sources", () => {
+  it("keeps legacy query availability unknown and separates query evidence from citation completeness", () => {
     const context = {
       nodeId: NODE,
       taskId: randomUUID(),
@@ -1865,6 +2027,8 @@ describe("mapping to the control plane", () => {
       now: new Date(),
     };
     const legacy = recordFixture({
+      platformCode: "kimi",
+      citations: [],
       searchState: { webSearch: "unknown", deepThinking: "off", searchQueries: [] },
     });
     expect(resultSubmission(legacy, context).searchState).toMatchObject({
@@ -1872,7 +2036,7 @@ describe("mapping to the control plane", () => {
       queryAvailability: "unknown",
     });
     const namedBySiteOrUrl = [
-      { title: null, site: "日报", url: null },
+      { title: null, site: "日报", url: "https://news.example/daily" },
       { title: null, site: null, url: "https://news.example/story" },
     ];
     expect(
@@ -1882,11 +2046,13 @@ describe("mapping to the control plane", () => {
     for (const availability of ["empty", "not_exposed", "unreadable"] as const) {
       const record = {
         ...legacy,
-        citationsPartial: true,
         searchState: { ...legacy.searchState!, queryAvailability: availability },
       };
       const result = resultSubmission(record, context);
-      expect(result.citationsPartial).toBe(true);
+      expect(result.citationsStatus).toBe("not_declared");
+      expect(() => resultSubmission({ ...record, citationsPartial: true }, context)).toThrow(
+        "citation_incomplete",
+      );
       expect(result.searchState).toMatchObject({
         searchQueries: availability === "empty" ? [] : null,
         queryAvailability: availability,
@@ -1904,6 +2070,7 @@ describe("mapping to the control plane", () => {
       now: new Date("2026-11-25T08:00:00.000Z"),
     };
     const sources = {
+      platformCode: "kimi" as const,
       citations: [
         {
           title: "合成来源",
@@ -1911,7 +2078,12 @@ describe("mapping to the control plane", () => {
           url: "https://example.com/1",
           link: { copied: "https://example.com/1?theme=light", restored: true },
         },
-        { title: "合成来源二", site: null, url: null, link: { issue: "not_reached" as const } },
+        {
+          title: "合成来源二",
+          site: null,
+          url: "https://example.com/2",
+          link: { issue: "not_reached" as const },
+        },
       ],
       citationsStatus: "read" as const,
     };

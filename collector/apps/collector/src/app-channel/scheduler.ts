@@ -173,6 +173,9 @@ export async function runBatch(options: BatchOptions): Promise<BatchResult> {
       );
       return;
     }
+    // Reading an existing answer's links is finished. Sending the same question would generate
+    // a different answer instead of recovering the missing link.
+    if (outcome.failureCode === "citation_incomplete") return;
     // Not collected yet: back to the front of its platform's queue. Only attempts that sent the
     // question use up the cell's tries; a failure before the send says nothing about the cell
     // and always ends in a stopped binding or device.

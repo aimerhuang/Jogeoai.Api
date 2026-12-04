@@ -163,13 +163,25 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   account label in this run. If `app_result_waiting_for_binding` appears after an account change,
   restore the original login and label before retrying. A late answer to an expired lease is
   `stale`: it is kept for audit and doesn't overwrite anything.
-- A contract with `links` (Doubao, task 11-24) opens every source to read its link, which can
-  keep a device on one task for minutes after the answer is complete: up to the contract's
-  `budgetSeconds` (default 180) on top of reading the source list. Heartbeats renew the lease
-  meanwhile. A stop request ends the link read before the next source, so the answer is still
-  submitted within the grace period. Only the source's address (`url`) is submitted; the copied
-  text and the cause words stay in the local record. See
-  [app-channel-local.md](app-channel-local.md), "Links read by opening sources".
+- For every App platform, each submitted citation must carry a public HTTP(S) address the control plane
+  can store. The collector accepts original share links and does not check destination
+  reachability. Even if an article displays a 404, the App's copy action may still supply its
+  source URL. A reviewed link route opens rows missing an address and renews the link-read
+  budget as it collects URLs. A long list can occupy the device for several minutes after
+  the answer is complete. Heartbeats continue renewing the lease during collection.
+- If a read ends with a required URL missing, including after a stop request, the local
+  attempt records `citation_incomplete`. The node reports `collection_timeout` with the
+  original send state. The same check applies when replaying an older pending answer.
+  The source rows and link diagnostics remain in local evidence. If a later footnote sheet
+  fails, the record keeps the URLs already read from earlier sheets and marks the citation
+  evidence partial. A failure report closes this attempt. Lists explicitly marked
+  `searchResultsOnly: true` stay out of the submitted citations. For the Qwen 7.7.6.3122
+  device review and local failure evidence, see [Links read by opening sources](app-channel-local.md#links-read-by-opening-sources).
+
+To verify a deployed node on an authorized App run, find the accepted sample ID in
+`app_result_submitted`. Compare the citation count in that sample with the required source
+rows in its local record, and confirm each saved row has a URL. This checks the path through
+storage even when a destination page is unavailable.
 
 ## Failures
 
@@ -276,10 +288,9 @@ Deploy a Jogeoai API that accepts `searchState.queryAvailability` and `citations
 before upgrading nodes. The node submits observed terms with `available`, an empty array
 with confirmed `empty`, and `null` terms for `unknown`, `not_exposed` or `unreadable`.
 An older record with an empty keyword array and no availability is `unknown`.
-The [local trial runbook](app-channel-local.md#sources-are-best-effort) describes the
-private contract rules.
+See the private contract rules in the [local trial runbook](app-channel-local.md#citation-status).
 
-A citation may contain a title, a site alone or a usable public URL alone. The node keeps
-observed sources and sets `citationsPartial: true` when the record flags an incomplete
-list, other lists succeeded alongside a failed one, or the node drops entries to meet
-submission limits or validation rules.
+New App results require a storable public URL for each citation. A required list marked
+partial or unreadable stays in local failure evidence with the recorded cause. The node
+checks pending records against the same rule before sending them. A list explicitly marked
+`searchResultsOnly: true` supplies search evidence and is excluded from the citation count.

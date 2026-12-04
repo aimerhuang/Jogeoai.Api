@@ -6,6 +6,11 @@ import { join } from "node:path";
 import type { ResolvedBinding } from "./bindings.ts";
 import { checkBindings, type CheckReason, type LoginProbe } from "./check.ts";
 import {
+  isStorableCitationUrl,
+  prepareAppCitations,
+  storableCitationUrl,
+} from "./citation-completeness.ts";
+import {
   isQuestionBubble,
   sourcePaths,
   type AppContract,
@@ -48,7 +53,9 @@ import {
   layoutSignature,
   mergeWindows,
 } from "./hierarchy.ts";
+import { browserAddress, dismissExternalPrompt } from "./browser-address.ts";
 import { restoreLink } from "./links.ts";
+import { decodeFootnoteScreen, footnoteCenters } from "./footnotes.ts";
 import type { RateGate } from "./rate-gate.ts";
 import type { ActiveRecording, RecordingOutcome, ScreenRecorder } from "./recorder.ts";
 import { realSleep, timestampPair, type Sleep } from "./time.ts";
@@ -65,8 +72,8 @@ import { realSleep, timestampPair, type Sleep } from "./time.ts";
 //
 // The text sent is the approved question as it is (design §16.1); the Web channel's prefix is
 // not used here. The answer is what makes a sample: its sources are read as far as the App lets
-// them be read, and a source read that fails is recorded as such without failing the attempt
-// (design §16.2). The recording step does nothing when recording is switched off (design §16.3).
+// them be read. A Doubao result also needs an address for each reported citation. The recording
+// step does nothing when recording is switched off (design §16.3).
 
 type Log = (line: Record<string, unknown>) => void;
 
@@ -166,8 +173,8 @@ const PANEL_BACK_WAIT_MS = 2_000;
 const VIA_ITEMS = 5;
 // How long the views under Android's clipboard preview may take to come back after a copy.
 const COPY_SETTLE_MS = 10_000;
-// Reading the link of every source (contract `links`). The time allowed for the links of one
-// answer when the contract does not say; how long a tapped title is given to open its page
+// Reading the link of every source (contract `links`). The default budget covers one list;
+// for required Doubao links it renews on each verified address. How long a title has to open
 // (real device, Doubao 15.7.0: 0.55 to 0.65 s); how often the clipboard is read after a copy
 // before it counts as unchanged.
 const LINK_BUDGET_SECONDS = 180;
@@ -176,7 +183,7 @@ const LINK_CLIPBOARD_READS = 3;
 // Back presses that may bring the App to the front again after a source or its share control
 // took the screen to another package (design of task 11-24, §11.1).
 const FOREIGN_BACK_PRESSES = 2;
-const isWebLink = (text: string) => /^https?:\/\/\S+$/u.test(text);
+const isWebLink = (text: string) => /^https?:\/\/\S+$/iu.test(text);
 
 // `cause` names the check that failed: a fixed word for the logs, never text from a screen.
 const changed = (cause: string) => new AppChannelError("app_contract_changed", undefined, cause);
@@ -243,7 +250,7 @@ const MAX_LINK_SCREENS = 30;
 // `links` only where the path reads the link of every source.
 interface Sources {
   citations: Citation[];
-  searchQueries: string[];
+  searchQueries: string[] | null;
   queryAvailability?: AppQueryAvailability;
   partial?: boolean;
   status: CitationList["status"];
@@ -299,22 +306,21 @@ function sourceCards(root: UiNode, contract: SourcePath): UiNode[] {
 // Sources of one export of the open panel. A site or URL belongs to a title only when both sit
 // in the same item: the highest ancestor of the title that holds no other title.
 function citationItems(root: UiNode, contract: SourcePath): Citation[] {
+  return titleItems(root, contract).map(({ item }) => item);
+}
+// Keep the source and the exact title view or card that opened it together.
+function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: Citation }[] {
   if (contract.cards) {
     const cards = contract.cards;
-    return sourceCards(root, contract).flatMap((card) => {
-      const fields = fitCard(cardTexts(card, cards.from), cards);
+    return sourceCards(root, contract).flatMap((node) => {
+      const fields = fitCard(cardTexts(node, cards.from), cards);
       if (!fields) return [];
       const title = fields.title ?? null;
       const site = fields.site ?? null;
-      const url = fields.url && /^https?:\/\/\S+$/u.test(fields.url) ? fields.url : null;
-      return title || site || url ? [{ title, site, url }] : [];
+      const url = fields.url && isWebLink(fields.url) ? fields.url : null;
+      return title || site || url ? [{ node, item: { title, site, url } }] : [];
     });
   }
-  return titleItems(root, contract).map(({ item }) => item);
-}
-// The title views of one export of the open panel with the source each of them shows, in screen
-// order (a source path with `itemTitle`).
-function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: Citation }[] {
   const titles = findNodes(root, contract.itemTitle!);
   const inItem = (title: UiNode, selector: Selector | undefined): string | null => {
     if (selector === undefined) return null;
@@ -326,7 +332,8 @@ function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: C
     )
       scope = scope.parent;
     if (!scope || titles.some((other) => other !== title && isInside(other, scope))) return null;
-    return findNodes(scope, selector)[0]?.text.trim() || null;
+    const field = findNodes(scope, selector)[0];
+    return field ? shown(field).trim() || null : null;
   };
   return titles
     .map((title) => {
@@ -334,10 +341,10 @@ function titleItems(root: UiNode, contract: SourcePath): { node: UiNode; item: C
       return {
         node: title,
         item: {
-          title: title.text.trim() || null,
+          title: shown(title).trim() || null,
           site: inItem(title, contract.itemSite),
           // Only what is shown as a link; nothing is completed.
-          url: url !== null && /^https?:\/\/\S+$/u.test(url) ? url : null,
+          url: url !== null && isWebLink(url) ? url : null,
         },
       };
     })
@@ -379,33 +386,45 @@ function alignWindow(
       if (fits(offset)) return offset;
   return undefined;
 }
-function searchQueries(
-  root: UiNode,
-  contract: SourcePath,
-): { queries: string[]; queryAvailability: AppQueryAvailability } {
+function searchQueries(root: UiNode, contract: SourcePath): string[] | null {
   const rule = contract.searchQueries;
-  if (!rule) return { queries: [], queryAvailability: "unknown" };
-  if (rule.emptyMarker && findNodes(root, rule.emptyMarker).length)
-    return { queries: [], queryAvailability: "empty" };
-  let node: UiNode | undefined;
-  if (rule.selector) node = findNodes(root, rule.selector)[0];
-  else {
+  if (!rule) return null;
+  if (rule.emptyMarker && findNodes(root, rule.emptyMarker).length) return [];
+  let nodes: UiNode[];
+  if (rule.selector) {
+    nodes = findNodes(root, rule.selector).filter(
+      (node) => !rule.exclude?.some((selector) => matchesSelector(node, selector)),
+    );
+  } else {
     const all = [...descendants(root)];
     const anchor = all.findIndex((item) => matchesSelector(item, rule.after!));
-    if (anchor >= 0) node = all.slice(anchor + 1).find((item) => item.text.trim() !== "");
+    const next =
+      anchor < 0 ? undefined : all.slice(anchor + 1).find((item) => item.text.trim() !== "");
     if (
-      node &&
-      ((contract.itemTitle !== undefined && matchesSelector(node, contract.itemTitle)) ||
-        rule.exclude?.some((selector) => matchesSelector(node!, selector)))
+      !next ||
+      (contract.itemTitle && matchesSelector(next, contract.itemTitle)) ||
+      rule.exclude?.some((selector) => matchesSelector(next, selector))
     )
-      node = undefined;
+      return null;
+    nodes = [next];
   }
-  const line = node?.text.trim();
-  if (!line) return { queries: [], queryAvailability: "unreadable" };
-  const queries = (rule.separator ? line.split(rule.separator) : [line])
+  const useDescription =
+    rule.selector &&
+    (rule.selector.desc !== undefined ||
+      rule.selector.descContains !== undefined ||
+      rule.selector.descMatches !== undefined);
+  const capture = rule.capture ? new RegExp(rule.capture, "su") : undefined;
+  const values = nodes.flatMap((node) => {
+    const line = (useDescription ? node.desc : shown(node)).trim();
+    const value = capture ? capture.exec(line)?.[1] : line;
+    return value === undefined ? [] : [value];
+  });
+  // A matched empty field is observable, a missing field or a changed row format is not.
+  if (!values.length) return null;
+  return values
+    .flatMap((value) => (rule.separator ? value.split(rule.separator) : [value]))
     .map((part) => part.trim())
     .filter(Boolean);
-  return { queries, queryAvailability: queries.length ? "available" : "unreadable" };
 }
 
 function combinedAvailability(
@@ -431,6 +450,18 @@ function unionBounds(nodes: readonly UiNode[]): Bounds | undefined {
 class Screen {
   // The screen between source entry and source list showed a row that leads to sources.
   private sourceRowSeen = false;
+  // Independent evidence from the current path, retained if its source list later fails.
+  observedQueries: string[] | null = null;
+  private queryStates: AppQueryAvailability[] = [];
+
+  get observedAvailability(): AppQueryAvailability {
+    return this.observedQueries?.length ? "available" : combinedAvailability(this.queryStates);
+  }
+  private rememberQueries(queries: string[] | null, unique: boolean): void {
+    if (queries === null || (queries.length === 0 && this.observedQueries?.length)) return;
+    const prior = this.observedQueries ?? [];
+    this.observedQueries = unique ? [...new Set([...prior, ...queries])] : queries;
+  }
   // The screen between source entry and source list was opened. The way back from it and from
   // its lists is the back key, pressed once per screen when all goes well; a press too many
   // lands on the conversation and leaves it, with nothing left on screen that a source read
@@ -721,7 +752,11 @@ class Screen {
         // text view taller than the screen reports the same clipped bounds and the same text
         // wherever it is scrolled (real device, Doubao 15.7.0). Only several unchanged swipes in
         // a row count as a list that no longer moves.
-        if (!earlier.sawQuestion && earlier.signature === window.signature) {
+        // Doubao exposes the complete text of a long answer in one clipped TextView.
+        // Swiping through its middle need not change any text or bounds. Keep seeking
+        // the actual question bubble up to the contract's swipe limit in this case.
+        const singleDoubaoText = this.contract.platformCode === "doubao" && earlier.texts.length === 1;
+        if (!earlier.sawQuestion && !singleDoubaoText && earlier.signature === window.signature) {
           unmoved += 1;
           if (unmoved >= ANSWER_UNMOVED_SWIPES) throw changed("answer_list_not_moving");
         } else unmoved = 0;
@@ -745,13 +780,36 @@ class Screen {
     }
   }
 
+  private async citationEntry(
+    contract: SourcePath,
+    sentText: string,
+  ): Promise<UiElement | undefined> {
+    if (!contract.entryAfterQuestion) return this.waitFor(contract.entry, 0);
+    const root = await this.snapshot();
+    const questions = [...descendants(root)].filter(
+      (node) => node.text === sentText && node.parent?.clickable,
+    );
+    if (questions.length !== 1) return undefined;
+    const bubble = questions[0]!.parent!;
+    const messages = bubble.parent?.children ?? [];
+    const answer = messages[messages.indexOf(bubble) + 1];
+    if (!answer || answer.clickable || answer.children.length < 2) return undefined;
+    const summary = answer.children[0];
+    if (!summary?.clickable || summary.children.length !== 1) return undefined;
+    const title = summary.children[0]!;
+    if (!title.text.trim() || !matchesSelector(title, contract.entry)) return undefined;
+    return this.waitFor({ ...contract.entry, text: title.text }, 0);
+  }
+
   // Reads one source path of the contract, from looking for its entry to leaving its screens.
   // Throws when there is a source entry but its list cannot be read whole; the caller decides
   // what that means for the attempt.
-  async readCitations(contract: SourcePath): Promise<Sources> {
-    const none = { citations: [], searchQueries: [] };
-    let entry = await this.waitFor(contract.entry, 0);
-    if (!entry && (await this.revealEnd())) entry = await this.waitFor(contract.entry, 0);
+  async readCitations(contract: SourcePath, sentText: string, sheetRows: Citation[] = []): Promise<Sources> {
+    this.observedQueries = null;
+    this.queryStates = [];
+    const none = { citations: [], searchQueries: null };
+    let entry = await this.citationEntry(contract, sentText);
+    if (!entry && (await this.revealEnd())) entry = await this.citationEntry(contract, sentText);
     const { entrySwipe } = contract;
     // With `stopWhenUnmoved` the hierarchy is exported around every swipe; without it the
     // screen is only looked at for the entry.
@@ -761,7 +819,7 @@ class Screen {
       if (entrySwipe!.stopWhenUnmoved !== undefined)
         layout ??= layoutSignature(await this.snapshot());
       await this.driver.swipe(entrySwipe!.swipe, 1);
-      entry = await this.waitFor(contract.entry, 0);
+      entry = await this.citationEntry(contract, sentText);
       if (entry || entrySwipe!.stopWhenUnmoved === undefined) continue;
       const later = layoutSignature(await this.snapshot());
       unmoved = later === layout ? unmoved + 1 : 0;
@@ -772,39 +830,160 @@ class Screen {
     // No source entry: this answer shows no sources.
     if (!entry) return { ...none, status: "absent" };
     const entryText = shown(entry);
+    if (contract.inlineFootnotes)
+      return this.readInlineFootnotes(contract, contract.inlineFootnotes, sheetRows);
     await this.driver.tap(entry);
-    if (contract.via) return this.readThrough(contract, contract.via);
+    if (contract.via) return this.readThrough(contract, contract.via, entryText);
     if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_opened");
-    const list = await this.readOpenList(contract, entryText);
-    // Only a list that was read whole, and checked against the number the App states, is worth
-    // the minutes its links take; a list that is not saved has no use for them.
-    const linked =
-      contract.links && list.items.length > 0
-        ? await this.readLinks(contract, contract.links, list.items)
-        : undefined;
-    const citations = linked?.items ?? list.items;
-    // An empty list got this far only because the App itself states that there are no sources.
-    const read: Sources = {
-      citations,
-      searchQueries: list.queries,
-      queryAvailability: list.queryAvailability,
-      status: citations.length > 0 ? "read" : "absent",
-      ...(linked ? { links: linked.read } : {}),
-    };
+    const reopen = contract.links && "reopenFromAnswer" in contract.links
+      ? contract.links.reopenFromAnswer
+      : undefined;
+    const read = await this.readPanelSources(
+      contract, entryText,
+      reopen ? () => this.reopenCitationPanel(contract, sentText, entryText, reopen.backIf) : undefined,
+    );
     // Not on the panel: the back key is not pressed for it here, where nothing says what it
     // would land on. The caller's clean-up looks first.
-    if (linked?.read.leftOpen) return read;
+    if (read.links?.leftOpen) return read;
     // Pages were opened and left for minutes since the panel was last looked at for a crash or
     // blocker (a rate-limit notice can show over the panel): the panel is not closed under one,
     // and the back key is not pressed on one. Without links the panel was just read; as before.
-    if (linked) await this.assertHealthy();
-    if ("back" in contract.close) await this.backOutOf(contract.panel, linked !== undefined);
+    if (read.links) await this.assertHealthy();
+    if ("back" in contract.close) await this.backOutOf(contract.panel, read.links !== undefined);
     else await this.driver.tap(await this.require(contract.close));
     if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_closed");
     return read;
   }
+
+  private async reopenCitationPanel(
+    contract: SourcePath, sentText: string, entryText: string, backIf?: Selector,
+  ): Promise<boolean> {
+    const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
+    let backed = false;
+    for (;;) {
+      await this.assertHealthy();
+      if (await this.visible(contract.panel)) return true;
+      if (contract.links && (await this.visible(contract.links.page))) return false;
+      if (backIf && !backed && (await this.visible(backIf))) {
+        await this.driver.back();
+        backed = true;
+        await this.pause(PANEL_BACK_WAIT_MS);
+      } else if (await this.visible(this.contract.completion.marker)) {
+        const entry = await this.citationEntry(contract, sentText);
+        if (entry && shown(entry) === entryText) {
+          await this.driver.tap(entry);
+          return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
+        }
+      }
+      if (this.stopping?.aborted || this.now().getTime() >= deadline) return false;
+      await this.pause(this.timings.lookupPollMs);
+    }
+  }
+
+  private async readPanelSources(
+    contract: SourcePath,
+    entryText: string,
+    restorePanel?: () => Promise<boolean>,
+  ): Promise<Sources> {
+    const { items } = await this.readOpenList(contract, entryText);
+    // Only open rows after the source list has passed its count check.
+    const linked = contract.links && items.length
+      ? await this.readLinks(contract, contract.links, items, restorePanel)
+      : undefined;
+    return {
+      citations: linked?.items ?? items,
+      searchQueries: this.observedQueries,
+      queryAvailability: this.observedAvailability,
+      status: items.length ? "read" : "absent",
+      ...(linked ? { links: linked.read } : {}),
+    };
+  }
+
+  private async readInlineFootnotes(
+    contract: SourcePath,
+    rule: NonNullable<SourcePath["inlineFootnotes"]>,
+    citations: Citation[],
+  ): Promise<Sources> {
+    if (!this.driver.screenshotBytes || !this.driver.tapPoint) throw changed("footnote_driver_missing");
+    const badges = async () => {
+      const root = await this.snapshotAtRest();
+      const header = findNodes(root, rule.header)[0]?.bounds;
+      const composer = findNodes(root, rule.composer)[0]?.bounds;
+      if (!header || !composer) return undefined;
+      const image = decodeFootnoteScreen(await this.driver.screenshotBytes!());
+      return findNodes(root, rule.textView).flatMap((node) => {
+        if (!node.hasClickableSpan || !node.bounds || node.packageName !== this.contract.package) return [];
+        const { left, top, right, bottom } = node.bounds;
+        const region = {
+          left, right,
+          top: Math.max(top, header.bottom + Math.round(rule.diameterPx / 2)),
+          bottom: Math.min(bottom, composer.top - rule.diameterPx * 4),
+        };
+        return footnoteCenters(image, region, rule.diameterPx, rule.fill).map(({ x, y }) => ({
+          x, y, key: JSON.stringify([node.text, x, y - top]),
+        }));
+      });
+    };
+    let linkRead: LinkRead | undefined;
+    let elapsedMs = 0;
+    for (let window = 0; window < rule.maxWindows; window++) {
+      await this.assertHealthy();
+      const opened = new Set<string>();
+      for (let sheet = 0; ; sheet++) {
+        if (sheet >= 60) throw changed("footnote_scan_limit");
+        await this.assertHealthy();
+        const visible = await badges();
+        if (!visible) throw changed("footnote_viewport_missing");
+        const point = visible.find((badge) => !opened.has(badge.key));
+        if (!point) break;
+        opened.add(point.key);
+        await this.driver.tapPoint(point.x, point.y);
+        if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs))) throw changed("source_panel_not_opened");
+        const restorePanel = async () => {
+          // On Qwen 7.7.6 closing an article returns directly to this answer. Reopen only
+          // the badge on the same text span, after checking the conversation and its pixels.
+          await this.assertHealthy();
+          if ((await this.visible(contract.panel)) || (contract.links && (await this.visible(contract.links.page)))) return false;
+          const matches = (await badges())?.filter((badge) => badge.key === point.key);
+          if (matches?.length !== 1) return false;
+          await this.driver.tapPoint!(matches[0]!.x, matches[0]!.y);
+          return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
+        };
+        const sheetSources = await this.readPanelSources(contract, "", restorePanel);
+        for (const item of sheetSources.citations)
+          if (!citations.some(kept => sameCitation(kept, item))) citations.push(item);
+        if (sheetSources.links) {
+          elapsedMs += sheetSources.links.elapsedMs;
+          linkRead = { ...sheetSources.links, elapsedMs };
+          // The link reader can stop while an article still covers the sheet. Return the
+          // rows already observed and let the normal source cleanup restore the conversation.
+          if (linkRead.leftOpen)
+            return { ...sheetSources, citations, links: linkRead, partial: true };
+        }
+        await this.assertHealthy();
+        if ("back" in contract.close) await this.backOutOf(contract.panel, true);
+        else await this.driver.tap(await this.require(contract.close));
+        if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs))) throw changed("source_panel_not_closed");
+        await this.pause(450);
+      }
+      if (await this.visible(this.contract.completion.marker)) {
+        if (!citations.length) throw changed("footnotes_unreadable");
+        this.sourceRowSeen = true;
+        return {
+          citations,
+          searchQueries: this.observedQueries,
+          queryAvailability: this.observedAvailability,
+          status: "read",
+          ...(linkRead ? { links: linkRead } : {}),
+        };
+      }
+      await this.driver.swipe("up", 1);
+    }
+    throw changed("footnote_scan_limit");
+  }
+
   // The link of every source of an open list that was read whole (contract `links`; design of
   // task 11-24, §3). Each title is tapped, the page it opens is shared with "copy link", the
   // clipboard is read through the driver and the page is left for the panel again (real device,
@@ -821,14 +1000,26 @@ class Screen {
     contract: SourcePath,
     links: SourceLinks,
     items: readonly Citation[],
+    restorePanel?: () => Promise<boolean>,
   ): Promise<{ items: Citation[]; read: LinkRead }> {
     const started = this.now().getTime();
-    const deadline = started + (links.budgetSeconds ?? LINK_BUDGET_SECONDS) * 1_000;
+    const requireUrls = !contract.searchResultsOnly;
+    const budgetMs = (links.budgetSeconds ?? LINK_BUDGET_SECONDS) * 1_000;
+    let deadline = started + budgetMs;
     const result = items.map((item) => ({ ...item }));
     const outcome: (CitationLink | undefined)[] = items.map(() => undefined);
+    const saveCopy = (index: number, copied: string) => {
+      const restored = restoreLink(copied, "browserAddress" in links ? {} : links);
+      const url = requireUrls ? storableCitationUrl(restored.url, copied) : restored.url;
+      result[index] = { ...result[index]!, url: url ?? copied };
+      outcome[index] = { copied, restored: restored.restored && url === restored.url };
+    };
     // Every source from `from` on that has no outcome yet gets `issue`.
     const rest = (from: number, issue: LinkIssue) => {
-      for (let index = from; index < items.length; index += 1) outcome[index] ??= { issue };
+      for (let index = from; index < items.length; index += 1) {
+        if (requireUrls && isStorableCitationUrl(result[index]!.url)) continue;
+        outcome[index] ??= { issue };
+      }
     };
     let stoppedBy: LinkStop | undefined;
     let driver: ReturnType<typeof driverDetail> | undefined;
@@ -852,15 +1043,7 @@ class Screen {
       if (!leftOpen && !(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
         leftOpen = true;
       outcome.forEach((link, index) => {
-        if (link === undefined) return;
-        if ("copied" in link) {
-          const restored = restoreLink(link.copied, links);
-          result[index] = {
-            ...result[index]!,
-            url: restored.url,
-            link: { copied: link.copied, restored: restored.restored },
-          };
-        } else result[index] = { ...result[index]!, link };
+        if (link !== undefined) result[index] = { ...result[index]!, link };
       });
       return {
         items: result,
@@ -886,6 +1069,7 @@ class Screen {
       stoppedBy = reason;
       rest(from, reason === "time_budget" ? "time_budget" : "not_attempted");
     };
+    if (requireUrls && result.every((source) => isStorableCitationUrl(source.url))) return finish();
     if (halt()) {
       stop(0, halt()!);
       return finish();
@@ -899,8 +1083,11 @@ class Screen {
     // read the same way.
     try {
       // What the clipboard holds before the first copy: a copy that leaves it so did nothing.
-      let previous = (await this.driver.readClipboard()).trim();
-      this.lastLink = previous;
+      let previous = "";
+      if (!("browserAddress" in links)) {
+        previous = (await this.driver.readClipboard()).trim();
+        this.lastLink = previous;
+      }
 
       // Back to the top of the list, which was read to its end. On a list that is already at its
       // top, a swipe towards the start drags the panel itself, and a bottom sheet can close under
@@ -989,51 +1176,90 @@ class Screen {
           rest(next, "not_reached");
           return await finish();
         }
+        let nextRowVisible = false;
         for (let position = 0; at !== undefined && position < view.window.length; position += 1) {
           const index = at + position;
           if (index < next) continue;
           // Sources the list went past without showing them whole.
           for (let skipped = next; skipped < index; skipped += 1)
-            outcome[skipped] ??= { issue: "not_reached" };
+            if (!requireUrls || !isStorableCitationUrl(items[skipped]!.url))
+              outcome[skipped] ??= { issue: "not_reached" };
+          if (requireUrls && isStorableCitationUrl(items[index]!.url)) {
+            next = index + 1;
+            continue;
+          }
           const reason = halt();
           if (reason) {
             stop(index, reason);
             return await finish();
           }
-          // Where the same source is listed twice in a row, the same link is what a working copy
-          // gives the second time.
-          const same =
-            index > 0 &&
-            items[index - 1]!.title === items[index]!.title &&
-            items[index - 1]!.site === items[index]!.site;
-          const repeated = same ? outcome[index - 1] : undefined;
           seen.opened += 1;
-          const got = await this.readLink(
-            contract,
-            links,
-            view.whole[position]!.node,
-            view.all.map(({ node }) => node),
-            previous,
-            repeated !== undefined && "copied" in repeated && repeated.copied === previous,
-          );
+          // Store the observed address before navigation back. A close command or the driver
+          // may fail after a successful copy, which must not erase that source's evidence.
+          const observe = (url: string, copied: boolean) => {
+            if (copied) saveCopy(index, url);
+            else {
+              result[index] = { ...result[index]!, url };
+              outcome[index] = undefined;
+            }
+          };
+          const openRow = async (clipboard: string, verifyCopy = false) => {
+            const got = await this.readLink(
+              contract,
+              links,
+              view.whole[position]!,
+              view.all.map(({ node }) => node),
+              clipboard,
+              verifyCopy,
+              requireUrls ? observe : undefined,
+            );
+            if (!got.closed && restorePanel && !halt() && await restorePanel()) {
+              if (!("reopenFromAnswer" in links && links.reopenFromAnswer)) return { ...got, closed: true };
+              const acquired = got.issue === undefined &&
+                (!requireUrls || isStorableCitationUrl(result[index]!.url));
+              const resumeAt = acquired && index + 1 < items.length ? index + 1 : index;
+              const closed = await this.findReopenedRow(contract, items, resumeAt);
+              nextRowVisible = closed && resumeAt !== index;
+              return { ...got, closed };
+            }
+            return got;
+          };
+          let got = await openRow(previous);
+          if (requireUrls && got.closed && !isStorableCitationUrl(result[index]!.url) && !halt()) {
+            // The source list is back in the foreground. Rebind the row and try once more on
+            // its own page, using the latest clipboard so stale text cannot become its URL.
+            got = await openRow(got.clipboard, got.issue === "clipboard_unchanged");
+          }
           previous = got.clipboard;
-          this.lastLink = previous;
+          if (!("browserAddress" in links)) this.lastLink = previous;
           next = index + 1;
+          if (got.address !== undefined) result[index] = { ...result[index]!, url: got.address };
           if (!got.closed) {
             // Nothing more is opened over a page that stayed or without the panel it leads back to.
-            outcome[index] = { issue: "page_not_closed" };
+            if (!requireUrls || !isStorableCitationUrl(result[index]!.url))
+              outcome[index] ??= { issue: "page_not_closed" };
             stoppedBy = "page_not_closed";
             rest(next, "not_attempted");
             leftOpen = true;
             return await finish();
           }
-          outcome[index] =
-            got.issue !== undefined
-              ? { issue: got.issue }
-              : { copied: got.clipboard, restored: false };
+          if (got.issue !== undefined) outcome[index] = { issue: got.issue };
+          else if (!requireUrls && got.address === undefined) saveCopy(index, got.clipboard);
+          // Long lists can exceed one whole-list budget even while every source succeeds.
+          // Give the next missing URL its own time after verified progress. The screen count,
+          // row retries and stop signals still bound a list that cannot make progress.
+          if (requireUrls && isStorableCitationUrl(result[index]!.url))
+            deadline = this.now().getTime() + budgetMs;
+          if (nextRowVisible) break;
         }
         if (at !== undefined) offset = at;
         if (next >= items.length) break;
+        if (nextRowVisible) {
+          // The restored screen already contains the next source; use its fresh row handles.
+          signature = undefined;
+          unmoved = 0;
+          continue;
+        }
         // Also before every swipe: a list whose screens give no source to open is not swiped
         // through to its end once the time is up or a stop was requested.
         const halted = halt();
@@ -1052,6 +1278,21 @@ class Screen {
     }
     return finish();
   }
+  // A reopened citation panel can reset to the first screen. Restore the row's position
+  // against the original ordered list before any later row is tapped.
+  private async findReopenedRow(contract: SourcePath, items: readonly Citation[], index: number): Promise<boolean> {
+    for (let swipe = 0; swipe <= (contract.maxSwipes ?? 10); swipe++) {
+      await this.assertHealthy();
+      const view = await this.linkTitles(contract, true);
+      const at = alignWindow(items, view.window, 0);
+      if (at === undefined || this.stopping?.aborted) return false;
+      if (index >= at && index < at + view.window.length) return true;
+      if (swipe === (contract.maxSwipes ?? 10)) break;
+      await this.driver.swipe(index < at ? "down" : "up", 1, view.bounds);
+    }
+    return false;
+  }
+
   // The title views of the open panel: all of them, those the list does not cut with the source
   // each shows, the place of these on screen, and their bounds. `atRest`: taken once the screen
   // has stopped changing. Android's clipboard preview hides the views under it for a few seconds
@@ -1060,17 +1301,27 @@ class Screen {
   private async linkTitles(contract: SourcePath, atRest: boolean) {
     const look = () => (atRest ? this.snapshotAtRest() : this.snapshot());
     let all = titleItems(await look(), contract);
-    if (
+    if (all.length === 0 && contract.cards) {
+      const deadline = this.now().getTime() + COPY_SETTLE_MS;
+      while (all.length === 0 && this.now().getTime() < deadline) {
+        await this.pause(this.timings.lookupPollMs);
+        all = titleItems(await look(), contract);
+      }
+    } else if (
       all.length === 0 &&
-      (await this.waitFor({ ...contract.itemTitle!, pick: "first" }, COPY_SETTLE_MS))
-    )
+      contract.itemTitle &&
+      (await this.waitFor({ ...contract.itemTitle, pick: "first" }, COPY_SETTLE_MS))
+    ) {
       all = titleItems(await look(), contract);
-    const whole = uncutTitles(all);
+    }
+    const whole = contract.cards ? all : uncutTitles(all);
     return {
       all,
       whole,
       window: whole.map(({ item }) => item),
-      signature: JSON.stringify(whole.map(({ node }) => [node.text, node.bounds])),
+      signature: JSON.stringify(
+        whole.map(({ node, item }) => [item.title, item.site, node.bounds]),
+      ),
       bounds: unionBounds(all.map(({ node }) => node)),
     };
   }
@@ -1079,11 +1330,27 @@ class Screen {
   private async readLink(
     contract: SourcePath,
     links: SourceLinks,
-    title: UiNode,
+    title: { node: UiNode; item: Citation },
     titles: readonly UiNode[],
     previous: string,
-    repeated: boolean,
-  ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean }> {
+    verifyCopy: boolean,
+    observe?: (url: string, copied: boolean) => void,
+  ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean; address?: string }> {
+    // A repeated URL can be a real second citation or a missed copy. Confirm a fresh
+    // clipboard transition in the reviewed share sheet; titles and sites cannot distinguish them.
+    const copyBaseline = async (allowed?: string): Promise<string | undefined> => {
+      if (!(await this.linkHealth(allowed))) return undefined;
+      const baseline = (await this.driver.readClipboard()).trim();
+      if (!verifyCopy || !isWebLink(baseline) || baseline !== previous || !this.driver.writeClipboardMarker)
+        return baseline;
+      const sheetPackage = allowed ?? this.contract.package;
+      if ((await this.driver.foregroundPackage()) !== sheetPackage) return undefined;
+      const marker = `citation-copy-${randomUUID()}`;
+      await this.driver.writeClipboardMarker(marker);
+      if ((await this.driver.readClipboard()) !== marker || !(await this.linkHealth(allowed)) ||
+          (await this.driver.foregroundPackage()) !== sheetPackage) return undefined;
+      return marker;
+    };
     const leave = async (
       issue: LinkIssue | undefined,
       clipboard = previous,
@@ -1106,6 +1373,17 @@ class Screen {
     // A row tapped right after a page was left, or under the preview of a copy, can miss (real
     // device, Doubao 15.7.0). Whether the page opened is looked at; a page that did not is given
     // one more tap once the panel is at rest.
+    const chooser = "openWith" in links ? links.openWith : undefined;
+    const chooserBrowser = chooser && "browser" in chooser ? chooser.browser : undefined;
+    const rule = "browserAddress" in links ? links.browserAddress : chooserBrowser;
+    const browser = rule ? {
+      driver: this.driver,
+      app: this.contract.package,
+      rule,
+      find: (selector: Selector) => this.waitFor(selector, 0),
+      healthy: (allowed: string) => this.linkHealth(allowed),
+    } : undefined;
+    let resolverOpened = false;
     let page: UiElement | undefined;
     for (let tap = 1; tap <= 2 && !page; tap += 1) {
       if (tap > 1) {
@@ -1122,15 +1400,73 @@ class Screen {
         return { issue: "row_not_found", clipboard: previous, closed: true };
       }
       await this.driver.tap(row);
+      const marker = chooser && ("marker" in chooser ? chooser.marker : chooser);
+      if (marker && (await this.waitFor(marker, PANEL_BACK_WAIT_MS)) &&
+          (await this.driver.foregroundPackage()) === "android" && (await this.linkHealth("android"))) {
+        if (chooserBrowser) {
+          resolverOpened = true;
+          break;
+        }
+        await this.driver.back();
+        await this.pause(PANEL_BACK_WAIT_MS);
+      }
       page = await this.waitFor(links.page, PAGE_OPEN_MS);
+      if ("browserAddress" in links && !links.browserAddress.open) {
+        const pkg = await this.driver.foregroundPackage();
+        if ((pkg === "android" || pkg === links.browserAddress.package) && (await this.linkHealth(pkg))) {
+          resolverOpened = true;
+          break;
+        }
+      }
+      // With a default browser, Android skips the resolver. Accept only the reviewed browser
+      // reached by this row's tap, after checking the same blocker markers as the chooser.
+      if (
+        !page &&
+        chooserBrowser &&
+        (await this.driver.foregroundPackage()) === chooserBrowser.package &&
+        (await this.linkHealth(chooserBrowser.package))
+      ) {
+        resolverOpened = true;
+        break;
+      }
+      if (!page && browser && "browserAddress" in links) {
+        await dismissExternalPrompt(browser);
+        page = await this.waitFor(links.page, PAGE_OPEN_MS);
+      }
     }
-    if (!page && !(await this.visible(links.page))) {
+    if (!resolverOpened && !page && !(await this.visible(links.page))) {
       if (!(await this.linkHealth())) return leaveForeign("left_app");
       // Nothing opened: the panel must still be there for the next source.
       const panel = await this.waitFor(contract.panel, this.timings.stepTimeoutMs);
       return { issue: "page_not_opened", clipboard: previous, closed: panel !== undefined };
     }
-    if (!(await this.linkHealth())) return leaveForeign("left_app");
+    if (!resolverOpened && !(await this.linkHealth())) return leaveForeign("left_app");
+    if (browser && (resolverOpened || "browserAddress" in links)) {
+      const expires = this.now().getTime() + Math.max(this.timings.stepTimeoutMs, 20_000);
+      const address = await browserAddress({
+        ...browser,
+        expired: () => this.now().getTime() >= expires || this.stopping?.aborted === true,
+        pause: () => this.pause(this.timings.lookupPollMs),
+      });
+      if (address) observe?.(address, false);
+      // A redirect can add browser history or put another package in front. Press back
+      // only in the reviewed browser and resolver, then restore the App that owns the list.
+      for (let n = 0; n < FOREIGN_BACK_PRESSES; n++) {
+        const pkg = await this.driver.foregroundPackage();
+        if (pkg !== browser.rule.package && pkg !== "android") break;
+        if (!(await this.linkHealth(pkg))) break;
+        await this.driver.back();
+        await this.pause(PANEL_BACK_WAIT_MS);
+      }
+      if ((await this.driver.foregroundPackage()) !== this.contract.package) {
+        await this.linkHealth();
+        await this.driver.activateApp(this.contract.package);
+      }
+      await dismissExternalPrompt(browser);
+      const returned = await leaveForeign(address ? undefined : "not_a_link");
+      return { ...returned, ...(address ? { address } : {}) };
+    }
+    if (!("share" in links)) throw changed("source_link_mode");
     const share = await this.waitFor(links.share, this.timings.stepTimeoutMs);
     if (!share) {
       if (!(await this.linkHealth())) return leaveForeign("left_app");
@@ -1150,16 +1486,19 @@ class Screen {
       await this.snapshotAtRest();
       const copy = await this.waitFor(system!.copy, this.timings.stepTimeoutMs);
       if (!copy || !(await this.linkHealth(system!.package))) return leaveForeign("share_external");
+      const baseline = await copyBaseline(system!.package);
+      if (baseline === undefined) return leaveForeign("share_external");
       await this.driver.tap(copy);
-      let text = await this.clipboardAfterCopy(previous);
-      if (text === previous) {
+      let text = await this.clipboardAfterCopy(baseline);
+      if (text === baseline) {
         const again = await this.waitFor(system!.copy, 0);
         if (again) {
           await this.driver.tap(again);
-          text = await this.clipboardAfterCopy(previous);
+          text = await this.clipboardAfterCopy(baseline);
         }
       }
-      if (text === previous && !repeated) return leaveForeign("share_external");
+      if (text === baseline) return leaveForeign(isWebLink(text) ? "clipboard_unchanged" : "share_external", text);
+      if (isWebLink(text)) observe?.(text, true);
       // The sheet usually closes itself after the copy; one that stays takes one back press,
       // after a look for a crash or blocker.
       if (
@@ -1190,24 +1529,29 @@ class Screen {
     await this.snapshotAtRest();
     const copy = await this.waitFor(links.copy, this.timings.stepTimeoutMs);
     if (!copy) return leaveSheet("copy_missing");
+    const baseline = await copyBaseline();
+    if (baseline === undefined) return leaveSheet("clipboard_unchanged");
     await this.driver.tap(copy);
-    let text = await this.clipboardAfterCopy(previous);
-    if (text === previous) {
+    let text = await this.clipboardAfterCopy(baseline);
+    if (text === baseline) {
       // The sheet still showing means the tap missed it.
       const again = await this.waitFor(links.copy, 0);
       if (again) {
         await this.driver.tap(again);
-        text = await this.clipboardAfterCopy(previous);
+        text = await this.clipboardAfterCopy(baseline);
       }
     }
-    if (text === previous && !repeated) return leaveSheet("clipboard_unchanged");
+    if (text === baseline) return leaveSheet("clipboard_unchanged", text);
+    if (isWebLink(text)) observe?.(text, true);
     return leaveSheet(isWebLink(text) ? undefined : "not_a_link", text);
   }
   // After a tap on a page's share control: which sheet shows its copy control, the App's own or
   // Android's (where the contract declares it). "foreign": another package is in front instead,
   // or Android's sheet is but its copy control did not show; "none": this App is in front and
   // neither shows.
-  private async shareSheet(links: SourceLinks): Promise<"app" | "system" | "foreign" | "none"> {
+  private async shareSheet(
+    links: Exclude<SourceLinks, { browserAddress: unknown }>,
+  ): Promise<"app" | "system" | "foreign" | "none"> {
     const system = links.systemShare;
     const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
     for (;;) {
@@ -1249,8 +1593,10 @@ class Screen {
   private async waitForTitle(contract: SourcePath, titles: ReadonlySet<string>): Promise<void> {
     const deadline = this.now().getTime() + COPY_SETTLE_MS;
     for (;;) {
-      const found = await this.driver.find(contract.itemTitle!);
-      if (found.some((element) => titles.has(element.text.trim()))) return;
+      const visible = contract.itemTitle
+        ? (await this.driver.find(contract.itemTitle)).map((element) => shown(element).trim())
+        : titleItems(await this.snapshot(), contract).map(({ item }) => item.title);
+      if (visible.some((text) => text !== null && titles.has(text))) return;
       if (this.now().getTime() >= deadline) return;
       await this.pause(this.timings.lookupPollMs);
     }
@@ -1260,19 +1606,44 @@ class Screen {
   // it was found in. Up to the time Android's clipboard preview may hide it.
   private async linkRow(
     contract: SourcePath,
-    title: UiNode,
+    title: { node: UiNode; item: Citation },
     titles: readonly UiNode[],
   ): Promise<UiElement | undefined> {
-    const text = title.text.trim();
-    const nth = titles.filter((node) => node.text.trim() === text).indexOf(title);
+    if (contract.cards) {
+      // Returning from a page can shift the sheet. Bind the current clickable view to
+      // the same fitted card, including its site. An ambiguous match is never opened.
+      const matches = titleItems(await this.snapshot(), contract).filter(({ item }) =>
+        sameCitation(item, title.item),
+      );
+      const atBounds = matches.filter(
+        ({ node }) =>
+          node.bounds && JSON.stringify(node.bounds) === JSON.stringify(title.node.bounds),
+      );
+      const match =
+        atBounds.length === 1 ? atBounds[0] : matches.length === 1 ? matches[0] : undefined;
+      if (!match?.node.bounds) return undefined;
+      const node = match.node;
+      const candidates = await this.driver.find({ className: node.className, clickable: true });
+      const rows = candidates.filter(
+        (row) =>
+          JSON.stringify(row.bounds) === JSON.stringify(node.bounds) &&
+          row.desc === node.desc &&
+          row.text === node.text &&
+          row.resourceId === node.resourceId,
+      );
+      return rows.length === 1 ? rows[0] : undefined;
+    }
+    const text = shown(title.node).trim();
+    const nth = titles.filter((node) => shown(node).trim() === text).indexOf(title.node);
     const deadline = this.now().getTime() + COPY_SETTLE_MS;
     for (;;) {
       const found = (await this.driver.find(contract.itemTitle!)).filter(
-        (element) => element.text.trim() === text,
+        (element) => shown(element).trim() === text,
       );
       const row =
-        found.find((element) => JSON.stringify(element.bounds) === JSON.stringify(title.bounds)) ??
-        found[nth];
+        found.find(
+          (element) => JSON.stringify(element.bounds) === JSON.stringify(title.node.bounds),
+        ) ?? found[nth];
       if (row || this.now().getTime() >= deadline) return row;
       await this.pause(this.timings.lookupPollMs);
     }
@@ -1301,15 +1672,28 @@ class Screen {
     }
     if (!gone) await this.backOutOf(links.page, true);
     if (await this.visible(links.page)) return false;
+    if ("reopenFromAnswer" in links && links.reopenFromAnswer) return this.visible(contract.panel);
     return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
   }
   // The open source list, read to its end, and the keyword line of its panel.
   private async readOpenList(
     contract: SourcePath,
     entryText: string,
-  ): Promise<{ items: Citation[]; queries: string[]; queryAvailability: AppQueryAvailability }> {
+  ): Promise<{ items: Citation[] }> {
     let root = await this.snapshot();
+    const stateIndex = this.queryStates.length;
+    this.queryStates.push(contract.searchQueries ? "unreadable" : "unknown");
+    const observeQueries = (panel: UiNode) => {
+      const queries = searchQueries(panel, contract);
+      if (queries === null) return;
+      this.queryStates[stateIndex] = queries.length ? "available" : "empty";
+      this.rememberQueries(
+        queries,
+        contract.via !== undefined || contract.inlineFootnotes !== undefined,
+      );
+    };
     let items = citationItems(root, contract);
+    observeQueries(root);
     // A panel can show its title before its list. An entry that opened a panel leads to sources:
     // a list that stays unreadable is not saved as "this answer shows no sources". Only an App
     // that states the number itself can say there are none (the count check below).
@@ -1318,9 +1702,9 @@ class Screen {
       await this.pause(this.timings.lookupPollMs);
       root = await this.snapshot();
       items = citationItems(root, contract);
+      observeQueries(root);
     }
     if (items.length === 0 && !contract.count) throw changed("source_list_empty");
-    const evidence = searchQueries(root, contract);
     // The stated number is read while the panel is still at its top: where the App shows it in
     // a row of the list itself, that row has scrolled away by the time the list is read to its
     // end (real device, Doubao 15.7.0).
@@ -1369,7 +1753,7 @@ class Screen {
           read: items.length,
         });
     }
-    return { items, ...evidence };
+    return { items };
   }
   // The source entry opened a screen in between (the tool steps of the answer) whose rows lead
   // to one source list each: every such row is opened, its list read to its end and left again,
@@ -1378,6 +1762,7 @@ class Screen {
   private async readThrough(
     contract: SourcePath,
     via: NonNullable<SourcePath["via"]>,
+    entryText: string,
   ): Promise<Sources> {
     const close = async (
       screen: { panel: Selector; close: typeof via.close },
@@ -1396,6 +1781,7 @@ class Screen {
       throw changed("source_panel_not_opened");
     // From here on a back key or a close control is used on the way back to the conversation.
     this.sourceStepsOpened = true;
+    if (via.expandEntry) await this.expandToolSummary(contract.entry, via, entryText);
     // The rows as the screen shows them once it has opened, each text once. The screen is not
     // scrolled: a row that is further down is not opened. A screen can show its title before
     // its rows, as a source panel can, so the rows are taken from an export of the screen at
@@ -1409,23 +1795,24 @@ class Screen {
       ),
     ];
     const rows = allRows.slice(0, via.maxItems ?? VIA_ITEMS);
+    if (via.queryPrefix !== undefined) {
+      const prefix = via.queryPrefix;
+      const keywords = allRows
+        .filter((row) => row.trim().startsWith(prefix))
+        .map((row) => row.trim().slice(prefix.length).trim())
+        .filter(Boolean);
+      if (keywords.length) this.rememberQueries(keywords, true);
+    }
     // Steps, but none that leads to sources: this answer shows none.
     if (rows.length === 0) {
       await close(via);
-      return { citations: [], searchQueries: [], status: "absent" };
+      return { citations: [], searchQueries: null, status: "absent" };
     }
     // A row that leads to sources is there: the answer was written with a web search, whatever
     // becomes of reading the lists.
     this.sourceRowSeen = true;
     const citations: Citation[] = [];
-    const queries: string[] = [];
-    const states: AppQueryAvailability[] = [];
-    const keep = (query: string) => {
-      if (query !== "" && !queries.includes(query)) queries.push(query);
-    };
     for (const row of rows) {
-      if (via.queryPrefix !== undefined && row.trim().startsWith(via.queryPrefix))
-        keep(row.trim().slice(via.queryPrefix.length).trim());
       // Lists were opened and left since the screen was last looked at for a crash or blocker
       // (a notice can answer just that): a row is not tapped on or under one.
       await this.assertHealthy();
@@ -1433,22 +1820,51 @@ class Screen {
       if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
         throw changed("source_panel_not_opened");
       const list = await this.readOpenList(contract, "");
-      list.queries.forEach(keep);
-      states.push(list.queryAvailability);
       // A source that several lists show is kept once.
       for (const item of list.items)
         if (!citations.some((kept) => sameCitation(kept, item))) citations.push(item);
       await close(contract, via.panel);
     }
     await close(via);
-    // Every opened list held at least one source, or its read would have thrown.
     return {
       citations,
-      searchQueries: queries,
-      queryAvailability: queries.length ? "available" : combinedAvailability(states),
+      searchQueries: this.observedQueries,
+      queryAvailability: this.observedAvailability,
       status: citations.length ? "read" : "absent",
       partial: allRows.length > rows.length,
     };
+  }
+  // Kimi reopens its thinking sheet at the last scroll position. Its sticky header is
+  // over the list: a text exported under that header cannot yet be tapped.
+  private async expandToolSummary(
+    entry: Selector,
+    via: NonNullable<SourcePath["via"]>,
+    entryText: string,
+  ): Promise<void> {
+    const summary = { ...entry, text: entryText };
+    if (!entryText.trim()) throw changed("required_view_missing");
+    let root = await this.snapshotAtRest();
+    for (let swipes = 0; ; swipes += 1) {
+      const panels = findNodes(root, via.panel);
+      const header = panels.length === 1 ? panels[0]!.parent : undefined;
+      const sheet = header?.parent?.bounds;
+      const top = header?.bounds?.bottom;
+      if (!sheet || top === undefined || sheet.bottom <= top)
+        throw changed("required_view_missing");
+      const inBody = (node: UiNode) =>
+        node.bounds !== null && (node.bounds.top + node.bounds.bottom) / 2 > top;
+      if (findNodes(root, via.item).some(inBody)) return;
+      if (findNodes(root, summary).some(inBody)) {
+        await this.driver.tap(await this.require(summary));
+        return;
+      }
+      if (swipes >= (via.expandSwipeMax ?? 0)) throw changed("required_view_missing");
+      await this.assertHealthy();
+      await this.driver.swipe("down", 1, { ...sheet, top });
+      const next = await this.snapshotAtRest();
+      if (layoutSignature(next) === layoutSignature(root)) throw changed("required_view_missing");
+      root = next;
+    }
   }
   // One export of a screen that has just opened, taken once it has stopped changing: two
   // exports one lookup interval apart that show the same views at the same places. When the
@@ -1561,7 +1977,7 @@ class Screen {
 
   searchState(
     roots: readonly UiNode[],
-    queries: string[],
+    queries: string[] | null,
     availability: AppQueryAvailability,
   ): NonNullable<AppRecord["searchState"]> {
     const markers = this.contract.searchState;
@@ -1569,12 +1985,19 @@ class Screen {
       selector !== undefined && roots.some((root) => findNodes(root, selector).length > 0);
     const state = (on: Selector | undefined, off: Selector | undefined) =>
       shown(on) ? "on" : shown(off) ? "off" : "unknown";
+    const webSearch = this.sourceRowSeen
+      ? "on"
+      : state(markers?.webSearchOn, markers?.webSearchOff);
+    let queryAvailability = availability;
+    if (queryAvailability === "unknown") {
+      if (markers?.queriesNotExposed) queryAvailability = "not_exposed";
+      else if (webSearch === "off") queryAvailability = "empty";
+    }
     return {
-      webSearch: this.sourceRowSeen ? "on" : state(markers?.webSearchOn, markers?.webSearchOff),
+      webSearch,
       deepThinking: state(markers?.deepThinkingOn, markers?.deepThinkingOff),
-      searchQueries: queries,
-      queryAvailability:
-        availability === "unknown" && markers?.queriesNotExposed ? "not_exposed" : availability,
+      searchQueries: queries?.length ? queries : queryAvailability === "empty" ? [] : null,
+      queryAvailability,
     };
   }
 
@@ -1678,7 +2101,7 @@ interface Progress {
   completedAt: Date | null;
   answerText: string | null;
   citations: Citation[];
-  searchQueries: string[];
+  searchQueries: string[] | null;
   queryAvailability: AppQueryAvailability;
   citationsPartial: boolean;
   // How the source read ended; null until it has ended. `lists` only where the contract
@@ -1847,7 +2270,7 @@ export class AppAdapter {
       completedAt: null,
       answerText: null,
       citations: [],
-      searchQueries: [],
+      searchQueries: null,
       queryAvailability: "unknown",
       citationsPartial: false,
       sources: null,
@@ -1934,11 +2357,15 @@ export class AppAdapter {
     // Whatever happens from here on, the session is closed and the App left on the home screen.
     try {
       let failure: AppFailureCode | null = null;
+      let citationFailureCause: string | undefined;
       let fatal: { error: unknown } | undefined;
       try {
         await this.ask(screen, request, { answerId, sentText }, progress, recording);
       } catch (error) {
-        if (error instanceof AppChannelError) failure = error.code;
+        if (error instanceof AppChannelError) {
+          failure = error.code;
+          if (failure === "citation_incomplete") citationFailureCause = error.cause;
+        }
         else if (error instanceof DriverError) failure = await screen.classifyDriverFailure();
         else fatal = { error };
         // A contract change is what is left when the screen shows no state with its own class.
@@ -1986,6 +2413,7 @@ export class AppAdapter {
         (failure === null && captured.screenshot === null ? "screenshot_failed" : undefined);
       const status: AppRecord["status"] =
         failure !== null ? "failed" : evidenceIssue !== undefined ? "evidence_incomplete" : "valid";
+      const keepSourceEvidence = status !== "failed" || failure === "citation_incomplete";
       const completed = status === "failed" ? null : progress.completedAt;
       const result = await finish({
         ...base,
@@ -1993,19 +2421,20 @@ export class AppAdapter {
         completedAt: completed ? timestampPair(completed) : null,
         status,
         failureCode: failure,
+        ...(citationFailureCause ? {citationFailureCause} : {}),
         phase: status === "valid" ? null : progress.attemptedTap ? "post_send" : "pre_send",
         answerText: progress.answerText,
         citations: progress.citations,
         searchState:
-          status === "failed"
+          !keepSourceEvidence
             ? null
             : screen.searchState(
                 captured.root ? [...progress.snapshots, captured.root] : progress.snapshots,
                 progress.searchQueries,
                 progress.queryAvailability,
               ),
-        // How the sources were read belongs to a collected answer; a failure does not carry it.
-        ...(status !== "failed" && progress.sources
+        // A source failure retains the observed lists and query evidence for the same answer.
+        ...(keepSourceEvidence && progress.sources
           ? {
               citationsStatus: progress.sources.status,
               ...(progress.citationsPartial ? { citationsPartial: true } : {}),
@@ -2119,15 +2548,25 @@ export class AppAdapter {
     await screen.waitForCompletion();
     progress.completedAt = this.now();
 
-    // Sources are best effort: an entry whose list cannot be read whole (panel not opened, empty
-    // or still moving list, a count other than the stated one, panel not closed, a failed driver
-    // command) leaves the sample without the sources of that path instead of failing it. Nothing
-    // partial is kept.
+    // Retain the observed rows even if returning from a source page later fails.
+    const collectedCitations: Citation[] = [];
+    progress.citations = collectedCitations;
+
+    // Record the reason for an unreadable list and restore the conversation before reading
+    // the answer. Evaluate every required list once the local evidence is complete.
     const readPath = async (path: SourcePath): Promise<Sources> => {
       let sources: Sources;
+      const sheetRows: Citation[] = [];
+      const retain = (rows: Citation[]) => {
+        for (const row of rows)
+          collectedCitations.push(path.label === undefined ? row : { ...row, list: path.label });
+      };
       try {
-        sources = await screen.readCitations(path);
+        sources = await screen.readCitations(path, attempt.sentText, sheetRows);
       } catch (error) {
+        // A later footnote may fail after several native sheets were read. Keep those
+        // original rows even if a blocker prevents returning to the conversation.
+        retain(sheetRows);
         const issue =
           error instanceof DriverError
             ? `driver_${error.kind}`
@@ -2161,13 +2600,18 @@ export class AppAdapter {
         // is started under it, and no sample is saved with it on screen.
         if (await screen.sourcePanelOpen()) throw changed("answer_end_not_visible");
         return {
-          citations: [],
-          searchQueries: [],
-          queryAvailability: path.searchQueries || path.via?.queryPrefix ? "unreadable" : "unknown",
+          citations: sheetRows,
+          ...(sheetRows.length ? { partial: true } : {}),
+          searchQueries: screen.observedQueries,
+          queryAvailability:
+            screen.observedAvailability === "unknown" && (path.searchQueries || path.via?.queryPrefix)
+              ? "unreadable"
+              : screen.observedAvailability,
           status: "unreadable",
           issue,
         };
       }
+      retain(sources.citations);
       if (sources.links) {
         logLinks(path, sources.citations, sources.links);
         // The read of the links ended on a page that stayed, without the panel, or on a failed
@@ -2210,7 +2654,7 @@ export class AppAdapter {
         answerId: attempt.answerId,
         ...list,
         total: citations.length,
-        withUrl: copied.length,
+        withUrl: citations.filter((source) => source.url !== null).length,
         restored: copied.filter(
           (source) => source.link && "copied" in source.link && source.link.restored,
         ).length,
@@ -2267,27 +2711,29 @@ export class AppAdapter {
       // Several paths: every source names its list, and a source that two lists show is kept
       // once for each. One path: the record is what that path gave, as it always was.
       const several = Array.isArray(contract.citations);
-      progress.citations = lists.flatMap((list, index) =>
-        several
-          ? list.citations.map((source) => ({ ...source, list: paths[index]!.label! }))
-          : list.citations,
-      );
+      progress.citations = collectedCitations;
       // Several paths: each keyword once, in the order the paths gave them. One path: its
       // keywords as it gave them; a panel that names a keyword twice is recorded as it is.
-      const queries = lists.flatMap((list) => list.searchQueries);
-      progress.searchQueries = several ? [...new Set(queries)] : queries;
-      progress.queryAvailability = combinedAvailability(
-        lists.map((list) => list.queryAvailability),
+      const observed = lists.flatMap((list) =>
+        list.searchQueries === null ? [] : [list.searchQueries],
       );
+      const queries = observed.flat();
+      progress.searchQueries =
+        observed.length === 0 ? null : several ? [...new Set(queries)] : queries;
+      progress.queryAvailability = combinedAvailability(lists.map((list) => list.queryAvailability));
+      const citationLists = lists.filter((_, index) => !paths[index]!.searchResultsOnly);
       progress.citationsPartial =
-        lists.some((list) => list.partial) ||
-        (progress.citations.length > 0 && lists.some((list) => list.status === "unreadable"));
+        citationLists.some((list) => list.partial) ||
+        (citationLists.some((list) => list.citations.length > 0) &&
+          citationLists.some((list) => list.status === "unreadable"));
       progress.sources = {
         ...(paths.length === 0 ? { status: "not_declared" as const } : overallCitations(lists)),
         ...(several
           ? {
               lists: lists.map((list, index) => ({
                 label: paths[index]!.label!,
+                ...(paths[index]!.searchResultsOnly ? { searchResultsOnly: true as const } : {}),
+                ...(list.partial ? { partial: true } : {}),
                 status: list.status,
                 ...(list.issue !== undefined ? { issue: list.issue } : {}),
                 count: list.citations.length,
@@ -2345,6 +2791,12 @@ export class AppAdapter {
     // does a read of links that had to be cleaned up its page.
     if ((progress.sources?.failed || screen.linkPageLeftOpen) && (await screen.sourcePanelOpen()))
       throw changed("answer_end_not_visible");
+    prepareAppCitations(
+      progress.citations,
+      progress.sources?.lists,
+      progress.sources?.status,
+      progress.citationsPartial,
+    );
   }
 }
 

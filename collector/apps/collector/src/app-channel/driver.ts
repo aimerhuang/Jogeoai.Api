@@ -205,7 +205,11 @@ export interface DeviceDriver {
   hierarchy(): Promise<string>;
   // PNG of the screen written to `path` (owner-only).
   screenshot(path: string): Promise<void>;
+  screenshotBytes?(): Promise<Buffer>;
+  tapPoint?(x: number, y: number): Promise<void>;
   readClipboard(): Promise<string>;
+  // Set a non-URL marker through the native clipboard, without switching Apps.
+  writeClipboardMarker?(marker: string): Promise<void>;
   // Ends the automation session. The App and its data stay as they are.
   close(): Promise<void>;
 }

@@ -1,5 +1,6 @@
 import { lstat, readFile, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { PNG } from "pngjs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   AppAdapter,
@@ -8,7 +9,7 @@ import {
   type AdapterTimings,
   type AttemptRequest,
 } from "./adapter.ts";
-import { parseBindings, resolveBindings } from "./bindings.ts";
+import { bindingKey, parseBindings, resolveBindings } from "./bindings.ts";
 import { ContractSource, appContractSchema } from "./contract.ts";
 import { DeviceInspector } from "./devices.ts";
 import { DriverError, MAX_SWIPES_PER_CALL, type DeviceDriver } from "./driver.ts";
@@ -63,6 +64,9 @@ afterEach(async () => {
 });
 
 interface HarnessOptions {
+  // The fixture can expose addresses directly on the source panel.
+  panelUrls?: boolean;
+  platformCode?: "deepseek" | "doubao" | "kimi" | "qwen" | "tencent_yuanbao";
   app?: Omit<MockChatOptions, "now">;
   // The device shows the App that draws its own screen instead (`MockIconApp`), and the
   // contract is the one written for it.
@@ -86,7 +90,13 @@ async function harness(options: HarnessOptions = {}) {
   const store = await EvidenceStore.open(await evidenceDirectory(created));
   stores.push(store);
   const config = parseBindings(bindingsFixture());
-  const binding = resolveBindings(config)[0]!;
+  const platformCode = options.platformCode ?? "deepseek";
+  const binding = {
+    ...resolveBindings(config)[0]!,
+    key: bindingKey(DEVICE_A, platformCode),
+    platformCode,
+    accountLabel: `${platformCode}-a`,
+  };
   const app = new MockChatApp({ now: clock.now, ...options.app });
   const recorderDevice = fakeRecorderDevice(options.recorder);
   const adb = fakeAdb(options.emulators ?? [emulatorA(), emulatorB()]);
@@ -97,8 +107,11 @@ async function harness(options: HarnessOptions = {}) {
   });
   const icons = new MockIconApp({ now: clock.now, ...options.icons });
   const iconContract = iconAppContract();
+  iconContract.platformCode = platformCode;
   options.iconContract?.(iconContract);
   const contract = referenceContract();
+  contract.platformCode = platformCode;
+  if (options.panelUrls) contract.citations.itemUrl = { id: "com.larus.nova:id/mock_reference_url" };
   options.contract?.(contract);
   // Set by a test to make driver commands fail or to act at a given moment.
   const hooks: { intercept?: MockDriverOptions["intercept"] } = {};
@@ -113,6 +126,7 @@ async function harness(options: HarnessOptions = {}) {
           home: () => app.home(),
           swipe: (direction) => app.swipe(direction),
           clipboard: () => app.clipboard(),
+          writeClipboardMarker: (marker) => app.writeClipboardMarker(marker),
         }
       : app;
   const drivers = new MockDrivers({ [DEVICE_A]: model }, () => ({
@@ -198,8 +212,8 @@ describe("one collection attempt", () => {
       app: {
         sourceCards: true,
         citations: [
-          { title: "合成来源一", site: "合成站点一", url: "https://example.invalid/1" },
-          { title: "合成来源二", site: "合成站点二", url: "https://example.invalid/2" },
+          { title: "合成来源一", site: "合成站点一", url: "https://source.example/1" },
+          { title: "合成来源二", site: "合成站点二", url: "https://source.example/2" },
         ],
       },
       contract: (contract) => {
@@ -220,16 +234,17 @@ describe("one collection attempt", () => {
     expect(await h.collect()).toMatchObject({ status: "valid" });
     const [record] = await h.records();
     expect(record!.citations).toEqual([
-      { title: "合成来源一", site: "合成站点一", url: "https://example.invalid/1" },
-      { title: "合成来源二", site: "合成站点二", url: "https://example.invalid/2" },
+      { title: "合成来源一", site: "合成站点一", url: "https://source.example/1" },
+      { title: "合成来源二", site: "合成站点二", url: "https://source.example/2" },
     ]);
   });
 
   it("reads the sources before the copy, whose clipboard preview hides the screen", async () => {
     const h = await harness({
+      panelUrls: true,
       app: {
         copyOverlayMs: 6_000,
-        citations: [{ title: "合成来源一" }, { title: "合成来源二" }],
+        citations: [{ title: "合成来源一", url: "https://source.example/1" }, { title: "合成来源二", url: "https://source.example/2" }],
       },
       contract: (contract) =>
         void ((contract as { answer: unknown }).answer = {
@@ -242,8 +257,8 @@ describe("one collection attempt", () => {
     expect(record!.answerText).toBe("合成回答第一段\n合成回答第二段");
     // With the copy first, the source entry would be hidden and the answer saved without sources.
     expect(record!.citations).toEqual([
-      { title: "合成来源一", site: null, url: null },
-      { title: "合成来源二", site: null, url: null },
+      { title: "合成来源一", site: null, url: "https://source.example/1" },
+      { title: "合成来源二", site: null, url: "https://source.example/2" },
     ]);
     expect(record!.searchState).toMatchObject({ webSearch: "on" });
   });
@@ -251,9 +266,10 @@ describe("one collection attempt", () => {
   it("saves a source list only when its length is the number the App states", async () => {
     const counted = (stated: number) =>
       harness({
+      panelUrls: true,
         app: {
           statedSources: stated,
-          citations: [{ title: "合成来源一" }, { title: "合成来源二" }],
+          citations: [{ title: "合成来源一", url: "https://source.example/1" }, { title: "合成来源二", url: "https://source.example/2" }],
         },
         contract: (contract) =>
           Object.assign(contract.citations, {
@@ -271,9 +287,9 @@ describe("one collection attempt", () => {
     expect((await whole.records())[0]!.citations).toHaveLength(2);
 
     // One source is missing from what was read: nothing is saved as if it were the whole list.
-    // The answer is still a sample (AC-A16); its record says why it has no sources.
+    // The failed attempt retains the answer and why the source list was incomplete.
     const short = await counted(3);
-    expect(await short.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await short.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await short.records())[0]).toMatchObject({
       answerText: "合成回答第一段\n合成回答第二段",
       citations: [],
@@ -284,12 +300,12 @@ describe("one collection attempt", () => {
       event: "app_citations_unreadable",
       batchId: BATCH,
       device: DEVICE_A,
-      platform: "doubao",
+      platform: "deepseek",
       answerId: ANSWER_IDS[0],
       cause: "citation_count",
       numbers: { stated: 3, read: 2 },
     });
-    expect(short.logs.map((line) => line.event)).not.toContain("app_attempt_failure_cause");
+    expect(short.logs.find((line) => line.event === "app_attempt_failure_cause")).toMatchObject({cause:"citation_list_unreadable"});
   });
 
   it("does not take answer controls that show mid-answer as the end of the answer", async () => {
@@ -305,7 +321,8 @@ describe("one collection attempt", () => {
   it("presses back until a source panel without a close control is gone, a bounded number of times", async () => {
     const closing = (backs: number) =>
       harness({
-        app: { sourcePanelBacks: backs, citations: [{ title: "合成来源一" }] },
+      panelUrls: true,
+        app: { sourcePanelBacks: backs, citations: [{ title: "合成来源一", url: "https://source.example/1" }] },
         contract: (contract) => Object.assign(contract.citations, { close: { back: true } }),
       });
     const twice = await closing(2);
@@ -352,6 +369,52 @@ describe("one collection attempt", () => {
     });
   });
 
+  it("reads a long Doubao answer up to the sent bubble and returns to its completion marker", async () => {
+    const h = await harness({
+      platformCode: "doubao",
+      app: { tallAnswerRows: 55, viewport: 4 },
+      screen: (screen) => ({
+        ...screen,
+        nodes: screen.nodes.map((node) => node.id === "com.larus.nova:id/action_input"
+          ? { ...node, desc: "文本输入" } : node),
+      }),
+      contract: (contract) => {
+        contract.answer.maxSwipes = 40;
+        const composer = contract.composer as Record<string, unknown>;
+        composer.prepare = [
+          {
+            tap: { id: "com.larus.nova:id/action_input", desc: "文本输入", clickable: true },
+            unless: composer.input,
+          },
+        ];
+        contract.completion.reveal = [
+          {
+            tap: { id: "com.larus.nova:id/fast_button_icon", desc: "回到底部", clickable: true },
+            optional: true,
+          },
+        ];
+      },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.answerText).toBe("合成回答第一段\n合成回答第二段");
+    expect(h.app.sent).toEqual([QUESTION]);
+    const swipes = h.drivers.opened.flatMap((driver) => driver.swipes);
+    expect(swipes.filter((swipe) => swipe.direction === "down").length).toBeGreaterThan(8);
+  });
+
+  it("fails at the Doubao swipe limit when the sent question still cannot be verified", async () => {
+    const h = await harness({
+      platformCode: "doubao",
+      app: { tallAnswerRows: 100, viewport: 4 },
+      contract: (contract) => void (contract.answer.maxSwipes = 12),
+    });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "app_contract_changed" });
+    expect(h.logs.find((line) => line.event === "app_attempt_failure_cause")).toMatchObject({
+      cause: "answer_start_not_reached",
+    });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
   it("keeps follow-up suggestions below the answer controls out of the answer", async () => {
     const followUps = ["合成建议追问一", "合成建议追问二"];
     // Without an end marker the suggestions cannot be told from answer text.
@@ -371,6 +434,7 @@ describe("one collection attempt", () => {
   it("reads the stated number of sources before the row that shows it scrolls away", async () => {
     const citations = Array.from({ length: 7 }, (_, index) => ({ title: `合成来源${index + 1}` }));
     const h = await harness({
+      panelUrls: true,
       app: { citations, sourcesViewport: 3, statedSourcesInList: true },
       contract: (contract) =>
         Object.assign(contract.citations, {
@@ -381,7 +445,7 @@ describe("one collection attempt", () => {
           },
         }),
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]!.citations).toHaveLength(7);
   });
 
@@ -499,7 +563,8 @@ describe("one collection attempt", () => {
     const listAfter = (looks: number) => {
       let seen = 0;
       return harness({
-        app: { citations: [{ title: "合成来源一" }, { title: "合成来源二" }] },
+      panelUrls: true,
+        app: { citations: [{ title: "合成来源一", url: "https://source.example/1" }, { title: "合成来源二", url: "https://source.example/2" }] },
         // For the first looks the open panel shows its title and close control only.
         screen: (screen) => {
           if (!screen.nodes.some((node) => node.id === "com.larus.nova:id/bottom_sheet_title"))
@@ -518,7 +583,7 @@ describe("one collection attempt", () => {
     // AC-A16: the sample is valid without sources, and its record says "unreadable", not
     // "absent".
     const never = await listAfter(Number.POSITIVE_INFINITY);
-    expect(await never.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await never.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await never.records())[0]).toMatchObject({
       answerText: "合成回答第一段\n合成回答第二段",
       citations: [],
@@ -533,7 +598,8 @@ describe("one collection attempt", () => {
   it("checks a source list against the number its entry states", async () => {
     const counted = (dropLast: boolean) =>
       harness({
-        app: { citations: [{ title: "合成来源一" }, { title: "合成来源二" }] },
+      panelUrls: true,
+        app: { citations: [{ title: "合成来源一", url: "https://source.example/1" }, { title: "合成来源二", url: "https://source.example/2" }] },
         contract: (contract) =>
           Object.assign(contract.citations, {
             entry: { id: "com.larus.nova:id/tv_reference_title" },
@@ -552,7 +618,7 @@ describe("one collection attempt", () => {
 
     // The one source that was read is not kept as if it were the list.
     const short = await counted(true);
-    expect(await short.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await short.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await short.records())[0]).toMatchObject({
       citations: [],
       citationsStatus: "unreadable",
@@ -588,7 +654,7 @@ describe("one collection attempt", () => {
         };
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]!.citations).toEqual(
       citations.map((source) => ({ ...source, url: null })),
     );
@@ -619,7 +685,8 @@ describe("one collection attempt", () => {
     let slowLooks = false;
     let advance: (ms: number) => void = () => undefined;
     const h = await harness({
-      app: { panelCloseMs: 300, citations: [{ title: "合成来源一" }] },
+      panelUrls: true,
+      app: { panelCloseMs: 300, citations: [{ title: "合成来源一", url: "https://source.example/1" }] },
       contract: (contract) => Object.assign(contract.citations, { close: { back: true } }),
       // A look takes a while and returns the screen as it was when the look began.
       screen: (screen) => {
@@ -642,8 +709,9 @@ describe("one collection attempt", () => {
 
   it("asks in a new conversation and records answer, sources, evidence and metadata", async () => {
     const h = await harness({
+      panelUrls: true,
       app: {
-        citations: [{ title: "合成来源一" }, { title: "合成来源二" }],
+        citations: [{ title: "合成来源一", url: "https://source.example/1" }, { title: "合成来源二", url: "https://source.example/2" }],
         queries: "合成关键词",
       },
     });
@@ -662,7 +730,7 @@ describe("one collection attempt", () => {
       channel: "consumer_app",
       scriptRevision: "test-revision",
       questionText: QUESTION,
-      platformCode: "doubao",
+      platformCode: "deepseek",
       package: "com.larus.nova",
       appVersion: "15.7.0",
       deviceId: DEVICE_A,
@@ -671,12 +739,12 @@ describe("one collection attempt", () => {
       abi: "arm64-v8a",
       deviceLocale: "zh-Hans-CN",
       deviceTimezone: "Asia/Shanghai",
-      accountLabel: "doubao-a",
+      accountLabel: "deepseek-a",
       status: "valid",
       answerText: "合成回答第一段\n合成回答第二段",
       citations: [
-        { title: "合成来源一", site: null, url: null },
-        { title: "合成来源二", site: null, url: null },
+        { title: "合成来源一", site: null, url: "https://source.example/1" },
+        { title: "合成来源二", site: null, url: "https://source.example/2" },
       ],
       searchState: { webSearch: "on", deepThinking: "unknown", searchQueries: ["合成关键词"] },
       screenshot: { file: "final.png" },
@@ -693,7 +761,7 @@ describe("one collection attempt", () => {
         answerId: ANSWER_IDS[0],
         batchId: BATCH,
         deviceId: DEVICE_A,
-        platformCode: "doubao",
+        platformCode: "deepseek",
         sentAt: record!.sentAt!.utc,
       },
     ]);
@@ -829,7 +897,7 @@ describe("one collection attempt", () => {
   });
 
   it("logs identifiers, classes and counts only", async () => {
-    const h = await harness({ app: { citations: [{ title: "合成来源一" }] } });
+    const h = await harness({ panelUrls: true,  app: { citations: [{ title: "合成来源一", url: "https://source.example/1" }] } });
     await h.collect();
     const text = JSON.stringify(h.logs);
     for (const secret of [QUESTION, "合成回答", "合成来源", "合成用户", "新对话"])
@@ -856,7 +924,7 @@ describe("one collection attempt", () => {
       event: "app_attempt_failure_cause",
       batchId: BATCH,
       device: DEVICE_A,
-      platform: "doubao",
+      platform: "deepseek",
       answerId: ANSWER_IDS[0],
       failureCode: "login_required",
       cause: "blocker_marker",
@@ -877,7 +945,7 @@ describe("one collection attempt", () => {
       event: "app_attempt_failure_cause",
       batchId: BATCH,
       device: DEVICE_A,
-      platform: "doubao",
+      platform: "deepseek",
       answerId: ANSWER_IDS[0],
       failureCode: "app_contract_changed",
       cause: "driver_command_failed",
@@ -903,12 +971,13 @@ describe("one collection attempt", () => {
   it("stitches an answer longer than one screen without gaps or duplicates", async () => {
     const answer = Array.from({ length: 9 }, (_, index) => `合成段落${index + 1}`);
     const h = await harness({
-      app: { answer, viewport: 4, citations: [{ title: "合成来源一" }] },
+      panelUrls: true,
+      app: { answer, viewport: 4, citations: [{ title: "合成来源一", url: "https://source.example/1" }] },
     });
     expect((await h.collect()).status).toBe("valid");
     const [record] = await h.records();
     expect(record!.answerText).toBe(answer.join("\n"));
-    expect(record!.citations).toEqual([{ title: "合成来源一", site: null, url: null }]);
+    expect(record!.citations).toEqual([{ title: "合成来源一", site: null, url: "https://source.example/1" }]);
     // Scrolling back is plain bounded swipes inside the message list.
     const swipes = h.drivers.opened[0]!.swipes;
     const back = swipes.filter((swipe) => swipe.direction === "down");
@@ -968,7 +1037,7 @@ describe("one collection attempt", () => {
   it("reads a long source list by scrolling, with site and URL only where the panel shows them", async () => {
     const citations = Array.from({ length: 7 }, (_, index) => ({
       title: `合成来源${index + 1}`,
-      ...(index === 0 ? { site: "合成站点", url: "https://example.invalid/a" } : {}),
+      ...(index === 0 ? { site: "合成站点", url: "https://source.example/a" } : {}),
       ...(index === 1 ? { url: "不是链接" } : {}),
     }));
     const h = await harness({
@@ -981,10 +1050,10 @@ describe("one collection attempt", () => {
         });
       },
     });
-    expect((await h.collect()).status).toBe("valid");
+    expect((await h.collect()).failureCode).toBe("citation_incomplete");
     const [record] = await h.records();
     expect(record!.citations).toEqual([
-      { title: "合成来源1", site: "合成站点", url: "https://example.invalid/a" },
+      { title: "合成来源1", site: "合成站点", url: "https://source.example/a" },
       // Text that is not a link is not stored as a URL.
       { title: "合成来源2", site: null, url: null },
       ...citations.slice(2).map((source) => ({ title: source.title, site: null, url: null })),
@@ -1005,7 +1074,7 @@ describe("one collection attempt", () => {
       webSearch: "unknown",
       deepThinking: "unknown",
       queryAvailability: "unknown",
-      searchQueries: [],
+      searchQueries: null,
     });
   });
 
@@ -1032,7 +1101,7 @@ describe("one collection attempt", () => {
     await h.collect();
     expect((await h.records())[0]!.searchState).toMatchObject({
       queryAvailability: "not_exposed",
-      searchQueries: [],
+      searchQueries: null,
     });
   });
 
@@ -1040,10 +1109,67 @@ describe("one collection attempt", () => {
     const h = await harness({ app: { citations: [{ title: "合成来源一" }] } });
     await h.collect();
     expect((await h.records())[0]!.searchState).toMatchObject({
-      searchQueries: [],
+      searchQueries: null,
       queryAvailability: "unreadable",
     });
   });
+
+  it("reads every labeled keyword description and retains it when the source count fails", async () => {
+    const h = await harness({
+      app: { citations: [{ title: "合成来源" }], statedSources: 2 },
+      contract: (contract) =>
+        Object.assign(contract.citations, {
+          count: {
+            from: "panel",
+            selector: { id: "com.larus.nova:id/bottom_sheet_title" },
+            pattern: "([0-9]+)",
+          },
+          searchQueries: { selector: { descContains: "检索" }, capture: "^检索【(.*)】$" },
+        }),
+      screen: (screen) =>
+        screen.nodes.some((node) => node.id === "com.larus.nova:id/bottom_sheet_title")
+          ? {
+              ...screen,
+              nodes: [
+                ...screen.nodes,
+                { text: "其他文字", desc: "检索【关键词一】" },
+                { desc: "检索【关键词二】" },
+                { desc: "检索说明" },
+              ],
+            }
+          : screen,
+    });
+    await h.collect();
+    expect((await h.records())[0]).toMatchObject({
+      citationsStatus: "unreadable",
+      searchState: { searchQueries: ["关键词一", "关键词二"], queryAvailability: "available" },
+    });
+  });
+
+  it.each([
+    ["检索【】", []],
+    ["字段已更名", null],
+  ] as const)(
+    "distinguishes a disclosed empty keyword field from an unrecognized row (%s)",
+    async (desc, expected) => {
+      const h = await harness({
+        app: { citations: [{ title: "合成来源" }] },
+        contract: (contract) =>
+          Object.assign(contract.citations, {
+            searchQueries: { selector: { id: "keyword" }, capture: "^检索【(.*)】$" },
+          }),
+        screen: (screen) =>
+          screen.nodes.some((node) => node.id === "com.larus.nova:id/bottom_sheet_title")
+            ? { ...screen, nodes: [...screen.nodes, { id: "keyword", desc }] }
+            : screen,
+      });
+      await h.collect();
+      expect((await h.records())[0]!.searchState).toMatchObject({
+        searchQueries: expected,
+        queryAvailability: expected === null ? "unreadable" : "empty",
+      });
+    },
+  );
 
   it("reads the answer through the App's copy control when the contract says so", async () => {
     const h = await harness({
@@ -1059,10 +1185,8 @@ describe("one collection attempt", () => {
   });
 });
 
-// AC-A16 / design §16.2: the answer makes the sample. A source list that cannot be read whole is
-// left out and named in the record; it never fails the attempt. (List empty and a count other
-// than the stated one are covered above, next to the reads they guard.)
-describe("sources are best effort", () => {
+// Keep the observed answer and source diagnosis when a required list cannot be read.
+describe("source failures", () => {
   const ANSWER = "合成回答第一段\n合成回答第二段";
   const copyContract = (contract: ReturnType<typeof referenceContract>) =>
     void (contract.answer = {
@@ -1072,32 +1196,32 @@ describe("sources are best effort", () => {
   const unreadable = (h: Awaited<ReturnType<typeof harness>>) =>
     h.logs.filter((line) => line.event === "app_citations_unreadable");
 
-  it("keeps the answer as a valid sample when the source panel does not open", async () => {
+  it("retains the failed answer when the source panel does not open", async () => {
     const h = await harness({
       app: { sourceEntryDead: true, citations: [{ title: "合成来源一" }], queries: "合成关键词" },
     });
     expect(await h.collect()).toEqual({
       answerId: ANSWER_IDS[0],
-      status: "valid",
-      failureCode: null,
-      phase: null,
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({
-      status: "valid",
+      status: "failed",
       answerText: ANSWER,
       citations: [],
       citationsStatus: "unreadable",
       citationsIssue: "source_panel_not_opened",
-      screenshot: { file: "final.png" },
+      screenshot: { file: "failure.png" },
     });
-    expect(record!.searchState!.searchQueries).toEqual([]);
+    expect(record!.searchState!.searchQueries).toBeNull();
     expect(unreadable(h)).toEqual([
       {
         event: "app_citations_unreadable",
         batchId: BATCH,
         device: DEVICE_A,
-        platform: "doubao",
+        platform: "deepseek",
         answerId: ANSWER_IDS[0],
         cause: "source_panel_not_opened",
       },
@@ -1116,7 +1240,7 @@ describe("sources are best effort", () => {
       app: { sourceEntryDead: true, citations: [{ title: "合成来源一" }] },
       contract: copyContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]).toMatchObject({
       answerText: ANSWER,
       citations: [],
@@ -1134,7 +1258,7 @@ describe("sources are best effort", () => {
       },
       contract: (contract) => Object.assign(contract.citations, { maxSwipes: 1 }),
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({
       answerText: ANSWER,
@@ -1142,22 +1266,22 @@ describe("sources are best effort", () => {
       citationsStatus: "unreadable",
       citationsIssue: "source_list_still_moving",
     });
-    expect(record!.searchState!.searchQueries).toEqual([]);
+    expect(record!.searchState!.searchQueries).toEqual(["合成关键词"]);
     // The panel was left through its own close control.
     expect(h.driverCalls()).not.toContain("back");
   });
 
-  it("leaves a panel whose close control is missing with the back key and keeps the sample", async () => {
+  it("leaves a panel whose close control is missing and retains the failed answer", async () => {
     const h = await harness({
       app: { missing: "sources_close", citations: [{ title: "合成来源一" }] },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]).toMatchObject({
       answerText: ANSWER,
       citations: [],
       citationsStatus: "unreadable",
       citationsIssue: "required_view_missing",
-      screenshot: { file: "final.png" },
+      screenshot: { file: "failure.png" },
     });
     expect(h.driverCalls().filter((call) => call === "back")).toHaveLength(1);
     // The App is still in front after that one press.
@@ -1167,7 +1291,7 @@ describe("sources are best effort", () => {
     );
   });
 
-  it("names a driver command that failed during the source read without failing the attempt", async () => {
+  it("records the failed driver command and fails the incomplete source read", async () => {
     const h = await harness({
       app: {
         sourcesViewport: 3,
@@ -1179,12 +1303,13 @@ describe("sources are best effort", () => {
       if (method === "swipe")
         throw new DriverError("command_failed", "performActions", "unknown error");
     };
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]).toMatchObject({
       answerText: ANSWER,
       citations: [],
       citationsStatus: "unreadable",
       citationsIssue: "driver_command_failed",
+      citationFailureCause: "citation_list_unreadable",
     });
     expect(unreadable(h)).toEqual([
       expect.objectContaining({
@@ -1518,9 +1643,9 @@ describe("sources behind the tool steps of an answer", () => {
     });
     expect(await h.collect()).toEqual({
       answerId: ANSWER_IDS[0],
-      status: "valid",
-      failureCode: null,
-      phase: null,
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
@@ -1567,10 +1692,15 @@ describe("sources behind the tool steps of an answer", () => {
         Object.assign(contract.citations.via as object, { maxItems: 2 });
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citations.map((source) => source.title)).toEqual(["合成来源一", "合成来源二"]);
-    expect(record!.searchState!.searchQueries).toEqual(["合成关键词一", "合成关键词二"]);
+    expect(record!.citationsPartial).toBe(true);
+    expect(record!.searchState!.searchQueries).toEqual([
+      "合成关键词一",
+      "合成关键词二",
+      "合成关键词三",
+    ]);
     expect(backs(h)).toBe(3);
   });
 
@@ -1584,7 +1714,7 @@ describe("sources behind the tool steps of an answer", () => {
       webSearch: "unknown",
       deepThinking: "unknown",
       queryAvailability: "unknown",
-      searchQueries: [],
+      searchQueries: null,
     });
     expect(unreadable(h)).toEqual([]);
     expect(backs(h)).toBe(1);
@@ -1605,7 +1735,7 @@ describe("sources behind the tool steps of an answer", () => {
         },
       });
     const found = await long(40);
-    expect(await found.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await found.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await found.records())[0]).toMatchObject({
       citations: [{ title: "合成来源一", site: null, url: null }],
       citationsStatus: "read",
@@ -1662,7 +1792,7 @@ describe("sources behind the tool steps of an answer", () => {
     // With an entry above such an answer: found by swiping on through the unchanged hierarchy,
     // and missed by a contract that stops at the first swipes that change nothing.
     const found = await tall({ max: 12 }, [SEARCH]);
-    expect(await found.collect()).toMatchObject({ status: "valid" });
+    expect(await found.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await found.records())[0]).toMatchObject({ citationsStatus: "read" });
     const stopped = await tall({ max: 12, stopWhenUnmoved: 2 }, [SEARCH]);
     expect(await stopped.collect()).toMatchObject({ status: "valid" });
@@ -1670,19 +1800,19 @@ describe("sources behind the tool steps of an answer", () => {
     expect(swipes(stopped, "down").length).toBeLessThan(swipes(found, "down").length);
   });
 
-  it("keeps the sample without sources when the tool steps do not open", async () => {
+  it("retains the answer when the tool steps do not open", async () => {
     const h = await harness({
       app: { toolSteps: [SEARCH], sourceEntryDead: true },
       contract: viaContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({
       answerText: ANSWER,
       citations: [],
       citationsStatus: "unreadable",
       citationsIssue: "source_panel_not_opened",
-      screenshot: { file: "final.png" },
+      screenshot: { file: "failure.png" },
     });
     // No search step was seen.
     expect(record!.searchState!.webSearch).toBe("unknown");
@@ -1690,12 +1820,12 @@ describe("sources behind the tool steps of an answer", () => {
     expect(backs(h)).toBe(0);
   });
 
-  it("keeps the sample without sources when a search step does not open its list, and leaves the steps", async () => {
+  it("records the source failure and leaves the steps when a search step does not open its list", async () => {
     const h = await harness({
       app: { toolSteps: [SEARCH], toolRowDead: true },
       contract: viaContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({
       answerText: ANSWER,
@@ -1703,20 +1833,20 @@ describe("sources behind the tool steps of an answer", () => {
       citationsStatus: "unreadable",
       citationsIssue: "source_panel_not_opened",
     });
-    // The step itself was seen; its keyword is dropped with the sources.
-    expect(record!.searchState).toMatchObject({ webSearch: "on", searchQueries: [] });
+    // The search step already exposed its keyword.
+    expect(record!.searchState).toMatchObject({ webSearch: "on", searchQueries: ["合成关键词一"] });
     expect(backs(h)).toBe(1);
     const screen = await finalScreen(h);
     expect(screen).toContain("com.larus.nova:id/msg_action_regenerate");
     expect(screen).not.toContain("工具调用");
   });
 
-  it("leaves a source list that closes late, then the steps, and keeps the sample", async () => {
+  it("leaves a source list that closes late and records its incomplete read", async () => {
     const h = await harness({
       app: { toolSteps: [SEARCH], sourcePanelBacks: 4 },
       contract: viaContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]).toMatchObject({
       answerText: ANSWER,
       citations: [],
@@ -1756,7 +1886,7 @@ describe("sources behind the tool steps of an answer", () => {
       app: { toolSteps: [SEARCH], toolListExitsToChat: true },
       contract: viaContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]).toMatchObject({
       citations: [],
       citationsStatus: "unreadable",
@@ -1767,11 +1897,11 @@ describe("sources behind the tool steps of an answer", () => {
     expect(await finalScreen(h)).toContain("com.larus.nova:id/msg_action_regenerate");
   });
 
-  it("leaves tool steps that close late and keeps the sample; saves none when they stay", async () => {
+  it("retains the failure diagnosis when tool steps close late or stay open", async () => {
     const closing = (presses: number, contract = viaContract) =>
       harness({ app: { toolSteps: [SEARCH], toolScreenBacks: presses }, contract });
     const late = await closing(4);
-    expect(await late.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await late.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await late.records())[0]).toMatchObject({
       answerText: ANSWER,
       citations: [],
@@ -1986,7 +2116,7 @@ describe("sources behind the tool steps of an answer", () => {
         return { ...screen, nodes: screen.nodes.slice(0, shown) };
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     // Neither "no sources" from the first look nor the first row alone from the second.
     expect(record).toMatchObject({ citationsStatus: "read" });
@@ -2048,7 +2178,7 @@ describe("sources behind the tool steps of an answer", () => {
       app: { toolSteps: [{ text: row, sources: [{ title: "合成来源一" }] }] },
       contract: viaContract,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({
       citations: [{ title: "合成来源一", site: null, url: null }],
@@ -2082,7 +2212,7 @@ describe("sources behind the tool steps of an answer", () => {
           ? { ...screen, nodes: [{ desc: CLOSE, onTap: () => app.back() }, ...screen.nodes] }
           : screen,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({ citationsStatus: "read" });
     expect(record!.citations.map((source) => source.title)).toEqual(["合成来源一", "合成来源二"]);
@@ -2109,7 +2239,7 @@ describe("sources behind the tool steps of an answer", () => {
         app: { toolSteps: [{ text: "搜索网页 合成关键词一", sources }] },
         contract: viaContract,
       });
-      expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+      expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
       const [record] = await h.records();
       expect(record).toMatchObject({ citationsStatus: "read" });
       expect(record!.citations.map((source) => source.title)).toEqual(
@@ -2154,7 +2284,7 @@ describe("sources behind the tool steps of an answer", () => {
         },
       });
     const whole = await list(true);
-    expect(await whole.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await whole.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await whole.records())[0]!.citations).toEqual(
       citations.map((source) => ({ title: source.title, site: source.site ?? null, url: null })),
     );
@@ -2162,7 +2292,7 @@ describe("sources behind the tool steps of an answer", () => {
     // Without it the half card fits the template as a source of its own, without a site, and
     // the third source is in the list twice.
     const misread = await list(false);
-    expect(await misread.collect()).toMatchObject({ status: "valid" });
+    expect(await misread.collect()).toMatchObject({ status: "failed", failureCode:"citation_incomplete" });
     const titles = (await misread.records())[0]!.citations.map((source) => source.title);
     expect(titles.filter((title) => title === "合成来源三")).toHaveLength(2);
     expect((await misread.records())[0]!.citations).toContainEqual({
@@ -2185,6 +2315,7 @@ describe("several source lists of one answer", () => {
     const cited = {
       label: "cited",
       ...contract.citations,
+      itemUrl: { id: "com.larus.nova:id/mock_reference_url" },
       count: {
         from: "panel",
         selector: { id: "com.larus.nova:id/bottom_sheet_title" },
@@ -2230,7 +2361,7 @@ describe("several source lists of one answer", () => {
   const APP: Omit<MockChatOptions, "now"> = {
     sourceEntryAtEnd: true,
     statedSources: 2,
-    citations: [{ title: "合成来源一" }, { title: "合成来源二" }],
+    citations: [{ title: "合成来源一", url:"https://source.example/1" }, { title: "合成来源二", url:"https://source.example/2" }],
     queries: "合成关键词一",
     toolSteps: [
       {
@@ -2244,7 +2375,7 @@ describe("several source lists of one answer", () => {
       },
     ],
   };
-  const cited = (title: string) => ({ title, site: null, url: null, list: "cited" });
+  const cited = (title: string) => ({ title, site: null, url: title === "合成来源一" ? "https://source.example/1" : "https://source.example/2", list: "cited" });
   const CITED = [cited("合成来源一"), cited("合成来源二")];
   const SEARCHED = [
     { title: "合成来源二", site: null, url: null, list: "search" },
@@ -2267,13 +2398,54 @@ describe("several source lists of one answer", () => {
   const PANEL = "com.larus.nova:id/bottom_sheet_title";
   const showsPanel = (screen: MockScreen) => screen.nodes.some((node) => node.id === PANEL);
 
+  it("persists the search-only role without losing the search list or its keywords", async () => {
+    const h = await harness({
+      app: APP,
+      contract: (contract) => {
+        twoPaths(contract);
+        path(contract, "search").searchResultsOnly = true;
+      },
+    });
+    expect((await h.collect()).status).toBe("valid");
+    const [record] = await h.records();
+    expect(record!.citations).toEqual([...CITED, ...SEARCHED]);
+    expect(record!.citationLists).toEqual([
+      { label: "cited", status: "read", count: 2 },
+      { label: "search", status: "read", count: 3, searchResultsOnly: true },
+    ]);
+    expect(record!.searchState?.searchQueries).toEqual(["合成关键词一", "合成关键词二"]);
+  });
+
+  it("records a truncated search-only list while keeping the cited list complete", async () => {
+    const h = await harness({
+      app: APP,
+      contract: (contract) => {
+        twoPaths(contract);
+        const search = path(contract, "search");
+        search.searchResultsOnly = true;
+        Object.assign(search.via as object, { maxItems: 1 });
+      },
+    });
+    expect((await h.collect()).status).toBe("valid");
+    const [record] = await h.records();
+    expect(record!.citationLists).toEqual([
+      { label: "cited", status: "read", count: 2 },
+      { label: "search", status: "read", count: 2, searchResultsOnly: true, partial: true },
+    ]);
+    expect(record).not.toHaveProperty("citationsPartial");
+    expect(record!.searchState).toMatchObject({
+      searchQueries: ["合成关键词一", "合成关键词二"],
+      queryAvailability: "available",
+    });
+  });
+
   it("reads both lists in the order written and names the list of every source", async () => {
     const h = await harness({ app: APP, contract: twoPaths });
     expect(await h.collect()).toEqual({
       answerId: ANSWER_IDS[0],
-      status: "valid",
-      failureCode: null,
-      phase: null,
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
@@ -2297,8 +2469,8 @@ describe("several source lists of one answer", () => {
       citations: 5,
       citationsStatus: "read",
     });
-    // A later run of the batch takes the cell for collected.
-    expect(pendingCells([QUESTION], ["doubao"], await h.records())).toEqual([]);
+    // This failed sample does not close the cell for future runs.
+    expect(pendingCells([QUESTION], ["deepseek"], await h.records())).toEqual([{platformCode:"deepseek", questionText:QUESTION}]);
     // The cited panel was left through its own control; one press per search list and one for
     // the steps.
     expect(backs(h)).toBe(3);
@@ -2319,7 +2491,7 @@ describe("several source lists of one answer", () => {
       },
       contract: copyTwoPaths,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citations).toEqual([...CITED, ...SEARCHED]);
     expect(record).toMatchObject({
@@ -2359,10 +2531,10 @@ describe("several source lists of one answer", () => {
         app: { ...APP, queries: "合成关键词零", sourcePanelOverConversation: true, ...app },
         contract: twoPaths,
       });
-      expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+      expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
       const [record] = await h.records();
       expect(record).toMatchObject({
-        status: "valid",
+        status: "failed",
         answerText: ANSWER,
         citationsStatus: "read",
       });
@@ -2372,14 +2544,18 @@ describe("several source lists of one answer", () => {
         { label: "cited", status: "unreadable", issue, count: 0 },
         { label: "search", status: "read", count: 3 },
       ]);
-      // The keyword of the list that was left out went with it.
-      expect(record!.searchState!.searchQueries).toEqual(["合成关键词一", "合成关键词二"]);
+      // The cited panel exposed its keyword only when it opened.
+      expect(record!.searchState!.searchQueries).toEqual(
+        issue === "citation_count"
+          ? ["合成关键词零", "合成关键词一", "合成关键词二"]
+          : ["合成关键词一", "合成关键词二"],
+      );
       expect(unreadable(h)).toEqual([
         {
           event: "app_citations_unreadable",
           batchId: BATCH,
           device: DEVICE_A,
-          platform: "doubao",
+          platform: "deepseek",
           answerId: ANSWER_IDS[0],
           list: "cited",
           cause: issue,
@@ -2394,7 +2570,7 @@ describe("several source lists of one answer", () => {
 
   it("keeps the first list when the second cannot be read, and leaves the second's screens", async () => {
     const h = await harness({ app: { ...APP, toolRowDead: true }, contract: twoPaths });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
     expect(record).not.toHaveProperty("citationsIssue");
@@ -2404,8 +2580,11 @@ describe("several source lists of one answer", () => {
       { label: "cited", status: "read", count: 2 },
       { label: "search", status: "unreadable", issue: "source_panel_not_opened", count: 0 },
     ]);
-    // A search step was seen, whatever became of its list; its keywords went with the list.
-    expect(record!.searchState).toMatchObject({ webSearch: "on", searchQueries: ["合成关键词一"] });
+    // Both search keywords were visible before the first list failed to open.
+    expect(record!.searchState).toMatchObject({
+      webSearch: "on",
+      searchQueries: ["合成关键词一", "合成关键词二"],
+    });
     expect(unreadable(h)).toMatchObject([{ list: "search", cause: "source_panel_not_opened" }]);
     // The steps were left by the clean-up.
     expect(backs(h)).toBe(1);
@@ -2417,10 +2596,10 @@ describe("several source lists of one answer", () => {
       app: { ...APP, statedSources: 3, toolRowDead: true },
       contract: twoPaths,
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({
-      status: "valid",
+      status: "failed",
       answerText: ANSWER,
       citations: [],
       citationsStatus: "unreadable",
@@ -2430,7 +2609,7 @@ describe("several source lists of one answer", () => {
         { label: "search", status: "unreadable", issue: "source_panel_not_opened", count: 0 },
       ],
     });
-    expect(record!.searchState!.searchQueries).toEqual([]);
+    expect(record!.searchState!.searchQueries).toEqual(["合成关键词一", "合成关键词二"]);
     expect(unreadable(h)).toMatchObject([
       { list: "cited", cause: "citation_count" },
       { list: "search", cause: "source_panel_not_opened" },
@@ -2457,7 +2636,7 @@ describe("several source lists of one answer", () => {
       webSearch: "unknown",
       deepThinking: "unknown",
       queryAvailability: "unknown",
-      searchQueries: [],
+      searchQueries: null,
     });
     expect(unreadable(h)).toEqual([]);
     expect(await finalScreen(h)).not.toContain("工具调用");
@@ -2465,7 +2644,7 @@ describe("several source lists of one answer", () => {
 
   it("records 'read' when the answer shows only one of the lists", async () => {
     const h = await harness({ app: { toolSteps: APP.toolSteps }, contract: twoPaths });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
     expect(record!.citations).toEqual(SEARCHED);
@@ -2585,10 +2764,10 @@ describe("several source lists of one answer", () => {
     expect(unreadable(h)).toMatchObject([{ list: "search", cause: "source_panel_not_closed" }]);
     expect(failureCause(h)).toMatchObject({ cause: "answer_end_not_visible" });
     const [record] = await h.records();
-    // The list that was read is not kept on a failure either.
+    // The local failure retains the list that was already read.
     expect(record).toMatchObject({
       status: "failed",
-      citations: [],
+      citations: CITED,
       screenshot: { file: "failure.png" },
     });
     expect(record).not.toHaveProperty("citationsStatus");
@@ -2645,7 +2824,7 @@ describe("several source lists of one answer", () => {
   it("finds the second entry at the end of a long answer after a first list read from its start", async () => {
     const answer = Array.from({ length: 12 }, (_, index) => `合成段落${index + 1}`);
     const h = await harness({ app: { ...APP, answer, viewport: 8 }, contract: searchFirst });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     // The order written is the order of the record.
     expect(record!.citations).toEqual([...SEARCHED, ...CITED]);
@@ -2716,7 +2895,7 @@ describe("several source lists of one answer", () => {
       const [record] = await h.records();
       expect(record).toMatchObject({
         status: "failed",
-        citations: [],
+        citations: SEARCHED,
         screenshot: { file: "failure.png" },
         ...(method === "copy" ? { answerText: null } : {}),
       });
@@ -2774,7 +2953,7 @@ describe("several source lists of one answer", () => {
         Object.assign(path(contract, "cited").searchQueries as object, { separator: "、" });
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]!.searchState!.searchQueries).toEqual([
       "合成关键词一",
       "合成关键词零",
@@ -2793,7 +2972,7 @@ describe("several source lists of one answer", () => {
       contract: (contract) =>
         void Object.assign(contract.citations.searchQueries as object, { separator: "、" }),
     });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect((await h.records())[0]!.searchState!.searchQueries).toEqual([
       "合成关键词一",
       "合成关键词二",
@@ -2806,7 +2985,7 @@ describe("several source lists of one answer", () => {
   it("names no list where the contract declares one path", async () => {
     const one = async (app: Omit<MockChatOptions, "now">) => {
       const h = await harness({ app });
-      expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+      expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
       const stored = await readFile(
         join(h.store.root, "batches", BATCH, "records", ANSWER_IDS[0]!, "record.json"),
         "utf8",
@@ -2864,6 +3043,185 @@ describe("links of the sources", () => {
     expect(text).not.toContain("example");
     expect(text).not.toContain(LINK_WRAPPER_HOST);
   };
+
+  it.each([false, true])("reads each Qwen footnote sheet and retains its links if a later sheet fails (%s)", async (failNext) => {
+    const picture = new PNG({ width: 96, height: 230 });
+    picture.data.fill(246);
+    for (const center of failNext ? [32, 68] : [32]) {
+      for (let y = 137; y <= 163; y++) {
+        for (let x = center - 13; x <= center + 13; x++) {
+          if (Math.hypot(x - center, y - 150) > 13) continue;
+          const shade = Math.abs(x - center) < 2 && Math.abs(y - 150) < 5 ? 104 : 219;
+          const pixel = 4 * (y * picture.width + x);
+          picture.data.fill(shade, pixel, pixel + 3);
+        }
+      }
+    }
+    const urls = ["https://example.com/expired/1", "https://example.com/expired/2"];
+    const h = await harness({
+      platformCode: "qwen",
+      recording: "off",
+      app: { sourcePages: true, pageReturnsToChat: true, citations: urls.map((link, i) => ({ title: `网页 ${i}`, link })) },
+      screen: (screen) => ({
+        ...screen,
+        nodes: [
+          { id: "header" },
+          { id: "span", hasClickableSpan: true, text: "带脚注的文字" },
+          { id: "space" },
+          { id: "composer" },
+          ...screen.nodes,
+        ],
+      }),
+      contract: ({ citations }) => {
+        citations.inlineFootnotes = {
+          textView: { id: "span" }, header: { id: "header" }, composer: { id: "composer" },
+          diameterPx: 27, fill: 219, maxWindows: 2,
+        };
+        citations.links = linksFixture();
+      },
+    });
+    const open = h.drivers.open.bind(h.drivers);
+    h.drivers.open = async (target) => {
+      const driver = await open(target);
+      driver.screenshotBytes = async () => PNG.sync.write(picture);
+      driver.tapPoint = async (x, y) => {
+        if (failNext && x === 68) return;
+        expect([x, y]).toEqual([32, 150]);
+        const [entry] = await driver.find({ id: "com.larus.nova:id/ll_reference_title" });
+        await driver.tap(entry!);
+      };
+      return driver;
+    };
+    const outcome = await h.collect();
+    expect(outcome).toMatchObject(failNext ? { status: "failed", failureCode: "citation_incomplete" } : { status: "valid" });
+    const [record] = await h.records();
+    expect(record!.citations.map(({ url }) => url)).toEqual(urls);
+    if (failNext) expect(record).toMatchObject({ citationsPartial: true, citationsStatus: "unreadable" });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it("dismisses Android's Open with dialog and reads the underlying source page", async () => {
+    const h = await linked(
+      {
+        citations: [
+          { title: "合成网页", link: "https://source.example/original", openWith: true },
+        ],
+      },
+      { openWith: { id: "android:id/title", text: "打开方式" } },
+    );
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations).toMatchObject([
+      { url: "https://source.example/original" },
+    ]);
+  });
+
+  it.each(["doubao", "kimi"] as const)(
+    "reads the address of the reviewed default browser reached directly from a %s row", async (platformCode) => {
+    const destination = "https://example.com/unavailable";
+    const browser = "com.example.browser";
+    const address = { id: `${browser}:id/address` };
+    let focused = false;
+    const rule = { package: browser, address, chooserOption: { text: "浏览器" } };
+    const h = await harness({
+      recording: "off",
+      platformCode,
+      app: { sourcePages: true, equalCards: platformCode === "kimi",
+        citations: [{ title: "合成网页", site: "合成站点", opensApp: "returns" }] },
+      contract: ({ citations }) => {
+        if (platformCode === "kimi") {
+          delete citations.itemTitle;
+          citations.panel = { text: "参考资料" };
+          citations.cards = { layout: [{ name: "title" }, { name: "site" }] };
+          citations.close = { back: true };
+          citations.links = { page: address, close: { back: true }, browserAddress: rule };
+        } else {
+          citations.links = { ...linksFixture(), openWith: {
+            marker: { id: "android:id/title", text: "打开方式" }, browser: rule,
+          }};
+        }
+      },
+        screen: (screen) =>
+          screen.foreground !== MOCK_FOREIGN_PACKAGE
+            ? screen
+            : {
+                foreground: browser,
+                nodes: [
+                  {
+                    ...address,
+                    text: focused ? destination : "example.com",
+                    onTap: () => { focused = true; },
+                  },
+                  { text: "网页无法打开" },
+                ],
+              },
+      });
+    const outcome = await h.collect();
+    expect(outcome, JSON.stringify(h.logs)).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations[0]).toMatchObject({ url: destination });
+    expect(focused).toBe(true);
+  });
+
+  it("opens the matched card for equal titles from different sites", async () => {
+    const h = await harness({
+      recording: "off",
+      app: {
+        equalCards: true,
+        sourcePages: true,
+        citations: [
+          { title: "合成同名", site: "甲", link: "https://source.example/a" },
+          { title: "合成同名", site: "乙", link: "https://source.example/b" },
+        ],
+      },
+      contract: (contract) => {
+        const path = contract.citations as Record<string, unknown>;
+        delete path.itemTitle;
+        path.panel = { text: "参考资料" };
+        path.cards = { layout: [{ name: "title" }, { name: "site" }] };
+        path.links = linksFixture();
+        path.close = { back: true };
+      },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    const [record] = await h.records();
+    expect(record!.citations).toMatchObject([
+      { site: "甲", url: "https://source.example/a" },
+      { site: "乙", url: "https://source.example/b" },
+    ]);
+  });
+
+  it("copies each Kimi card's address on an error page and reopens the same citation list", async () => {
+    const urls = Array.from({ length: 6 }, (_, i) => `https://source.example/unavailable/${i + 1}`);
+    const h = await harness({
+      platformCode: "kimi",
+      recording: "off",
+      app: {
+        equalCards: true, sourcePages: true, pageReturnsToChat: "via_error", sourcesViewport: 3,
+        citations: urls.map((link, index) => ({ title: `合成来源 ${index + 1}`, site: "合成网站", link })),
+      },
+      screen: (screen) => ({
+        ...screen,
+        nodes: screen.nodes.map(node => node.id === "com.larus.nova:id/btn_share"
+          ? { ...node, className: "android.widget.ImageView", desc: "titleImage" } : node),
+      }),
+      contract: (contract) => {
+        const path = contract.citations;
+        delete path.itemTitle;
+        path.panel = { text: "参考资料" };
+        path.cards = { layout: [{ name: "title" }, { name: "site" }] };
+        path.close = { back: true };
+        const share = { className: "android.widget.ImageView", desc: "titleImage", clickable: true };
+        path.links = {
+          page: share, share, copy: { className: "android.widget.TextView", text: "复制链接" },
+          close: { back: true },
+          reopenFromAnswer: { backIf: { className: "android.widget.ImageView", desc: "error" } },
+        };
+      },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations.map(({ url }) => url)).toEqual(urls);
+    expect(h.app.pagesOpened).toHaveLength(6);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
 
   it("reads the link of every source, restores it offline and keeps what was copied", async () => {
     const h = await linked({
@@ -2949,7 +3307,7 @@ describe("links of the sources", () => {
         { title: "合成来源三", link: "https://example.com/3" },
       ],
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citations.map((source) => [source.url, source.link])).toEqual([
       ["https://example.com/1", { copied: "https://example.com/1", restored: true }],
@@ -2969,7 +3327,39 @@ describe("links of the sources", () => {
     expectNoScreenText(h);
   });
 
-  it("does not take an unchanged clipboard for a link, except for the same source listed twice", async () => {
+  it.each([false, true])("verifies a source already on the clipboard through a fresh copy (system share %s)", async (systemShare) => {
+    const url = "https://source.example/already-copied";
+    const h = await linked({ citations: [{ title: "已复制的来源", link: url,
+      ...(systemShare ? { systemShare: "dismisses" as const } : {}) }] },
+      systemShare ? { systemShare: systemShareFixture() } : {});
+    h.app.writeClipboardMarker(url);
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations[0]!.url).toBe(url);
+    expect(h.driverCalls().filter((call) => call === "writeClipboardMarker")).toHaveLength(1);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it("does not reuse a previous URL for an identically titled source when its own copy misses", async () => {
+    const first = "https://source.example/first";
+    const h = await linked({ citations: [
+      { title: "同名来源", site: "同站点", link: first },
+      { title: "同名来源", site: "同站点", link: "https://source.example/second", copyMisses: 30 },
+    ] });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
+    expect((await h.records())[0]!.citations.map(({ url }) => url)).toEqual([first, null]);
+    expect(h.driverCalls().filter((call) => call === "writeClipboardMarker")).toHaveLength(1);
+  });
+
+  it("rejects an unverified clipboard marker", async () => {
+    const url = "https://source.example/before";
+    const h = await linked({ citations: [{ title: "来源", link: url }] });
+    h.app.writeClipboardMarker(url);
+    h.app.writeClipboardMarker = () => {};
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
+    expect((await h.records())[0]!.citations[0]!.url).toBeNull();
+  });
+
+  it("requires a fresh copy even when the same source is listed twice", async () => {
     const h = await linked({
       citations: [
         { title: "合成来源一", link: "https://example.com/1" },
@@ -2984,7 +3374,7 @@ describe("links of the sources", () => {
         { title: "合成来源六", link: "合成文字" },
       ],
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citations.map((source) => source.link)).toEqual([
       { copied: "https://example.com/1", restored: true },
@@ -2993,18 +3383,18 @@ describe("links of the sources", () => {
       { copied: "https://example.com/4", restored: true },
       { copied: "https://example.com/4", restored: true },
       { issue: "share_missing" },
-      { issue: "not_a_link" },
+      { issue: "clipboard_unchanged" },
     ]);
     expect(record!.citations[1]!.url).toBeNull();
     expect(missing(h).map((line) => [line.index, line.issue])).toEqual([
       [2, "clipboard_unchanged"],
       [6, "share_missing"],
-      [7, "not_a_link"],
+      [7, "clipboard_unchanged"],
     ]);
     expectNoScreenText(h);
   });
 
-  it("keeps the titles of the sources not opened when the time for the links is up", async () => {
+  it("extends the link deadline while the list continues to yield usable addresses", async () => {
     const citations = Array.from({ length: 20 }, (_, index) => ({
       title: `合成来源${index + 1}`,
       link: `https://example.com/${index + 1}`,
@@ -3013,27 +3403,76 @@ describe("links of the sources", () => {
     expect(await h.collect()).toMatchObject({ status: "valid" });
     const [record] = await h.records();
     expect(record!.citations).toHaveLength(20);
-    const read = record!.citations.filter((source) => source.link && "copied" in source.link);
-    expect(read.length).toBeGreaterThan(0);
-    expect(read.length).toBeLessThan(20);
-    // The ones read come first, the others all have run out of time.
-    expect(record!.citations.slice(0, read.length)).toEqual(read);
-    expect(record!.citations.slice(read.length)).toEqual(
-      citations
-        .slice(read.length)
-        .map(({ title }) => ({ title, site: null, url: null, link: { issue: "time_budget" } })),
-    );
-    expect(summary(h)).toMatchObject({
-      total: 20,
-      withUrl: read.length,
-      stoppedBy: "time_budget",
-    });
+    expect(record!.citations.map((source) => source.url)).toEqual(citations.map((source) => source.link));
+    expect(summary(h)).toMatchObject({ total:20, withUrl:20 });
     expect(Number(summary(h)!.elapsedMs)).toBeGreaterThanOrEqual(30_000);
-    expect(missing(h)).toHaveLength(20 - read.length);
+    expect(missing(h)).toHaveLength(0);
     expectNoScreenText(h);
   });
 
-  it("ends the links early on a stop request, and still saves the sample", async () => {
+  it.each(["doubao", "tencent_yuanbao", "deepseek"] as const)(
+    "reads all 18 %s links even when six sources use the original whole-list budget", async (platformCode) => {
+    const citations = Array.from({ length: 18 }, (_, i) => ({
+      title: `合成来源${i + 1}`,
+      link: `https://example.com/${i + 1}`,
+    }));
+    const h = await linked(
+      { citations, sourcesViewport: 6 }, { budgetSeconds: 180 }, { platformCode },
+    );
+    h.hooks.intercept = (method) => {
+      if (method === "readClipboard") h.clock.advance(28_000);
+    };
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    const [record] = await h.records();
+    expect(record!.citations.map((source) => source.url)).toEqual(citations.map(({ link }) => link));
+    expect(summary(h)!.elapsedMs).toBeGreaterThan(180_000);
+    expect(missing(h)).toEqual([]);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it("reopens a Doubao source once when its share sheet missed both copy taps", async () => {
+    const h = await linked(
+      { citations: [{ title: "合成来源", link: "https://example.com/retry", copyMisses: 2 }] },
+      {},
+      { platformCode: "doubao" },
+    );
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations[0]).toMatchObject({ url: "https://example.com/retry" });
+    expect(h.app.pagesOpened).toEqual(["合成来源", "合成来源"]);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it("opens only Doubao rows whose panel does not already supply a usable URL", async () => {
+    const h = await harness({
+      platformCode: "doubao",
+      app: {
+        sourcePages: true,
+        citations: [
+          { title: "合成甲", url: "https://example.com/a" },
+          { title: "合成乙", link: "https://example.com/b" },
+        ],
+      },
+      contract: (contract) => Object.assign(contract.citations, {
+        links: linksFixture(), itemUrl: { id: "com.larus.nova:id/mock_reference_url" },
+      }),
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations.map((source) => source.url))
+      .toEqual(["https://example.com/a", "https://example.com/b"]);
+    expect(h.app.pagesOpened).toEqual(["合成乙"]);
+  });
+
+  it("keeps a verified Doubao copy in the evidence if navigation back fails", async () => {
+    const h = await linked(
+      { pageStuck: true, citations: [{ title: "合成甲", link: "https://example.com/a" }] },
+      {}, { platformCode: "doubao" },
+    );
+    expect(await h.collect()).toMatchObject({ status: "failed" });
+    expect(summary(h)).toMatchObject({ withUrl: 1, stoppedBy: "page_not_closed" });
+    expect((await h.records())[0]!.citations[0]).toMatchObject({ url: "https://example.com/a" });
+  });
+
+  it("retains an incomplete source read on a stop request", async () => {
     const h = await linked({
       citations: [
         { title: "合成来源一", link: "https://example.com/1" },
@@ -3042,14 +3481,12 @@ describe("links of the sources", () => {
       ],
     });
     const stop = new AbortController();
-    let reads = 0;
-    // The first read is what the clipboard held before; the second follows the first copy.
     h.hooks.intercept = (method) => {
-      if (method === "readClipboard" && (reads += 1) === 2) stop.abort();
+      if (method === "readClipboard" && h.app.clipboard() === "https://example.com/1") stop.abort();
     };
     expect(await h.collect(undefined, { stopping: stop.signal })).toMatchObject({
-      status: "valid",
-      failureCode: null,
+      status: "failed",
+      failureCode: "citation_incomplete",
     });
     const [record] = await h.records();
     expect(record!.citations.map((source) => source.link)).toEqual([
@@ -3067,19 +3504,17 @@ describe("links of the sources", () => {
     { title: "合成来源二", link: "https://example.com/2" },
     { title: "合成来源三", link: "https://example.com/3" },
   ];
-  // The `nth` clipboard read fails as a driver command does. The first read is what the
-  // clipboard held before; the second follows the first source's copy, the third the second's.
+  // The driver fails while reading the clipboard on the designated source page.
   const failClipboardRead = (h: Awaited<ReturnType<typeof harness>>, nth: number) => {
-    let reads = 0;
     h.hooks.intercept = (method) => {
-      if (method === "readClipboard" && (reads += 1) === nth)
+      if (method === "readClipboard" && h.app.pagesOpened.length === nth)
         throw new DriverError("command_failed", "readClipboard", "unknown error");
     };
   };
-  it("keeps the titles and the links read when a driver command fails, and saves the sample", async () => {
+  it("retains the observed titles and links when a driver command fails", async () => {
     const h = await linked({ citations: threeSources });
-    failClipboardRead(h, 3);
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    failClipboardRead(h, 2);
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citationsStatus).toBe("read");
     expect(record!.citations).toEqual([
@@ -3117,7 +3552,7 @@ describe("links of the sources", () => {
 
   it("saves no sample when the page open at a failed driver command does not close", async () => {
     const h = await linked({ pageStuck: true, citations: threeSources });
-    failClipboardRead(h, 2);
+    failClipboardRead(h, 1);
     expect(await h.collect()).toMatchObject({
       status: "failed",
       failureCode: "app_contract_changed",
@@ -3187,10 +3622,9 @@ describe("links of the sources", () => {
     });
     expect(h.app.pagesOpened).toEqual(["合成来源一"]);
     expect(missing(h).map((line) => [line.index, line.issue])).toEqual([
-      [1, "page_not_closed"],
       [2, "not_attempted"],
     ]);
-    expect(summary(h)).toMatchObject({ withUrl: 0, stoppedBy: "page_not_closed" });
+    expect(summary(h)).toMatchObject({ withUrl: 1, stoppedBy: "page_not_closed" });
     expect(h.logs.find((line) => line.event === "app_attempt_failure_cause")).toMatchObject({
       cause: "answer_end_not_visible",
     });
@@ -3241,7 +3675,7 @@ describe("links of the sources", () => {
         (contract as Record<string, unknown>).citations = [cited, other];
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect(missing(h)).toEqual([
       {
         event: "app_citation_link_missing",
@@ -3388,15 +3822,13 @@ describe("links of the sources", () => {
     }));
     const h = await linked({ citations, sourcesViewport: 2 });
     const stop = new AbortController();
-    let reads = 0;
     let swipesAfterStop = 0;
     h.hooks.intercept = (method) => {
-      // The third read follows the copy of the second source, the last on the first screen.
-      if (method === "readClipboard" && (reads += 1) === 3) stop.abort();
+      if (method === "readClipboard" && h.app.clipboard() === "https://example.com/2") stop.abort();
       if (stop.signal.aborted && method === "swipe") swipesAfterStop += 1;
     };
     expect(await h.collect(undefined, { stopping: stop.signal })).toMatchObject({
-      status: "valid",
+      status: "failed",
     });
     const [record] = await h.records();
     expect(
@@ -3469,19 +3901,19 @@ describe("links of the sources", () => {
   it("leaves Android's share sheet the contract does not declare, and reads the sources after it", async () => {
     // On the code before §11 this was `app_crashed` (`foreground_other`): the sample was lost.
     const h = await linked({ citations: withMiddle({ systemShare: "dismisses" }) });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect(await linksOf(h)).toEqual([allGot[0], { issue: "share_external" }, allGot[2]]);
-    expect(h.app.pagesOpened).toEqual(["合成来源一", "合成来源二", "合成来源三"]);
+    expect(h.app.pagesOpened).toEqual(["合成来源一", "合成来源二", "合成来源二", "合成来源三"]);
     expect(missing(h).map((line) => [line.index, line.issue])).toEqual([[2, "share_external"]]);
-    // The sheet, then its page, then one per other page.
-    expect(backs(h)).toBe(4);
+    // Two visits to the unresolved source leave both its sheet and its page.
+    expect(backs(h)).toBe(6);
     expectNoScreenText(h);
   });
 
   it("goes back from another App a source opened, and reads the sources after it", async () => {
     // On the code before §11 this was `app_crashed` (`foreground_other`).
     const h = await linked({ citations: withMiddle({ opensApp: "returns" }) });
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect(await linksOf(h)).toEqual([allGot[0], { issue: "left_app" }, allGot[2]]);
     expect(h.app.pagesOpened).toEqual(["合成来源一", "合成来源三"]);
     expect(missing(h).map((line) => [line.index, line.issue])).toEqual([[2, "left_app"]]);
@@ -3502,8 +3934,7 @@ describe("links of the sources", () => {
     expect(backs(h)).toBe(3);
   });
 
-  // Android's sheet declared: a copy that changed nothing is `share_external`, a copy that gave
-  // text that is not an address is `not_a_link`, as on the App's own sheet.
+  // An unchanged system clipboard after the retry leaves this source without an address.
   it.each([
     [
       "an unchanged clipboard",
@@ -3513,14 +3944,14 @@ describe("links of the sources", () => {
     [
       "text that is not a link",
       { systemShare: "dismisses" as const, link: "合成文字" },
-      { issue: "not_a_link" },
+      { issue: "share_external" },
     ],
   ])("gives no link for %s from Android's share sheet", async (_, middle, expected) => {
     const h = await linked(
       { citations: withMiddle(middle) },
       { systemShare: systemShareFixture() },
     );
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect(await linksOf(h)).toEqual([allGot[0], expected, allGot[2]]);
     expectNoScreenText(h);
   });
@@ -3536,11 +3967,11 @@ describe("links of the sources", () => {
       // On the code before this check the clean-up's back press met Android's sheet in front:
       // `app_crashed` (`foreground_other`), and the sample was lost.
       const h = await linked({ citations: withMiddle({ copyOpensChooser: true }) }, links);
-      expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+      expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
       expect(await linksOf(h)).toEqual([allGot[0], { issue: "share_external" }, allGot[2]]);
       expect(missing(h).map((line) => [line.index, line.issue])).toEqual([[2, "share_external"]]);
-      // The sheet, then its page, then one per other page.
-      expect(backs(h)).toBe(4);
+      // Two visits to the unresolved source leave both its sheet and its page.
+      expect(backs(h)).toBe(6);
       expectNoScreenText(h);
     },
   );
@@ -3614,7 +4045,7 @@ describe("links of the sources", () => {
     expect(declared.calls).toEqual(without.calls);
   });
 
-  it("changes nothing for a contract without links", async () => {
+  it("retains a title-only observation locally when the contract cannot read its address", async () => {
     const h = await harness({
       recording: "off",
       app: {
@@ -3625,7 +4056,7 @@ describe("links of the sources", () => {
         ],
       },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     // The record is what it always was: no `link` on any source.
     expect(record!.citations).toEqual([
@@ -3679,7 +4110,7 @@ describe("links of the sources", () => {
 
   it("logs how each screen went and keeps the screen where the list stopped moving", async () => {
     const h = await endHidden();
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.citations.map((source) => source.link)).toEqual([
       ...[1, 2, 3, 4, 5].map((n) => ({ copied: `https://example.com/${n}`, restored: true })),
@@ -3740,7 +4171,7 @@ describe("links of the sources", () => {
     expectNoScreenText(h);
   });
 
-  it("keeps the sample when the screen at the stop cannot be taken", async () => {
+  it("retains the source failure when its diagnostic screen cannot be captured", async () => {
     const h = await endHidden();
     // The first screenshot of the attempt is the one at the stop; the hierarchy export after
     // it is that of the stop as well.
@@ -3756,7 +4187,7 @@ describe("links of the sources", () => {
         throw new DriverError("command_failed", "hierarchy");
       }
     };
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.linkStop).toEqual({ screenshot: null, hierarchy: null });
     expect(record!.screenshot).not.toBeNull();
@@ -3790,15 +4221,13 @@ describe("links of the sources", () => {
     const h = await endHidden();
     // The budget is made to end a few seconds after the last swipe before the wait: the time
     // is still left when the wait begins, and is up when it ends.
-    let startedAt: number | undefined;
     let swipes = 0;
     h.hooks.intercept = (method) => {
-      if (method === "readClipboard") startedAt ??= h.clock.now().getTime();
       // Three to read the list to its end, one back to its top, three on the screens.
       if (method === "swipe" && (swipes += 1) === 7)
-        h.clock.advance(startedAt! + 180_000 - 4_000 - h.clock.now().getTime());
+        h.clock.advance(180_000 - 4_000);
     };
-    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     expect(await linksOf(h)).toEqual([
       ...[1, 2, 3, 4, 5].map((n) => ({ copied: `https://example.com/${n}`, restored: true })),
       { issue: "time_budget" },
@@ -3831,8 +4260,9 @@ describe("links of the sources", () => {
 describe("recording switched off", () => {
   it("collects a valid sample without a video and without a single recorder command", async () => {
     const h = await harness({
+      panelUrls: true,
       recording: "off",
-      app: { citations: [{ title: "合成来源一" }] },
+      app: { citations: [{ title: "合成来源一", url: "https://source.example/1" }] },
     });
     expect(await h.collect()).toEqual({
       answerId: ANSWER_IDS[0],
@@ -3993,7 +4423,7 @@ describe("failure classes", () => {
       event: "app_attempt_skipped",
       batchId: BATCH,
       device: DEVICE_A,
-      platform: "doubao",
+      platform: "deepseek",
       failureCode: "app_crashed",
       cause: "startup_timeout",
     });
@@ -4202,7 +4632,7 @@ describe("failure classes", () => {
       failureCode: "emulator_rejected",
       phase: "pre_send",
     });
-    expect((await h.store.readPlatformStatus()).platforms.doubao).toMatchObject({
+    expect((await h.store.readPlatformStatus()).platforms.deepseek).toMatchObject({
       status: "unavailable",
       failureCode: "emulator_rejected",
       batchId: BATCH,
@@ -4335,7 +4765,7 @@ describe("failure classes", () => {
         expect(h.logs).toContainEqual({
           event: "app_contract_rejected",
           device: DEVICE_A,
-          platform: "doubao",
+          platform: "deepseek",
           reason,
         });
     },
@@ -4424,8 +4854,8 @@ describe("evidence of a sent question", () => {
     });
     // The send was counted, and the cell is still pending for the next run.
     expect(await h.store.readLedger()).toHaveLength(1);
-    expect(pendingCells([QUESTION], ["doubao"], records)).toEqual([
-      { platformCode: "doubao", questionText: QUESTION },
+    expect(pendingCells([QUESTION], ["deepseek"], records)).toEqual([
+      { platformCode: "deepseek", questionText: QUESTION },
     ]);
 
     // The rerun asks again and the cell is done once a complete sample exists.
@@ -4434,7 +4864,7 @@ describe("evidence of a sent question", () => {
     const again = await h.collect();
     expect(again).toMatchObject({ answerId: ANSWER_IDS[1], status: "valid" });
     expect(h.app.sent).toEqual([QUESTION, QUESTION]);
-    expect(pendingCells([QUESTION], ["doubao"], await h.records())).toEqual([]);
+    expect(pendingCells([QUESTION], ["deepseek"], await h.records())).toEqual([]);
   });
 
   it("marks the record evidence_incomplete when the video is shorter than send to completion", async () => {
@@ -4595,10 +5025,10 @@ describe("an App whose controls carry no label", () => {
     {
       title: "合成来源一",
       snippet: ["合成摘要第一行", "合成摘要第二行"],
-      url: "https://example.invalid/1",
+      url: "https://source.example/1",
     },
-    { title: "合成来源二", url: "http://example.invalid/2" },
-    { title: "合成来源三", snippet: [], url: "https://example.invalid/3" },
+    { title: "合成来源二", url: "http://source.example/2" },
+    { title: "合成来源三", snippet: [], url: "https://source.example/3" },
   ];
 
   it("asks, copies the answer and reads title and link of every source", async () => {
@@ -4611,9 +5041,9 @@ describe("an App whose controls carry no label", () => {
     const [record] = await h.records();
     expect(record!.answerText).toBe("合成回答第一段\n合成回答第二段");
     expect(record!.citations).toEqual([
-      { title: "合成来源一", site: null, url: "https://example.invalid/1" },
-      { title: "合成来源二", site: null, url: "http://example.invalid/2" },
-      { title: "合成来源三", site: null, url: "https://example.invalid/3" },
+      { title: "合成来源一", site: null, url: "https://source.example/1" },
+      { title: "合成来源二", site: null, url: "http://source.example/2" },
+      { title: "合成来源三", site: null, url: "https://source.example/3" },
     ]);
     expect(record!.citationsStatus).toBe("read");
     expect(record!.searchState).toMatchObject({ webSearch: "on" });
@@ -4736,7 +5166,7 @@ describe("an App whose controls carry no label", () => {
   it("reads a source list longer than the screen card by card", async () => {
     const many = Array.from({ length: 9 }, (_, index) => ({
       title: `合成来源${index + 1}`,
-      url: `https://example.invalid/${index + 1}`,
+      url: `https://source.example/${index + 1}`,
     }));
     const h = await harness({
       recording: "off",
@@ -4754,7 +5184,7 @@ describe("an App whose controls carry no label", () => {
       recording: "off",
       icons: { citations: [...sources, { title: "合成来源四", url: null }] },
     });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(await h.collect()).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
     const [record] = await h.records();
     expect(record!.answerText).toBe("合成回答第一段\n合成回答第二段");
     expect(record!.citations).toEqual([]);
@@ -4767,10 +5197,12 @@ describe("an App whose controls carry no label", () => {
   function probeLogin(
     h: Awaited<ReturnType<typeof harness>>,
     drivers: MockDrivers = h.drivers,
-    contract: unknown = iconAppContract(),
+    contract = iconAppContract(),
   ) {
     const probe = createLoginProbe({
-      contracts: new ContractSource({ load: async () => appContractSchema.parse(contract) }),
+      contracts: new ContractSource({
+        load: async () => appContractSchema.parse({ ...contract, platformCode: h.binding.platformCode }),
+      }),
       drivers,
       now: h.clock.now,
       sleep: h.clock.sleep,
@@ -4958,5 +5390,49 @@ describe("notices the App writes in place of an answer", () => {
       phase: "post_send",
     });
     expect(h.gate.decide(h.binding)).not.toMatchObject({ reason: "rate_limited_today" });
+  });
+});
+
+describe("Doubao citation completeness", () => {
+  it("keeps the answer and source diagnostics locally when a cited page provides no address", async () => {
+    const h = await harness({
+      platformCode: "doubao",
+      recording: "off",
+      app: {
+        sourcePages: true,
+        citations: [
+          { title: "有地址的来源", link: "https://news.example.org/missing-page?id=42" },
+          { title: "未取得地址的来源", noShare: true },
+        ],
+      },
+      contract: (contract) => void (contract.citations.links = linksFixture()),
+    });
+    expect(await h.collect()).toMatchObject({
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+    });
+    const [record] = await h.records();
+    expect(record!.answerText).toBe("合成回答第一段\n合成回答第二段");
+    expect(record!.citations).toMatchObject([
+      { title: "有地址的来源", url: "https://news.example.org/missing-page?id=42" },
+      { title: "未取得地址的来源", url: null, link: { issue: "share_missing" } },
+    ]);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it("distinguishes an unreadable source list from an answer with no sources", async () => {
+    const unreadable = await harness({
+      platformCode: "doubao",
+      app: { sourceEntryDead: true, citations: [{ title: "合成来源" }] },
+    });
+    expect(await unreadable.collect()).toMatchObject({
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+    });
+    const absent = await harness({ platformCode: "doubao", app: { citations: [] } });
+    expect(await absent.collect()).toMatchObject({ status: "valid" });
+    expect((await absent.records())[0]).toMatchObject({ citationsStatus: "absent", citations: [] });
   });
 });

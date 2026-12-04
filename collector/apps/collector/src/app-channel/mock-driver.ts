@@ -38,6 +38,7 @@ export interface MockNode {
   // takes one when it does). An App that draws its own screen can leave a control that works
   // unmarked.
   clickable?: boolean;
+  hasClickableSpan?: boolean;
 }
 export interface MockScreen {
   // Package of the focused window.
@@ -52,6 +53,7 @@ export interface MockModel {
   home(): void;
   swipe(direction: SwipeDirection, within?: Bounds): void;
   clipboard(): string;
+  writeClipboardMarker?(marker: string): void;
 }
 
 type DriverMethod = keyof DeviceDriver;
@@ -229,6 +231,7 @@ export class MockDriver implements DeviceDriver {
         `content-desc="${escapeXml(view.desc)}"`,
         `resource-id="${escapeXml(view.resourceId)}"`,
         `clickable="${view.clickable ? "true" : "false"}"`,
+        ...(view.node.hasClickableSpan ? ['text-has-clickable-span="true"'] : []),
         `bounds="[${box.left},${box.top}][${box.right},${box.bottom}]"`,
         'displayed="true"',
       ].join(" ");
@@ -248,6 +251,10 @@ export class MockDriver implements DeviceDriver {
   async readClipboard(): Promise<string> {
     this.enter("readClipboard");
     return this.model.clipboard();
+  }
+  async writeClipboardMarker(marker: string): Promise<void> {
+    this.enter("writeClipboardMarker");
+    this.model.writeClipboardMarker?.(marker);
   }
   async close(): Promise<void> {
     this.enter("close");
@@ -302,6 +309,7 @@ export interface MockSource {
   // With `sourcePages`: a tap on the title opens another App instead of a page. "returns": the
   // back key leads back to the panel; "stays": the back key does nothing.
   opensApp?: "returns" | "stays";
+  openWith?: boolean;
   // With `sourcePages`: a tap on "copy link" lands on the sheet's "more" instead, which opens
   // Android's own share sheet (one reading of the real-device smoke of 2026-11-25). That sheet
   // behaves as with `systemShare` ("stays" where that is absent).
@@ -426,6 +434,8 @@ export interface MockChatOptions {
   linkOverlayMs?: number;
   // The back key does not leave a source's page.
   pageStuck?: boolean;
+  // Qwen closes the footnote sheet when an article opens. Back returns to the answer.
+  pageReturnsToChat?: boolean | "via_error";
   // With `linkOverlayMs`: the preview hides only this many rows at the end of the visible part
   // of the list, instead of all of them (it sits in the lower part of the screen).
   linkOverlayRows?: number;
@@ -454,7 +464,16 @@ export class MockChatApp implements MockModel {
   private foregrounded = false;
   // "chooser": Android's own share sheet over a source's page; "foreign": another App a source
   // opened.
-  private view: "chat" | "sidebar" | "sources" | "tools" | "page" | "chooser" | "foreign" = "chat";
+  private view:
+    | "chat"
+    | "sidebar"
+    | "sources"
+    | "tools"
+    | "page"
+    | "readerError"
+    | "chooser"
+    | "openWith"
+    | "foreign" = "chat";
   // The source that opened another App, while that App is in front.
   private foreignSource: MockSource | null = null;
   // The source whose page is open, and since when its share sheet shows.
@@ -520,7 +539,7 @@ export class MockChatApp implements MockModel {
     }
     this.pagesOpened.push(source.title);
     this.page = { source, sheetAt: null };
-    this.view = "page";
+    this.view = source.openWith ? "openWith" : "page";
   }
   // Android's own share sheet over a source's page: a preview of the link, its copy button and
   // the Apps to share with.
@@ -606,7 +625,8 @@ export class MockChatApp implements MockModel {
   private leavePage(): void {
     if (this.options.pageStuck) return;
     this.page = null;
-    this.view = "sources";
+    this.view = this.options.pageReturnsToChat === "via_error"
+      ? "readerError" : this.options.pageReturnsToChat ? "chat" : "sources";
   }
   // The sent text as the App shows it.
   private shownQuestion(): string {
@@ -819,6 +839,10 @@ export class MockChatApp implements MockModel {
         ],
       };
     const app = (nodes: MockNode[]): MockScreen => ({ foreground: MOCK_PACKAGE, nodes });
+    if (this.view === "openWith")
+      return { foreground: "android", nodes: [{ id: "android:id/title", text: "打开方式" }] };
+    if (this.view === "readerError")
+      return { foreground: MOCK_PACKAGE, nodes: [{ className: "android.widget.ImageView", desc: "error" }] };
     if (this.view === "chooser")
       return { foreground: MOCK_SYSTEM_SHARE_PACKAGE, nodes: this.chooserNodes() };
     if (this.view === "foreign")
@@ -894,7 +918,9 @@ export class MockChatApp implements MockModel {
     if (this.view === "sources" && this.equalCards) {
       const sources = this.openList().map(
         (source): MockNode => ({
-          onTap: () => undefined,
+          onTap: () => {
+            if (this.options.sourcePages) this.openPage(source);
+          },
           height: source.cardHeight ?? CARD_HEIGHT,
           children: [
             { className: TEXT_VIEW, text: source.title },
@@ -1049,13 +1075,14 @@ export class MockChatApp implements MockModel {
   back(): void {
     this.settlePanel();
     if (this.view === "chat") this.foregrounded = false;
-    else if (this.view === "chooser") this.view = "page";
+    else if (this.view === "chooser" || this.view === "openWith") this.view = "page";
     else if (this.view === "foreign") {
       if (this.foreignSource?.opensApp === "returns") {
         this.foreignSource = null;
         this.view = "sources";
       }
-    } else if (this.view === "page") {
+    } else if (this.view === "readerError") this.view = "chat";
+    else if (this.view === "page") {
       // The share sheet first, then the page.
       if (this.page!.sheetAt !== null) this.page!.sheetAt = null;
       else this.leavePage();
@@ -1105,6 +1132,9 @@ export class MockChatApp implements MockModel {
   }
   clipboard(): string {
     return this.copied;
+  }
+  writeClipboardMarker(marker: string): void {
+    this.copied = marker;
   }
 }
 

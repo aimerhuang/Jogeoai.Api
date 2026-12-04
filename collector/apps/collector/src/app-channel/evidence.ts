@@ -133,7 +133,7 @@ export const searchStateSchema = z
   .object({
     webSearch: visibleStateSchema,
     deepThinking: visibleStateSchema,
-    searchQueries: z.array(z.string().min(1)),
+    searchQueries: z.array(z.string().min(1)).nullable(),
     queryAvailability: appQueryAvailabilitySchema.optional(),
   })
   .strict();
@@ -165,11 +165,11 @@ export function videoCoversSpan(
   return durationMs >= Date.parse(completedAt) - Date.parse(sentAt);
 }
 
-// How the sources of a collected answer were read (design §16.2). Sources are best effort and
-// never decide whether a sample is valid.
+// How the sources of a collected answer were read (design §16.2). Doubao additionally
+// requires a storable address for every cited source before accepting a sample.
 //   read          at least one source, and as many as the App states where the contract says so
 //   absent        the answer shows no source entry, or the App states that there are none
-//   unreadable    there is an entry but its list could not be read whole; the list is then empty
+//   unreadable    the list could not be read in full; a partial read can retain observed rows
 //   not_declared  the platform's contract has no source section
 export const citationsStatusSchema = z.enum(["read", "absent", "unreadable", "not_declared"]);
 export type CitationsStatus = z.infer<typeof citationsStatusSchema>;
@@ -181,6 +181,8 @@ const citationsIssueSchema = z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u);
 export const citationListSchema = z
   .object({
     label: sourceListLabelSchema,
+    searchResultsOnly: z.literal(true).optional(),
+    partial: z.boolean().optional(),
     status: citationsStatusSchema.exclude(["not_declared"]),
     issue: citationsIssueSchema.optional(),
     count: z.number().int().nonnegative(),
@@ -238,18 +240,20 @@ export const appRecordSchema = z
     // Result.
     status: z.enum(["valid", "failed", "evidence_incomplete"]),
     failureCode: appFailureCodeSchema.nullable(),
+    // Why the citation list could not be submitted; recorded only for citation_incomplete.
+    citationFailureCause: citationsIssueSchema.optional(),
     // Failure phase; null for a valid sample.
     phase: appCollectionPhaseSchema.nullable(),
     // A failed record may keep partial text (collection_timeout); it never counts as valid.
     answerText: z.string().nullable(),
     citations: z.array(citationSchema),
-    // Absent on a failed record and on records written before v1.1.
+    // Available after reading the lists, including on citation_incomplete diagnoses.
     citationsStatus: citationsStatusSchema.optional(),
     citationsPartial: z.boolean().optional(),
     // Only with `unreadable`: the fixed cause word of the check that failed.
     citationsIssue: citationsIssueSchema.optional(),
-    // Only where the contract declares several source lists, and like `citationsStatus` absent
-    // on a failed record: one entry per list, in the order they were read. `citations` then
+    // When the contract declares several lists: one entry per list, in the order they were
+    // read. A citation failure retains these states for diagnosis. `citations` then
     // holds the lists one after the other, every source naming its list, and `citationsStatus`
     // is the state of all of them taken together.
     citationLists: z.array(citationListSchema).min(2).max(3).optional(),
@@ -279,17 +283,29 @@ export const appRecordSchema = z
       context.addIssue({ code: "custom", path: [path], message });
     if ((record.sampleClass === "control_plane") !== (record.task !== undefined))
       issue("task", "must be set exactly on control_plane records");
+    if (record.citationFailureCause !== undefined && record.failureCode !== "citation_incomplete")
+      issue("citationFailureCause", "requires a citation_incomplete failure");
     if (record.video && record.video.file !== `${record.answerId}.mp4`)
       issue("video", "file name must be the answer ID");
     if ((record.citationsStatus === "unreadable") !== (record.citationsIssue !== undefined))
       issue("citationsIssue", "must be set exactly when the sources were unreadable");
+    const partialFailure =
+      record.status === "failed" && record.failureCode === "citation_incomplete";
+    const lists = record.citationLists;
+    // Search-only rows can survive an incomplete search panel on a valid answer. An incomplete
+    // citation list can retain rows only on a failed answer. Neither changes a list to "read".
+    const keptSearchRows = lists?.some(
+      (list) => list.searchResultsOnly && list.partial && list.count > 0,
+    );
     if (record.citationsStatus !== undefined) {
-      if (record.status === "failed")
-        issue("citationsStatus", "must be absent for a failed record");
-      if ((record.citationsStatus === "read") !== record.citations.length > 0)
+      if (record.status === "failed" && !partialFailure)
+        issue("citationsStatus", "only a citation failure may retain the source states");
+      const retained =
+        record.citationsStatus === "unreadable" &&
+        ((partialFailure && record.citationsPartial) || keptSearchRows);
+      if (!retained && (record.citationsStatus === "read") !== record.citations.length > 0)
         issue("citations", "must hold sources exactly when they were read");
     }
-    const lists = record.citationLists;
     if (lists === undefined) {
       // A failure carries no list states, as it carries no source status; what it had read of
       // several lists by then still names its list.
@@ -301,7 +317,11 @@ export const appRecordSchema = z
       for (const list of lists) {
         if ((list.status === "unreadable") !== (list.issue !== undefined))
           issue("citationLists", "a cause must be set exactly for an unreadable list");
-        if ((list.status === "read") !== list.count > 0)
+        const retained =
+          list.status === "unreadable" &&
+          list.partial &&
+          (partialFailure || list.searchResultsOnly);
+        if (!retained && (list.status === "read") !== list.count > 0)
           issue("citationLists", "a list must hold sources exactly when it was read");
         if (record.citations.filter((source) => source.list === list.label).length !== list.count)
           issue("citationLists", "count must be the number of sources of that list");

@@ -336,12 +336,21 @@ export class AppiumDriver implements DeviceDriver {
     throw driverError(failure, "getPageSource");
   }
   async screenshot(path: string): Promise<void> {
+    await writeFile(path, await this.screenshotBytes(), { mode: 0o600, flag: "wx" });
+  }
+  async screenshotBytes(): Promise<Buffer> {
     const png = await this.call("takeScreenshot", () => this.client.takeScreenshot());
-    await writeFile(path, Buffer.from(png, "base64"), { mode: 0o600, flag: "wx" });
+    return Buffer.from(png, "base64");
+  }
+  async tapPoint(x: number, y: number): Promise<void> {
+    await this.mobile("clickGesture", { x, y });
   }
   async readClipboard(): Promise<string> {
     const content = await this.mobile("getClipboard");
     return typeof content === "string" ? Buffer.from(content, "base64").toString("utf8") : "";
+  }
+  async writeClipboardMarker(marker: string): Promise<void> {
+    await this.mobile("setClipboard", { content: Buffer.from(marker, "utf8").toString("base64"), contentType: "plaintext" });
   }
   async close(): Promise<void> {
     await this.client.deleteSession().catch(() => undefined);

@@ -440,7 +440,7 @@ describe("App screen contract schema", () => {
       }),
     ).toBe(false);
 
-    // Not with source cards, and not behind a screen in between.
+    // Source cards support link reads. Intermediate screens have separate navigation.
     const withCards = appContractSchema.safeParse(
       (() => {
         const contract = linksContract();
@@ -450,13 +450,7 @@ describe("App screen contract schema", () => {
         return contract;
       })(),
     );
-    expect(withCards.success).toBe(false);
-    expect(withCards.error?.issues).toEqual([
-      expect.objectContaining({
-        path: ["citations", "links"],
-        message: "cannot be combined with cards",
-      }),
-    ]);
+    expect(withCards.success).toBe(true);
     const withVia = appContractSchema.safeParse(
       (() => {
         const contract = linksContract();

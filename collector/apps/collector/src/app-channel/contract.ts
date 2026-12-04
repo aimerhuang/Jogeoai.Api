@@ -123,7 +123,7 @@ const answerSchema = z.discriminatedUnion("method", [
     .strict(),
 ]);
 
-const countPattern = z
+const capturePattern = z
   .string()
   .min(1)
   .max(120)
@@ -147,9 +147,14 @@ const hostSchema = z
 // through the driver and the page is left again (real device, Doubao 15.7.0: the panel lists
 // titles only; a title opens the App's own page without an address bar, whose share sheet has
 // "复制链接"). A source whose link is not got keeps its title, with `url` null and a fixed
-// cause word; the list itself is read as before. Only with `itemTitle`: the title view is what
-// is tapped.
-export const linksSchema = z
+// cause word; the list itself is read as before. Title lists open the title view, and card lists open the matched card.
+const chooserBrowserSchema = z.object({
+  package: packageNameSchema,
+  address: selectorSchema,
+  chooserOption: selectorSchema,
+  chooserSelected: selectorSchema.optional(),
+}).strict();
+const sharedLinksSchema = z
   .object({
     // Visible while the page a source opened is on screen.
     page: selectorSchema,
@@ -159,8 +164,11 @@ export const linksSchema = z
     copy: selectorSchema,
     // Leaves the page and leads back to the source panel: a control, or the back key.
     close: closeSchema,
-    // Upper bound for reading the links of one answer, in seconds (default 180). The sources
-    // not opened by then keep their titles.
+    // Some readers return to the original answer instead of its citation panel.
+    // One additional back press is allowed only on the reviewed intermediate view.
+    reopenFromAnswer: z.object({ backIf: selectorSchema.optional() }).strict().optional(),
+    // Link-read budget in seconds (default 180). Each required URL collected renews the
+    // budget. An explicitly search-only list shares one budget across its rows.
     budgetSeconds: z.number().int().min(30).max(600).optional(),
     // Restoration of the copied text (links.ts), offline: a host whose links carry the source's
     // address in a parameter, and parameters the App appends to an address.
@@ -174,9 +182,27 @@ export const linksSchema = z
     // `com.android.intentresolver:id/copy`). Its package is tolerated in front from the tap on
     // `share` until the clipboard is read, and its copy button gives the link. Absent: such a
     // sheet is left with the back key and the source has no link (`share_external`).
+    // Exact marker in Android's Open with dialog. Back leaves the source in the App's reader.
+    openWith: z.union([
+      selectorSchema,
+      z.object({ marker: selectorSchema, browser: chooserBrowserSchema }).strict(),
+    ]).optional(),
     systemShare: z.object({ package: packageNameSchema, copy: selectorSchema }).strict().optional(),
   })
   .strict();
+export const linksSchema = z.union([
+  sharedLinksSchema,
+  sharedLinksSchema
+    .pick({ page: true, close: true, budgetSeconds: true })
+    .extend({
+      browserAddress: chooserBrowserSchema.extend({
+        // Omit when the source row itself opens the reviewed browser or Android chooser.
+        open: selectorSchema.optional(),
+        externalPrompt: selectorSchema.optional(),
+      }).strict(),
+    })
+    .strict(),
+]);
 export type SourceLinks = z.infer<typeof linksSchema>;
 
 // One way from the answer to a list of its sources: the entry, the screens it opens and how the
@@ -185,8 +211,22 @@ const sourcePathSchema = z
   .object({
     // Names the list where the contract declares several (see `citationsSchema`).
     label: sourceListLabelSchema.optional(),
+    // Search results remain local evidence. Only explicitly cited sources go in the API count.
+    searchResultsOnly: z.literal(true).optional(),
     // Opens the App's source panel. Not visible means this answer shows no sources.
     entry: selectorSchema,
+    // The summary can sit in an unlabeled row next to the current question.
+    entryAfterQuestion: z.literal(true).optional(),
+    // The summary identifies a researched answer. Its inline footnotes open individual source
+    // sheets. Android exports the enclosing clickable spans but draws their badges as pixels.
+    inlineFootnotes: z.object({
+      textView: selectorSchema,
+      header: selectorSchema,
+      composer: selectorSchema,
+      diameterPx: z.number().int().min(14).max(64),
+      fill: z.number().int().min(10).max(245),
+      maxWindows: z.number().int().min(2).max(60),
+    }).strict().optional(),
     // Swipes allowed to bring `entry` on screen when it is not visible after completion, one at
     // a time. An entry at the start of a long answer needs many; one that is not reached within
     // `max` is recorded as "this answer shows no sources". With `stopWhenUnmoved`, that many
@@ -213,6 +253,10 @@ const sourcePathSchema = z
         item: selectorSchema,
         // A row whose text starts with this gives a search keyword: the rest of its text.
         queryPrefix: z.string().min(1).max(40).optional(),
+        // Tap the same summary in this panel to unfold its tool rows.
+        expandEntry: z.literal(true).optional(),
+        // A previously opened sheet can restore its old scroll offset.
+        expandSwipeMax: z.number().int().min(1).max(40).optional(),
         // Closes the screen in between.
         close: closeSchema,
         // How many rows are opened at most (default 5).
@@ -242,6 +286,8 @@ const sourcePathSchema = z
         // An explicit empty-keyword message, separate from a missing selector.
         emptyMarker: selectorSchema.optional(),
         separator: z.string().min(1).max(8).optional(),
+        // Extract group one from a labeled keyword row; a non-matching row is not evidence.
+        capture: capturePattern.optional(),
       })
       .strict()
       .refine(
@@ -260,9 +306,9 @@ const sourcePathSchema = z
     // (the content description of a view that has no text).
     count: z
       .discriminatedUnion("from", [
-        z.object({ from: z.literal("entry"), pattern: countPattern }).strict(),
+        z.object({ from: z.literal("entry"), pattern: capturePattern }).strict(),
         z
-          .object({ from: z.literal("panel"), selector: selectorSchema, pattern: countPattern })
+          .object({ from: z.literal("panel"), selector: selectorSchema, pattern: capturePattern })
           .strict(),
       ])
       .optional(),
@@ -270,18 +316,20 @@ const sourcePathSchema = z
     links: linksSchema.optional(),
   })
   .strict()
+  .refine((value) => !value.searchResultsOnly || value.label !== undefined, {
+    path: ["searchResultsOnly"],
+    message: "requires a named list",
+  })
   .refine(
     (value) => (value.itemTitle === undefined) !== (value.cards === undefined),
     "needs exactly one of itemTitle and cards",
   )
-  // A card is one view whose texts are fitted to slots; which view is the one to tap, and how a
-  // card is found again on the screen after its page was left, is not written yet. A list behind
-  // a screen in between is left through that screen, which the way back from a page knows
-  // nothing of.
-  .refine((value) => value.links === undefined || value.cards === undefined, {
-    path: ["links"],
-    message: "cannot be combined with cards",
-  })
+  .refine(
+    (value) => !value.inlineFootnotes ||
+      (value.itemTitle !== undefined && !value.via && !value.count),
+    "inlineFootnotes reads individual title sheets",
+  )
+  // Returning through an intermediate tool screen needs its own navigation rules.
   .refine((value) => value.links === undefined || value.via === undefined, {
     path: ["links"],
     message: "cannot be combined with via",
@@ -326,7 +374,8 @@ const severalPathsSchema = z
     // A missing label is reported at its path; it is not also a label given twice.
     const labels = paths.flatMap((path) => (path.label === undefined ? [] : [path.label]));
     return new Set(labels).size === labels.length;
-  }, "labels must be unique");
+  }, "labels must be unique")
+  .refine((paths) => paths.some((path) => !path.searchResultsOnly), "needs a citation list");
 // The form alone decides which of the two a value is checked as, so that a mistake inside a
 // path is reported at its own place instead of as "fits neither form". The contract holds what
 // that check returned, like every other part of it, never the value it was given.

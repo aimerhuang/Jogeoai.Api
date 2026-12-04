@@ -191,6 +191,7 @@ describe("record schema", () => {
         "citationsStatus",
         "citationsPartial",
         "citationsIssue",
+        "citationFailureCause",
         "citationLists",
         "task",
         "linkStop",
@@ -268,6 +269,27 @@ describe("record schema", () => {
       expect(appRecordSchema.safeParse({ ...valid, ...overrides }).success).toBe(false);
   });
   it("accepts failures with their class and phase, before and after the send", () => {
+    const partial = recordFixture({
+      status: "failed",
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+      citations: [{ title: "来源", site: null, url: "https://news.example/1" }],
+      citationFailureCause: "citation_list_unreadable",
+      citationsStatus: "unreadable",
+      citationsPartial: true,
+      citationsIssue: "footnotes_unreadable",
+    });
+    expect(appRecordSchema.safeParse(partial).success).toBe(true);
+    expect(appRecordSchema.safeParse({ ...partial, citationsPartial: false }).success).toBe(false);
+    expect(
+      appRecordSchema.safeParse({
+        ...partial,
+        status: "valid",
+        phase: null,
+        failureCode: null,
+        citationFailureCause: undefined,
+      }).success,
+    ).toBe(false);
     const preSend = recordFixture({
       status: "failed",
       failureCode: "recording_failed",

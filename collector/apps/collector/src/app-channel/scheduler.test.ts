@@ -386,6 +386,20 @@ describe("batch scheduling", () => {
     expect(result.notCollectedByPlatform).toEqual({ kimi: 3 });
   });
 
+  it("continues with other questions after incomplete citations without sending the same question again", async () => {
+    const s = scenario((request) =>
+      request.questionText === QUESTIONS[0] && request.binding.platformCode === "doubao"
+        ? fail("citation_incomplete")
+        : {},
+    );
+    expect(await s.run()).toMatchObject({
+      attempts: 6,
+      valid: 5,
+      notCollected: 1,
+      stoppedBindings: {},
+    });
+  });
+
   it("asks a cell again after incomplete evidence or a timeout, a bounded number of times", async () => {
     const question = QUESTIONS[0]!;
     const s = scenario((request) =>

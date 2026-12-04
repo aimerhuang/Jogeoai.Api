@@ -11,18 +11,22 @@ import {
   APP_RESULT_LIMITS,
   appDeviceReportRejectionCodeSchema,
   appPlatformCodeSchema,
-  estimatedJsonBytes,
-  isUsableAppSourceUrl,
 } from "@aivc/contracts";
 import type { AttemptRunner } from "./adapter.ts";
 import type { ResolvedBinding } from "./bindings.ts";
+import { prepareAppCitations } from "./citation-completeness.ts";
 import {
   AppControlPlaneError,
   type AppControlPlane,
   type BindingReportResponse,
 } from "./control-plane.ts";
 import type { DeviceInspector } from "./devices.ts";
-import type { AppRecord, EvidenceStore, TaskState } from "./evidence.ts";
+import {
+  overallCitations,
+  type AppRecord,
+  type EvidenceStore,
+  type TaskState,
+} from "./evidence.ts";
 import { AppChannelError, AppSetupError, type AppFailureCode } from "./failure.ts";
 import { realSleep, shanghaiDay, type Sleep } from "./time.ts";
 
@@ -100,6 +104,7 @@ export function controlPlaneFailureCode(code: AppFailureCode): AppControlPlaneFa
     case "app_contract_unverified":
       return "contract_unverified";
     case "recording_failed":
+    case "citation_incomplete":
     case "collection_timeout":
       return "collection_timeout";
     case "app_crashed":
@@ -125,37 +130,26 @@ const TASK_CLOSING: readonly AppControlPlaneFailureCode[] = [
   "emulator_rejected",
 ];
 
-// contract.md §9.6 from a record with an answer. Values longer than the control plane accepts are
-// cut or left out (a URL that is too long becomes null), never invented.
+// contract.md §9.6 from a record with an answer. Retain every cited source with a storable URL.
 export function resultSubmission(
   record: AppRecord,
   context: { nodeId: string; taskId: string; leaseVersion: number; revision: string; now: Date },
 ): AppResultSubmission {
-  const blank = (value: string | null | undefined) =>
-    value === null || value === undefined || value.trim() === "" ? null : value;
-  const citations = record.citations
-    .slice(0, APP_RESULT_LIMITS.citations)
-    .map((source) => ({
-      title: blank(source.title)?.trim().slice(0, APP_RESULT_LIMITS.titleChars) ?? null,
-      site: blank(source.site)?.slice(0, APP_RESULT_LIMITS.siteChars) ?? null,
-      url:
-        source.url !== null && source.url.length <= APP_RESULT_LIMITS.urlChars
-          ? blank(source.url)
-          : null,
-      list: source.list ?? null,
-    }))
-    .filter((source) => !!source.title || !!source.site || isUsableAppSourceUrl(source.url));
-  while (
-    citations.length > 1 &&
-    estimatedJsonBytes(citations) > APP_RESULT_LIMITS.citationsEstimatedBytes
-  )
-    citations.pop();
-  const status =
-    record.citationsStatus === "read" && citations.length === 0
-      ? "unreadable"
-      : (record.citationsStatus ?? (citations.length > 0 ? "read" : "absent"));
+  const lists = record.citationLists ?? [];
+  const citedLists = lists.filter((list) => !list.searchResultsOnly);
+  const reported =
+    citedLists.length !== lists.length
+      ? overallCitations(citedLists)
+      : { status: record.citationsStatus, issue: record.citationsIssue };
+  const citations = prepareAppCitations(
+    record.citations,
+    record.citationLists,
+    record.citationsStatus,
+    record.citationsPartial,
+  );
+  const status = reported.status ?? (citations.length > 0 ? "read" : "not_declared");
   const queries = record.searchState?.searchQueries
-    .map((query) => query.trim().slice(0, APP_RESULT_LIMITS.searchQueryChars))
+    ?.map((query) => query.trim().slice(0, APP_RESULT_LIMITS.searchQueryChars))
     .filter((query) => query.length > 0)
     .slice(0, APP_RESULT_LIMITS.searchQueries);
   if (!record.sentAt) throw new AppSetupError("evidence_corrupt");
@@ -170,17 +164,9 @@ export function resultSubmission(
     sentAt: record.sentAt.utc,
     completedAt: record.completedAt?.utc ?? context.now.toISOString(),
     answerText: record.answerText ?? "",
-    citations: status === "read" ? citations : [],
+    citations,
     citationsStatus: status,
-    ...(record.citationsPartial ||
-    citations.length < record.citations.length ||
-    (record.citationLists?.some((list) => list.status === "unreadable") && citations.length > 0)
-      ? { citationsPartial: true }
-      : {}),
-    citationsIssue:
-      status === "unreadable"
-        ? (record.citationsIssue ?? (record.citationsStatus === "read" ? "too_large" : "unknown"))
-        : null,
+    citationsIssue: null,
     searchState: record.searchState
       ? {
           webSearch: record.searchState.webSearch,
@@ -526,14 +512,27 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       log({ event: "app_result_waiting_for_binding", ...identity });
       return;
     }
-    const body = resultSubmission(record, {
-      nodeId,
-      taskId: state.taskId,
-      leaseVersion: state.leaseVersion,
-      // A restart (even onto a new build) must reproduce the same body for this lease/key.
-      revision: record.scriptRevision,
-      now: new Date(record.startedAt.utc),
-    });
+    let body: AppResultSubmission;
+    try {
+      body = resultSubmission(record, {
+        nodeId,
+        taskId: state.taskId,
+        leaseVersion: state.leaseVersion,
+        revision: record.scriptRevision,
+        now: new Date(record.startedAt.utc),
+      });
+    } catch (error) {
+      if (!(error instanceof AppChannelError) || error.code !== "citation_incomplete") throw error;
+      // Older outboxes may contain a partial answer, and may predate sendState. Preserve the
+      // confirmed send in its record and deliver a failure under the original lease.
+      log({ event: "app_citation_incomplete", ...identity, cause: error.cause });
+      await reportFailure(
+        { ...state, sendState: "sent", sentAt: record.sentAt!.utc },
+        slot.remote.bindingId,
+        controlPlaneFailureCode(error.code),
+      );
+      return;
+    }
     if (!reported || !requestsAllowed()) return;
     let final: Partial<TaskState>;
     try {

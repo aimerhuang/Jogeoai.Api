@@ -17,8 +17,8 @@ Since v1.1 (2026-11-16) the goal is to get "ask, answer, collect" working first:
 
 - the text sent is the approved question itself, with nothing before it (the Web channel
   dropped its prefix on the same day);
-- a sample is valid when the complete answer was collected; sources are read as far as the App
-  allows, and a source read that fails does not fail the sample (see "Sources are best effort");
+- every sample needs the complete answer and a storable URL for every
+  citation when sources are present. See [Citation status](#citation-status).
 - screen recording is off by default (`APP_COLLECTOR_RECORD_SCREEN`).
 
 The attended batches `smoke-v11-20261116` and `full-v11-20261116` recorded 24 valid
@@ -218,9 +218,9 @@ only synthetic fixtures.
   left in an older conversation never stop a binding. Match the whole notice with `textMatches`
   and `className`, not a word such as "upgrade" that an answer can contain. Kimi 3.1.8 writes
   both kinds as plain text views (11-19).
-- Where the App states the number of sources, declare `citations.count`: a list read with a
-  different length is then left out (`citationsStatus: "unreadable"`) instead of saved. The
-  number is taken from the view's text, or from its content description where it has no text.
+- Where the App states the number of sources, declare `citations.count`. A mismatch makes the
+  list `unreadable`. For a required citation list this fails the attempt. The number is taken from
+  the view's text or, when it has no text, from its content description.
 - An App that draws its own screen (Zhipu Qingyan 3.8.7) gives its views no resource ID, puts
   every text into the content description, and shows its controls as image views without any
   label. Four selector conditions are for such screens:
@@ -311,8 +311,10 @@ only synthetic fixtures.
   path begins, else the attempt fails `answer_end_not_visible`; the next entry is then looked
   for from the end of the answer, so an entry elsewhere needs its own `entrySwipe`. In the record, `citations` holds the lists one after
   the other and every source carries `list` (the label of its path); a source that two lists
-  show is kept once per list. `citationLists` has one `{ label, status, issue?, count }` per
-  path, in the same order. The search keywords of all paths are merged, each once. A contract
+  show is kept once per list. `citationLists` records the label, status, count and any issue
+  for each path in order. Set `searchResultsOnly: true` on a labeled path that lists search
+  results. The record retains that flag, and the node excludes those rows from the citations
+  it submits. The search keywords of all paths are merged, each once. A contract
   with a single `citations` object writes neither `list` nor `citationLists`, and keeps its
   keyword line as the panel shows it, a repeated keyword included.
 - In a card template, require at least one `title`, `site` or `url` slot. A source can have
@@ -368,11 +370,19 @@ only synthetic fixtures.
   }
   ```
 
-  - `links` needs `itemTitle` (the title view is what is tapped) and cannot be combined with
-    `cards` or `via`.
-  - `budgetSeconds` (30 to 600, default 180) bounds the time spent on the links of one answer.
-    An answer can list dozens of sources (69 on 11-24) at about 4 to 7 s each, and the device
-    runs nothing else meanwhile. Sources not opened in time keep their titles (`time_budget`).
+  - With `links`, the collector opens the matching `itemTitle` view or the clickable card
+    described by `cards`. On a path with `inlineFootnotes`, it reads each numbered badge's
+    native sheet and opens the sources missing URLs in that sheet. If closing an article
+    returns directly to the answer, it checks the enclosing text and badge again before
+    reopening the sheet. A `via` path reads panels reached through intermediate tool rows
+    and cannot declare `links`.
+  - A reviewed `links.browserAddress` rule can read the focused address field in the
+    declared browser. Its optional `open` selector identifies the article's browser button.
+    Omit `open` when tapping the source itself brings up the default browser or Android's
+    chooser. In the chooser the collector selects the reviewed browser for this visit only.
+  - `budgetSeconds` accepts 30 to 600 seconds and defaults to 180. For required citation lists,
+    the link reader renews this time after collecting a source address. A long list can therefore
+    take more than one budget to finish. Search-only lists share one budget across the link read.
   - `unwrap` and `dropParams` restore the source's own address from the copied text, offline:
     the App can wrap the address in a redirect of its own (`target` holds it, URL-encoded) or
     append parameters of its own after the source's. Only the listed parameter names are
@@ -392,14 +402,14 @@ only synthetic fixtures.
     share sheet instead of the App's (smoke 11-25, Doubao 15.7.0, Android 15:
     `com.android.intentresolver`). Between the share tap and the clipboard read that package
     may be in front, and its copy button is used. Without `systemShare`, or when its copy fails,
-    the sheet is left with the back key and the source gets `share_external`; the sample is
-    kept.
-  - Any other App that comes to the front during the link read (a source opening another App)
+    the collector leaves the sheet and records `share_external`. A required source still
+    missing its URL after the final attempt makes the collection fail.
+  - An App outside the packages declared for this step that comes to the front during the link read
     is left with the back key, at most twice, and the source gets `left_app`. A blocker or a
     system dialog is looked for first and keeps its own class; the back key is never pressed on
     one. An App that will not give way is `app_crashed` as before.
-  - A contract without `links` reads sources exactly as before, and its records do not change.
-  - Rolling back: remove `links` from the private contract. No code change is needed.
+  - Without `links`, the collector uses the addresses supplied by the panel. If a required
+    citation panel supplies only titles, the required URLs are missing and the attempt fails.
 
 ## Failure classes and what to do
 
@@ -412,6 +422,7 @@ only synthetic fixtures.
 | `emulator_rejected`                        | the App refuses the emulator                                     | platform is marked unavailable; do not work around it                                                                   |
 | `app_contract_unverified`                  | contract missing, stale, or for another version/language         | review the contract                                                                                                     |
 | `app_contract_changed`                     | the screen is not what the contract describes                    | the log line `app_attempt_failure_cause` names the check; review with `failure.png`, `ui.xml` and the video if recorded |
+| `citation_incomplete`                      | the required citations could not be submitted in full     | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
 | `collection_timeout`                       | no finished answer within the time limit                         | check `failure.png` and `ui.xml`, and the video if recorded                                                             |
 | `recording_failed`                         | recording is on and the recorder did not start; nothing was sent | check the device                                                                                                        |
 
@@ -436,17 +447,16 @@ Causes of `app_contract_changed` that protect the data rather than point at a ch
 None of these saves a sample. Two identical answers in a row on one device (a canned refusal)
 also end as `clipboard_unchanged`.
 
-## Sources are best effort
+## Citation status
 
-The answer makes the sample. Every valid record says how its sources were read
-(`citationsStatus`):
+Each valid record describes how its sources were read in `citationsStatus`.
 
 | Status         | Meaning                                                                                     |
 | -------------- | ------------------------------------------------------------------------------------------- |
 | `read`         | at least one source, and as many as the App states where the contract declares a count      |
 | `absent`       | the answer shows no source entry, or the App states that there are none                     |
-| `unreadable`   | there is an entry but its list could not be read whole; `citations` is empty, never partial |
-| `not_declared` | the platform's contract has no source section (Qwen)                                        |
+| `unreadable`   | an entry was visible but its list could not be read whole; local evidence may retain observed rows |
+| `not_declared` | the platform's contract has no source section                                        |
 
 An `unreadable` record carries the cause in `citationsIssue`, and the log has one
 `app_citations_unreadable` line with the same word:
@@ -461,9 +471,10 @@ An `unreadable` record carries the cause in `citationsIssue`, and the log has on
 | `driver_<kind>`            | a driver command failed during the read; the log line names the command             |
 | other words                | the contract check that failed during the read, for example `required_view_missing` |
 
-These causes no longer refuse a sample. After such a read the script closes the panel if it is
-still on screen (the contract's close control, then the back key, at most three presses) and
-goes on. The attempt still fails when the panel is still on screen after that or shows up later,
+An unreadable required citation list fails the attempt. A search-only list can retain
+`unreadable` status in local evidence. If the panel is still visible, cleanup uses its
+close control, then the back key, with at most three presses. The attempt fails when the panel
+is still on screen after that or shows up later,
 or the end of the answer does not come back (`answer_end_not_visible` in all three cases; with
 the panel open nothing is copied and no sample is saved, also when the answer controls are still
 in the hierarchy under it), or the answer cannot be read. A login, verification, rate-limit or
@@ -489,22 +500,57 @@ Check `citationLists` before comparing source counts. The
 `app_citations_unreadable` log line names the list in `list`. The clean-up after a failed list
 closes that list's screens only, and the checks above hold for the screens of every list: a
 crash or blocker fails the attempt and stops the remaining lists, and no sample is saved while
-a screen of any list is still open. The report counts by `citationsStatus` only. A failed
-record has neither field; sources it had read by then keep their `list`.
+a screen of any list is still open. The report counts by `citationsStatus` only. A `citation_incomplete`
+record preserves the observed rows, list states and `citationFailureCause`.
 
 ### Links read by opening sources
 
-With `links` in the contract, the links are read only after the list was read whole and its
-count checked. A link that is not got never fails the sample: the source keeps its title, its
-`url` stays as the panel showed it (null for Doubao), and `link` holds the cause. Every source
-of such a list carries `link`:
+With `links` in the contract, the collector reads the whole list and checks its count before
+opening individual sources. It keeps URLs already supplied by the panel. For a
+missing URL, it opens the source and reads its address using the reviewed contract. If a read
+fails and the list is back on screen, the collector can reopen that row once within the time
+budget. Both reads use the same answer.
+
+Every submitted App citation needs a public HTTP(S) address that the control plane can store. If the
+restored address cannot be stored, the collector also checks the original copied link. A
+redirect or a destination that shows a 404 is acceptable when the App still supplies the
+source address through its copy action or a reviewed address field. The collector makes no network
+request to verify reachability. A labeled list explicitly marked `searchResultsOnly: true`
+contains search results and is excluded from the submitted citations.
+
+When a required URL is missing or unusable after collection, the local record retains the
+sources read and the attempt fails with `citation_incomplete`. The same failure applies to
+an unreadable required list or a set of citations that exceeds the result limits. An
+answer with no source entry can still complete with `absent` status. A citation failure
+ends attempts for that question and platform in the current local run. If an operator
+resumes the batch later, cells without a valid sample are eligible again.
+
+In a Kimi 3.2.0 device review on 2026-12-04 (Beijing time), the cited list showed six
+title-and-site cards. On one source, the article displayed an error while the App's native
+share control still offered “复制链接”. Selecting it replaced a different clipboard value
+with the article's external HTTP(S) address. This verifies the copy action on that source.
+The reviewed `links.reopenFromAnswer` rule handles a return through the article's error
+screen. It permits one additional Back press on the configured `backIf` view, checks the
+answer's completion marker and original citation entry, and reopens the list to locate the
+next expected source.
+
+On 2026-12-04 (Beijing time), operator review of an existing answer in Qwen 7.7.6.3122
+found three references behind numbered footnotes. The native sheets displayed titles and
+publisher domains. Tapping or holding a source opened an in-App page that remained on
+“持续加载中…”. The only visible toolbar action was Back, which returned to the answer.
+The source action exposed no copy option, address field or new Android VIEW link. This review
+yielded no original URLs. With this contract and these screens the required citations remain
+in the failed local record. A new contract needs a verified source-address action before
+this route can produce a complete sample.
+
+For a source read through the clipboard, the local `link` field records the outcome:
 
 - `{ "copied": "<clipboard text>", "restored": true }`: `url` is the source's address restored
   from the copied text.
 - `{ "copied": "<clipboard text>", "restored": false }`: the text could not be restored by the
   contract's rules (an unknown wrapper, a wrapper without its parameter). `url` is the copied
   text as it is.
-- `{ "issue": "<cause>" }`: no link; `url` as above.
+- `{ "issue": "<cause>" }` records where the link read stopped.
 
 | Cause                 | Meaning                                                                                     |
 | --------------------- | ------------------------------------------------------------------------------------------- |
@@ -521,16 +567,19 @@ of such a list carries `link`:
 | `share_external`      | the share control brought up another App's sheet (Android's), undeclared or its copy failed |
 | `left_app`            | another App came to the front after the source was opened; it was left with the back key    |
 
-The same source listed twice in a row gives the same link twice; that is not
-`clipboard_unchanged`.
+An unchanged URL might already be on the clipboard because the operator copied the same
+source or an earlier row used it. On a required row's retry, the driver writes a temporary
+plain-text marker to the device clipboard and verifies it before tapping the reviewed copy
+control again. Only an address copied after that marker can confirm the repeated value.
 
 A page that does not close is handled like a source panel left open: the clean-up leaves it
 (the contract's close, then the back key, never on a blocker), and the attempt fails
 `answer_end_not_visible` while a page or panel is still on screen. A login, verification,
 rate-limit or emulator notice on a page keeps its own class.
 
-A stop request (Ctrl-C, or a stop in `serve`) ends the link read before the next source, so the
-answer is still saved within the grace period; the sources not opened are `not_attempted`.
+A stop request (Ctrl-C, or a stop in `serve`) ends the link read before the next source.
+Remaining sources without a URL are marked `not_attempted`. Any missing required URL
+makes the attempt fail.
 
 A failed driver command during the link read ends it too, without giving up the list: the titles
 and the links read so far are kept, the source in hand and those after it are `not_attempted`,

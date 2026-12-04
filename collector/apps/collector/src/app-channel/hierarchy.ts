@@ -20,6 +20,7 @@ export interface UiNode {
   packageName: string;
   // The view reacts to a tap. Used to tell the cards of an ID-less list apart (cards.ts).
   clickable: boolean;
+  hasClickableSpan?: boolean;
   bounds: Bounds | null;
   parent: UiNode | null;
   children: UiNode[];
@@ -88,6 +89,7 @@ export function parseHierarchy(xml: string): UiNode {
       desc: attributes["content-desc"] ?? "",
       packageName: attributes.package ?? "",
       clickable: attributes.clickable === "true",
+      ...(attributes["text-has-clickable-span"] === "true" ? { hasClickableSpan: true } : {}),
       bounds: parseBounds(attributes.bounds),
       parent: current,
       children: [],

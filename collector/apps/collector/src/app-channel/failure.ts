@@ -14,6 +14,7 @@ export const appFailureCodeSchema = z.enum([
   "app_contract_changed",
   "app_contract_unverified",
   "collection_timeout",
+  "citation_incomplete",
   "recording_failed",
 ]);
 export type AppFailureCode = z.infer<typeof appFailureCodeSchema>;

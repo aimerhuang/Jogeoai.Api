@@ -327,6 +327,7 @@ describe("Appium driver", () => {
     await driver.back();
     await driver.home();
     expect(await driver.readClipboard()).toBe("合成剪贴板");
+    await driver.writeClipboardMarker("citation-copy-test");
     expect(calls).toEqual([
       ["executeScript", "mobile: activateApp", { appId: "com.example.chat" }],
       ["executeScript", "mobile: terminateApp", { appId: "com.example.chat" }],
@@ -334,6 +335,7 @@ describe("Appium driver", () => {
       ["executeScript", "mobile: pressKey", { keycode: 4 }],
       ["executeScript", "mobile: pressKey", { keycode: 3 }],
       ["executeScript", "mobile: getClipboard", {}],
+      ["executeScript", "mobile: setClipboard", { content: Buffer.from("citation-copy-test").toString("base64"), contentType: "plaintext" }],
     ]);
     expect(JSON.stringify(calls)).not.toMatch(/Activity|startActivity/u);
   });
