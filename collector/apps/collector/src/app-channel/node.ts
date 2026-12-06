@@ -1,3 +1,4 @@
+import { lockDevice } from "../device-foreground.ts";
 import { randomUUID } from "node:crypto";
 import type {
   AppDeviceDetailState,
@@ -1052,77 +1053,86 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       cursor = (mine.indexOf(slot) + 1) % mine.length;
       let response;
       const leasedBindingId = slot.remote!.bindingId;
-      let fresh = false;
+      let freshSerial: string | undefined;
       try {
-        fresh = (await options.inspector.onlineDevices(deviceId)).has(deviceId);
+        freshSerial = (await options.inspector.onlineDevices(deviceId)).get(deviceId);
       } catch (error) {
         if (!(error instanceof AppSetupError || error instanceof AppChannelError)) throw error;
       }
-      if (!fresh) admissionBlocked.add(deviceId);
+      if (!freshSerial) admissionBlocked.add(deviceId);
       if (
         stopping ||
         !reported ||
         !requestsAllowed() ||
-        !fresh ||
+        !freshSerial ||
         samples.get(deviceId)?.state !== "ready" ||
         slot.remote?.status !== "active" ||
         slot.remote.bindingId !== leasedBindingId
       )
         continue;
+      const unlock = await lockDevice(freshSerial);
+      if (!unlock) {
+        await nap(1000);
+        continue;
+      }
       try {
-        response = await cp.lease(
-          {
-            nodeId,
-            bindingId: leasedBindingId,
-            leaseSeconds: settings.leaseSeconds,
-            dispatchProtocol: "device-v1",
-            deviceOnline: true,
-          },
-          requestSignal,
-        );
-      } catch (error) {
-        if (!(error instanceof AppControlPlaneError)) throw error;
-        handleRefusal(error);
+        try {
+          response = await cp.lease(
+            {
+              nodeId,
+              bindingId: leasedBindingId,
+              leaseSeconds: settings.leaseSeconds,
+              dispatchProtocol: "device-v1",
+              deviceOnline: true,
+            },
+            requestSignal,
+          );
+        } catch (error) {
+          if (!(error instanceof AppControlPlaneError)) throw error;
+          handleRefusal(error);
+          log({
+            event: "app_lease_failed",
+            device: deviceId,
+            platform: slot.binding.platformCode,
+            kind: error.kind,
+            code: error.code,
+          });
+          if (error.kind === "unavailable")
+            deviceNextAt.set(deviceId, now().getTime() + settings.unavailableBackoffMs);
+          else if (error.status === 403 && error.code === "APP_BINDING_FORBIDDEN") {
+            slot.remote = undefined;
+            slot.revision++;
+          } else if (error.status !== 401 && error.status !== 429 && !nodeDisabled)
+            slot.nextLeaseAt = now().getTime() + REFUSED_BACKOFF_MS;
+          continue;
+        }
+        if (!response.task) {
+          applyEmpty(slot, response.reason!, response.retryAfterSeconds ?? 60);
+          continue;
+        }
+        result.leases += 1;
         log({
-          event: "app_lease_failed",
+          event: "app_task_leased",
+          task: response.task.id,
           device: deviceId,
           platform: slot.binding.platformCode,
-          kind: error.kind,
-          code: error.code,
+          leaseVersion: response.task.leaseVersion,
         });
-        if (error.kind === "unavailable")
-          deviceNextAt.set(deviceId, now().getTime() + settings.unavailableBackoffMs);
-        else if (error.status === 403 && error.code === "APP_BINDING_FORBIDDEN") {
-          slot.remote = undefined;
-          slot.revision++;
-        } else if (error.status !== 401 && error.status !== 429 && !nodeDisabled)
+        // The task belongs to this binding by construction; anything else is never worked on.
+        if (
+          response.task.bindingId.toLowerCase() !== leasedBindingId.toLowerCase() ||
+          response.task.platformCode !== slot.binding.platformCode
+        ) {
+          log({ event: "app_task_mismatch", task: response.task.id, device: deviceId });
           slot.nextLeaseAt = now().getTime() + REFUSED_BACKOFF_MS;
-        continue;
+          continue;
+        }
+        const task = response.task;
+        const deadline = response.deadlineMs ?? -Infinity;
+        await forTask(task.id, () => execute(slot, task, deadline));
+      } finally {
+        await unlock();
       }
-      if (!response.task) {
-        applyEmpty(slot, response.reason!, response.retryAfterSeconds ?? 60);
-        continue;
-      }
-      result.leases += 1;
-      log({
-        event: "app_task_leased",
-        task: response.task.id,
-        device: deviceId,
-        platform: slot.binding.platformCode,
-        leaseVersion: response.task.leaseVersion,
-      });
-      // The task belongs to this binding by construction; anything else is never worked on.
-      if (
-        response.task.bindingId.toLowerCase() !== leasedBindingId.toLowerCase() ||
-        response.task.platformCode !== slot.binding.platformCode
-      ) {
-        log({ event: "app_task_mismatch", task: response.task.id, device: deviceId });
-        slot.nextLeaseAt = now().getTime() + REFUSED_BACKOFF_MS;
-        continue;
-      }
-      const task = response.task;
-      const deadline = response.deadlineMs ?? -Infinity;
-      await forTask(task.id, () => execute(slot, task, deadline));
     }
   };
 

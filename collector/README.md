@@ -31,6 +31,7 @@ when inspecting those conversations. Retrieve the exact historical text with
 
 ## Runbooks
 
+- [LDPlayer 9 Android browser node](docs/runbooks/android-web-node.md) covers Windows configuration, page-contract review, and delivery recovery.
 - [Local development](docs/runbooks/local-development.md): regions and service tokens, resetting fixture data, the collector spool.
 - Native Web setup and page review: [Doubao](docs/runbooks/real-doubao-smoke.md), [Ernie](docs/runbooks/real-ernie-smoke.md), [Qingyan](docs/runbooks/real-qingyan-smoke.md), [Qwen](docs/runbooks/real-qwen-smoke.md), [DeepSeek](docs/runbooks/real-deepseek-smoke.md), [Tencent Yuanbao](docs/runbooks/real-yuanbao-smoke.md), [ChatGPT](docs/runbooks/real-chatgpt-smoke.md), [Gemini](docs/runbooks/real-gemini-smoke.md). Kimi uses the shared Web flow and has no separate runbook.
 - [Account pool and challenge cooldown](docs/runbooks/account-pool.md): several accounts per platform, quotas, breaker, the pool supervisor.

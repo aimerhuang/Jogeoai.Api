@@ -8,6 +8,8 @@
     "node": ">=24 <25"
   },
   "scripts": {
+    "collector:android-web:serve": "tsx apps/collector/src/android-web-serve.ts",
+    "collector:android-web:survey": "tsx apps/collector/src/android-web-survey.ts",
     "collector:app:activate": "tsx apps/collector/src/app-collect.ts activate",
     "collector:app:check": "tsx apps/collector/src/app-collect.ts check",
     "collector:app:prune": "tsx apps/collector/src/app-collect.ts prune",

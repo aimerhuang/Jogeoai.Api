@@ -146,7 +146,7 @@ const onlineInspector = (bindings: ResolvedBinding[], offline: string[] = []) =>
     return new Map(
       bindings
         .filter((b) => (!deviceId || b.device.id === deviceId) && !offline.includes(b.device.id))
-        .map((b) => [b.device.id, "serial"]),
+        .map((b) => [b.device.id, "serial-" + b.device.id]),
     );
   },
 });
