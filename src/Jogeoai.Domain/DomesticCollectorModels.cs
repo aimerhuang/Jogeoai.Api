@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace Jogeoai.Domain;
 
 /// <summary>国内采集任务支持的区域。</summary>
@@ -67,6 +69,7 @@ public sealed record CollectorPlatformSelection(
 /// <param name="IdempotencyKey">租户范围内的幂等键。</param>
 /// <param name="RequestedBy">发起人标识。</param>
 /// <param name="HttpRequestHash">HTTP 规范化请求的身份摘要；内部调用为空。</param>
+/// <param name="RequiredWebExecutor">必须使用的网页执行方式；省略沿用桌面队列。</param>
 public sealed record CreateVisibilityRunCommand(
     Guid TenantId,
     Guid SiteId,
@@ -74,7 +77,7 @@ public sealed record CreateVisibilityRunCommand(
     IReadOnlyList<CollectorPlatformSelection> Platforms,
     string IdempotencyKey,
     string? RequestedBy = null,
-    string? HttpRequestHash = null);
+    string? HttpRequestHash = null, string? RequiredWebExecutor = null);
 
 /// <summary>创建运行后的安全响应。</summary>
 /// <param name="RunId">运行标识。</param>
@@ -83,13 +86,15 @@ public sealed record CreateVisibilityRunCommand(
 /// <param name="CreatedAt">创建时间。</param>
 /// <param name="SucceededChecks">已成功的回答数。</param>
 /// <param name="FailedChecks">已失败的回答数。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
 public sealed record VisibilityRunCreated(
     Guid RunId,
     string Status,
     int TotalChecks,
     DateTimeOffset CreatedAt,
     int SucceededChecks = 0,
-    int FailedChecks = 0);
+    int FailedChecks = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null);
 
 /// <summary>Collector 领取任务的请求。</summary>
 /// <param name="TenantId">Collector 允许访问的租户。</param>
@@ -170,6 +175,7 @@ public sealed record CollectorHeartbeatCommand(
 /// <param name="SearchQueries">页面展示的搜索关键词；null 表示 Collector 未读取到关键词，不改动已有值；空数组表示页面未展示关键词。</param>
 /// <param name="QueryAvailability">可选网页搜索词读取状态，区分确认空、未公开、未能读取和未知。</param>
 /// <param name="ReportedCitationCount">可选网页明确公布的来源总数。</param>
+/// <param name="SourceStatus">安卓网页本轮回答的来源读取状态。</param>
 public sealed record CollectorResultCommand(
     Guid TenantId,
     Guid TaskId,
@@ -183,7 +189,7 @@ public sealed record CollectorResultCommand(
     IReadOnlyList<CollectorCitationInput> Citations,
     DateTimeOffset CompletedAt,
     string? ProviderMetadataJson = null,
-    IReadOnlyList<string>? SearchQueries = null, string? QueryAvailability = null, int? ReportedCitationCount = null);
+    IReadOnlyList<string>? SearchQueries = null, string? QueryAvailability = null, int? ReportedCitationCount = null, string? SourceStatus = null);
 
 /// <summary>Collector 提交的引用。</summary>
 public sealed record CollectorCitationInput(string Url, string? Title = null, int Position = 0);
@@ -193,6 +199,18 @@ public sealed record CollectorResultResponse(
     CollectorResultDisposition Disposition,
     Guid? CheckId)
 {
+    /// <summary>重复提交时原提交的处置。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public CollectorResultDisposition? OriginalDisposition { get; init; }
+
+    /// <summary>安卓网页回执中可用于核对的结果摘要。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ResultHash { get; init; }
+
+    /// <summary>安卓网页原提交的幂等键，用于与本地待上传记录核对。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? IdempotencyKey { get; init; }
+
     /// <summary>兼容参考 Collector 合同的结果标识别名。</summary>
     public Guid? SampleId => CheckId;
 }
@@ -211,6 +229,7 @@ public sealed record CollectorResultResponse(
 /// <param name="ErrorMessage">错误说明。</param>
 /// <param name="Provider">运行使用的 Provider。</param>
 /// <param name="CancelledChecks">未采集的检查数（状态为 cancelled）。只有 App 周期运行会有未采集的检查，其他运行恒为零。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
 public sealed record VisibilityRunSummary(
     Guid RunId,
     Guid SiteId,
@@ -224,16 +243,17 @@ public sealed record VisibilityRunSummary(
     string? ErrorCode,
     string? ErrorMessage,
     string? Provider = null,
-    int CancelledChecks = 0)
+    int CancelledChecks = 0,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null)
 {
     /// <summary>预期回答样本数。</summary>
     public int ExpectedChecks => TotalChecks;
     /// <summary>采集已结束的样本数：成功、失败与未采集（cancelled）之和；未采集不计为失败，但采集已经结束。</summary>
     public int CollectionCompletedChecks => SucceededChecks + FailedChecks + CancelledChecks;
-    /// <summary>分析阶段状态；后续分析 Worker 接入前为 not_started。</summary>
-    public string AnalysisStatus => "not_started";
-    /// <summary>已分析的样本数；后续分析 Worker 接入前为零。</summary>
-    public int AnalyzedChecks => 0;
+    /// <summary>安卓网页按当前发布版本汇总已接收回答的分析进度。</summary>
+    public string AnalysisStatus { get; init; } = "not_started";
+    /// <summary>当前发布版本中已完成分析的安卓网页回答数。</summary>
+    public int AnalyzedChecks { get; init; }
 }
 
 /// <summary>回答引用。</summary>
@@ -265,6 +285,7 @@ public sealed record VisibilityCitation(
 /// <param name="BrandedSourceSnapshot">冻结的分类来源。</param>
 /// <param name="SubjectConfigVersion">冻结的主体配置版本。</param>
 /// <param name="SnapshotMissing">旧数据中是否缺少完整快照。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
 public sealed record VisibilityCheckView(
     Guid CheckId,
     Guid PromptId,
@@ -285,7 +306,38 @@ public sealed record VisibilityCheckView(
     string? BrandedStatusSnapshot = null,
     string? BrandedSourceSnapshot = null,
     uint? SubjectConfigVersion = null,
-    bool SnapshotMissing = true);
+    bool SnapshotMissing = true,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null)
+{
+    /// <summary>安卓网页执行进度，仅返回业务进度和证据，不包含执行设备或账号标识。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public WebCheckProgress? WebProgress { get; init; }
+}
+
+/// <summary>租户成员可见的安卓网页单次检查进度。</summary>
+/// <param name="TaskStatus">排队、执行、成功或终态失败等任务状态。</param>
+/// <param name="SendState">本次租约的发送状态，尚未领取时为空。</param>
+/// <param name="EstimatedStartAt">建单时预计开始的 UTC 时间。</param>
+/// <param name="EstimatedFinishAt">建单时预计结束的 UTC 时间。</param>
+/// <param name="QueueDeadlineAt">最晚开始的 UTC 时间。</param>
+/// <param name="ExecutionDeadlineAt">已领取任务的执行截止 UTC 时间。</param>
+/// <param name="FailurePhase">最近尝试失败的阶段。</param>
+/// <param name="SourceStatus">本次回答的来源读取状态。</param>
+/// <param name="AnalysisStatus">当前已发布分析版本上该检查的工作状态。</param>
+/// <param name="WaitReason">排队时当前观察到的等待原因。</param>
+/// <param name="FailureCode">最近尝试的失败原因，未领取前可为任务截止原因。</param>
+/// <param name="ReceiptStatus">原尝试的结果处置；review_required 表示回执待人工核对。</param>
+/// <param name="StartedAt">检查首次实际领取时间。</param>
+/// <param name="CompletedAt">检查在服务端入库或终止的时间。</param>
+/// <param name="AnswerFormat">已记录的正文格式。当前移动网页节点保存带段落的纯文本 plain_text。</param>
+/// <param name="ReportedCitationCount">页面声明的来源数量。未声明时为空。</param>
+/// <param name="QueryAvailability">本轮搜索词的可读取状态。</param>
+/// <param name="SearchQueries">本轮实际读到的搜索词，保留顺序。</param>
+public sealed record WebCheckProgress(string TaskStatus, string? SendState, DateTimeOffset? EstimatedStartAt,
+    DateTimeOffset? EstimatedFinishAt, DateTimeOffset? QueueDeadlineAt, DateTimeOffset? ExecutionDeadlineAt,
+    string? FailurePhase, string? SourceStatus, string? AnalysisStatus, string? WaitReason, string? FailureCode, string? ReceiptStatus,
+    DateTimeOffset? StartedAt = null, DateTimeOffset? CompletedAt = null, string? AnswerFormat = null,
+    int? ReportedCitationCount = null, string? QueryAvailability = null, IReadOnlyList<string>? SearchQueries = null);
 
 /// <summary>既有运行的幂等重放信息。</summary>
 /// <param name="Run">当前运行状态与原始创建时间。</param>

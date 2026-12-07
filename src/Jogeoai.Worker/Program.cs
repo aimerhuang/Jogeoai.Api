@@ -50,12 +50,15 @@ if (AnalyticsHistoryCommand.Action(historyArguments) is { } historyAction)
 }
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton<IVisibilityCollectorStore, DomesticCollectorStore>();
+builder.Services.AddOptions<AndroidWebQueueOptions>().Bind(builder.Configuration.GetSection("AndroidWeb"))
+    .Validate(o => o.IsValid(), "AndroidWeb 排队或执行配置超出允许范围。").ValidateOnStart();
 builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
 // App 渠道的开放范围：与 API 进程相同的绑定（Collector:AppTenantIds，为空或缺失表示不对任何租户开放）。
 // Worker 里读取它的是 CollectionScheduleStore（App 计划的时隙与惰性对账）和 ManagementStore。
 builder.Services.Configure<AppChannelOptions>(options =>
     options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? []);
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
+builder.Services.AddSingleton<IAndroidWebNodeStore, AndroidWebNodeStore>();
 builder.Services.AddSingleton<IAppCollectionStore, AppCollectionStore>();
 builder.Services.AddSingleton<IAnalysisStore, AnalysisStore>();
 builder.Services.AddSingleton<ICloroSettingsStore, CloroSettingsStore>();

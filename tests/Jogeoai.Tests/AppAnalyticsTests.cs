@@ -19,6 +19,29 @@ namespace Jogeoai.Tests;
 /// </summary>
 public sealed class AppAnalyticsTests
 {
+    [Fact]
+    public void AndroidWebAnswerHistoryUsesStoredExecutorAndSourceOnlyAfterArrival()
+    {
+        const string evidence = """{"webEvidence":{"requiredWebExecutor":"android_browser","sourceStatus":"partial","reportedCitationCount":3}}""";
+        var row = Stored("domestic_collector", "scraped", evidence);
+        var filter = Filter with { CollectionScope = "web" };
+        var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(row, [], null, filter, null);
+        Assert.Equal(("android_browser", "partial", (int?)3), (detail.RequiredWebExecutor, detail.WebSourceStatus, detail.WebCitationsTotal));
+        Assert.Equal(CollectionChannel.Web, detail.Channel);
+        Assert.Null(detail.Device);
+        Assert.True(AnalyticsCollectionScope.Matches("all", detail.Provider, detail.CaptureMode));
+        Assert.True(AnalyticsCollectionScope.Matches("web", detail.Provider, detail.CaptureMode));
+        Assert.False(AnalyticsCollectionScope.Matches("app", detail.Provider, detail.CaptureMode));
+        Assert.False(AnalyticsCollectionScope.Matches("api", detail.Provider, detail.CaptureMode));
+        foreach (var other in new[] { row with { ArrivalId = null }, Stored("cloro", "scraped", evidence),
+                     row with { ResultMetadata = """{"webEvidence":{"reportedCitationCount":3}}""" } })
+        {
+            var historical = AnalyticsQueryStore.BuildMonitoringAnswerDetail(other, [], null, filter, null);
+            Assert.Null(historical.RequiredWebExecutor);
+            Assert.Null(historical.WebSourceStatus);
+        }
+    }
+
     // Same as Program.cs AddJsonOptions: web defaults plus string enums.
     private static readonly JsonSerializerOptions Api = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-17T04:00:00Z");

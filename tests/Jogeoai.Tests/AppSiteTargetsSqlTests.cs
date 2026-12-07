@@ -86,7 +86,7 @@ public sealed partial class AppSiteTargetsSqlTests
 
     // Deletes everything that belongs to one test tenant: every table that carries one of the owner columns below, by the ids
     // collected up front. Foreign-key checks are off for this session only, so the order of the tables does not matter.
-    private static async Task DeleteTenantAsync(string cs, Guid tenant)
+    internal static async Task DeleteTenantAsync(string cs, Guid tenant)
     {
         async Task<string[]> Ids(string sql) => (await RowsAsync(cs, sql, ("@tenant", tenant.ToString()))).Select(row => row[0]!).ToArray();
         var owners = new (string Column, string[] Ids)[]

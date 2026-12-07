@@ -191,12 +191,13 @@ public sealed class AnalyticsHistoryStore(MySqlDatabase database)
         var queries = rawQueries.Count > 0 ? "available" : Str(19) is { } reported && reported != "unknown" ? reported : accepted.QueryAvailability;
         if (!r.IsDBNull(24) || !r.IsDBNull(25)) app ??= accepted.App;
         var quality = app is null ? ResultQualityCodec.Decode(metadata)?.Citations : null;
-        var webTotal = AppAnswerMetadataCodec.WebCitationTotal(metadata);
+        var web = AppAnswerMetadataCodec.ReadWebEvidence(metadata);
         var sources = storedUrls.Length > 0 || accepted.LinkedSources.Count > 0 ? "linked"
             : app?.CitationsTotal > 0 || accepted.UnlinkedSources.Count > 0 ? "unlinked"
             : app is not null ? AppContractNames.ToStorage(app.CitationsStatus)
-            : webTotal == 0 || quality?.Availability == "empty" ? "absent"
-            : webTotal > 0 ? "filtered_or_partial"
+            : web.SourceStatus == "empty" || web.Total == 0 || quality?.Availability == "empty" ? "absent"
+            : web.SourceStatus == "partial" || web.Total > 0 ? "filtered_or_partial"
+            : web.SourceStatus == "not_exposed" ? "not_exposed"
             : quality?.Completeness == "partial" ? "filtered_or_partial"
             : quality?.Availability == "not_exposed" ? "not_exposed" : "unknown";
         string FactState(bool gap, string evidence) => analysis switch

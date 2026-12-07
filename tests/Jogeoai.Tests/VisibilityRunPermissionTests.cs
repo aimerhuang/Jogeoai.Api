@@ -177,6 +177,54 @@ public sealed class VisibilityRunPermissionTests
     }
 
     [Fact]
+    public async Task AndroidWebExecutorKeepsDesktopHashAndCannotReplayAnotherExecutor()
+    {
+        var f = new Fixture("owner") { SystemAdministrator = true };
+        var request = new CreateVisibilityRunRequest(Guid.Parse("61000000-0000-0000-0000-000000000001"), [Guid.Parse("62000000-0000-0000-0000-000000000002")],
+            [new("deepseek", "deepseek.consumer_web")]);
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(request, default)).Result);
+        Assert.Null(f.DomesticCommand!.RequiredWebExecutor);
+        Assert.Equal("878e192e337ed2069c5296b059d5fa20f1a7d14fab1a51cd95cb0de963d2fc68", f.DomesticCommand.HttpRequestHash);
+        f.Replay = new(f.Created, request.SiteId, f.DomesticCommand.HttpRequestHash, null, null);
+        var android = request with { RequiredWebExecutor = "android_browser" };
+        AssertError((await f.Controller.Create(android, default)).Result!, 409, "RUN_IDEMPOTENCY_CONFLICT");
+
+        f.Replay = null;
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(android, default)).Result);
+        Assert.Equal("android_browser", f.DomesticCommand.RequiredWebExecutor);
+        Assert.NotEqual("878e192e337ed2069c5296b059d5fa20f1a7d14fab1a51cd95cb0de963d2fc68", f.DomesticCommand.HttpRequestHash);
+        var stored = f.Created with { RequiredWebExecutor = "android_browser" };
+        f.Replay = new(stored, request.SiteId, f.DomesticCommand.HttpRequestHash, null, null);
+        var replay = Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(android, default)).Result);
+        Assert.Same(stored, replay.Value);
+        AssertError((await f.Controller.Create(request, default)).Result!, 409, "RUN_IDEMPOTENCY_CONFLICT");
+    }
+
+    [Fact]
+    public async Task AndroidWebRequiresExplicitPlatformSelectionAndAdminEvenInDevelopment()
+    {
+        var f = new Fixture("member", Environments.Development);
+        var requested = PlatformsRequest(f.Site) with { RequiredWebExecutor = "android_browser" };
+        AssertError((await f.Controller.Create(requested, default)).Result!, 403, "ADMIN_REQUIRED");
+        AssertError((await f.Controller.Create(Request(f.Site) with { RequiredWebExecutor = "android_browser" }, default)).Result!,
+            400, "INVALID_WEB_EXECUTOR");
+        AssertError((await f.Controller.Create(requested with { PreviewId = Guid.NewGuid() }, default)).Result!, 400, "INVALID_WEB_EXECUTOR");
+        AssertError((await f.Controller.Create(requested with { RequiredWebExecutor = "desktop" }, default)).Result!, 400, "INVALID_WEB_EXECUTOR");
+        Assert.Empty(f.RunStoreCalls);
+    }
+
+    [Fact]
+    public async Task AndroidWebRejectsMissingPlatformOrExtraSamplesBeforeReplay()
+    {
+        var f = new Fixture("owner") { SystemAdministrator = true };
+        var request = PlatformsRequest(f.Site) with { RequiredWebExecutor = "android_browser" };
+        AssertError((await f.Controller.Create(request with { Platforms = [null!] }, default)).Result!, 400, "INVALID_PLATFORM_SELECTION");
+        AssertError((await f.Controller.Create(request with { SampleCount = 2 }, default)).Result!, 400, "INVALID_RUN");
+        Assert.Null(f.DomesticCommand);
+        Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(request with { SampleCount = 1 }, default)).Result);
+    }
+
+    [Fact]
     public async Task ProductionAdministratorLookupFailureIsReturnedWithoutCallingARunStore()
     {
         var f = new Fixture("owner") { AdministratorFailure = new CollectorStoreException("SCHEMA_NOT_MIGRATED", "需要先执行迁移。", 503) };

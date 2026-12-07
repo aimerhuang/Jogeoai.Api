@@ -123,6 +123,15 @@ public sealed partial class AppCollectorPoolStore
             }
             if (!binding.CooldownDue && binding.CooldownRemaining > 0) return Empty(AppLeaseEmptyReason.BindingCooldown, binding.CooldownRemaining);
 
+            // 067 enables a common physical device lock across native App and browser leases.
+            if (await AndroidWebNodeStore.Installed(c, t, ct))
+            {
+                if (await AndroidWebNodeStore.LockDevice(c, t, binding.NodeId, binding.DeviceId, ct) is null)
+                    return Empty(AppLeaseEmptyReason.DeviceBusy, null);
+                var blocked = await AndroidWebNodeStore.BrowserBusySeconds(c, t, binding.NodeId, binding.DeviceId, ct);
+                if (blocked > 0) return Empty(AppLeaseEmptyReason.DeviceBusy, blocked);
+            }
+
             // 4. One task per device at a time: an unexpired lease held by any binding of the device.
             var busy = await QuerySingleAsync(c, t, $"""
                 SELECT COALESCE(MAX(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), task.lease_until)) / 1000000, 0)

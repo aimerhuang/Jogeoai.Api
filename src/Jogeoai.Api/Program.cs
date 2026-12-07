@@ -21,6 +21,9 @@ var connectionString = builder.Configuration.GetConnectionString("Default")
 var database = new MySqlDatabase(connectionString);
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton<IVisibilityCollectorStore, DomesticCollectorStore>();
+builder.Services.AddOptions<AndroidWebQueueOptions>().Bind(builder.Configuration.GetSection("AndroidWeb"))
+    .Validate(o => o.IsValid(), "AndroidWeb 排队或执行配置超出允许范围。").ValidateOnStart();
+builder.Services.AddSingleton<AndroidWebAdminStore>();
 // 采集器账号池（迁移 035）；缺表时运维接口返回 503，Collector 领取 / 结果接口返回 500，发布顺序为先迁移再发 API。
 builder.Services.AddSingleton<ICollectorSessionPoolStore, CollectorSessionPoolStore>();
 builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
@@ -64,6 +67,7 @@ builder.Services.AddSingleton<IBlogCategoryStore, BlogCategoryStore>();
 // 采集计划参数：Collection:Schedules:MaxCustomPerSite（每个站点的自定义计划数量上限，默认 20）。
 builder.Services.Configure<CollectionScheduleOptions>(builder.Configuration.GetSection(CollectionScheduleOptions.SectionName));
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
+builder.Services.AddSingleton<IAndroidWebNodeStore, AndroidWebNodeStore>();
 builder.Services.AddSingleton<IAppCollectionStore, AppCollectionStore>();
 // App 全局账号池（迁移 049）：节点令牌鉴权、绑定登记、领取、续租与失败上报；未迁移时这些接口返回 503。
 builder.Services.AddSingleton<IAppCollectorPoolStore, AppCollectorPoolStore>();
@@ -228,6 +232,7 @@ builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
     options.OperationFilter<AnalyticsOpenApiOperationFilter>();
+    options.OperationFilter<VisibilityChecksOpenApi>();
     options.UseAllOfToExtendReferenceSchemas();
     options.SwaggerDoc("v1", new OpenApiInfo
     {
@@ -276,6 +281,7 @@ builder.Services.AddCors(options =>
 // Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 // [Obsolete] 接口在 /openapi/v1.json 中标记为 deprecated（Swashbuckle 文档自带该行为）。
 builder.Services.AddOpenApi(options => options.AddOperationTransformer<ObsoleteOpenApiOperationTransformer>()
+    .AddOperationTransformer<VisibilityChecksOpenApi>()
     .AddSchemaTransformer<AppUtcTimestampSchemaTransformer>()
     .AddOperationTransformer<Jogeoai.Api.Blog.BlogVideoUploadOperationTransformer>());
 
