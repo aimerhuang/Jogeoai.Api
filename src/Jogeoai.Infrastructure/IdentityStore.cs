@@ -29,6 +29,20 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         return renewed - expiresAt >= SessionRenewalInterval ? renewed : null;
     }
 
+    /// <summary>
+    /// last_seen_at 的最小写入间隔：会话验证不续期且距上次写入不足该间隔时不写库，避免每个已登录请求都产生一次 UPDATE。
+    /// last_seen_at 只作展示与审计，精度为该间隔。
+    /// </summary>
+    public static readonly TimeSpan SessionTouchInterval = TimeSpan.FromSeconds(60);
+
+    /// <summary>
+    /// 本次验证是否需要写 auth_sessions：需要续期，或 last_seen_at 为空或已早于 <see cref="SessionTouchInterval"/>。
+    /// last_seen_at 由数据库时钟写入，所以“是否已满间隔”由读取会话的同一条 SQL 用数据库时钟判断后传入，不受 API 主机时钟偏差影响。
+    /// </summary>
+    /// <param name="touchDue">数据库判定 last_seen_at 为空或已满一个间隔。</param>
+    /// <param name="renewing">本次是否顺延过期时间。</param>
+    internal static bool ShouldTouch(bool touchDue, bool renewing) => renewing || touchDue;
+
     private const int PasswordIterations = 210_000;
     private const int PasswordSaltBytes = 16;
     private const int PasswordHashBytes = 32;
@@ -183,31 +197,33 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         {
             await using var connection = database.CreateConnection();
             await connection.OpenAsync(cancellationToken);
-            var row = await ReadSessionAsync(connection, sessionToken, cancellationToken);
-            if (row is null || row.ExpiresAt <= DateTimeOffset.UtcNow || row.RevokedAt is not null
-                || row.UserStatus != "active") return null;
+            // 会话行与成员关系在一次往返中读取；判定顺序不变：会话无效时不看成员关系，成员关系为空时同样无效。
+            var (row, memberships) = await ReadSessionAsync(connection, sessionToken, cancellationToken);
+            var now = DateTimeOffset.UtcNow;
+            if (row is null || row.ExpiresAt <= now || row.RevokedAt is not null
+                || row.UserStatus != "active" || memberships.Count == 0) return null;
 
             // 滑动续期与 last_seen_at 在同一条语句中更新；GREATEST 保证并发请求不会把过期时间改短。
-            var renewedExpiresAt = RenewedExpiry(row.ExpiresAt, DateTimeOffset.UtcNow);
-            await using (var update = new MySqlCommand(renewedExpiresAt is null
-                ? """
-                  UPDATE auth_sessions
-                  SET last_seen_at = UTC_TIMESTAMP(6)
-                  WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
-                  """
-                : """
-                  UPDATE auth_sessions
-                  SET last_seen_at = UTC_TIMESTAMP(6), expires_at = GREATEST(expires_at, @expires_at)
-                  WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
-                  """, connection))
+            // 不续期且 last_seen_at 仍在 SessionTouchInterval 内时不写库。
+            var renewedExpiresAt = RenewedExpiry(row.ExpiresAt, now);
+            if (ShouldTouch(row.TouchDue, renewedExpiresAt is not null))
             {
+                await using var update = new MySqlCommand(renewedExpiresAt is null
+                    ? """
+                      UPDATE auth_sessions
+                      SET last_seen_at = UTC_TIMESTAMP(6)
+                      WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
+                      """
+                    : """
+                      UPDATE auth_sessions
+                      SET last_seen_at = UTC_TIMESTAMP(6), expires_at = GREATEST(expires_at, @expires_at)
+                      WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
+                      """, connection);
                 update.Parameters.AddWithValue("@id", row.SessionId.ToString());
                 if (renewedExpiresAt is { } renewed) update.Parameters.AddWithValue("@expires_at", renewed.UtcDateTime);
                 await update.ExecuteNonQueryAsync(cancellationToken);
             }
 
-            var memberships = await LoadMembershipsAsync(connection, null, row.UserId, cancellationToken);
-            if (memberships.Count == 0) return null;
             var user = new AuthUserView(row.UserId, row.Email, row.DisplayName, row.UserStatus, memberships, row.IsSystemAdmin);
             return new AuthenticatedRequestContext(user, row.SessionId, sessionToken, renewedExpiresAt);
         }
@@ -377,31 +393,49 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         return memberships;
     }
 
-    private static async Task<SessionRow?> ReadSessionAsync(MySqlConnection connection, string token,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// 一次往返读取会话行与该会话用户的有效成员关系（两个结果集，成员关系的筛选与 <see cref="LoadMembershipsAsync"/> 相同）。
+    /// 会话不存在时成员关系为空。
+    /// </summary>
+    private static async Task<(SessionRow? Row, IReadOnlyList<TenantMembershipView> Memberships)> ReadSessionAsync(
+        MySqlConnection connection, string token, CancellationToken cancellationToken)
     {
         await using var command = new MySqlCommand("""
             SELECT BIN_TO_UUID(s.id), BIN_TO_UUID(s.user_id), s.expires_at, s.revoked_at,
+                   s.last_seen_at IS NULL OR s.last_seen_at <= UTC_TIMESTAMP(6) - INTERVAL @touch_seconds SECOND,
                    u.email, u.display_name, u.status, COALESCE(u.is_system_admin, FALSE)
             FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id
             WHERE s.token_hash = @token_hash LIMIT 1;
+            SELECT BIN_TO_UUID(m.tenant_id), t.name, m.role, m.status
+            FROM tenant_members m JOIN tenants t ON t.id = m.tenant_id
+            WHERE m.user_id = (SELECT user_id FROM auth_sessions WHERE token_hash = @token_hash)
+              AND m.status = 'active' AND t.status = 'active' AND t.deleted_at IS NULL
+            ORDER BY m.created_at, m.tenant_id;
             """, connection);
         command.Parameters.AddWithValue("@token_hash", TokenHash(token));
+        command.Parameters.AddWithValue("@touch_seconds", (int)SessionTouchInterval.TotalSeconds);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        var expires = new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(2), DateTimeKind.Utc));
-        DateTimeOffset? revoked = reader.IsDBNull(3)
+        if (!await reader.ReadAsync(cancellationToken)) return (null, []);
+        var row = new SessionRow(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)), Utc(reader, 2)!.Value,
+            Utc(reader, 3), reader.GetBoolean(4), reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.GetString(7), reader.GetBoolean(8));
+        var memberships = new List<TenantMembershipView>();
+        if (await reader.NextResultAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken))
+                memberships.Add(new TenantMembershipView(Guid.Parse(reader.GetString(0)), reader.GetString(1),
+                    reader.GetString(2), reader.GetString(3)));
+        return (row, memberships);
+
+        static DateTimeOffset? Utc(MySqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal)
             ? null
-            : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc));
-        return new SessionRow(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)), expires, revoked,
-            reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.GetString(6), reader.GetBoolean(7));
+            : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(ordinal), DateTimeKind.Utc));
     }
 
     /// <summary>登录校验读取的用户行。</summary>
     internal sealed record UserRow(Guid UserId, string Email, string PasswordHash, string? DisplayName, string Status, bool IsSystemAdmin);
 
     private sealed record SessionRow(Guid SessionId, Guid UserId, DateTimeOffset ExpiresAt, DateTimeOffset? RevokedAt,
-        string Email, string? DisplayName, string UserStatus, bool IsSystemAdmin);
+        bool TouchDue, string Email, string? DisplayName, string UserStatus, bool IsSystemAdmin);
 
     private static string? Limit(string? value, int length) => string.IsNullOrWhiteSpace(value) ? null : value.Trim()[..Math.Min(value.Trim().Length, length)];
 

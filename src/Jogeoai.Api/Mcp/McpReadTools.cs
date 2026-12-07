@@ -1,8 +1,3 @@
-using System.ComponentModel;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using ModelContextProtocol.Server;
-
 namespace Jogeoai.Api.Mcp;
 
 /// <summary>
@@ -212,9 +207,8 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
         return McpToolAudit.RunAsync(logger, caller, "get_visibility", siteId, async () =>
         {
             var brand = await RequireSiteAsync(caller, siteId, cancellationToken);
-            var view = await queries.VisibilityAsync(caller.TenantId, siteId, Filter(brand, from, to, null, provider, engine),
-                null, cancellationToken);
-            return Visibility(view);
+            return Visibility(await queries.VisibilityAsync(caller.TenantId, siteId, Filter(brand, from, to, null, provider, engine),
+                null, cancellationToken));
         });
     }
 
@@ -235,9 +229,8 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
         {
             var top = McpScope.Limit(topN, 10, MaxPageSize);
             var brand = await RequireSiteAsync(caller, siteId, cancellationToken);
-            var view = await queries.ShareOfVoiceAsync(caller.TenantId, siteId, Filter(brand, from, to, null, provider, engine),
-                null, top, cancellationToken);
-            return ShareOfVoice(view, top);
+            return ShareOfVoice(await queries.ShareOfVoiceAsync(caller.TenantId, siteId, Filter(brand, from, to, null, provider, engine),
+                null, top, cancellationToken), top);
         });
     }
 
@@ -356,9 +349,7 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
             throw new CollectorStoreException("INVALID_FILTER", DeviceScopeRefused, 400);
     }
 
-    private McpCallerContext Caller()
-        => McpCallerContext.Get(accessor.HttpContext)
-            ?? throw new McpToolException("denied", "MCP 访问令牌无效。");
+    private McpCallerContext Caller() => McpCallerContext.Get(accessor.HttpContext) ?? throw new McpToolException("denied", "MCP 访问令牌无效。");
 
     private async Task<BrandView> RequireSiteAsync(McpCallerContext caller, Guid siteId, CancellationToken cancellationToken)
     {

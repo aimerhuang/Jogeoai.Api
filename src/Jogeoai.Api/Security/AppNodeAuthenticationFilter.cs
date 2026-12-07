@@ -1,8 +1,3 @@
-using Jogeoai.Api.Controllers;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc.Filters;
-
 namespace Jogeoai.Api.Security;
 
 /// <summary>
@@ -30,10 +25,7 @@ public sealed class AppNodeAuthenticationFilter : Attribute, IAsyncAuthorization
             var store = http.RequestServices.GetRequiredService<IAppCollectorPoolStore>();
             http.Items[NodeItemKey] = await AppCollectorController.AuthenticateNodeAsync(http.Request, store, http.RequestAborted);
         }
-        catch (CollectorStoreException exception)
-        {
-            context.Result = AppCollectorController.ErrorResult(exception);
-        }
+        catch (CollectorStoreException exception) { context.Result = AppCollectorController.ErrorResult(exception); }
     }
 
     /// <summary>读取本请求中已由过滤器鉴权的节点；过滤器没有执行或鉴权失败时为 null。</summary>

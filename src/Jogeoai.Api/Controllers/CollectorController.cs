@@ -1,14 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
-using System.Text.Json;
-using Jogeoai.Api.Security;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Jogeoai.Infrastructure;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -21,21 +10,15 @@ namespace Jogeoai.Api.Controllers;
 /// 按客户端 IP 限流（<see cref="CollectorRateLimit"/>，超限返回 429 并带 Retry-After）。
 /// 新增需要令牌的 action 必须同时标注 <c>[CollectorServiceTokenFilter]</c> 与 <c>[RequestSizeLimit]</c>。
 /// </remarks>
-[ApiController]
-[AllowAnonymous]
-[EnableRateLimiting(CollectorRateLimit.Policy)]
-[Route("internal/collector")]
+[ApiController, AllowAnonymous, EnableRateLimiting(CollectorRateLimit.Policy), Route("internal/collector")]
 public sealed class CollectorController(IVisibilityCollectorStore store, IConfiguration configuration, MySqlDatabase database) : ControllerBase
 {
     /// <summary>领取一批带租约的国内采集任务；带 sessionProfileId 时走账号池派发（capacity 固定为 1，未通过配额或闸门时返回空列表）。</summary>
-    [HttpPost("leases")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    public async Task<ActionResult<CollectorLeaseResponse>> Lease([FromBody] CollectorLeaseRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("leases"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.SmallBody)]
+    public Task<ActionResult<CollectorLeaseResponse>> Lease([FromBody] CollectorLeaseRequest request, CancellationToken cancellationToken)
+        => Run(async () =>
         {
-            if (!Guid.TryParse(request.TenantId, out var tenantId)) throw new CollectorStoreException("INVALID_TENANT", "tenantId is invalid.", 400);
+            var tenantId = ParseTenant(request.TenantId);
             var region = Authenticate(request.Region, tenantId);
             Guid? sessionProfileId = request.SessionProfileId is null ? null : ParseProfileId(request.SessionProfileId);
             // 与参考合同一致：先按 1–50 校验 capacity，再在账号模式下强制为 1，越界值不被静默改写。
@@ -45,33 +28,24 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
             if (sessionProfileId is not null) RequireNode(request.NodeId);
             var tasks = await store.LeaseAsync(new CollectorLeaseCommand(tenantId, request.NodeId, region, request.SupportedPlatformCodes ?? [],
                 sessionProfileId is null ? request.Capacity : 1, request.LeaseSeconds, sessionProfileId), cancellationToken);
-            return Ok(new CollectorLeaseResponse(tasks.Select(ToResponse).ToArray()));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return new CollectorLeaseResponse(tasks.Select(ToResponse).ToArray());
+        });
 
     /// <summary>续租当前采集任务。</summary>
-    [HttpPost("heartbeats")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    public async Task<ActionResult<CollectorHeartbeatResponse>> Heartbeat([FromBody] CollectorHeartbeatRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("heartbeats"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.SmallBody)]
+    public Task<ActionResult<CollectorHeartbeatResponse>> Heartbeat([FromBody] CollectorHeartbeatRequest request, CancellationToken cancellationToken)
+        => Run(async () =>
         {
             var region = Authenticate(request.Region ?? "cn", request.TenantId);
-            var expiry = await store.HeartbeatAsync(new CollectorHeartbeatCommand(request.TenantId, request.TaskId, request.NodeId, region, request.LeaseVersion, request.ExtendSeconds), cancellationToken);
-            return Ok(new CollectorHeartbeatResponse(IsoUtc(expiry)));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            var expiry = await store.HeartbeatAsync(new CollectorHeartbeatCommand(request.TenantId, request.TaskId, request.NodeId, region,
+                request.LeaseVersion, request.ExtendSeconds), cancellationToken);
+            return new CollectorHeartbeatResponse(IsoUtc(expiry));
+        });
 
     /// <summary>接收 Collector 回答并幂等写入检查、引用和审计记录。</summary>
-    [HttpPost("results")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.WebResult)]
-    public async Task<ActionResult<CollectorResultResponse>> Result([FromBody] CollectorResultRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("results"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.WebResult)]
+    public Task<ActionResult<CollectorResultResponse>> Result([FromBody] CollectorResultRequest request, CancellationToken cancellationToken)
+        => Run(() =>
         {
             var region = Authenticate(request.Region, request.TenantId);
             var urls = request.Citations ?? [];
@@ -79,76 +53,52 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
             // citationTitles 与 citations 是按位对齐的并行数组；长度不一致时无法确定标题归属，整体拒绝。
             if (titles is not null && titles.Count != urls.Count)
                 throw new CollectorStoreException("INVALID_RESULT", "citationTitles must have the same length as citations.", 400);
-            var result = await store.SubmitResultAsync(new CollectorResultCommand(
+            return store.SubmitResultAsync(new CollectorResultCommand(
                 request.TenantId, request.TaskId, request.NodeId, region, request.LeaseVersion, request.IdempotencyKey,
                 request.EgressCountry, request.CollectorBuildRevision, request.AnswerText,
                 urls.Select((url, index) => new CollectorCitationInput(url, titles?[index], index + 1)).ToArray(),
-                request.CompletedAt, request.ProviderMetadata?.GetRawText(), request.SearchQueries, request.QueryAvailability, request.ReportedCitationCount), cancellationToken);
-            return Ok(result);
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+                request.CompletedAt, request.ProviderMetadata?.GetRawText(), request.SearchQueries, request.QueryAvailability,
+                request.ReportedCitationCount), cancellationToken);
+        });
 
     /// <summary>账号模式 Collector 访问平台页面前的只读预检；与租约共用账号、公平、平台闸门和待领任务判定，但不产生租约。</summary>
-    [HttpPost("eligibility")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(CollectorEligibilityResult), StatusCodes.Status200OK)]
-    public async Task<ActionResult<CollectorEligibilityResult>> Eligibility([FromBody] CollectorEligibilityRequest request,
+    [HttpPost("eligibility"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.SmallBody)]
+    [ProducesResponseType<CollectorEligibilityResult>(200)]
+    public Task<ActionResult<CollectorEligibilityResult>> Eligibility([FromBody] CollectorEligibilityRequest request,
         [FromServices] ICollectorSessionPoolStore pool, CancellationToken cancellationToken)
-    {
-        try
+        => Run(() =>
         {
-            var tenantId = ParseTenant(request.TenantId);
-            var region = Authenticate(request.Region, tenantId);
-            var nodeId = RequireNode(request.NodeId);
-            var profileId = ParseProfileId(request.SessionProfileId);
+            var (tenantId, region, nodeId, profileId) = Profile(request.TenantId, request.Region, request.NodeId, request.SessionProfileId);
             if (request.PlatformCode is null || !PlatformCodes.Contains(request.PlatformCode))
                 throw new CollectorStoreException("INVALID_PLATFORM", "platformCode is not a supported platform.", 400);
-            return Ok(await pool.CheckEligibilityAsync(new CollectorEligibilityCommand(tenantId, nodeId, region, profileId, request.PlatformCode), cancellationToken));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return pool.CheckEligibilityAsync(new CollectorEligibilityCommand(tenantId, nodeId, region, profileId, request.PlatformCode), cancellationToken);
+        });
 
     /// <summary>上报分类失败：立即释放租约并按退避重新入队，更新账号健康状态并判断平台熔断。</summary>
-    [HttpPost("failures")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(CollectorFailureResult), StatusCodes.Status200OK)]
-    public async Task<ActionResult<CollectorFailureResult>> Failure([FromBody] CollectorFailureRequest request,
+    [HttpPost("failures"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.SmallBody)]
+    [ProducesResponseType<CollectorFailureResult>(200)]
+    public Task<ActionResult<CollectorFailureResult>> Failure([FromBody] CollectorFailureRequest request,
         [FromServices] ICollectorSessionPoolStore pool, CancellationToken cancellationToken)
-    {
-        try
+        => Run(() =>
         {
-            var tenantId = ParseTenant(request.TenantId);
-            var region = Authenticate(request.Region, tenantId);
-            var nodeId = RequireNode(request.NodeId);
-            var profileId = ParseProfileId(request.SessionProfileId);
+            var (tenantId, region, nodeId, profileId) = Profile(request.TenantId, request.Region, request.NodeId, request.SessionProfileId);
             if (!FailureCodes.TryGetValue(request.FailureCode ?? "", out var failureCode))
                 throw new CollectorStoreException("INVALID_FAILURE", "failureCode is not a reportable collector failure.", 400);
             var phase = ParsePhase(request.Phase, "INVALID_FAILURE");
             var task = ParseTask(request.Task, "INVALID_FAILURE");
             if ((phase == CollectorPhase.Probe) != (task is null))
                 throw new CollectorStoreException("INVALID_FAILURE", "probe failures carry no task; pre_send and post_send failures require one.", 400);
-            return Ok(await pool.ReportFailureAsync(new CollectorFailureCommand(tenantId, nodeId, region, profileId, failureCode, phase, task), cancellationToken));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return pool.ReportFailureAsync(new CollectorFailureCommand(tenantId, nodeId, region, profileId, failureCode, phase, task), cancellationToken);
+        });
 
     /// <summary>上报非失败账号事件：验证码等待开始、验证码消失，或运维 probe 成功后的 verified。</summary>
-    [HttpPost("session-events")]
-    [CollectorServiceTokenFilter]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(CollectorSessionEventResult), StatusCodes.Status200OK)]
-    public async Task<ActionResult<CollectorSessionEventResult>> SessionEvent([FromBody] CollectorSessionEventRequest request,
+    [HttpPost("session-events"), CollectorServiceTokenFilter, RequestSizeLimit(CollectorRequestLimits.SmallBody)]
+    [ProducesResponseType<CollectorSessionEventResult>(200)]
+    public Task<ActionResult<CollectorSessionEventResult>> SessionEvent([FromBody] CollectorSessionEventRequest request,
         [FromServices] ICollectorSessionPoolStore pool, CancellationToken cancellationToken)
-    {
-        try
+        => Run(() =>
         {
-            var tenantId = ParseTenant(request.TenantId);
-            var region = Authenticate(request.Region, tenantId);
-            var nodeId = RequireNode(request.NodeId);
-            var profileId = ParseProfileId(request.SessionProfileId);
+            var (tenantId, region, nodeId, profileId) = Profile(request.TenantId, request.Region, request.NodeId, request.SessionProfileId);
             if (!EventKinds.TryGetValue(request.EventKind ?? "", out var eventKind))
                 throw new CollectorStoreException("INVALID_SESSION_EVENT", "eventKind is not a supported session event.", 400);
             var phase = ParsePhase(request.Phase, "INVALID_SESSION_EVENT");
@@ -158,10 +108,9 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
                 : phase != CollectorPhase.Probe && task is not null;
             if (!valid)
                 throw new CollectorStoreException("INVALID_SESSION_EVENT", "verified is a probe event without a task; challenge events require a task.", 400);
-            return Ok(await pool.RecordSessionEventAsync(new CollectorSessionEventCommand(tenantId, nodeId, region, profileId, eventKind, phase, task), cancellationToken));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return pool.RecordSessionEventAsync(new CollectorSessionEventCommand(tenantId, nodeId, region, profileId, eventKind, phase, task),
+                cancellationToken);
+        });
 
     /// <summary>返回 Collector 控制面健康状态。</summary>
     [HttpGet("health")]
@@ -208,6 +157,20 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
         ["challenge_cleared"] = CollectorSessionEventKind.ChallengeCleared,
         ["verified"] = CollectorSessionEventKind.Verified,
     };
+
+    private async Task<ActionResult<T>> Run<T>(Func<Task<T>> action)
+    {
+        try { return Ok(await action()); }
+        catch (CollectorStoreException exception) { return ErrorResult(exception); }
+    }
+
+    // 账号模式动作的公共前置检查，顺序为 tenantId → 区域、令牌与租户名单 → nodeId → sessionProfileId。
+    private (Guid TenantId, CollectorRegion Region, string NodeId, Guid ProfileId) Profile(string? tenantId, string? region, string? nodeId,
+        string? profileId)
+    {
+        var tenant = ParseTenant(tenantId);
+        return (tenant, Authenticate(region, tenant), RequireNode(nodeId), ParseProfileId(profileId));
+    }
 
     private static Guid ParseTenant(string? value)
         => Guid.TryParse(value, out var tenantId) ? tenantId : throw new CollectorStoreException("INVALID_TENANT", "tenantId is invalid.", 400);
@@ -278,7 +241,7 @@ public sealed class CollectorController(IVisibilityCollectorStore store, IConfig
         task.Channel, task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.SessionProfileId);
 
     /// <summary>采集器合同要求 ISO 8601 UTC 且以 Z 结尾；System.Text.Json 默认输出 +00:00 偏移，会被拒绝。</summary>
-    private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", System.Globalization.CultureInfo.InvariantCulture);
+    private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 }
 
 /// <summary>Collector 租约请求。</summary>

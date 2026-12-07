@@ -4,7 +4,8 @@ namespace Jogeoai.Api;
 public static class AnalyticsSourceDefaults
 {
     /// <summary>全部回答 Provider。</summary>
-    public static readonly IReadOnlyList<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"];
+    public static readonly IReadOnlyList<string> Providers =
+        ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"];
 
     /// <summary>全部采集模式。</summary>
     public static readonly IReadOnlyList<string> CaptureModes = ["api", "scraped"];

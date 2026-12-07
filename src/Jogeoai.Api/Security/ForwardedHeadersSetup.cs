@@ -1,5 +1,3 @@
-using System.Globalization;
-using System.Net;
 using ForwardedHeaderKinds = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders;
 
 namespace Jogeoai.Api.Security;
@@ -171,11 +169,7 @@ public static class ForwardedHeadersSetup
         if (string.IsNullOrWhiteSpace(raw)) return DefaultForwardLimit;
         if (!int.TryParse(raw.Trim(), NumberStyles.None, CultureInfo.InvariantCulture, out var limit)
             || limit < MinForwardLimit || limit > MaxForwardLimit)
-        {
-            throw new InvalidOperationException(
-                $"配置无效：{ForwardLimitKey} 必须是 {MinForwardLimit}–{MaxForwardLimit} 之间的整数。");
-        }
-
+            throw new InvalidOperationException($"配置无效：{ForwardLimitKey} 必须是 {MinForwardLimit}–{MaxForwardLimit} 之间的整数。");
         return limit;
     }
 }

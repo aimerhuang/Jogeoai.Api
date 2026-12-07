@@ -1,7 +1,3 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -12,23 +8,14 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">文章模型存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
-[ApiController]
-[Route("api/v1/admin/article-models")]
-public sealed class ArticleModelsController(IArticleModelStore store, IResearchStore adminStore) : ControllerBase
+[ApiController, Route("api/v1/admin/article-models")]
+public sealed class ArticleModelsController(IArticleModelStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>按优先级（数字越小越先调用，同值按创建时间）列出全部文章写作模型，不含 API Key。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet]
-    [ProducesResponseType(typeof(ArticleModelView[]), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet, ProducesResponseType<ArticleModelView[]>(200), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(503)]
     public async Task<ActionResult<IReadOnlyList<ArticleModelView>>> List(CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListAsync(cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => await Admin(async () => Ok(await store.ListAsync(cancellationToken)), cancellationToken);
 
     /// <summary>
     /// 新增文章写作模型并返回其视图（201）。API Key 必填；字段无效 400 INVALID_ARTICLE_MODEL，重名 409 ARTICLE_MODEL_NAME_EXISTS，
@@ -36,20 +23,11 @@ public sealed class ArticleModelsController(IArticleModelStore store, IResearchS
     /// </summary>
     /// <param name="request">模型名称、接口地址、模型名、API Key、优先级、启用、关闭思考与超时。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost]
-    [ProducesResponseType(typeof(ArticleModelView), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost, ProducesResponseType<ArticleModelView>(201), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(409), ProducesResponseType(503)]
     public async Task<ActionResult<ArticleModelView>> Create([FromBody] ArticleModelWrite? request, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        if (request is null) return EmptyBody();
-        try { return StatusCode(StatusCodes.Status201Created, await store.CreateAsync(request, Actor(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => await Admin(async () => request is null ? EmptyBody()
+            : StatusCode(StatusCodes.Status201Created, await store.CreateAsync(request, Actor(), cancellationToken)), cancellationToken);
 
     /// <summary>
     /// 修改文章写作模型（含启停与优先级）并返回新视图。API Key 留空表示保留原 Key；不存在 404 ARTICLE_MODEL_NOT_FOUND，
@@ -58,44 +36,30 @@ public sealed class ArticleModelsController(IArticleModelStore store, IResearchS
     /// <param name="id">模型标识。</param>
     /// <param name="request">修改后的完整字段；API Key 可留空。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("{id:guid}")]
-    [ProducesResponseType(typeof(ArticleModelView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("{id:guid}"), ProducesResponseType<ArticleModelView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public async Task<ActionResult<ArticleModelView>> Update(Guid id, [FromBody] ArticleModelWrite? request, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        if (request is null) return EmptyBody();
-        try { return Ok(await store.UpdateAsync(id, request, Actor(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => await Admin(async () => request is null ? EmptyBody() : Ok(await store.UpdateAsync(id, request, Actor(), cancellationToken)), cancellationToken);
 
     /// <summary>删除文章写作模型（已生成文章的版本记录只保存模型名文本，不受影响）。不存在 404 ARTICLE_MODEL_NOT_FOUND。</summary>
     /// <param name="id">模型标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpDelete("{id:guid}")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
+    [HttpDelete("{id:guid}"), ProducesResponseType(204), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404)]
+    [ProducesResponseType(503)]
+    public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken) => await Admin(async () =>
+    {
+        await store.DeleteAsync(id, cancellationToken);
+        return NoContent();
+    }, cancellationToken);
+
+    // 先校验系统管理员，再执行动作；业务异常转换为错误响应。
+    private async Task<ActionResult> Admin(Func<Task<ActionResult>> action, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
-        {
-            await store.DeleteAsync(id, cancellationToken);
-            return NoContent();
-        }
+        try { return await action(); }
         catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
-    private ObjectResult EmptyBody()
-        => BadRequest(new { error = new { code = ArticleModelRules.InvalidCode, message = "请求体不能为空。" } });
-    private ObjectResult Error(CollectorStoreException exception) => StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception));
+    private ObjectResult EmptyBody() => BadRequest(new { error = new { code = ArticleModelRules.InvalidCode, message = "请求体不能为空。" } });
 }

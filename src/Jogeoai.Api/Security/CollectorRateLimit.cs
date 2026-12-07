@@ -1,9 +1,3 @@
-using System.Globalization;
-using System.Net;
-using System.Net.Sockets;
-using System.Threading.RateLimiting;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api.Security;
 
 /// <summary>
@@ -95,13 +89,15 @@ public static class CollectorRateLimit
     /// <param name="context">当前 HTTP 请求。</param>
     /// <param name="permitPerMinute">每个客户端 IP 每分钟允许的请求数。</param>
     public static RateLimitPartition<string> Partition(HttpContext context, int permitPerMinute)
-    {
-        var client = LimitedClient(context.RequestServices.GetService<ForwardedHeadersSettings>(), context.Connection.RemoteIpAddress);
-        return client is null
-            ? RateLimitPartition.GetNoLimiter(UnlimitedPartitionKey)
-            : RateLimitPartition.GetFixedWindowLimiter(client.ToString(),
-                _ => new FixedWindowRateLimiterOptions { PermitLimit = permitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
-    }
+        => ClientOf(context) is { } client
+            ? RateLimitPartition.GetFixedWindowLimiter(client.ToString(), _ => PerMinute(permitPerMinute))
+            : RateLimitPartition.GetNoLimiter(UnlimitedPartitionKey);
+
+    private static IPAddress? ClientOf(HttpContext context)
+        => LimitedClient(context.RequestServices.GetService<ForwardedHeadersSettings>(), context.Connection.RemoteIpAddress);
+
+    private static FixedWindowRateLimiterOptions PerMinute(int permitPerMinute)
+        => new() { PermitLimit = permitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 };
 
     /// <summary>注册 collector-internal 限流策略。</summary>
     /// <param name="options">限流配置。</param>
@@ -119,10 +115,9 @@ public static class CollectorRateLimit
         ArgumentOutOfRangeException.ThrowIfLessThan(permitPerMinute, 1);
         return options.AddPolicy(ActivationPolicy, context =>
         {
-            var ip = LimitedClient(context.RequestServices.GetService<ForwardedHeadersSettings>(), context.Connection.RemoteIpAddress);
+            var ip = ClientOf(context);
             var key = ip is null ? "unknown" : ip.IsIPv4MappedToIPv6 ? ip.MapToIPv4().ToString() : ip.ToString();
-            return RateLimitPartition.GetFixedWindowLimiter(key, _ => new FixedWindowRateLimiterOptions
-                { PermitLimit = permitPerMinute, Window = TimeSpan.FromMinutes(1), QueueLimit = 0 });
+            return RateLimitPartition.GetFixedWindowLimiter(key, _ => PerMinute(permitPerMinute));
         });
     }
 

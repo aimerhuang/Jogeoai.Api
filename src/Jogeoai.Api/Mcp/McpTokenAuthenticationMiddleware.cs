@@ -1,7 +1,3 @@
-using System.Security.Claims;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-
 namespace Jogeoai.Api.Mcp;
 
 /// <summary>
@@ -40,10 +36,7 @@ public sealed class McpTokenAuthenticationMiddleware(RequestDelegate next, ILogg
 
         var hash = McpTokenCodec.Hash(token!);
         McpTokenPrincipal? principal;
-        try
-        {
-            principal = await store.FindActiveByHashAsync(hash, context.RequestAborted);
-        }
+        try { principal = await store.FindActiveByHashAsync(hash, context.RequestAborted); }
         catch (CollectorStoreException exception)
         {
             await WriteErrorAsync(context, exception.StatusCode, exception.Code, exception.Message);
@@ -55,8 +48,7 @@ public sealed class McpTokenAuthenticationMiddleware(RequestDelegate next, ILogg
             return;
         }
 
-        var caller = new McpCallerContext(principal.TokenId, principal.TenantId, principal.SiteIds);
-        context.Items[McpCallerContext.ItemKey] = caller;
+        context.Items[McpCallerContext.ItemKey] = new McpCallerContext(principal.TokenId, principal.TenantId, principal.SiteIds);
         context.User = new ClaimsPrincipal(new ClaimsIdentity(
         [
             new Claim("mcp_token_id", principal.TokenId.ToString()),
@@ -66,15 +58,11 @@ public sealed class McpTokenAuthenticationMiddleware(RequestDelegate next, ILogg
         var now = DateTimeOffset.UtcNow;
         if (McpTokenCodec.ShouldTouchLastUsed(principal.LastUsedAt, now))
         {
-            try
-            {
-                await store.TouchLastUsedAsync(principal.TokenId, now, context.RequestAborted);
-            }
+            try { await store.TouchLastUsedAsync(principal.TokenId, now, context.RequestAborted); }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {
                 // 最后使用时间只是展示信息，写入失败不阻断查询。
-                logger.LogWarning("MCP token {TokenId} last-used update failed ({ErrorType}).",
-                    principal.TokenId, exception.GetType().Name);
+                logger.LogWarning("MCP token {TokenId} last-used update failed ({ErrorType}).", principal.TokenId, exception.GetType().Name);
             }
         }
 
@@ -84,8 +72,7 @@ public sealed class McpTokenAuthenticationMiddleware(RequestDelegate next, ILogg
     private static string? ReadBearer(HttpContext context)
     {
         var authorization = context.Request.Headers.Authorization.FirstOrDefault();
-        if (string.IsNullOrWhiteSpace(authorization)
-            || !authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return null;
+        if (string.IsNullOrWhiteSpace(authorization) || !authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) return null;
         var bearer = authorization[7..].Trim();
         return bearer.Length == 0 ? null : bearer;
     }

@@ -1,5 +1,3 @@
-using Jogeoai.Api.Authorization;
-
 namespace Jogeoai.Api;
 
 /// <summary>品牌写入的角色检查；识别必须有真实会话，旧管理接口保留开发环境租户桥。</summary>

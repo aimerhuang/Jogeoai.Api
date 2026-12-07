@@ -274,6 +274,12 @@ public sealed partial class ManagementStore
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        return await ReadBrandAsync(connection, tenantId, siteId, cancellationToken);
+    }
+
+    private static async Task<BrandView?> ReadBrandAsync(MySqlConnection connection, Guid tenantId, Guid siteId,
+        CancellationToken cancellationToken)
+    {
         var row = await Row(connection, null, """
             SELECT s.display_name, s.host, s.status, b.default_country, b.default_locale, b.time_zone,
                    b.subject_config_version, s.created_at, s.updated_at, b.target_config_version,
@@ -296,7 +302,7 @@ public sealed partial class ManagementStore
         var result = new List<BrandView>();
         foreach (var id in ids)
         {
-            var brand = await GetBrandAsync(tenantId, id, cancellationToken);
+            var brand = await ReadBrandAsync(connection, tenantId, id, cancellationToken);
             if (brand is not null) result.Add(brand);
         }
         return new CursorPage<BrandView>(result, next);

@@ -1,22 +1,14 @@
-using System.Globalization;
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>管理租户和品牌知识资料，并提供可追溯检索上下文。</summary>
-[ApiController]
-[Route("api/v1")]
+[ApiController, Route("api/v1")]
 public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetrievalService retrieval,
-    TenantContextResolver tenantContext) : ControllerBase
+    TenantContextResolver tenantContext) : JogeoaiController
 {
     /// <summary>创建公司级资料文件夹。</summary>
     /// <param name="request">文件夹名称和可选父目录。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("knowledge/folders")]
-    [ProducesResponseType(typeof(KnowledgeFolderView), StatusCodes.Status201Created)]
+    [HttpPost("knowledge/folders"), ProducesResponseType<KnowledgeFolderView>(201)]
     public Task<IActionResult> CreateTenantFolder([FromBody] KnowledgeFolderWrite request, CancellationToken cancellationToken)
         => CreateFolder(null, request, cancellationToken);
 
@@ -24,8 +16,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="siteId">品牌标识。</param>
     /// <param name="request">文件夹名称和可选父目录。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("sites/{siteId:guid}/knowledge/folders")]
-    [ProducesResponseType(typeof(KnowledgeFolderView), StatusCodes.Status201Created)]
+    [HttpPost("sites/{siteId:guid}/knowledge/folders"), ProducesResponseType<KnowledgeFolderView>(201)]
     public Task<IActionResult> CreateSiteFolder(Guid siteId, [FromBody] KnowledgeFolderWrite request, CancellationToken cancellationToken)
         => CreateFolder(siteId, request, cancellationToken);
 
@@ -53,8 +44,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="folderId">文件夹标识。</param>
     /// <param name="request">文件夹变更内容。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPatch("sites/{siteId:guid}/knowledge/folders/{folderId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeFolderView), StatusCodes.Status200OK)]
+    [HttpPatch("sites/{siteId:guid}/knowledge/folders/{folderId:guid}"), ProducesResponseType<KnowledgeFolderView>(200)]
     public Task<IActionResult> UpdateSiteFolder(Guid siteId, Guid folderId, [FromBody] KnowledgeFolderUpdate request,
         CancellationToken cancellationToken) => UpdateFolderScoped(folderId, siteId, request, cancellationToken);
 
@@ -62,11 +52,8 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="form">文件和资料元数据。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：指定的资料由品牌知识库条目自动维护，不能上传新版本。</response>
-    [HttpPost("knowledge/documents")]
-    [Consumes("multipart/form-data")]
-    [RequestSizeLimit(110L * 1024 * 1024)]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status202Accepted)]
-    [Obsolete("文件资料上传入口已从品牌信息页移除，品牌事实请改用品牌知识库 /api/v1/sites/{siteId}/knowledge/items；本接口仅为兼容保留。")]
+    [HttpPost("knowledge/documents"), Consumes("multipart/form-data"), RequestSizeLimit(110L * 1024 * 1024)]
+    [ProducesResponseType<KnowledgeDocumentView>(202), Obsolete("文件资料上传入口已从品牌信息页移除，品牌事实请改用品牌知识库 /api/v1/sites/{siteId}/knowledge/items；本接口仅为兼容保留。")]
     public Task<IActionResult> UploadTenant([FromForm] KnowledgeUploadForm form, CancellationToken cancellationToken)
         => Upload(null, form, cancellationToken);
 
@@ -75,11 +62,8 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="form">资料文件和元数据。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：指定的资料由品牌知识库条目自动维护，不能上传新版本。</response>
-    [HttpPost("sites/{siteId:guid}/knowledge/documents")]
-    [Consumes("multipart/form-data")]
-    [RequestSizeLimit(110L * 1024 * 1024)]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status202Accepted)]
-    [Obsolete("文件资料上传入口已从品牌信息页移除，品牌事实请改用品牌知识库 /api/v1/sites/{siteId}/knowledge/items；本接口仅为兼容保留。")]
+    [HttpPost("sites/{siteId:guid}/knowledge/documents"), Consumes("multipart/form-data"), RequestSizeLimit(110L * 1024 * 1024)]
+    [ProducesResponseType<KnowledgeDocumentView>(202), Obsolete("文件资料上传入口已从品牌信息页移除，品牌事实请改用品牌知识库 /api/v1/sites/{siteId}/knowledge/items；本接口仅为兼容保留。")]
     public Task<IActionResult> UploadSite(Guid siteId, [FromForm] KnowledgeUploadForm form, CancellationToken cancellationToken)
         => Upload(siteId, form, cancellationToken);
 
@@ -90,8 +74,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="tag">可选资料标签。</param>
     /// <param name="documentType">可选资料类型。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("knowledge/documents")]
-    [ProducesResponseType(typeof(CursorPage<KnowledgeDocumentView>), StatusCodes.Status200OK)]
+    [HttpGet("knowledge/documents"), ProducesResponseType<CursorPage<KnowledgeDocumentView>>(200)]
     public Task<IActionResult> ListTenant([FromQuery] string? cursor, [FromQuery] int limit = 50,
         [FromQuery] string? status = null, [FromQuery] string? tag = null, [FromQuery] string? documentType = null,
         CancellationToken cancellationToken = default)
@@ -106,8 +89,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="tag">可选资料标签。</param>
     /// <param name="documentType">可选资料类型。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("sites/{siteId:guid}/knowledge/documents")]
-    [ProducesResponseType(typeof(CursorPage<KnowledgeDocumentView>), StatusCodes.Status200OK)]
+    [HttpGet("sites/{siteId:guid}/knowledge/documents"), ProducesResponseType<CursorPage<KnowledgeDocumentView>>(200)]
     public Task<IActionResult> ListSite(Guid siteId, [FromQuery] string? cursor, [FromQuery] int limit = 50,
         [FromQuery] string? scopeMode = null, [FromQuery] string? status = null,
         [FromQuery] string? tag = null, [FromQuery] string? documentType = null,
@@ -117,8 +99,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <summary>读取资料及当前版本的处理状态。</summary>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("knowledge/documents/{documentId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpGet("knowledge/documents/{documentId:guid}"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> Get(Guid documentId, CancellationToken cancellationToken)
         => GetScoped(documentId, null, cancellationToken);
 
@@ -126,8 +107,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="siteId">品牌标识。</param>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("sites/{siteId:guid}/knowledge/documents/{documentId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpGet("sites/{siteId:guid}/knowledge/documents/{documentId:guid}"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> GetSite(Guid siteId, Guid documentId, CancellationToken cancellationToken)
         => GetScoped(documentId, siteId, cancellationToken);
 
@@ -151,11 +131,10 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="request">需要修改的元数据。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPatch("knowledge/documents/{documentId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpPatch("knowledge/documents/{documentId:guid}"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> Update(Guid documentId, [FromBody] KnowledgeDocumentUpdate request,
-        CancellationToken cancellationToken) => Execute(async () =>
-        await UpdateScoped(documentId, null, request, cancellationToken));
+        CancellationToken cancellationToken) => ChangeDocument(documentId, null, cancellationToken,
+        tenant => store.UpdateDocumentAsync(tenant, documentId, request, cancellationToken));
 
     /// <summary>在指定品牌范围内更新资料元数据。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -163,88 +142,79 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="request">需要修改的元数据。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPatch("sites/{siteId:guid}/knowledge/documents/{documentId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpPatch("sites/{siteId:guid}/knowledge/documents/{documentId:guid}"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> UpdateSite(Guid siteId, Guid documentId, [FromBody] KnowledgeDocumentUpdate request,
-        CancellationToken cancellationToken) => Execute(async () => await UpdateScoped(documentId, siteId, request, cancellationToken));
+        CancellationToken cancellationToken) => ChangeDocument(documentId, siteId, cancellationToken,
+        tenant => store.UpdateDocumentAsync(tenant, documentId, request, cancellationToken));
 
     /// <summary>重试当前资料的失败版本。</summary>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPost("knowledge/documents/{documentId:guid}/retry")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status202Accepted)]
+    [HttpPost("knowledge/documents/{documentId:guid}/retry"), ProducesResponseType<KnowledgeDocumentView>(202)]
     public Task<IActionResult> Retry(Guid documentId, CancellationToken cancellationToken)
-        => RetryScoped(documentId, null, cancellationToken);
+        => ChangeDocument(documentId, null, cancellationToken, tenant => store.RetryDocumentAsync(tenant, documentId, cancellationToken), true);
 
     /// <summary>在指定品牌范围内重试资料的失败版本。</summary>
     /// <param name="siteId">品牌标识。</param>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPost("sites/{siteId:guid}/knowledge/documents/{documentId:guid}/retry")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status202Accepted)]
+    [HttpPost("sites/{siteId:guid}/knowledge/documents/{documentId:guid}/retry"), ProducesResponseType<KnowledgeDocumentView>(202)]
     public Task<IActionResult> RetrySite(Guid siteId, Guid documentId, CancellationToken cancellationToken)
-        => RetryScoped(documentId, siteId, cancellationToken);
+        => ChangeDocument(documentId, siteId, cancellationToken, tenant => store.RetryDocumentAsync(tenant, documentId, cancellationToken), true);
 
     /// <summary>停用资料，使其立即从新检索中排除。</summary>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPost("knowledge/documents/{documentId:guid}/disable")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpPost("knowledge/documents/{documentId:guid}/disable"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> Disable(Guid documentId, CancellationToken cancellationToken)
-        => DisableScoped(documentId, null, cancellationToken);
+        => ChangeDocument(documentId, null, cancellationToken, tenant => store.DisableDocumentAsync(tenant, documentId, cancellationToken));
 
     /// <summary>在指定品牌范围内停用资料。</summary>
     /// <param name="siteId">品牌标识。</param>
     /// <param name="documentId">资料标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="409">KNOWLEDGE_DOCUMENT_MANAGED_BY_ITEM：资料由品牌知识库条目自动维护，请到品牌知识库编辑或删除对应条目。</response>
-    [HttpPost("sites/{siteId:guid}/knowledge/documents/{documentId:guid}/disable")]
-    [ProducesResponseType(typeof(KnowledgeDocumentView), StatusCodes.Status200OK)]
+    [HttpPost("sites/{siteId:guid}/knowledge/documents/{documentId:guid}/disable"), ProducesResponseType<KnowledgeDocumentView>(200)]
     public Task<IActionResult> DisableSite(Guid siteId, Guid documentId, CancellationToken cancellationToken)
-        => DisableScoped(documentId, siteId, cancellationToken);
+        => ChangeDocument(documentId, siteId, cancellationToken, tenant => store.DisableDocumentAsync(tenant, documentId, cancellationToken));
 
     /// <summary>读取当前租户的知识库容量使用情况。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("knowledge/usage")]
-    [ProducesResponseType(typeof(KnowledgeUsageView), StatusCodes.Status200OK)]
-    public Task<IActionResult> Usage(CancellationToken cancellationToken) => Execute(async () => Ok(await store.GetUsageAsync(Tenant(), cancellationToken)));
+    [HttpGet("knowledge/usage"), ProducesResponseType<KnowledgeUsageView>(200)]
+    public Task<IActionResult> Usage(CancellationToken cancellationToken)
+        => Execute(async () => Ok(await store.GetUsageAsync(Tenant(), cancellationToken)));
 
     /// <summary>测试当前品牌可见的资料证据。</summary>
     /// <param name="siteId">品牌标识。</param>
     /// <param name="request">检索问题、范围和过滤器。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("sites/{siteId:guid}/knowledge/search")]
-    [ProducesResponseType(typeof(KnowledgeSearchResponse), StatusCodes.Status200OK)]
-    public Task<IActionResult> Search(Guid siteId, [FromBody] KnowledgeSearchRequest request,
-        CancellationToken cancellationToken) => Execute(async () => Ok(await retrieval.SearchAsync(Tenant(), siteId, request, cancellationToken)));
+    [HttpPost("sites/{siteId:guid}/knowledge/search"), ProducesResponseType<KnowledgeSearchResponse>(200)]
+    public Task<IActionResult> Search(Guid siteId, [FromBody] KnowledgeSearchRequest request, CancellationToken cancellationToken)
+        => Execute(async () => Ok(await retrieval.SearchAsync(Tenant(), siteId, request, cancellationToken)));
 
     /// <summary>创建含证据、缺口和冲突提示的写作上下文快照。</summary>
     /// <param name="siteId">品牌标识。</param>
     /// <param name="request">主题、问题、范围和上下文限制。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("sites/{siteId:guid}/knowledge/context")]
-    [ProducesResponseType(typeof(KnowledgeContextResponse), StatusCodes.Status200OK)]
-    public Task<IActionResult> Context(Guid siteId, [FromBody] KnowledgeContextRequest request,
-        CancellationToken cancellationToken) => Execute(async () => Ok(await retrieval.CreateContextAsync(Tenant(), siteId, request, cancellationToken)));
+    [HttpPost("sites/{siteId:guid}/knowledge/context"), ProducesResponseType<KnowledgeContextResponse>(200)]
+    public Task<IActionResult> Context(Guid siteId, [FromBody] KnowledgeContextRequest request, CancellationToken cancellationToken)
+        => Execute(async () => Ok(await retrieval.CreateContextAsync(Tenant(), siteId, request, cancellationToken)));
 
     /// <summary>读取当前租户保存的上下文命中快照。</summary>
     /// <param name="contextId">上下文标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("knowledge/context/{contextId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeContextResponse), StatusCodes.Status200OK)]
-    public Task<IActionResult> Context(Guid contextId, CancellationToken cancellationToken) => Execute(async () =>
-    {
-        var value = await retrieval.GetContextAsync(Tenant(), contextId, cancellationToken);
-        return value is null ? NotFound(NotFoundBody()) : Ok(value);
-    });
+    [HttpGet("knowledge/context/{contextId:guid}"), ProducesResponseType<KnowledgeContextResponse>(200)]
+    public Task<IActionResult> Context(Guid contextId, CancellationToken cancellationToken)
+        => Execute(async () => await retrieval.GetContextAsync(Tenant(), contextId, cancellationToken) is { } value ? Ok(value) : NotFound(NotFoundBody()));
 
     private Task<IActionResult> Upload(Guid? siteId, KnowledgeUploadForm form, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            if (form.File is null || form.File.Length == 0) throw new CollectorStoreException("KNOWLEDGE_EMPTY_CONTENT", "请选择要上传的文件。", 400);
+            if (form.File is null || form.File.Length == 0)
+                throw new CollectorStoreException("KNOWLEDGE_EMPTY_CONTENT", "请选择要上传的文件。", 400);
             var tenant = WriterTenant();
             // 上传新版本前先拒绝条目投影资料；Store 在锁内会再次检查，这里只是提前给出明确错误。
             if (form.DocumentId is Guid existingId && await store.GetDocumentAsync(tenant, existingId, cancellationToken) is { } existing)
@@ -265,75 +235,46 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
             new KnowledgeDocumentListFilter(ParseScopeMode(scopeMode), status, tag, documentType), cancellationToken)));
 
     private Task<IActionResult> CreateFolder(Guid? siteId, KnowledgeFolderWrite request, CancellationToken cancellationToken)
-        => Execute(async () => StatusCode(StatusCodes.Status201Created,
-            await store.CreateFolderAsync(WriterTenant(), siteId, request, cancellationToken)));
+        => Execute(async () => StatusCode(StatusCodes.Status201Created, await store.CreateFolderAsync(WriterTenant(), siteId, request, cancellationToken)));
 
     private Task<IActionResult> ListFolders(Guid? siteId, CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.ListFoldersAsync(Tenant(), siteId, cancellationToken)));
 
-    private Task<IActionResult> UpdateFolderScoped(Guid folderId, Guid? siteId, KnowledgeFolderUpdate request,
-        CancellationToken cancellationToken)
+    private Task<IActionResult> UpdateFolderScoped(Guid folderId, Guid? siteId, KnowledgeFolderUpdate request, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            var existing = (await store.ListFoldersAsync(WriterTenant(), siteId, cancellationToken))
-                .FirstOrDefault(item => item.FolderId == folderId);
+            var existing = (await store.ListFoldersAsync(WriterTenant(), siteId, cancellationToken)).FirstOrDefault(item => item.FolderId == folderId);
             if (existing is null || existing.SiteId != siteId) return NotFound(NotFoundBody());
             var value = await store.UpdateFolderAsync(WriterTenant(), folderId, request, cancellationToken);
             return value is null || value.SiteId != siteId ? NotFound(NotFoundBody()) : Ok(value);
         });
 
     private Task<IActionResult> GetScoped(Guid documentId, Guid? siteId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var value = await store.GetDocumentAsync(Tenant(), documentId, cancellationToken);
-            return value is null || value.SiteId != siteId ? NotFound(NotFoundBody()) : Ok(value);
-        });
+        => Execute(async () => InScope(await store.GetDocumentAsync(Tenant(), documentId, cancellationToken), siteId) is { } value
+            ? Ok(value) : NotFound(NotFoundBody()));
 
     private Task<IActionResult> DownloadScoped(Guid documentId, Guid? siteId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            var value = await store.GetDocumentAsync(Tenant(), documentId, cancellationToken);
-            if (value is null || value.SiteId != siteId || value.CurrentVersion is null) return NotFound(NotFoundBody());
-            var stream = await store.OpenDocumentAsync(Tenant(), documentId, cancellationToken);
-            if (stream is null) return NotFound(NotFoundBody());
-            return File(stream, value.CurrentVersion.ContentType, SafeDownloadName(value.CurrentVersion.OriginalFileName), enableRangeProcessing: true);
+            if (InScope(await store.GetDocumentAsync(Tenant(), documentId, cancellationToken), siteId) is not { CurrentVersion: { } version }
+                || await store.OpenDocumentAsync(Tenant(), documentId, cancellationToken) is not { } stream)
+                return NotFound(NotFoundBody());
+            return File(stream, version.ContentType, SafeDownloadName(version.OriginalFileName), enableRangeProcessing: true);
         });
 
-    private async Task<IActionResult> UpdateScoped(Guid documentId, Guid? siteId, KnowledgeDocumentUpdate request,
-        CancellationToken cancellationToken)
-    {
-        var existing = await store.GetDocumentAsync(WriterTenant(), documentId, cancellationToken);
-        if (existing is null || existing.SiteId != siteId) return NotFound(NotFoundBody());
-        BrandKnowledgeRules.AssertDocumentNotItemManaged(existing.SourceKind);
-        var value = await store.UpdateDocumentAsync(WriterTenant(), documentId, request, cancellationToken);
-        return value is null || value.SiteId != siteId ? NotFound(NotFoundBody()) : Ok(value);
-    }
-
-    private Task<IActionResult> RetryScoped(Guid documentId, Guid? siteId, CancellationToken cancellationToken)
+    // 条目投影资料拒绝修改；资料不在请求的品牌范围内时 404。
+    private Task<IActionResult> ChangeDocument(Guid documentId, Guid? siteId, CancellationToken cancellationToken,
+        Func<Guid, Task<KnowledgeDocumentView?>> change, bool accepted = false)
         => Execute(async () =>
         {
-            var existing = await store.GetDocumentAsync(WriterTenant(), documentId, cancellationToken);
-            if (existing is null || existing.SiteId != siteId) return NotFound(NotFoundBody());
+            if (InScope(await store.GetDocumentAsync(WriterTenant(), documentId, cancellationToken), siteId) is not { } existing)
+                return NotFound(NotFoundBody());
             BrandKnowledgeRules.AssertDocumentNotItemManaged(existing.SourceKind);
-            var value = await store.RetryDocumentAsync(WriterTenant(), documentId, cancellationToken);
-            return value is null || value.SiteId != siteId ? NotFound(NotFoundBody()) : Accepted(value);
+            if (InScope(await change(WriterTenant()), siteId) is not { } value) return NotFound(NotFoundBody());
+            return accepted ? Accepted(value) : Ok(value);
         });
 
-    private Task<IActionResult> DisableScoped(Guid documentId, Guid? siteId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var existing = await store.GetDocumentAsync(WriterTenant(), documentId, cancellationToken);
-            if (existing is null || existing.SiteId != siteId) return NotFound(NotFoundBody());
-            BrandKnowledgeRules.AssertDocumentNotItemManaged(existing.SourceKind);
-            var value = await store.DisableDocumentAsync(WriterTenant(), documentId, cancellationToken);
-            return value is null || value.SiteId != siteId ? NotFound(NotFoundBody()) : Ok(value);
-        });
-
-    private async Task<IActionResult> Execute(Func<Task<IActionResult>> action)
-    {
-        try { return await action(); }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } }); }
-    }
+    private static KnowledgeDocumentView? InScope(KnowledgeDocumentView? value, Guid? siteId) => value?.SiteId == siteId ? value : null;
 
     private Guid Tenant() => tenantContext.Resolve(HttpContext);
 
@@ -341,9 +282,8 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     private Guid WriterTenant()
     {
         var tenant = Tenant();
-        var identity = SessionAuthenticationMiddleware.GetContext(HttpContext);
-        var membership = identity?.User.Memberships.FirstOrDefault(item => item.TenantId == tenant);
-        if (membership is not null && membership.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase))
+        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships.FirstOrDefault(item => item.TenantId == tenant);
+        if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
             throw new CollectorStoreException("KNOWLEDGE_FORBIDDEN", "当前角色无权修改知识库资料。", 403);
         return tenant;
     }
@@ -355,8 +295,11 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
         "brand_only" => KnowledgeScopeMode.BrandOnly,
         _ => throw new CollectorStoreException("INVALID_KNOWLEDGE_SCOPE", "资料范围必须为 default 或 brand_only。", 400)
     };
-    private static DateTimeOffset? ParseDate(string? value) => string.IsNullOrWhiteSpace(value) ? null : DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result) ? result.ToUniversalTime() : throw new CollectorStoreException("INVALID_KNOWLEDGE_DATES", "日期格式无效。", 400);
-    private static IReadOnlyList<string>? ParseTags(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    private static DateTimeOffset? ParseDate(string? value) => string.IsNullOrWhiteSpace(value) ? null
+        : DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result) ? result.ToUniversalTime()
+        : throw new CollectorStoreException("INVALID_KNOWLEDGE_DATES", "日期格式无效。", 400);
+    private static IReadOnlyList<string>? ParseTags(string? value)
+        => string.IsNullOrWhiteSpace(value) ? null : value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }
 
 /// <summary>知识库 multipart 上传字段。</summary>

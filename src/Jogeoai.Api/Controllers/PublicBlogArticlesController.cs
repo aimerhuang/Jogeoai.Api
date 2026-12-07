@@ -1,14 +1,8 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>官网首页「最新文章」区块使用的匿名接口：只返回已发布文章的标题、摘要、slug、发布日期、封面、封面替代文字与可见分类。</summary>
 /// <param name="store">官网文章存储。</param>
-[ApiController]
-[Route("api/v1/public/blog-articles")]
+[ApiController, Route("api/v1/public/blog-articles")]
 public sealed class PublicBlogArticlesController(IBlogStore store) : ControllerBase
 {
     /// <summary>
@@ -17,9 +11,7 @@ public sealed class PublicBlogArticlesController(IBlogStore store) : ControllerB
     /// </summary>
     /// <param name="limit">返回篇数，1–12，默认 3。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [AllowAnonymous]
-    [HttpGet]
-    [ProducesResponseType(typeof(BlogPublicArticleList), StatusCodes.Status200OK)]
+    [AllowAnonymous, HttpGet, ProducesResponseType<BlogPublicArticleList>(200)]
     public async Task<ActionResult<BlogPublicArticleList>> Latest([FromQuery] int limit = 3, CancellationToken cancellationToken = default)
     {
         var items = await store.ListLatestAsync(Math.Clamp(limit, 1, BlogArticleRules.LatestLimitMax), null, cancellationToken);

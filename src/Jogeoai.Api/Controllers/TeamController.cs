@@ -1,9 +1,3 @@
-using System.Globalization;
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>团队管理：跨品牌汇总与团队默认监控配置。</summary>
@@ -11,8 +5,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="tenantContext">租户解析。</param>
 /// <param name="management">管理数据存储；团队默认监控配置的读写与下发。</param>
 /// <param name="monitoring">每日监控服务；团队默认监控配置的影响预估。</param>
-[ApiController]
-[Route("api/v1/team")]
+[ApiController, Route("api/v1/team")]
 public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResolver tenantContext,
     IManagementStore? management = null, IPromptMonitoringService? monitoring = null) : ContentControllerBase(tenantContext)
 {
@@ -26,16 +19,15 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <param name="cancellationToken">取消令牌。</param>
     /// <param name="device">设备筛选：desktop 或 android，省略时统计全部设备。</param>
     /// <param name="collectionScope">实际采集渠道 all、app、api 或 web。</param>
-    [HttpGet("summary")]
-    [ProducesResponseType(typeof(TeamSummaryView), StatusCodes.Status200OK)]
+    [HttpGet("summary"), ProducesResponseType<TeamSummaryView>(200)]
     public Task<IActionResult> Summary([FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? timeZone,
         [FromQuery] string? provider, [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default,
         [FromQuery] string? device = null, [FromQuery] string? collectionScope = null)
         => Execute(async () =>
         {
             var user = RequireUser();
-            var request = new TeamSummaryRequest(ParseTime(from, "from"), ParseTime(to, "to"),
-                string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(), provider, engine, siteId, device, AnalyticsCollectionScope.Normalize(collectionScope));
+            var request = new TeamSummaryRequest(ParseTime(from, "from"), ParseTime(to, "to"), string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(),
+                provider, engine, siteId, device, AnalyticsCollectionScope.Normalize(collectionScope));
             return Ok(await summary.SummaryAsync(user.TenantId, user.UserId, request, cancellationToken));
         });
 
@@ -50,11 +42,8 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前用户不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpGet("monitoring-config")]
-    [ProducesResponseType(typeof(TeamMonitoringConfigView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("monitoring-config"), ProducesResponseType<TeamMonitoringConfigView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<IActionResult> MonitoringConfig(CancellationToken cancellationToken = default)
         => Execute(async () =>
         {
@@ -78,13 +67,9 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <response code="409">团队默认配置版本已变化（CONFIG_VERSION_CONFLICT）。</response>
     /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含 every_three_days（3天1次）单元格、
     /// 或含 weekly 以外频率（含省略频率时的 daily）的 App 单元格（provider=app_collector），而迁移 055 尚未部署（FREQUENCY_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpPut("monitoring-config")]
-    [ProducesResponseType(typeof(TeamMonitoringConfigView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("monitoring-config"), ProducesResponseType<TeamMonitoringConfigView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(409), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<IActionResult> PutMonitoringConfig([FromBody] TeamMonitoringConfigWrite request, CancellationToken cancellationToken = default)
         => Execute(async () =>
         {
@@ -105,12 +90,9 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpPost("monitoring-config/estimate")]
-    [ProducesResponseType(typeof(TeamMonitoringEstimateView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("monitoring-config/estimate"), ProducesResponseType<TeamMonitoringEstimateView>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<IActionResult> EstimateMonitoringConfig([FromBody] TeamMonitoringEstimateRequest request,
         CancellationToken cancellationToken = default)
         => Execute(async () =>
@@ -119,11 +101,11 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
             return Ok(await Monitoring.EstimateTeamMonitoringAsync(user.TenantId, request, cancellationToken));
         });
 
-    private IManagementStore Management => management
-        ?? throw new CollectorStoreException("TEAM_MONITORING_UNAVAILABLE", "团队监控配置服务未启用。", 503);
+    private IManagementStore Management => management ?? throw Unavailable();
 
-    private IPromptMonitoringService Monitoring => monitoring
-        ?? throw new CollectorStoreException("TEAM_MONITORING_UNAVAILABLE", "团队监控配置服务未启用。", 503);
+    private IPromptMonitoringService Monitoring => monitoring ?? throw Unavailable();
+
+    private static CollectorStoreException Unavailable() => new("TEAM_MONITORING_UNAVAILABLE", "团队监控配置服务未启用。", 503);
 
     private static bool IsTeamAdmin(string role)
         => role.Equals("owner", StringComparison.OrdinalIgnoreCase) || role.Equals("admin", StringComparison.OrdinalIgnoreCase);
@@ -132,9 +114,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     private (Guid TenantId, Guid UserId, string Role) RequireTeamAdmin()
     {
         var user = RequireUser();
-        if (!IsTeamAdmin(user.Role))
-            throw new CollectorStoreException("CONTENT_FORBIDDEN", "只有团队所有者或管理员可以修改团队默认监控配置。", 403);
-        return user;
+        return IsTeamAdmin(user.Role) ? user : throw new CollectorStoreException("CONTENT_FORBIDDEN", "只有团队所有者或管理员可以修改团队默认监控配置。", 403);
     }
 
     /// <summary>与分析接口相同的时间规则：必须带 Z 或 ±hh:mm 时区。</summary>
@@ -142,8 +122,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     {
         if (string.IsNullOrWhiteSpace(value)) return null;
         value = value.Trim();
-        if (!(value.EndsWith("Z", StringComparison.OrdinalIgnoreCase)
-              || System.Text.RegularExpressions.Regex.IsMatch(value, @"[+-]\d{2}:\d{2}$"))
+        if (!(value.EndsWith("Z", StringComparison.OrdinalIgnoreCase) || Regex.IsMatch(value, @"[+-]\d{2}:\d{2}$"))
             || !DateTimeOffset.TryParse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var result))
             throw new CollectorStoreException("INVALID_TIME_RANGE", $"{key} 必须是带时区的 ISO 时间。", 400);
         return result;

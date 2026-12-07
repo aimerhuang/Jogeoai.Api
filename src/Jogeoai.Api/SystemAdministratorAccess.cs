@@ -1,8 +1,3 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Filters;
-
 namespace Jogeoai.Api;
 
 /// <summary>Cloro 全局配置接口共用的系统管理员校验：未登录 401、非系统管理员 403、迁移缺失 503。</summary>

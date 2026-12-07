@@ -1,7 +1,3 @@
-using System.Globalization;
-using System.Text.RegularExpressions;
-using ModelContextProtocol;
-
 namespace Jogeoai.Api.Mcp;
 
 /// <summary>工具返回给 MCP 客户端的错误；<see cref="Outcome"/> 写入审计日志，消息不含内部细节。</summary>
@@ -59,8 +55,7 @@ public static partial class McpScope
     {
         TimeZoneInfo zone;
         try { zone = TimeZoneInfo.FindSystemTimeZoneById(timeZone); }
-        catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException)
-        { zone = TimeZoneInfo.Utc; }
+        catch (Exception exception) when (exception is TimeZoneNotFoundException or InvalidTimeZoneException) { zone = TimeZoneInfo.Utc; }
 
         DateTimeOffset start, end;
         int days;

@@ -1,25 +1,18 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>登录工作空间后的已选问题每日监控。</summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/prompt-monitoring")]
-public sealed class PromptMonitoringController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : ControllerBase
+[ApiController, Route("api/v1/sites/{siteId:guid}/prompt-monitoring")]
+public sealed class PromptMonitoringController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : JogeoaiController
 {
     /// <summary>幂等启动首轮采集和每日计划；重复登录不会重复创建。</summary>
-    [HttpPost]
-    [ProducesResponseType(typeof(PromptMonitoringView), StatusCodes.Status200OK)]
+    [HttpPost, ProducesResponseType<PromptMonitoringView>(200)]
     public Task<ActionResult<PromptMonitoringView>> Start(Guid siteId, CancellationToken cancellationToken)
-        => Execute(siteId, true, cancellationToken);
+        => Monitoring(siteId, true, cancellationToken);
 
     /// <summary>查询真实监控进度和下次执行时间。</summary>
-    [HttpGet]
-    [ProducesResponseType(typeof(PromptMonitoringView), StatusCodes.Status200OK)]
+    [HttpGet, ProducesResponseType<PromptMonitoringView>(200)]
     public Task<ActionResult<PromptMonitoringView>> Get(Guid siteId, CancellationToken cancellationToken)
-        => Execute(siteId, false, cancellationToken);
+        => Monitoring(siteId, false, cancellationToken);
 
     /// <summary>
     /// 预估新增监测问题后每轮（每日）的检测次数与积分，口径与每日监控预留一致；只读，不创建计划或任务。
@@ -29,46 +22,31 @@ public sealed class PromptMonitoringController(IPromptMonitoringService monitori
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="request">新增问题数与平台范围。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("estimate")]
-    [ProducesResponseType(typeof(PromptMonitoringEstimateView), StatusCodes.Status200OK)]
+    [HttpPost("estimate"), ProducesResponseType<PromptMonitoringEstimateView>(200)]
     public async Task<ActionResult<PromptMonitoringEstimateView>> Estimate(Guid siteId, [FromBody] PromptMonitoringEstimateRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => await Query(() =>
     {
-        try
-        {
-            var tenantId = tenants.Resolve(HttpContext);
-            var identity = SessionAuthenticationMiddleware.GetContext(HttpContext);
-            var membership = identity?.User.Memberships.FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active");
-            // Same write boundary as ManagementController.TenantForWrite: viewers cannot create prompts, nor see the shared balance.
-            if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
-                throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改提问。", 403);
-            return Ok(await monitoring.EstimateAsync(tenantId, siteId, request, cancellationToken));
-        }
-        catch (CollectorStoreException error)
-        { return StatusCode(error.StatusCode, StoreErrorResponse.Body(error)); }
-    }
+        var tenantId = tenants.Resolve(HttpContext);
+        // Same write boundary as ManagementController.TenantForWrite: viewers cannot create prompts, nor see the shared balance.
+        if (IsViewer(tenantId)) throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改提问。", 403);
+        return monitoring.EstimateAsync(tenantId, siteId, request, cancellationToken);
+    });
 
-    private async Task<ActionResult<PromptMonitoringView>> Execute(Guid siteId, bool start, CancellationToken ct)
+    private async Task<ActionResult<PromptMonitoringView>> Monitoring(Guid siteId, bool start, CancellationToken ct) => await Query(async () =>
     {
-        try
-        {
-            var tenantId = tenants.Resolve(HttpContext);
-            var identity = SessionAuthenticationMiddleware.GetContext(HttpContext);
-            var membership = identity?.User.Memberships.FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active");
-            // Viewers may read monitoring state but must not create a plan or
-            // trigger the first billable run through the shared POST lifecycle.
-            var result = start && !string.Equals(membership?.Role, "viewer", StringComparison.OrdinalIgnoreCase)
-                ? await monitoring.EnsureAsync(tenantId, siteId, ct)
-                : await monitoring.GetAsync(tenantId, siteId, ct);
-            // Prompt monitoring remains readable to viewers, but the shared
-            // team balance and credit settlement details follow the same
-            // visibility boundary as /credits. Do not turn the redaction into
-            // a zero value because zero is a meaningful balance.
-            if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
-                result = result with { Billing = null };
-            return Ok(result);
-        }
-        catch (CollectorStoreException error)
-        { return StatusCode(error.StatusCode, new { error = new { code = error.Code, message = error.Message } }); }
-    }
+        var tenantId = tenants.Resolve(HttpContext);
+        var viewer = IsViewer(tenantId);
+        // Viewers may read monitoring state but must not create a plan or
+        // trigger the first billable run through the shared POST lifecycle.
+        var result = start && !viewer ? await monitoring.EnsureAsync(tenantId, siteId, ct) : await monitoring.GetAsync(tenantId, siteId, ct);
+        // Prompt monitoring remains readable to viewers, but the shared
+        // team balance and credit settlement details follow the same
+        // visibility boundary as /credits. Do not turn the redaction into
+        // a zero value because zero is a meaningful balance.
+        return viewer ? result with { Billing = null } : result;
+    });
+
+    private bool IsViewer(Guid tenantId) => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
+        .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active")?.Role
+        .Equals("viewer", StringComparison.OrdinalIgnoreCase) == true;
 }

@@ -1,16 +1,10 @@
-using Jogeoai.Api.Authorization;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>品牌当前周期的采集完成度复核与一键补采（API 渠道与 App 渠道分开计算）。</summary>
 /// <param name="coverage">采集完成度复核与补采服务。</param>
 /// <param name="tenants">租户解析。</param>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}")]
-public sealed class CollectionCoverageController(ICollectionCoverageService coverage, TenantContextResolver tenants) : ControllerBase
+[ApiController, Route("api/v1/sites/{siteId:guid}")]
+public sealed class CollectionCoverageController(ICollectionCoverageService coverage, TenantContextResolver tenants) : JogeoaiController
 {
     /// <summary>
     /// 复核品牌当前周期的采集完成度：应采数、已采数、进行中数、失败数、未生成数、未到采集时间数，以及缺失的「提问 × 目标」清单和原因码。
@@ -23,30 +17,20 @@ public sealed class CollectionCoverageController(ICollectionCoverageService cove
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前用户不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="404">品牌不存在、已归档或不属于当前团队（RESOURCE_NOT_FOUND）。</response>
-    [HttpGet("collection-coverage")]
-    [ProducesResponseType(typeof(CollectionCoverageView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<CollectionCoverageView>> Get(Guid siteId, CancellationToken cancellationToken)
+    [HttpGet("collection-coverage"), ProducesResponseType<CollectionCoverageView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    public async Task<ActionResult<CollectionCoverageView>> Get(Guid siteId, CancellationToken cancellationToken) => await Query(async () =>
     {
-        try
+        var tenantId = tenants.Resolve(HttpContext);
+        var view = await coverage.GetAsync(tenantId, siteId, cancellationToken);
+        // Viewers read the coverage but not credit figures, the same boundary as the prompt-monitoring billing view. Null, never
+        // zero: zero is a meaningful amount.
+        return !IsViewer(tenantId) ? view : view with
         {
-            var tenantId = tenants.Resolve(HttpContext);
-            var view = await coverage.GetAsync(tenantId, siteId, cancellationToken);
-            // Viewers read the coverage but not credit figures, the same boundary as the prompt-monitoring billing view. Null, never
-            // zero: zero is a meaningful amount.
-            if (IsViewer(tenantId))
-                view = view with
-                {
-                    Api = view.Api is null ? null : view.Api with { EstimatedBackfillCredits = null },
-                    App = view.App is null ? null : view.App with { EstimatedBackfillCredits = null },
-                };
-            return Ok(view);
-        }
-        catch (CollectorStoreException error)
-        { return StatusCode(error.StatusCode, StoreErrorResponse.Body(error)); }
-    }
+            Api = view.Api is null ? null : view.Api with { EstimatedBackfillCredits = null },
+            App = view.App is null ? null : view.App with { EstimatedBackfillCredits = null },
+        };
+    });
 
     /// <summary>
     /// 一键补采：对 API 与 App 两个渠道当前周期的缺失项（失败与未生成）发起补采，还没到采集时间的组合不补。
@@ -63,30 +47,19 @@ public sealed class CollectionCoverageController(ICollectionCoverageService cove
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">查看者无权补采（CONTENT_FORBIDDEN），或当前用户不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="404">品牌不存在、已归档或不属于当前团队（RESOURCE_NOT_FOUND）。</response>
-    [HttpPost("collection-runs")]
-    [ProducesResponseType(typeof(CollectionBackfillView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("collection-runs"), ProducesResponseType<CollectionBackfillView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public async Task<ActionResult<CollectionBackfillView>> Backfill(Guid siteId, [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => await Query(() =>
     {
-        try
-        {
-            var tenantId = tenants.Resolve(HttpContext);
-            // Before any store call (authorization.md §3).
-            TenantWriteAccess.Require(HttpContext, tenantId, message: "当前角色为只读，无权发起补采。");
-            return Ok(await coverage.BackfillAsync(tenantId, siteId, idempotencyKey, cancellationToken));
-        }
-        catch (CollectorStoreException error)
-        { return StatusCode(error.StatusCode, StoreErrorResponse.Body(error)); }
-    }
+        var tenantId = tenants.Resolve(HttpContext);
+        // Before any store call (authorization.md §3).
+        TenantWriteAccess.Require(HttpContext, tenantId, message: "当前角色为只读，无权发起补采。");
+        return coverage.BackfillAsync(tenantId, siteId, idempotencyKey, cancellationToken);
+    });
 
-    private bool IsViewer(Guid tenantId)
-    {
-        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-            .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active");
-        return membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true;
-    }
+    private bool IsViewer(Guid tenantId) => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
+        .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active")?.Role
+        .Equals("viewer", StringComparison.OrdinalIgnoreCase) == true;
 }

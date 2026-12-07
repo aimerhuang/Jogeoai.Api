@@ -1,7 +1,3 @@
-using Jogeoai.Api.Controllers;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc.Filters;
-
 namespace Jogeoai.Api.Security;
 
 /// <summary>
@@ -21,15 +17,8 @@ public sealed class CollectorServiceTokenFilter : Attribute, IAsyncAuthorization
     public Task OnAuthorizationAsync(AuthorizationFilterContext context)
     {
         var http = context.HttpContext;
-        try
-        {
-            CollectorController.RequireServiceToken(http.Request, http.RequestServices.GetRequiredService<IConfiguration>());
-        }
-        catch (CollectorStoreException exception)
-        {
-            context.Result = CollectorController.ErrorResult(exception);
-        }
-
+        try { CollectorController.RequireServiceToken(http.Request, http.RequestServices.GetRequiredService<IConfiguration>()); }
+        catch (CollectorStoreException exception) { context.Result = CollectorController.ErrorResult(exception); }
         return Task.CompletedTask;
     }
 }

@@ -1,13 +1,7 @@
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>文章发布链接对应的引用趋势、域名排行和回答证据。</summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/article-monitoring")]
+[ApiController, Route("api/v1/sites/{siteId:guid}/article-monitoring")]
 public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, IArticleLinkMonitoringStore linkMonitoring,
     TenantContextResolver tenantContext) : ContentControllerBase(tenantContext)
 {
@@ -18,13 +12,10 @@ public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, I
     /// </remarks>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
-    [HttpGet("billing")]
-    [ProducesResponseType(typeof(ArticleMonitoringBillingView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpGet("billing"), ProducesResponseType<ArticleMonitoringBillingView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<IActionResult> Billing(Guid siteId, CancellationToken cancellationToken)
-        => Execute(async () => { var user = RequireWriter(); return Ok(await linkMonitoring.BillingAsync(user.TenantId, siteId, DateTimeOffset.UtcNow, cancellationToken)); });
+        => AsWriter(async user => Ok(await linkMonitoring.BillingAsync(user.TenantId, siteId, DateTimeOffset.UtcNow, cancellationToken)));
 
     /// <summary>读取文章引用汇总；不把零样本渲染成已验证的零引用。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
@@ -34,11 +25,15 @@ public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, I
     /// <param name="snapshotToken">可选分析快照令牌。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
     /// <param name="collectionScope">按回答实际采集渠道筛选，支持 all、app、api、web。</param>
-    [HttpGet("summary")]
-    [ProducesResponseType(typeof(ArticleMonitoringSummaryView), StatusCodes.Status200OK)]
+    [HttpGet("summary"), ProducesResponseType<ArticleMonitoringSummaryView>(200)]
     public Task<IActionResult> Summary(Guid siteId, [FromQuery] Guid? articleId, [FromQuery] DateTimeOffset? from,
         [FromQuery] DateTimeOffset? to, [FromQuery] string? snapshotToken, CancellationToken cancellationToken, [FromQuery] string? collectionScope = null)
-        => Execute(async () => { var user = RequireUser(); var end = to ?? DateTimeOffset.UtcNow; var start = from ?? end.AddDays(-30); return Ok(await query.SummaryAsync(user.TenantId, siteId, articleId, start, end, snapshotToken, cancellationToken, collectionScope: AnalyticsCollectionScope.Normalize(collectionScope))); });
+        => AsUser(async user =>
+        {
+            var end = to ?? DateTimeOffset.UtcNow;
+            return Ok(await query.SummaryAsync(user.TenantId, siteId, articleId, from ?? end.AddDays(-30), end, snapshotToken, cancellationToken,
+                collectionScope: AnalyticsCollectionScope.Normalize(collectionScope)));
+        });
 
     /// <summary>分页读取引用回答证据。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
@@ -50,12 +45,16 @@ public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, I
     /// <param name="cancellationToken">取消请求令牌。</param>
     /// <param name="collectionScope">按回答实际采集渠道筛选，支持 all、app、api、web。</param>
     /// <param name="snapshotToken">汇总页返回的快照令牌，翻页与下钻沿用同一批回答。</param>
-    [HttpGet("evidence")]
-    [ProducesResponseType(typeof(CursorPage<ArticleMonitoringEvidenceView>), StatusCodes.Status200OK)]
+    [HttpGet("evidence"), ProducesResponseType<CursorPage<ArticleMonitoringEvidenceView>>(200)]
     public Task<IActionResult> Evidence(Guid siteId, [FromQuery] Guid? articleId, [FromQuery] DateTimeOffset? from,
         [FromQuery] DateTimeOffset? to, [FromQuery] string? cursor, [FromQuery] int limit = 50,
         CancellationToken cancellationToken = default, [FromQuery] string? collectionScope = null, [FromQuery] string? snapshotToken = null)
-        => Execute(async () => { var user = RequireUser(); var end = to ?? DateTimeOffset.UtcNow; var start = from ?? end.AddDays(-30); return Ok(await query.EvidenceAsync(user.TenantId, siteId, articleId, start, end, cursor, limit, cancellationToken, AnalyticsCollectionScope.Normalize(collectionScope), snapshotToken)); });
+        => AsUser(async user =>
+        {
+            var end = to ?? DateTimeOffset.UtcNow;
+            return Ok(await query.EvidenceAsync(user.TenantId, siteId, articleId, from ?? end.AddDays(-30), end, cursor, limit, cancellationToken,
+                AnalyticsCollectionScope.Normalize(collectionScope), snapshotToken));
+        });
 
     /// <summary>读取全品牌引用域名排行，并标注每个域名下本系统已登记的有效发布链接（发文标记）。</summary>
     /// <remarks>
@@ -75,28 +74,18 @@ public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, I
     /// <param name="limit">每页数量，默认 6，范围 1–100。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
     /// <param name="collectionScope">按回答实际采集渠道筛选，支持 all、app、api、web。</param>
-    [HttpGet("domain-rankings")]
-    [ProducesResponseType(typeof(ArticleDomainRankingPage), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("domain-rankings"), ProducesResponseType<ArticleDomainRankingPage>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(409), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<IActionResult> DomainRankings(Guid siteId, [FromQuery] DateTimeOffset? from, [FromQuery] DateTimeOffset? to,
         [FromQuery] string? timeZone, [FromQuery] string[]? engine, [FromQuery] string? snapshotToken,
         [FromQuery] string? q, [FromQuery] string? cursor, [FromQuery] int limit = 6,
         CancellationToken cancellationToken = default, [FromQuery] string? collectionScope = null)
-        => Execute(async () =>
+        => AsUser(async user =>
         {
-            var user = RequireUser();
-            var engines = engine?
-                .SelectMany(value => (value ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                .ToArray();
-            var request = new AnalyticsFilterRequest(From: from, To: to,
-                TimeZone: string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(),
-                Engines: engines is { Length: > 0 } ? engines : null, CollectionScope: AnalyticsCollectionScope.Normalize(collectionScope));
-            return Ok(await query.DomainRankingsAsync(user.TenantId, siteId, request, snapshotToken, q, cursor, limit,
-                cancellationToken));
+            var request = new AnalyticsFilterRequest(From: from, To: to, TimeZone: string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(),
+                Engines: Engines(engine), CollectionScope: AnalyticsCollectionScope.Normalize(collectionScope));
+            return Ok(await query.DomainRankingsAsync(user.TenantId, siteId, request, snapshotToken, q, cursor, limit, cancellationToken));
         });
 
     /// <summary>读取内容详情的推荐渠道：全品牌近 30 天 AI 回答引用最多的媒体平台（名称、图标域名、前往链接与引用次数）。</summary>
@@ -112,22 +101,17 @@ public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, I
     /// <param name="limit">返回数量，默认 5，范围 1–20。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
     /// <param name="collectionScope">按回答实际采集渠道筛选，支持 all、app、api、web。</param>
-    [HttpGet("recommended-channels")]
-    [ProducesResponseType(typeof(ArticleRecommendedChannelList), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("recommended-channels"), ProducesResponseType<ArticleRecommendedChannelList>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<IActionResult> RecommendedChannels(Guid siteId, [FromQuery] string[]? engine,
         [FromQuery] int limit = 5, CancellationToken cancellationToken = default, [FromQuery] string? collectionScope = null)
-        => Execute(async () =>
-        {
-            var user = RequireUser();
-            var engines = engine?
-                .SelectMany(value => (value ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-                .ToArray();
-            var request = new AnalyticsFilterRequest(Engines: engines is { Length: > 0 } ? engines : null, CollectionScope: AnalyticsCollectionScope.Normalize(collectionScope));
-            return Ok(await query.RecommendedChannelsAsync(user.TenantId, siteId, request, limit, cancellationToken));
-        });
+        => AsUser(async user => Ok(await query.RecommendedChannelsAsync(user.TenantId, siteId,
+            new AnalyticsFilterRequest(Engines: Engines(engine), CollectionScope: AnalyticsCollectionScope.Normalize(collectionScope)),
+            limit, cancellationToken)));
+
+    private static string[]? Engines(string[]? engine)
+        => engine?.SelectMany(value => (value ?? string.Empty).Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToArray()
+            is { Length: > 0 } engines ? engines : null;
 }

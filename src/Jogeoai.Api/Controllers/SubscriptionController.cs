@@ -1,32 +1,20 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>套餐目录、当前租户订阅与卡密兑换。需要会话 Cookie 与 X-Tenant-Id；依赖迁移 024。</summary>
-[ApiController]
-[Route("api/v1")]
+[ApiController, Route("api/v1")]
 public sealed class SubscriptionController(ISubscriptionStore store, TenantContextResolver tenantContext) : ContentControllerBase(tenantContext)
 {
     /// <summary>读取套餐目录（排序、上限、月度额度、一次性赠送、功能标记、推荐标记、isCurrent）；任意已登录角色可读。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("plans")]
-    [ProducesResponseType(typeof(IReadOnlyList<SubscriptionPlanView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("plans"), ProducesResponseType<IReadOnlyList<SubscriptionPlanView>>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(503)]
     public Task<IActionResult> Plans(CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.ListPlansAsync(RequireUser().TenantId, cancellationToken)));
 
     /// <summary>读取当前租户订阅：套餐、来源、生效 / 到期、周期额度与已用、各上限与当前用量；任意已登录角色可读。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("subscription")]
-    [ProducesResponseType(typeof(TenantSubscriptionView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("subscription"), ProducesResponseType<TenantSubscriptionView>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404), ProducesResponseType(503)]
     public Task<IActionResult> Current(CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.GetAsync(RequireUser().TenantId, cancellationToken)));
 
@@ -36,14 +24,8 @@ public sealed class SubscriptionController(ISubscriptionStore store, TenantConte
     /// </summary>
     /// <param name="request">卡密明文。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("subscription/redeem")]
-    [ProducesResponseType(typeof(TenantSubscriptionView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("subscription/redeem"), ProducesResponseType<TenantSubscriptionView>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(429), ProducesResponseType(503)]
     public Task<IActionResult> Redeem([FromBody] RedeemPlanCodeRequest request, CancellationToken cancellationToken)
         => Execute(async () =>
         {

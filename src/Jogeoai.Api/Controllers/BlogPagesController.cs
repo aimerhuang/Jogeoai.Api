@@ -1,10 +1,3 @@
-using Jogeoai.Api.Blog;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Options;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -13,9 +6,7 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">官网文章存储。</param>
 /// <param name="options">站点配置（Blog:SiteUrl、Blog:StylesheetUrl）。</param>
-[ApiController]
-[AllowAnonymous]
-[ApiExplorerSettings(IgnoreApi = true)]
+[ApiController, AllowAnonymous, ApiExplorerSettings(IgnoreApi = true)]
 public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptions> options) : ControllerBase
 {
     private const string PageCache = "public, max-age=300";
@@ -42,8 +33,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
     public async Task<IActionResult> Article(string slug, CancellationToken cancellationToken)
     {
         var site = options.Value;
-        var article = await store.FindPublishedAsync(slug, cancellationToken);
-        if (article is null) return NotFoundPage(site);
+        if (await store.FindPublishedAsync(slug, cancellationToken) is not { } article) return NotFoundPage(site);
         var recent = await store.ListLatestAsync(3, article.Slug, cancellationToken);
         return Html(BlogPageRenderer.RenderArticle(site, article, recent), StatusCodes.Status200OK);
     }
@@ -57,8 +47,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
     {
         var site = options.Value;
         if (!TryParsePage(page, out var number)) return NotFoundPage(site);
-        var category = await store.FindVisibleCategoryAsync(slug, cancellationToken);
-        if (category is null) return NotFoundPage(site);
+        if (await store.FindVisibleCategoryAsync(slug, cancellationToken) is not { } category) return NotFoundPage(site);
         var result = await store.ListByCategoryAsync(category.Id, number, BlogArticleRules.PublicPageSize, cancellationToken);
         if (result.Items.Count == 0) return NotFoundPage(site);
         return Html(BlogPageRenderer.RenderList(site, result, number, BlogArticleRules.PublicPageSize, category: category), StatusCodes.Status200OK);
@@ -70,8 +59,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
     [HttpGet("/blog/{slug}.md")]
     public async Task<IActionResult> Markdown(string slug, CancellationToken cancellationToken)
     {
-        var article = await store.FindPublishedAsync(slug, cancellationToken);
-        if (article is null) return NotFoundPage(options.Value);
+        if (await store.FindPublishedAsync(slug, cancellationToken) is not { } article) return NotFoundPage(options.Value);
         Response.Headers.CacheControl = PageCache;
         Response.Headers.Link = $"<{options.Value.BaseUrl}/blog/{article.Slug}>; rel=\"canonical\"";
         Response.Headers["X-Robots-Tag"] = "noindex";
@@ -109,8 +97,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
         if (BlogArticleRules.ParseImageFile(file) is not { } parsed) return PlainNotFound();
         var image = await store.FindImageAsync(parsed.ImageId, cancellationToken);
         if (image is null || BlogArticleRules.Extension(image.ContentType) != parsed.Extension) return PlainNotFound();
-        var stream = await store.OpenImageAsync(image, cancellationToken);
-        if (stream is null) return PlainNotFound();
+        if (await store.OpenImageAsync(image, cancellationToken) is not { } stream) return PlainNotFound();
         Response.Headers.CacheControl = "public, max-age=31536000, immutable";
         Response.Headers["X-Content-Type-Options"] = "nosniff";
         Response.Headers["Content-Security-Policy"] = "default-src 'none'; sandbox";
@@ -139,8 +126,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
     private static bool TryParsePage(string? value, out int page)
     {
         page = 1;
-        if (value is null) return true;
-        return int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out page)
+        return value is null || int.TryParse(value, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out page)
             && page is >= 1 and <= 10_000;
     }
 

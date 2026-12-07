@@ -87,7 +87,7 @@ public sealed record AndroidWebAction(Guid BindingId, string DeviceId, int Lease
 /// <param name="AnswerText">已经完成且稳定的本轮回答正文。</param>
 /// <param name="Citations">网页可见且可打开的来源，按原序排列。</param>
 /// <param name="SourceStatus">来源读取状态，complete、empty、not_exposed、partial 或 unreadable。</param>
-/// <param name="CompletedAt">取得完整回答的 UTC 时间。</param>
+/// <param name="CompletedAt">取得完整回答的 UTC 时间，重传时保持不变。缺省、早于本次领取或晚于服务器当前时间时以接收时间记为采集时间。</param>
 /// <param name="CollectorBuildRevision">宿主采集端版本。</param>
 /// <param name="SearchQueries">本轮网页实际展示的搜索词。</param>
 /// <param name="QueryAvailability">搜索词的读取状态。</param>

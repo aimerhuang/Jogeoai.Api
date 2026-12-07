@@ -1,5 +1,3 @@
-using Jogeoai.Domain;
-
 namespace Jogeoai.Api.Mcp;
 
 /// <summary>令牌范围内的品牌（站点）。</summary>

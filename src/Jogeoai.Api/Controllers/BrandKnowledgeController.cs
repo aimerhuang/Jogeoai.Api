@@ -1,8 +1,3 @@
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -10,8 +5,7 @@ namespace Jogeoai.Api.Controllers;
 /// 权限：所有成员可读；viewer 不能写；member 可新增、发起识别并保存候选，只能编辑或删除自己创建的条目；owner / admin 不限。
 /// 品牌不属于当前租户时返回 404。识别不扣积分，每租户每日 50 次（与产品识别共用）。
 /// </summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/knowledge")]
+[ApiController, Route("api/v1/sites/{siteId:guid}/knowledge")]
 public sealed class BrandKnowledgeController(
     IBrandKnowledgeItemStore items,
     IKnowledgeExtractJobStore extractJobs,
@@ -26,15 +20,10 @@ public sealed class BrandKnowledgeController(
     /// <response code="400">INVALID_REQUEST：维度取值无效。</response>
     /// <response code="401">AUTHENTICATION_REQUIRED：未登录。</response>
     /// <response code="404">RESOURCE_NOT_FOUND：品牌不存在或不属于当前租户。</response>
-    [HttpGet("items")]
-    [ProducesResponseType(typeof(BrandKnowledgeItemList), StatusCodes.Status200OK)]
+    [HttpGet("items"), ProducesResponseType<BrandKnowledgeItemList>(200)]
     public Task<IActionResult> ListItems(Guid siteId, [FromQueryJsonEnum] BrandKnowledgeDimension? dimension = null,
         CancellationToken cancellationToken = default)
-        => Execute(async () =>
-        {
-            var user = RequireUser();
-            return Ok(await items.ListAsync(user.TenantId, siteId, dimension, cancellationToken));
-        });
+        => AsUser(async user => Ok(await items.ListAsync(user.TenantId, siteId, dimension, cancellationToken)));
 
     /// <summary>手动新增一条知识（来源为手动填写）。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -45,16 +34,10 @@ public sealed class BrandKnowledgeController(
     /// <response code="403">CONTENT_FORBIDDEN：只读成员不能新增。</response>
     /// <response code="404">RESOURCE_NOT_FOUND：品牌不存在或不属于当前租户。</response>
     /// <response code="409">KNOWLEDGE_ITEM_TITLE_CONFLICT：同维度已有同名知识；KNOWLEDGE_ITEM_LIMIT：已达 50 条上限。</response>
-    [HttpPost("items")]
-    [ProducesResponseType(typeof(BrandKnowledgeItemView), StatusCodes.Status201Created)]
+    [HttpPost("items"), ProducesResponseType<BrandKnowledgeItemView>(201)]
     public Task<IActionResult> CreateItem(Guid siteId, [FromBody] BrandKnowledgeItemWrite request, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireKnowledgeWriter();
-            var created = await items.CreateManyAsync(user.TenantId, siteId, user.UserId,
-                [new BrandKnowledgeItemCreate(request)], BrandKnowledgeItemSource.Manual, cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, created[0]);
-        });
+        => AsKnowledgeWriter(async user => StatusCode(StatusCodes.Status201Created, (await items.CreateManyAsync(user.TenantId, siteId, user.UserId,
+            [new BrandKnowledgeItemCreate(request)], BrandKnowledgeItemSource.Manual, cancellationToken))[0]));
 
     /// <summary>编辑知识条目，可修改维度；需提交读取时的内容版本作为乐观锁，内容未变化时不升版本。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -66,15 +49,11 @@ public sealed class BrandKnowledgeController(
     /// <response code="403">CONTENT_FORBIDDEN：只读成员不能编辑，普通成员只能编辑自己创建的条目。</response>
     /// <response code="404">KNOWLEDGE_ITEM_NOT_FOUND：条目不存在、已删除或不属于该品牌；RESOURCE_NOT_FOUND：品牌已归档、不存在或不属于当前租户。</response>
     /// <response code="409">KNOWLEDGE_ITEM_STALE：条目已被他人修改；KNOWLEDGE_ITEM_TITLE_CONFLICT：同维度已有同名知识。</response>
-    [HttpPatch("items/{itemId:guid}")]
-    [ProducesResponseType(typeof(BrandKnowledgeItemView), StatusCodes.Status200OK)]
+    [HttpPatch("items/{itemId:guid}"), ProducesResponseType<BrandKnowledgeItemView>(200)]
     public Task<IActionResult> UpdateItem(Guid siteId, Guid itemId, [FromBody] BrandKnowledgeItemUpdate request,
         CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = await RequireItemWriterAsync(siteId, itemId, cancellationToken);
-            return Ok(await items.UpdateAsync(user.TenantId, siteId, itemId, user.UserId, request, cancellationToken));
-        });
+        => AsItemWriter(siteId, itemId, cancellationToken,
+            async user => Ok(await items.UpdateAsync(user.TenantId, siteId, itemId, user.UserId, request, cancellationToken)));
 
     /// <summary>删除知识条目；删除后不再被写稿与 AI 推荐监测问题检索到，同维度可再次使用该标题。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -83,12 +62,10 @@ public sealed class BrandKnowledgeController(
     /// <response code="204">已删除。</response>
     /// <response code="403">CONTENT_FORBIDDEN：只读成员不能删除，普通成员只能删除自己创建的条目。</response>
     /// <response code="404">KNOWLEDGE_ITEM_NOT_FOUND：条目不存在、已删除或不属于该品牌；RESOURCE_NOT_FOUND：品牌已归档、不存在或不属于当前租户。</response>
-    [HttpDelete("items/{itemId:guid}")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [HttpDelete("items/{itemId:guid}"), ProducesResponseType(204)]
     public Task<IActionResult> DeleteItem(Guid siteId, Guid itemId, CancellationToken cancellationToken)
-        => Execute(async () =>
+        => AsItemWriter(siteId, itemId, cancellationToken, async user =>
         {
-            var user = await RequireItemWriterAsync(siteId, itemId, cancellationToken);
             await items.DeleteAsync(user.TenantId, siteId, itemId, user.UserId, cancellationToken);
             return NoContent();
         });
@@ -104,17 +81,14 @@ public sealed class BrandKnowledgeController(
     /// <response code="409">KNOWLEDGE_EXTRACT_IN_PROGRESS：该品牌已有进行中或待处理的识别。</response>
     /// <response code="429">KNOWLEDGE_EXTRACT_RATE_LIMITED：今日识别次数已达上限（与产品识别共用）。</response>
     /// <response code="503">KNOWLEDGE_EXTRACT_NOT_CONFIGURED：识别服务未配置。</response>
-    [HttpPost("extract-jobs")]
-    [ProducesResponseType(typeof(KnowledgeExtractJobView), StatusCodes.Status202Accepted)]
+    [HttpPost("extract-jobs"), ProducesResponseType<KnowledgeExtractJobView>(202)]
     public Task<IActionResult> CreateExtractJob(Guid siteId, [FromBody] KnowledgeExtractRequest request, CancellationToken cancellationToken)
-        => Execute(async () =>
+        => AsKnowledgeWriter(async user =>
         {
-            var user = RequireKnowledgeWriter();
             // 未配置识别服务时直接拒绝，不占用当日额度；Worker 调用前仍会再次检查。
             var configuration = await research.GetProviderConfigurationAsync("openai-compatible", cancellationToken)
                 ?? await research.GetProviderConfigurationAsync("openai-api", cancellationToken);
-            if (configuration is null || string.IsNullOrWhiteSpace(configuration.Credential))
-                throw new CollectorStoreException("KNOWLEDGE_EXTRACT_NOT_CONFIGURED", "网址识别服务未配置，请联系管理员。", 503);
+            ThrowIf(string.IsNullOrWhiteSpace(configuration?.Credential), "KNOWLEDGE_EXTRACT_NOT_CONFIGURED", "网址识别服务未配置，请联系管理员。", 503);
             var job = await extractJobs.EnqueueAsync(user.TenantId, siteId, user.UserId, request, cancellationToken);
             return AcceptedAtAction(nameof(GetExtractJob), new { siteId, jobId = job.JobId }, job);
         });
@@ -125,16 +99,9 @@ public sealed class BrandKnowledgeController(
     /// <response code="200">当前识别任务。</response>
     /// <response code="204">没有需要处理的识别任务。</response>
     /// <response code="404">RESOURCE_NOT_FOUND：品牌不存在或不属于当前租户。</response>
-    [HttpGet("extract-jobs/current")]
-    [ProducesResponseType(typeof(KnowledgeExtractJobView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [HttpGet("extract-jobs/current"), ProducesResponseType<KnowledgeExtractJobView>(200), ProducesResponseType(204)]
     public Task<IActionResult> GetCurrentExtractJob(Guid siteId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireUser();
-            var job = await extractJobs.GetCurrentAsync(user.TenantId, siteId, cancellationToken);
-            return job is null ? NoContent() : Ok(job);
-        });
+        => AsUser(async user => await extractJobs.GetCurrentAsync(user.TenantId, siteId, cancellationToken) is { } job ? Ok(job) : NoContent());
 
     /// <summary>轮询识别任务的状态、阶段、候选与失败原因。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -142,15 +109,10 @@ public sealed class BrandKnowledgeController(
     /// <param name="cancellationToken">取消请求令牌。</param>
     /// <response code="200">识别任务。</response>
     /// <response code="404">KNOWLEDGE_EXTRACT_NOT_FOUND：任务不存在或不属于该品牌。</response>
-    [HttpGet("extract-jobs/{jobId:guid}")]
-    [ProducesResponseType(typeof(KnowledgeExtractJobView), StatusCodes.Status200OK)]
+    [HttpGet("extract-jobs/{jobId:guid}"), ProducesResponseType<KnowledgeExtractJobView>(200)]
     public Task<IActionResult> GetExtractJob(Guid siteId, Guid jobId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireUser();
-            var job = await extractJobs.GetAsync(user.TenantId, siteId, jobId, cancellationToken);
-            return job is null ? NotFound(ExtractNotFoundBody()) : Ok(job);
-        });
+        => AsUser(async user => await extractJobs.GetAsync(user.TenantId, siteId, jobId, cancellationToken) is { } job
+            ? Ok(job) : NotFound(new { error = new { code = "KNOWLEDGE_EXTRACT_NOT_FOUND", message = "识别任务不存在。" } }));
 
     /// <summary>取消待处理或进行中的识别任务；进行中的任务在下一次心跳时停止。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -160,14 +122,9 @@ public sealed class BrandKnowledgeController(
     /// <response code="403">CONTENT_FORBIDDEN：只读成员不能取消识别。</response>
     /// <response code="404">KNOWLEDGE_EXTRACT_NOT_FOUND：任务不存在或不属于该品牌。</response>
     /// <response code="409">KNOWLEDGE_EXTRACT_STATE_CONFLICT：识别已结束，候选只能保存或放弃。</response>
-    [HttpPost("extract-jobs/{jobId:guid}/cancel")]
-    [ProducesResponseType(typeof(KnowledgeExtractJobView), StatusCodes.Status200OK)]
+    [HttpPost("extract-jobs/{jobId:guid}/cancel"), ProducesResponseType<KnowledgeExtractJobView>(200)]
     public Task<IActionResult> CancelExtractJob(Guid siteId, Guid jobId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireKnowledgeWriter();
-            return Ok(await extractJobs.CancelAsync(user.TenantId, siteId, jobId, cancellationToken));
-        });
+        => AsKnowledgeWriter(async user => Ok(await extractJobs.CancelAsync(user.TenantId, siteId, jobId, cancellationToken)));
 
     /// <summary>
     /// 保存勾选（可编辑）的候选为知识条目，来源记为识别网址并保留原文依据；服务端重新校验字段、上限与重名，
@@ -183,16 +140,11 @@ public sealed class BrandKnowledgeController(
     /// <response code="404">KNOWLEDGE_EXTRACT_NOT_FOUND：任务不存在或不属于该品牌。</response>
     /// <response code="409">KNOWLEDGE_EXTRACT_NOT_READY：任务未完成或已处理；KNOWLEDGE_ITEM_LIMIT：超过剩余额度；KNOWLEDGE_ITEM_TITLE_CONFLICT：同维度已有同名知识。</response>
     /// <response code="410">KNOWLEDGE_EXTRACT_EXPIRED：候选已超过 24 小时，需要重新识别。</response>
-    [HttpPost("extract-jobs/{jobId:guid}/save")]
-    [ProducesResponseType(typeof(IReadOnlyList<BrandKnowledgeItemView>), StatusCodes.Status201Created)]
+    [HttpPost("extract-jobs/{jobId:guid}/save"), ProducesResponseType<IReadOnlyList<BrandKnowledgeItemView>>(201)]
     public Task<IActionResult> SaveExtractJob(Guid siteId, Guid jobId, [FromBody] KnowledgeExtractSaveRequest request,
         CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireKnowledgeWriter();
-            var created = await extractJobs.SaveCandidatesAsync(user.TenantId, siteId, jobId, user.UserId, request, cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, created);
-        });
+        => AsKnowledgeWriter(async user => StatusCode(StatusCodes.Status201Created,
+            await extractJobs.SaveCandidatesAsync(user.TenantId, siteId, jobId, user.UserId, request, cancellationToken)));
 
     /// <summary>放弃识别结果（已完成或失败的任务），任务置为已放弃，品牌可以重新发起识别。</summary>
     /// <param name="siteId">品牌标识。</param>
@@ -202,35 +154,27 @@ public sealed class BrandKnowledgeController(
     /// <response code="403">CONTENT_FORBIDDEN：只读成员不能放弃。</response>
     /// <response code="404">KNOWLEDGE_EXTRACT_NOT_FOUND：任务不存在或不属于该品牌。</response>
     /// <response code="409">KNOWLEDGE_EXTRACT_NOT_READY：任务尚未完成（请先取消）或已保存。</response>
-    [HttpPost("extract-jobs/{jobId:guid}/discard")]
-    [ProducesResponseType(typeof(KnowledgeExtractJobView), StatusCodes.Status200OK)]
+    [HttpPost("extract-jobs/{jobId:guid}/discard"), ProducesResponseType<KnowledgeExtractJobView>(200)]
     public Task<IActionResult> DiscardExtractJob(Guid siteId, Guid jobId, CancellationToken cancellationToken)
-        => Execute(async () =>
-        {
-            var user = RequireKnowledgeWriter();
-            return Ok(await extractJobs.MarkResolvedAsync(user.TenantId, siteId, jobId, "discarded", cancellationToken));
-        });
+        => AsKnowledgeWriter(async user => Ok(await extractJobs.MarkResolvedAsync(user.TenantId, siteId, jobId, "discarded", cancellationToken)));
 
     /// <summary>写权限门禁：viewer 禁止（403 CONTENT_FORBIDDEN）。</summary>
-    private (Guid TenantId, Guid UserId, string Role) RequireKnowledgeWriter()
-    {
-        var user = RequireUser();
-        if (user.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase))
-            throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色只能查看品牌知识库。", 403);
-        return user;
-    }
+    private Task<IActionResult> AsKnowledgeWriter(Func<(Guid TenantId, Guid UserId, string Role), Task<IActionResult>> action)
+        => AsUser(user =>
+        {
+            ThrowIf(user.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase), "CONTENT_FORBIDDEN", "当前角色只能查看品牌知识库。", 403);
+            return action(user);
+        });
 
     /// <summary>条目写权限：viewer 禁止；品牌已归档或不存在时 404 RESOURCE_NOT_FOUND（由 Store 的 GetAsync 抛出）；member 只能编辑或删除自己创建的条目；owner / admin 不限。</summary>
-    private async Task<(Guid TenantId, Guid UserId, string Role)> RequireItemWriterAsync(Guid siteId, Guid itemId,
-        CancellationToken cancellationToken)
-    {
-        var user = RequireKnowledgeWriter();
-        var item = await items.GetAsync(user.TenantId, siteId, itemId, cancellationToken)
-            ?? throw new CollectorStoreException("KNOWLEDGE_ITEM_NOT_FOUND", "知识不存在或已删除。", 404);
-        if (user.Role.Equals("member", StringComparison.OrdinalIgnoreCase) && item.CreatedBy != user.UserId)
-            throw new CollectorStoreException("CONTENT_FORBIDDEN", "成员只能编辑或删除自己创建的知识。", 403);
-        return user;
-    }
-
-    private static object ExtractNotFoundBody() => new { error = new { code = "KNOWLEDGE_EXTRACT_NOT_FOUND", message = "识别任务不存在。" } };
+    private Task<IActionResult> AsItemWriter(Guid siteId, Guid itemId, CancellationToken cancellationToken,
+        Func<(Guid TenantId, Guid UserId, string Role), Task<IActionResult>> action)
+        => AsKnowledgeWriter(async user =>
+        {
+            var item = await items.GetAsync(user.TenantId, siteId, itemId, cancellationToken)
+                ?? throw new CollectorStoreException("KNOWLEDGE_ITEM_NOT_FOUND", "知识不存在或已删除。", 404);
+            ThrowIf(user.Role.Equals("member", StringComparison.OrdinalIgnoreCase) && item.CreatedBy != user.UserId,
+                "CONTENT_FORBIDDEN", "成员只能编辑或删除自己创建的知识。", 403);
+            return await action(user);
+        });
 }

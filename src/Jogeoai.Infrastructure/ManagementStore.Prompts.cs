@@ -243,26 +243,55 @@ public sealed partial class ManagementStore
 
     private static async Task<PromptView> ReadPrompt(MySqlConnection connection, MySqlTransaction? transaction, string[] row,
         IReadOnlySet<string> hiddenKeys, CancellationToken cancellationToken)
+        => (await ReadPrompts(connection, transaction, [row], hiddenKeys, cancellationToken))[0];
+
+    /// <summary>
+    /// 把 <see cref="PromptProjection"/> 的行组装为视图：整页的标签与自定义目标范围各用一条查询读取，按行的原顺序返回。
+    /// 每个版本内标签按快照名称、标签 id 排序，目标按 target_key 排序（与逐条读取相同）。
+    /// </summary>
+    private static async Task<IReadOnlyList<PromptView>> ReadPrompts(MySqlConnection connection, MySqlTransaction? transaction,
+        IReadOnlyList<string[]> rows, IReadOnlySet<string> hiddenKeys, CancellationToken cancellationToken)
     {
-        var versionId = Guid.Parse(row[8]);
-        var tags = await Rows(connection, transaction, """
-            SELECT BIN_TO_UUID(t.id), pvt.tag_name_snapshot, t.status, t.version FROM prompt_version_tags pvt
-            JOIN tags t ON t.id = pvt.tag_id WHERE pvt.prompt_version_id = UUID_TO_BIN(@version)
-            ORDER BY pvt.tag_name_snapshot, t.id;
-            """, cancellationToken, ("@version", versionId.ToString()));
-        var groupId = string.IsNullOrEmpty(row[13]) ? (Guid?)null : Guid.Parse(row[13]);
-        var targetScope = row[14] == "custom" ? "custom" : "all";
-        IReadOnlyList<string>? targetKeys = null;
-        if (targetScope == "custom")
-            targetKeys = (await Rows(connection, transaction, """
-                SELECT target_key FROM prompt_target_scopes WHERE site_id = UUID_TO_BIN(@site) AND prompt_id = UUID_TO_BIN(@prompt)
-                ORDER BY target_key;
-                """, cancellationToken, ("@site", row[7]), ("@prompt", row[0])))
-                .Select(r => r[0]).Where(key => !hiddenKeys.Contains(key)).ToArray();
-        return new PromptView(Guid.Parse(row[0]), row[1], int.Parse(row[2]), row[3], Bool(row[4]),
-            tags.Select(t => new TagView(Guid.Parse(t[0]), t[1], t[2], uint.Parse(t[3]))).ToArray(), row[5], row[6],
-            Utc(row[9]), Utc(row[10]), NullableUtc(row[11]), uint.Parse(row[12]), groupId,
-            targetScope, targetKeys, string.IsNullOrEmpty(row[15]) ? null : row[15]);
+        if (rows.Count == 0) return [];
+        var versionIds = rows.Select(row => row[8]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+        var tagRows = await Rows(connection, transaction, $"""
+            SELECT BIN_TO_UUID(pvt.prompt_version_id), BIN_TO_UUID(t.id), pvt.tag_name_snapshot, t.status, t.version
+            FROM prompt_version_tags pvt JOIN tags t ON t.id = pvt.tag_id
+            WHERE pvt.prompt_version_id IN ({InList("@v", versionIds.Length)})
+            ORDER BY pvt.prompt_version_id, pvt.tag_name_snapshot, t.id;
+            """, cancellationToken, InParameters("@v", versionIds));
+        var tags = tagRows.ToLookup(t => Guid.Parse(t[0]), t => new TagView(Guid.Parse(t[1]), t[2], t[3], uint.Parse(t[4])));
+
+        var scopeKeys = new Dictionary<Guid, string[]>();
+        foreach (var site in rows.Where(row => row[14] == "custom").GroupBy(row => row[7], StringComparer.OrdinalIgnoreCase))
+        {
+            var promptIds = site.Select(row => row[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+            var parameters = InParameters("@p", promptIds).Append(("@site", (object?)site.Key)).ToArray();
+            var keyRows = await Rows(connection, transaction, $"""
+                SELECT BIN_TO_UUID(prompt_id), target_key FROM prompt_target_scopes
+                WHERE site_id = UUID_TO_BIN(@site) AND prompt_id IN ({InList("@p", promptIds.Length)})
+                ORDER BY prompt_id, target_key;
+                """, cancellationToken, parameters);
+            foreach (var group in keyRows.GroupBy(r => Guid.Parse(r[0])))
+                scopeKeys[group.Key] = group.Select(r => r[1]).Where(key => !hiddenKeys.Contains(key)).ToArray();
+        }
+
+        return rows.Select(row =>
+        {
+            var id = Guid.Parse(row[0]);
+            var custom = row[14] == "custom";
+            return new PromptView(id, row[1], int.Parse(row[2]), row[3], Bool(row[4]),
+                tags[Guid.Parse(row[8])].ToArray(), row[5], row[6],
+                Utc(row[9]), Utc(row[10]), NullableUtc(row[11]), uint.Parse(row[12]),
+                string.IsNullOrEmpty(row[13]) ? null : Guid.Parse(row[13]),
+                custom ? "custom" : "all", custom ? scopeKeys.GetValueOrDefault(id, []) : null,
+                string.IsNullOrEmpty(row[15]) ? null : row[15]);
+        }).ToArray();
+
+        static string InList(string prefix, int count)
+            => string.Join(", ", Enumerable.Range(0, count).Select(i => $"UUID_TO_BIN({prefix}{i})"));
+        static (string, object?)[] InParameters(string prefix, IReadOnlyList<string> values)
+            => values.Select((value, i) => ($"{prefix}{i}", (object?)value)).ToArray();
     }
 
     // Columns 14–15 come from 042; before it every prompt reads as 'all' without a creation source.
@@ -391,8 +420,8 @@ public sealed partial class ManagementStore
         var appExcluded = includeAppEligibility ? await AppExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
         var hiddenKeys = await PromptViewHiddenKeysAsync(connection, tenantId, siteId,
             rows.Take(limit).Any(row => row[14] == "custom"), cancellationToken);
-        foreach (var row in rows.Take(limit))
-            result.Add(WithAppEligibility(await ReadPrompt(connection, null, row, hiddenKeys.All, cancellationToken), appExcluded));
+        foreach (var view in await ReadPrompts(connection, null, rows.Take(limit).ToArray(), hiddenKeys.All, cancellationToken))
+            result.Add(WithAppEligibility(view, appExcluded));
         string? next = null;
         if (rows.Count > limit)
         {

@@ -214,4 +214,154 @@ public class AndroidWebNodeSqlTests
                 await AppSiteTargetsSqlTests.DeleteTenantAsync(cs, tenant);
         }
     }
+
+    /// <summary>2026-12-07 故障复验报告中由 API 判定的部分：执行截止前的回传、回传被拒、控制面短时失败、未识别虚机的探测和采集时间。</summary>
+    [AndroidWebNodeSqlFact]
+    public async Task SendsRegisteredBeforeTheExecutionLimitAreJudgedByAttemptOwnership()
+    {
+        var cs = Environment.GetEnvironmentVariable(AndroidWebNodeSqlFactAttribute.Variable)!;
+        Assert.StartsWith("jogeoai_android_web_test", new MySqlConnectionStringBuilder(cs).Database, StringComparison.Ordinal);
+        var db = new MySqlDatabase(cs);
+        var pool = new AppLeaseSqlTests.Pool(cs);
+        var web = new AndroidWebNodeStore(db, Options.Create(new AndroidWebQueueOptions()));
+        var tenant = await SeedTenantAsync(cs);
+        var (node, _) = await pool.NodeAsync("android-web-fault");
+        const string device = "emulator-fault";
+        var profile = Guid.NewGuid();
+        var binding = Guid.NewGuid();
+        var ct = CancellationToken.None;
+        try
+        {
+            await pool.BindAsync(node, device, "qwen");
+            var site = await SeedBrandAsync(cs, tenant, "android-fault-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
+            var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "故障复验题？", 1);
+            await ExecAsync(cs, """
+                INSERT INTO collector_session_profiles (id,tenant_id,platform_code,region,label,status,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@profile),UUID_TO_BIN(@tenant),'qwen','cn',@node,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
+                VALUES(UUID_TO_BIN(@b),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@node,@dev,'qwen','com.android.browser',
+                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
+                VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'qwen','qualification',JSON_ARRAY(@dev),UTC_TIMESTAMP(6));
+                """, ("@profile", profile.ToString()), ("@b", binding.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@node", node), ("@dev", device));
+            var probe = new AndroidWebProbe(binding, device, "com.android.browser", "9", "qwen", "2026-01", DateTimeOffset.UtcNow, "ready");
+            Assert.Equal("accepted", await web.ProbeAsync(node, probe, ct));
+
+            // 问题 5：节点没识别出虚机就上报 contract_invalid（占位版本 unknown），离线设备不能被写成在线，已记录的版本保留。
+            const string deviceRow = "SELECT online+0,COALESCE(detail_state,'-') FROM collector_app_devices WHERE node_id=@n AND device_id=@d;";
+            const string bindingRow = "SELECT session_state,browser_version FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@b);";
+            await pool.ExecAsync("UPDATE collector_app_devices SET online=0,detail_state='not_running',last_reported_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE node_id=@n AND device_id=@d;",
+                ("@n", node), ("@d", device));
+            Assert.Equal("accepted", await web.ProbeAsync(node, probe with
+                { BrowserVersion = "unknown", ContractVersion = "unreviewed", State = "contract_invalid", ObservedAt = DateTimeOffset.UtcNow }, ct));
+            Assert.Equal("0|not_running", await pool.RowAsync(deviceRow, ("@n", node), ("@d", device)));
+            Assert.Equal("contract_invalid|9", await pool.RowAsync(bindingRow, ("@b", binding.ToString())));
+            // 已识别虚机的探测照常把设备恢复在线。
+            Assert.Equal("accepted", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow }, ct));
+            Assert.Equal("1|ready", await pool.RowAsync(deviceRow, ("@n", node), ("@d", device)));
+
+            var source = new DomesticCollectorStore(db);
+            async Task<AndroidWebLease> SentAsync()
+            {
+                // Advance the device and quota clocks between synthetic runs instead of sleeping.
+                await pool.ExecAsync("""
+                    UPDATE collector_android_web_attempts SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 2 MINUTE WHERE binding_id=UUID_TO_BIN(@b) AND ended_at IS NOT NULL;
+                    UPDATE collector_session_profiles SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
+                    UPDATE collector_platform_dispatch_states SET last_dispatched_at=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
+                    """, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
+                await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
+                var lease = await web.LeaseAsync(node, new AndroidWebLeaseRequest(binding, device), ct);
+                Assert.NotNull(lease);
+                var action = new AndroidWebAction(binding, device, lease.LeaseVersion);
+                Assert.Equal("accepted", (await web.AdvanceAsync(node, lease.TaskId, action, "intent", ct)).Disposition);
+                Assert.Equal("accepted", (await web.AdvanceAsync(node, lease.TaskId, action, "sent", ct)).Disposition);
+                return lease;
+            }
+            Task ExpireShortLeaseAsync(Guid task) => pool.ExecAsync(
+                "UPDATE collector_tasks SET lease_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=UUID_TO_BIN(@id);", ("@id", task.ToString()));
+            const string checkRow = """
+                SELECT c.status,DATE_FORMAT(c.captured_at,'%Y-%m-%dT%H:%i:%s'),
+                  JSON_VALUE(c.result_metadata,'$.webEvidence.capturedAtSource'),
+                  COALESCE(JSON_VALUE(c.result_metadata,'$.webEvidence.rejectedCompletedAt'),'-'),
+                  (SELECT COUNT(*) FROM citations ci WHERE ci.check_id=c.id)
+                FROM visibility_checks c WHERE c.id=UUID_TO_BIN(@ch);
+                """;
+            string[] links = ["https://news.example.com/a", "https://example.org/b"];
+            var citations = links.Select((url, i) => new CollectorCitationInput(url, null, i + 1)).ToArray();
+
+            // 问题 2、3、6：短租约过期、执行截止未到，页面声明 1 个来源但读到 2 个有效链接，5 分钟前取得的回答此时才回传。
+            var late = await SentAsync();
+            await ExpireShortLeaseAsync(late.TaskId);
+            await pool.ExecAsync("UPDATE collector_android_web_attempts SET lease_started_at=UTC_TIMESTAMP(6)-INTERVAL 10 MINUTE WHERE task_id=UUID_TO_BIN(@id);",
+                ("@id", late.TaskId.ToString()));
+            var heartbeat = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                web.AdvanceAsync(node, late.TaskId, new AndroidWebAction(binding, device, late.LeaseVersion, LeaseSeconds: 60), "heartbeat", ct));
+            Assert.Equal(409, heartbeat.StatusCode);
+            var capturedAt = DateTimeOffset.UtcNow.AddMinutes(-5);
+            capturedAt = new DateTimeOffset(capturedAt.Ticks - capturedAt.Ticks % TimeSpan.TicksPerSecond, TimeSpan.Zero);
+            var partial = new AndroidWebResult(binding, device, late.LeaseVersion, "late-" + late.TaskId, "延迟回传的完整回答", citations, "partial",
+                CompletedAt: capturedAt, ReportedCitationCount: 1);
+            var complete = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                web.ResultAsync(node, late.TaskId, partial with { SourceStatus = "complete" }, ct));
+            Assert.Equal(400, complete.StatusCode);
+            var accepted = await web.ResultAsync(node, late.TaskId, partial, ct);
+            Assert.Equal(CollectorResultDisposition.Accepted, accepted.Disposition);
+            Assert.Equal(late.CheckId, accepted.CheckId);
+            var expected = $"succeeded|{capturedAt:yyyy-MM-ddTHH:mm:ss}|node|-|2";
+            Assert.Equal(expected, await pool.RowAsync(checkRow, ("@ch", late.CheckId.ToString())));
+            Assert.Equal("1", await pool.RowAsync("SELECT JSON_VALUE(result_metadata,'$.webEvidence.reportedCitationCount') FROM visibility_checks WHERE id=UUID_TO_BIN(@ch);",
+                ("@ch", late.CheckId.ToString())));
+            // 同键重放（采集时间不同也不改写）仍只有一条回答。
+            var replay = await web.ResultAsync(node, late.TaskId, partial with { CompletedAt = DateTimeOffset.UtcNow }, ct);
+            Assert.Equal((CollectorResultDisposition.Duplicate, CollectorResultDisposition.Accepted), (replay.Disposition, replay.OriginalDisposition));
+            Assert.Equal(expected, await pool.RowAsync(checkRow, ("@ch", late.CheckId.ToString())));
+            Assert.Equal("succeeded", await pool.RowAsync("SELECT status FROM collector_tasks WHERE id=UUID_TO_BIN(@id);", ("@id", late.TaskId.ToString())));
+
+            // 问题 4：/sent 之后控制面短时失败，旧节点上报 node_request_failed。尝试保持可恢复，原设备恢复后回答入库。
+            var flaky = await SentAsync();
+            var flakyAction = new AndroidWebAction(binding, device, flaky.LeaseVersion);
+            var ack = await web.AdvanceAsync(node, flaky.TaskId, flakyAction with { Code = "node_request_failed", Phase = "read", SendState = "sent" }, "fail", ct);
+            Assert.False(ack.AttemptEnded);
+            var restored = await web.LeaseAsync(node, new AndroidWebLeaseRequest(binding, device, RecoveryTaskId: flaky.TaskId, RecoveryLeaseVersion: flaky.LeaseVersion), ct);
+            Assert.NotNull(restored);
+            Assert.True(restored.RecoveryOnly);
+            Assert.Equal("duplicate", (await web.AdvanceAsync(node, flaky.TaskId, flakyAction, "sent", ct)).Disposition);
+            // 节点时钟偏到一小时后：照常接受，采集时间回退为接收时间并留下审计。
+            var future = DateTimeOffset.UtcNow.AddHours(1);
+            var recovered = await web.ResultAsync(node, flaky.TaskId, new AndroidWebResult(binding, device, flaky.LeaseVersion, "flaky-" + flaky.TaskId,
+                "恢复后读到的回答", [], "empty", CompletedAt: future), ct);
+            Assert.Equal(CollectorResultDisposition.Accepted, recovered.Disposition);
+            var row = (await pool.RowAsync(checkRow, ("@ch", flaky.CheckId.ToString()))).Split('|');
+            Assert.Equal(("succeeded", "received", "0"), (row[0], row[2], row[4]));
+            Assert.InRange(DateTime.Parse(row[1], System.Globalization.CultureInfo.InvariantCulture), DateTime.UtcNow.AddMinutes(-1), DateTime.UtcNow.AddSeconds(5));
+            Assert.StartsWith(future.ToString("yyyy-MM-ddTHH:mm:ss", System.Globalization.CultureInfo.InvariantCulture), row[3], StringComparison.Ordinal);
+
+            // 问题 3：短租约过期后节点上报回传被拒，尝试结束、检查失败，绑定不再被占住。
+            var rejected = await SentAsync();
+            await ExpireShortLeaseAsync(rejected.TaskId);
+            var rejectAck = await web.AdvanceAsync(node, rejected.TaskId, new AndroidWebAction(binding, device, rejected.LeaseVersion,
+                Code: "result_rejected", Phase: "upload", SendState: "sent"), "fail", ct);
+            Assert.True(rejectAck.AttemptEnded);
+            Assert.Equal("terminal_failed|WEB_ANDROID_FAILED|upload|result_rejected", await pool.RowAsync("""
+                SELECT q.status,q.last_error_code,a.failure_phase,a.failure_code FROM collector_tasks q
+                JOIN collector_android_web_attempts a ON a.task_id=q.id AND a.lease_version=q.lease_version WHERE q.id=UUID_TO_BIN(@id);
+                """, ("@id", rejected.TaskId.ToString())));
+            Assert.Equal("failed", await pool.RowAsync("SELECT status FROM visibility_checks WHERE id=UUID_TO_BIN(@ch);", ("@ch", rejected.CheckId.ToString())));
+            Assert.NotNull(await SentAsync());
+        }
+        finally
+        {
+            await ExecAsync(cs, """
+                DELETE FROM collector_android_web_attempts WHERE node_id=@n;
+                DELETE FROM collector_android_web_bindings WHERE node_id=@n;
+                DELETE FROM collector_app_events WHERE node_id=@n;
+                DELETE FROM collector_app_bindings WHERE node_id=@n;
+                DELETE FROM collector_app_devices WHERE node_id=@n;
+                DELETE FROM collector_app_nodes WHERE node_id=@n;
+                """, ("@n", node));
+            if (await pool.CountAsync("SELECT COUNT(*) FROM collector_session_health_events WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString())) == 0)
+                await AppSiteTargetsSqlTests.DeleteTenantAsync(cs, tenant);
+        }
+    }
 }

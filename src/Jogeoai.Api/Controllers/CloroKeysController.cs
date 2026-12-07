@@ -1,53 +1,34 @@
-using System.Text.Json;
-using System.Text.Json.Serialization;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Jogeoai.Providers.Abstractions;
-using Jogeoai.Providers.Cloro;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
 /// 系统管理员管理 Cloro 多账号 API Key 池。一条记录代表一个 Cloro 账号（组织）及其唯一 key；
 /// 同一组织的多个 key 共享余额，请勿把它们录成多个账号。任何响应都只返回 key 后 4 位。
 /// </summary>
-[ApiController]
-[Route("api/v1/providers/cloro")]
+[ApiController, Route("api/v1/providers/cloro")]
 public sealed class CloroKeysController(
     ICloroKeyAdminStore store,
     ICloroKeyPool pool,
     ICloroCreditsClient creditsClient,
     CloroKeyCreditsRefresher refresher,
-    IResearchStore adminStore) : ControllerBase
+    IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出 Cloro 账号及其状态、余额、重置时间和在途任务数；默认不含已归档账号。</summary>
     /// <param name="includeArchived">是否包含已归档账号。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("keys")]
-    [ProducesResponseType(typeof(IReadOnlyList<CloroKeyView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("keys"), ProducesResponseType<IReadOnlyList<CloroKeyView>>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(503)]
     public async Task<ActionResult<IReadOnlyList<CloroKeyView>>> List([FromQuery] bool includeArchived = false,
         CancellationToken cancellationToken = default)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListAsync(includeArchived, cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.ListAsync(includeArchived, cancellationToken));
     }
 
     /// <summary>录入一个 Cloro 账号；默认先调用 Cloro 余额接口校验 key，401 拒绝保存。</summary>
     /// <param name="request">账号名称、API Key、优先级、启用开关和是否跳过校验。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("keys")]
-    [ProducesResponseType(typeof(CloroKeyView), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status502BadGateway)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("keys"), ProducesResponseType<CloroKeyView>(201), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(409), ProducesResponseType(502), ProducesResponseType(503)]
     public async Task<ActionResult<CloroKeyView>> Create([FromBody] CreateCloroKeyRequest request, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
@@ -70,9 +51,7 @@ public sealed class CloroKeysController(
             {
                 try { credits = await creditsClient.GetCreditsAsync(new CloroKeyLease(Guid.Empty, label, key, CloroKeyFormat.Hint(key)), cancellationToken); }
                 catch (CloroProviderException exception) when (exception.Code == "CLORO_KEY_INVALID")
-                {
-                    return Error(StatusCodes.Status400BadRequest, "CLORO_KEY_INVALID", "Cloro 拒绝了该 API Key，未保存。");
-                }
+                { return Error(StatusCodes.Status400BadRequest, "CLORO_KEY_INVALID", "Cloro 拒绝了该 API Key，未保存。"); }
                 catch (CloroProviderException exception) when (exception.Code == "CLORO_NOT_CONFIGURED")
                 {
                     return Error(StatusCodes.Status503ServiceUnavailable, "CLORO_NOT_CONFIGURED",
@@ -100,13 +79,8 @@ public sealed class CloroKeysController(
     /// <param name="id">key 池记录标识。</param>
     /// <param name="request">需要修改的字段；不接受 apiKey。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPatch("keys/{id:guid}")]
-    [ProducesResponseType(typeof(CloroKeyView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [HttpPatch("keys/{id:guid}"), ProducesResponseType<CloroKeyView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409)]
     public async Task<ActionResult<CloroKeyView>> Update(Guid id, [FromBody] UpdateCloroKeyRequest request,
         CancellationToken cancellationToken)
     {
@@ -128,42 +102,32 @@ public sealed class CloroKeysController(
     /// <summary>软归档账号；仍有已提交、未终态的任务引用该 key 时返回 409 和在途任务数。</summary>
     /// <param name="id">key 池记录标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpDelete("keys/{id:guid}")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [HttpDelete("keys/{id:guid}"), ProducesResponseType(204), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404)]
+    [ProducesResponseType(409)]
     public async Task<IActionResult> Archive(Guid id, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
+        return await Execute(async () => await store.ArchiveAsync(id, cancellationToken) switch
         {
-            var result = await store.ArchiveAsync(id, cancellationToken);
-            if (result is null) return NotFoundError();
-            if (!result.Archived)
-                return StatusCode(StatusCodes.Status409Conflict, new
+            null => NotFoundError(),
+            { Archived: false } result => StatusCode(StatusCodes.Status409Conflict, new
+            {
+                error = new
                 {
-                    error = new
-                    {
-                        code = "CLORO_KEY_IN_USE",
-                        message = $"仍有 {result.InFlightTaskCount} 个在途任务使用该 key，请先停用并等待任务结束。",
-                        inFlightTaskCount = result.InFlightTaskCount,
-                    },
-                });
-            return NoContent();
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
+                    code = "CLORO_KEY_IN_USE",
+                    message = $"仍有 {result.InFlightTaskCount} 个在途任务使用该 key，请先停用并等待任务结束。",
+                    inFlightTaskCount = result.InFlightTaskCount,
+                },
+            }),
+            _ => NoContent(),
+        });
     }
 
     /// <summary>同步刷新单个账号的余额，返回更新后的视图；查询失败时视图中的 lastErrorCode 记录原因。</summary>
     /// <param name="id">key 池记录标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("keys/{id:guid}/refresh-credits")]
-    [ProducesResponseType(typeof(CloroKeyView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [HttpPost("keys/{id:guid}/refresh-credits"), ProducesResponseType<CloroKeyView>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404)]
     public async Task<ActionResult<CloroKeyView>> RefreshCredits(Guid id, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
@@ -180,39 +144,28 @@ public sealed class CloroKeysController(
 
     /// <summary>串行刷新所有启用、未归档账号的余额，返回更新后的账号列表。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("keys/refresh-credits")]
-    [ProducesResponseType(typeof(IReadOnlyList<CloroKeyView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
+    [HttpPost("keys/refresh-credits"), ProducesResponseType<IReadOnlyList<CloroKeyView>>(200), ProducesResponseType(401), ProducesResponseType(403)]
     public async Task<ActionResult<IReadOnlyList<CloroKeyView>>> RefreshAllCredits(CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
+        return await Query(async () =>
         {
             foreach (var key in await pool.ListRefreshDueAsync(TimeSpan.Zero, cancellationToken))
                 await refresher.RefreshAsync(key, cancellationToken);
-            return Ok(await store.ListAsync(false, cancellationToken));
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
+            return await store.ListAsync(false, cancellationToken);
+        });
     }
 
     /// <summary>key 池概览：账号数、可用数、耗尽数、冷却数、无效数、已知总余额、最早重置与恢复时间、池状态。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("pool")]
-    [ProducesResponseType(typeof(CloroKeyPoolSummary), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("pool"), ProducesResponseType<CloroKeyPoolSummary>(200), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(503)]
     public async Task<ActionResult<CloroKeyPoolSummary>> Pool(CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.GetSummaryAsync(cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.GetSummaryAsync(cancellationToken));
     }
 
     private ObjectResult NotFoundError() => Error(StatusCodes.Status404NotFound, "RESOURCE_NOT_FOUND", "Cloro 账号不存在或已归档。");
-    private ObjectResult Error(CollectorStoreException exception) => Error(exception.StatusCode, exception.Code, exception.Message);
-    private ObjectResult Error(int status, string code, string message) => StatusCode(status, new { error = new { code, message } });
 }
 
 /// <summary>录入 Cloro 账号的请求体；key 只保存，不会在任何响应中返回。</summary>

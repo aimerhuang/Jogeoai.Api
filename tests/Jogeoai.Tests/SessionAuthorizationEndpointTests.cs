@@ -205,6 +205,7 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         { "POST", "/api/v1/sites/{site}/tags" },
         { "POST", "/api/v1/sites/{site}/analysis-jobs" },
         { "GET", "/api/v1/sites/{site}/analytics/overview" },
+        { "GET", "/api/v1/sites/{site}/monitoring/task-status" },
         { "POST", "/api/v1/sites/{site}/brand-research" },
         { "POST", "/api/v1/sites/{site}/brand-research/{guid}/cancel" },
         { "POST", "/api/v1/onboarding/brands/{site}/complete" },

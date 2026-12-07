@@ -1,7 +1,3 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -13,22 +9,16 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">模型可见性存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
-[ApiController]
-[Route("api/v1/admin/model-visibility")]
-public sealed class ModelVisibilityController(IModelVisibilityStore store, IResearchStore adminStore) : ControllerBase
+[ApiController, Route("api/v1/admin/model-visibility")]
+public sealed class ModelVisibilityController(IModelVisibilityStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出 13 个采集模型的可见性：分组、顺序、是否启用、最后修改人与时间，以及已启用该模型目标的活动品牌数。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet]
-    [ProducesResponseType(typeof(ModelVisibilityListView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet, ProducesResponseType<ModelVisibilityListView>(200), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(503)]
     public async Task<ActionResult<ModelVisibilityListView>> List(CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListAsync(cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.ListAsync(cancellationToken));
     }
 
     /// <summary>
@@ -38,14 +28,8 @@ public sealed class ModelVisibilityController(IModelVisibilityStore store, IRese
     /// <param name="engine">引擎代码，如 ernie、doubao、chatgpt。</param>
     /// <param name="request">是否启用，以及可选的预期最后修改时间。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("{engine}")]
-    [ProducesResponseType(typeof(ModelVisibilityView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("{engine}"), ProducesResponseType<ModelVisibilityView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public async Task<ActionResult<ModelVisibilityView>> Update(string engine, [FromBody] ModelVisibilityUpdateRequest request,
         CancellationToken cancellationToken)
     {
@@ -54,10 +38,8 @@ public sealed class ModelVisibilityController(IModelVisibilityStore store, IRese
             return BadRequest(new { error = new { code = "INVALID_REQUEST", message = "请求体不能为空。" } });
         if (ModelCatalog.TryGet(engine) is null)
             return NotFound(new { error = new { code = ModelVisibilityRules.ModelNotFoundCode, message = "模型不存在。" } });
-        try { return Ok(await store.SetAsync(engine, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.SetAsync(engine, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken));
     }
 
     private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
-    private ObjectResult Error(CollectorStoreException exception) => StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception));
 }

@@ -1,15 +1,8 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Jogeoai.Infrastructure;
-using Microsoft.AspNetCore.Mvc;
-using MySqlConnector;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>系统管理员查看品牌的安卓网页采集能力并管理试点资格。</summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/web-collection")]
-public sealed class AndroidWebAdminController(AndroidWebAdminStore store, IResearchStore adminStore, TenantContextResolver tenantContext) : ControllerBase
+[ApiController, Route("api/v1/sites/{siteId:guid}/web-collection")]
+public sealed class AndroidWebAdminController(AndroidWebAdminStore store, IResearchStore adminStore, TenantContextResolver tenantContext) : JogeoaiController
 {
     /// <summary>建单前查询当前版本能力、各站可用绑定数和所选检查的预计开始／完成时间。只读，不计费。</summary>
     /// <param name="siteId">当前租户的品牌。</param>
@@ -67,15 +60,14 @@ public sealed class AndroidWebAdminController(AndroidWebAdminStore store, IResea
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, ct) is { } failure) return failure;
         try { await store.ResetCircuit(platform, ct); return NoContent(); }
-        catch (CollectorStoreException e) { return Failure(e); }
-        catch (MySqlException e) when (e.Number == 1146) { return StatusCode(503, new { error = new { code = "WEB_ANDROID_SCHEMA_REQUIRED", message = "请先执行迁移 067。" } }); }
+        catch (CollectorStoreException e) { return Error(e); }
+        catch (MySqlException e) when (e.Number == 1146) { return Error(503, "WEB_ANDROID_SCHEMA_REQUIRED", "请先执行迁移 067。"); }
     }
 
     private async Task<ActionResult<T>> Run<T>(Func<Guid, Task<T>> action, CancellationToken ct)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, ct) is { } failure) return failure;
         try { return Ok(await action(tenantContext.Resolve(HttpContext))); }
-        catch (CollectorStoreException e) { return Failure(e); }
+        catch (CollectorStoreException e) { return Error(e); }
     }
-    private ObjectResult Failure(CollectorStoreException e) => StatusCode(e.StatusCode, new { error = new { code = e.Code, message = e.Message } });
 }

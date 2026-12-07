@@ -1,9 +1,3 @@
-using Microsoft.AspNetCore.Mvc.ModelBinding;
-using Jogeoai.Api.Blog;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -13,9 +7,8 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">官网文章存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
-[ApiController]
-[Route("api/v1/admin/blog-articles")]
-public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore adminStore) : ControllerBase
+[ApiController, Route("api/v1/admin/blog-articles")]
+public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>文章列表：按更新时间倒序，可按状态筛选，游标分页（items / nextCursor）。</summary>
     /// <param name="categoryId">可选分类标识。</param>
@@ -23,12 +16,8 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// <param name="cursor">上一页返回的 nextCursor。</param>
     /// <param name="limit">每页条数，1–100，默认 20。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet]
-    [ProducesResponseType(typeof(CursorPage<BlogArticleListItem>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet, ProducesResponseType<CursorPage<BlogArticleListItem>>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(503)]
     public Task<ActionResult<CursorPage<BlogArticleListItem>>> List([FromQuery] BlogArticleStatus? status, [FromQuery] string? cursor,
         [FromQuery] int limit = 20, CancellationToken cancellationToken = default, [FromQuery] Guid? categoryId = null)
         => Execute(() => store.ListAsync(status, cursor, limit, cancellationToken, categoryId), cancellationToken);
@@ -36,12 +25,8 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// <summary>文章详情（编辑页）；不存在时 404 BLOG_ARTICLE_NOT_FOUND。</summary>
     /// <param name="id">文章标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("{id:guid}")]
-    [ProducesResponseType(typeof(BlogArticleView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("{id:guid}"), ProducesResponseType<BlogArticleView>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404), ProducesResponseType(503)]
     public Task<ActionResult<BlogArticleView>> Get(Guid id, CancellationToken cancellationToken)
         => Execute(() => store.GetAsync(id, cancellationToken), cancellationToken);
 
@@ -51,19 +36,10 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// </summary>
     /// <param name="request">文章内容。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost]
-    [ProducesResponseType(typeof(BlogArticleView), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<ActionResult<BlogArticleView>> Create([FromBody] BlogArticleSaveRequest request, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return StatusCode(StatusCodes.Status201Created, await store.CreateAsync(request, Actor(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+    [HttpPost, ProducesResponseType<BlogArticleView>(201), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(409), ProducesResponseType(503)]
+    public Task<ActionResult<BlogArticleView>> Create([FromBody] BlogArticleSaveRequest request, CancellationToken cancellationToken)
+        => Execute(() => store.CreateAsync(request, Actor(), cancellationToken), cancellationToken, StatusCodes.Status201Created);
 
     /// <summary>
     /// 保存文章（不改变状态）。发布过的文章不能修改 slug（400 BLOG_SLUG_LOCKED）；已发布文章摘要与正文不能为空；
@@ -72,14 +48,8 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// <param name="id">文章标识。</param>
     /// <param name="request">文章内容。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("{id:guid}")]
-    [ProducesResponseType(typeof(BlogArticleView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("{id:guid}"), ProducesResponseType<BlogArticleView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public Task<ActionResult<BlogArticleView>> Update(Guid id, [FromBody] BlogArticleSaveRequest request, CancellationToken cancellationToken)
         => Execute(() => store.UpdateAsync(id, request, Actor(), cancellationToken), cancellationToken);
 
@@ -87,14 +57,8 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// <param name="id">文章标识。</param>
     /// <param name="request">可选并发检查。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("{id:guid}/publish")]
-    [ProducesResponseType(typeof(BlogArticleView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("{id:guid}/publish"), ProducesResponseType<BlogArticleView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public Task<ActionResult<BlogArticleView>> Publish(Guid id, [FromBody] BlogArticleStateRequest? request, CancellationToken cancellationToken)
         => Execute(() => store.PublishAsync(id, request?.ExpectedUpdatedAt, Actor(), cancellationToken), cancellationToken);
 
@@ -102,35 +66,24 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// <param name="id">文章标识。</param>
     /// <param name="request">可选并发检查。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("{id:guid}/unpublish")]
-    [ProducesResponseType(typeof(BlogArticleView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("{id:guid}/unpublish"), ProducesResponseType<BlogArticleView>(200), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public Task<ActionResult<BlogArticleView>> Unpublish(Guid id, [FromBody] BlogArticleStateRequest? request, CancellationToken cancellationToken)
         => Execute(() => store.UnpublishAsync(id, request?.ExpectedUpdatedAt, Actor(), cancellationToken), cancellationToken);
 
     /// <summary>删除草稿（物理删除）。已发布或已下线的文章 409 BLOG_ARTICLE_INVALID_STATE。</summary>
     /// <param name="id">文章标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpDelete("{id:guid}")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpDelete("{id:guid}"), ProducesResponseType(204), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404)]
+    [ProducesResponseType(409), ProducesResponseType(503)]
     public async Task<IActionResult> Delete(Guid id, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
+        return await Execute(async () =>
         {
             await store.DeleteAsync(id, cancellationToken);
             return NoContent();
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        });
     }
 
     /// <summary>
@@ -139,23 +92,13 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
     /// </summary>
     /// <param name="file">图片文件。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("images")]
-    [SystemAdministratorBeforeBinding]
-    [BlogUploadLimit(video: false, Order = -2100)]
-    [Consumes("multipart/form-data")]
+    [HttpPost("images"), SystemAdministratorBeforeBinding, BlogUploadLimit(video: false, Order = -2100), Consumes("multipart/form-data")]
     [RequestSizeLimit(BlogArticleRules.GifMaxBytes + 1024 * 1024)]
-    [RequestFormLimits(MultipartBodyLengthLimit = BlogArticleRules.GifMaxBytes + 1024 * 1024)]
-    [ProducesResponseType(typeof(BlogImageUploadResult), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status413PayloadTooLarge)]
-    [ProducesResponseType(StatusCodes.Status415UnsupportedMediaType)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<ActionResult<BlogImageUploadResult>> UploadImage(IFormFile? file, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
+    [RequestFormLimits(MultipartBodyLengthLimit = BlogArticleRules.GifMaxBytes + 1024 * 1024), ProducesResponseType<BlogImageUploadResult>(201)]
+    [ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(413), ProducesResponseType(415)]
+    [ProducesResponseType(503)]
+    public Task<ActionResult<BlogImageUploadResult>> UploadImage(IFormFile? file, CancellationToken cancellationToken)
+        => Execute(async () =>
         {
             // multipart 限制还包括边界与普通字段。实际图片的类型与对应上限均由 Store 校验。
             if (file?.Length > BlogArticleRules.GifMaxBytes + 1024 * 1024)
@@ -163,50 +106,33 @@ public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore
             await using var input = file?.OpenReadStream() ?? Stream.Null;
             var content = new byte[file?.Length ?? 0];
             await input.ReadExactlyAsync(content, cancellationToken);
-            var result = await store.UploadImageAsync(content, Actor(), cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, result);
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+            return await store.UploadImageAsync(content, Actor(), cancellationToken);
+        }, cancellationToken, StatusCodes.Status201Created);
 
     /// <summary>上传官网文章视频。按文件头识别 MP4 或 WebM，单个文件最大 100 MB，成功时返回站内视频地址。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <param name="form">视频文件（必填）与可选的宽、高、时长。</param>
-    [HttpPost("videos")]
-    [SystemAdministratorBeforeBinding]
-    [BlogUploadLimit(video: true, Order = -2100)]
-    [Consumes("multipart/form-data")]
+    [HttpPost("videos"), SystemAdministratorBeforeBinding, BlogUploadLimit(video: true, Order = -2100), Consumes("multipart/form-data")]
     [RequestSizeLimit(BlogArticleRules.VideoMaxBytes + 1024 * 1024)]
-    [RequestFormLimits(MultipartBodyLengthLimit = BlogArticleRules.VideoMaxBytes + 1024 * 1024)]
-    [ProducesResponseType(typeof(BlogVideoUploadResult), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status413PayloadTooLarge)]
-    [ProducesResponseType(StatusCodes.Status415UnsupportedMediaType)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<ActionResult<BlogVideoUploadResult>> UploadVideo(CancellationToken cancellationToken, [FromForm] BlogVideoUploadForm form)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
+    [RequestFormLimits(MultipartBodyLengthLimit = BlogArticleRules.VideoMaxBytes + 1024 * 1024), ProducesResponseType<BlogVideoUploadResult>(201)]
+    [ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(413), ProducesResponseType(415)]
+    [ProducesResponseType(503)]
+    public Task<ActionResult<BlogVideoUploadResult>> UploadVideo(CancellationToken cancellationToken, [FromForm] BlogVideoUploadForm form)
+        => Execute(async () =>
         {
             await using var input = form.File.OpenReadStream();
-            var result = await store.UploadVideoAsync(input, form.File.Length, form.Width, form.Height, form.DurationSeconds, Actor(), cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, result);
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+            return await store.UploadVideoAsync(input, form.File.Length, form.Width, form.Height, form.DurationSeconds, Actor(), cancellationToken);
+        }, cancellationToken, StatusCodes.Status201Created);
 
-    private async Task<ActionResult<T>> Execute<T>(Func<Task<T>> action, CancellationToken cancellationToken)
+    // 先校验系统管理员；成功时 200 用 Ok，其他状态码用 StatusCode。
+    private async Task<ActionResult<T>> Execute<T>(Func<Task<T>> action, CancellationToken cancellationToken, int status = StatusCodes.Status200OK)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await action()); }
+        try { return status == StatusCodes.Status200OK ? Ok(await action()) : StatusCode(status, await action()); }
         catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
-    private ObjectResult Error(CollectorStoreException exception) => StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception));
-
 }
 
 /// <summary>官网视频上传的 multipart 表单。</summary>

@@ -1,12 +1,3 @@
-using System.Globalization;
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Jogeoai.Infrastructure;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -14,11 +5,9 @@ namespace Jogeoai.Api.Controllers;
 /// 登录按账号（规范化邮箱）统计连续失败：达到阈值（默认 30 次）后锁定 1、2、4、8、15 分钟（上限 15 分钟），
 /// 锁定期内返回 429 <c>RATE_LIMITED</c> 并附 <c>Retry-After</c>；不按 IP 限流。依赖迁移 045，未执行时登录返回 503。
 /// </summary>
-[ApiController]
-[Route("api/v1/auth")]
-[ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+[ApiController, Route("api/v1/auth"), ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 public sealed class AuthController(IIdentityStore identityStore, IHostEnvironment environment,
-    ILoginThrottleStore loginThrottle, TimeProvider timeProvider, ILogger<AuthController> logger) : ControllerBase
+    ILoginThrottleStore loginThrottle, TimeProvider timeProvider, ILogger<AuthController> logger) : JogeoaiController
 {
     /// <summary>浏览器会话 Cookie 名称。</summary>
     public const string CookieName = "jogeoai_session";
@@ -35,19 +24,11 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
     /// <summary>向注册邮箱发送 6 位验证码，有效期 10 分钟，同一邮箱间隔至少 60 秒。</summary>
     /// <param name="request">待注册邮箱。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("register/email-code")]
-    [AllowAnonymous]
-    [EnableRateLimiting("registration-email")]
-    [ProducesResponseType(typeof(RegistrationCodeSentView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("register/email-code"), AllowAnonymous, EnableRateLimiting("registration-email"), ProducesResponseType<RegistrationCodeSentView>(200)]
+    [ProducesResponseType(429), ProducesResponseType(503)]
     public async Task<ActionResult<RegistrationCodeSentView>> SendCode([FromBody] SendRegistrationCodeRequest request,
         CancellationToken cancellationToken)
-    {
-        try { return Ok(await identityStore.SendRegistrationCodeAsync(request, cancellationToken)); }
-        catch (CollectorStoreException exception)
-        { return StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } }); }
-    }
+        => await Query(() => identityStore.SendRegistrationCodeAsync(request, cancellationToken));
 
     /// <summary>验证邮件验证码后创建用户、初始团队和服务端会话。</summary>
     /// <param name="request">邮箱、密码、邮件验证码和显示名称。</param>
@@ -59,12 +40,8 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
     /// <response code="201">注册成功，会话按投递方式返回。</response>
     /// <response code="400">邮箱、密码或验证码无效，或投递方式不是 cookie / token（INVALID_SESSION_DELIVERY）。</response>
     /// <response code="409">邮箱已注册（EMAIL_ALREADY_REGISTERED）。</response>
-    [HttpPost("register")]
-    [AllowAnonymous]
-    [EnableRateLimiting("registration")]
-    [ProducesResponseType(typeof(AuthSessionView), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [HttpPost("register"), AllowAnonymous, EnableRateLimiting("registration"), ProducesResponseType<AuthSessionView>(201), ProducesResponseType(400)]
+    [ProducesResponseType(409)]
     public async Task<ActionResult<AuthSessionView>> Register([FromBody] RegisterRequest request,
         [FromHeader(Name = SessionDeliveryHeader)] string? sessionDelivery,
         CancellationToken cancellationToken)
@@ -75,10 +52,7 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
             var result = await identityStore.RegisterAsync(request, Metadata(), cancellationToken);
             return StatusCode(StatusCodes.Status201Created, Deliver(result, delivery));
         }
-        catch (CollectorStoreException exception)
-        {
-            return StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } });
-        }
+        catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     /// <summary>
@@ -96,13 +70,8 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
     /// <response code="401">邮箱或密码不正确（INVALID_CREDENTIALS），不区分账号是否存在。</response>
     /// <response code="429">该账号连续失败次数过多，处于锁定期（RATE_LIMITED）；<c>Retry-After</c> 给出剩余秒数。</response>
     /// <response code="503">迁移 045 尚未部署（AUTH_THROTTLE_SCHEMA_NOT_MIGRATED）或鉴权迁移缺失，暂时无法登录。</response>
-    [HttpPost("login")]
-    [AllowAnonymous]
-    [ProducesResponseType(typeof(AuthSessionView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPost("login"), AllowAnonymous, ProducesResponseType<AuthSessionView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(429), ProducesResponseType(503)]
     public async Task<ActionResult<AuthSessionView>> Login([FromBody] LoginRequest request,
         [FromHeader(Name = SessionDeliveryHeader)] string? sessionDelivery,
         CancellationToken cancellationToken)
@@ -116,8 +85,7 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
             {
                 LogRejected("account_locked", accountHash);
                 Response.Headers.RetryAfter = decision.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
-                return StatusCode(StatusCodes.Status429TooManyRequests,
-                    new { error = new { code = "RATE_LIMITED", message = "登录尝试过于频繁，请稍后再试。" } });
+                return Error(StatusCodes.Status429TooManyRequests, "RATE_LIMITED", "登录尝试过于频繁，请稍后再试。");
             }
 
             var result = await identityStore.LoginAsync(request, Metadata(), cancellationToken);
@@ -140,38 +108,23 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
             }
             return Ok(Deliver(result, delivery));
         }
-        catch (CollectorStoreException exception)
-        {
-            return StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } });
-        }
+        catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     /// <summary>撤销当前会话并清除浏览器 Cookie。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("logout")]
-    [AllowAnonymous]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    public async Task<IActionResult> Logout(CancellationToken cancellationToken)
+    [HttpPost("logout"), AllowAnonymous, ProducesResponseType(204)]
+    public Task<IActionResult> Logout(CancellationToken cancellationToken) => Execute(async () =>
     {
-        try
-        {
-            var token = SessionAuthenticationMiddleware.ReadToken(HttpContext);
-            if (token is not null) await identityStore.RevokeSessionAsync(token, cancellationToken);
-            Response.Cookies.Delete(CookieName, CookieOptions());
-            return NoContent();
-        }
-        catch (CollectorStoreException exception)
-        {
-            return StatusCode(exception.StatusCode,
-                new { error = new { code = exception.Code, message = exception.Message } });
-        }
-    }
+        var token = SessionAuthenticationMiddleware.ReadToken(HttpContext);
+        if (token is not null) await identityStore.RevokeSessionAsync(token, cancellationToken);
+        Response.Cookies.Delete(CookieName, CookieOptions());
+        return NoContent();
+    });
 
     /// <summary>读取当前会话用户及其有效租户成员关系。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("me")]
-    [ProducesResponseType(typeof(AuthUserView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
+    [HttpGet("me"), ProducesResponseType<AuthUserView>(200), ProducesResponseType(401)]
     public IActionResult Me(CancellationToken cancellationToken)
     {
         _ = cancellationToken;
@@ -181,11 +134,7 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
             : Ok(context.User);
     }
 
-    private enum SessionDelivery
-    {
-        Cookie,
-        Token
-    }
+    private enum SessionDelivery { Cookie, Token }
 
     private static bool TryParseDelivery(string? value, out SessionDelivery delivery)
     {
@@ -214,10 +163,7 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
     private async Task RevokeUndeliveredSessionAsync(AuthSessionView result, string accountHash)
     {
         if (result.SessionToken is not { } token) return;
-        try
-        {
-            await identityStore.RevokeSessionAsync(token, CancellationToken.None);
-        }
+        try { await identityStore.RevokeSessionAsync(token, CancellationToken.None); }
         catch (Exception exception)
         {
             // 撤销失败不掩盖原错误；令牌未交付且库内只存哈希，会话到期后自然失效。日志不含令牌与邮箱。

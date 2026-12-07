@@ -126,6 +126,85 @@ public sealed class MonitoringAnswerApiTests
         AssertError(await controller.MonitoringModels(Site, CancellationToken.None), 400, "INVALID_FILTER");
     }
 
+    [Fact]
+    public async Task TaskStatusWithoutScopeUsesTheAllSourcesDefaults()
+    {
+        var view = CollectionTaskStatusRules.Compose(DateTimeOffset.UnixEpoch, 1, 0, 0, 0, 0, 0, 0, 0);
+        var controller = Controller("?engine=doubao&from=2026-12-01T00:00:00Z&to=2026-12-07T00:00:00Z&timeZone=UTC", (method, args) =>
+        {
+            Assert.Equal(nameof(IAnalyticsQueryStore.MonitoringTaskStatusAsync), method.Name);
+            Assert.Equal(Tenant, args[0]);
+            Assert.Equal(Site, args[1]);
+            var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
+            Assert.Null(filter.CollectionScope);
+            Assert.Equal(AnalyticsSourceDefaults.Providers, filter.Providers);
+            Assert.Equal(AnalyticsSourceDefaults.CaptureModes, filter.CaptureModes);
+            Assert.Equal(AnalyticsSourceDefaults.EvidenceClasses, filter.EvidenceClasses);
+            Assert.Equal(new[] { "doubao" }, filter.Engines);
+            Assert.Equal("UTC", filter.TimeZone);
+            return Task.FromResult(view);
+        });
+
+        var result = Assert.IsType<ObjectResult>(await controller.MonitoringTaskStatus(Site, CancellationToken.None));
+        Assert.Equal(200, result.StatusCode);
+        Assert.Same(view, result.Value);
+    }
+
+    [Fact]
+    public async Task TaskStatusWithExplicitScopeKeepsTheRecordsListSources()
+    {
+        var view = CollectionTaskStatusRules.Compose(DateTimeOffset.UnixEpoch, 0, 0, 0, 0, 0, 0, 0, 0);
+        var controller = Controller("?collectionScope=all", (_, args) =>
+        {
+            var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
+            Assert.Equal("all", filter.CollectionScope);
+            Assert.Null(filter.Providers);
+            Assert.Null(filter.CaptureModes);
+            Assert.Null(filter.EvidenceClasses);
+            return Task.FromResult(view);
+        });
+
+        Assert.Equal(200, Assert.IsType<ObjectResult>(await controller.MonitoringTaskStatus(Site, CancellationToken.None)).StatusCode);
+    }
+
+    [Theory]
+    [InlineData("search=x")]
+    [InlineData("mention=mentioned")]
+    [InlineData("cursor=next")]
+    [InlineData("limit=10")]
+    [InlineData("snapshotToken=v2.token")]
+    [InlineData("parentSnapshotToken=v2.token")]
+    [InlineData("status=failed")]
+    [InlineData("promptId=00000000-0000-0000-0000-000000000001")]
+    public async Task TaskStatusRejectsListAndSnapshotParameters(string query)
+    {
+        var controller = Controller("?" + query, UnexpectedQuery);
+
+        AssertError(await controller.MonitoringTaskStatus(Site, CancellationToken.None), 400, "INVALID_FILTER");
+    }
+
+    [Fact]
+    public async Task TaskStatusRequiresAnAuthenticatedTenantInProduction()
+    {
+        var controller = Controller("?search=x", UnexpectedQuery);
+        controller.HttpContext.Items.Clear();
+
+        // Authentication is resolved before the parameter whitelist: an anonymous caller never learns about filters.
+        AssertError(await controller.MonitoringTaskStatus(Site, CancellationToken.None), 401, "AUTHENTICATION_REQUIRED");
+    }
+
+    [Fact]
+    public void SwaggerTaskStatusDeclaresOnlySourceAndWindowParameters()
+    {
+        var operation = Operation(nameof(AnalyticsController.MonitoringTaskStatus));
+        Assert.Equal(new[] { "captureMode", "collectionScope", "device", "engine", "evidenceClass", "from", "provider", "timeZone", "to" },
+            operation.Parameters!.Where(p => p.In == ParameterLocation.Query).Select(p => p.Name).Order());
+        var method = typeof(AnalyticsController).GetMethod(nameof(AnalyticsController.MonitoringTaskStatus))!;
+        Assert.Equal("monitoring/task-status", method.GetCustomAttribute<HttpGetAttribute>()!.Template);
+        Assert.Contains(method.GetCustomAttributes<ProducesResponseTypeAttribute>(),
+            p => p.StatusCode == 200 && p.Type == typeof(MonitoringTaskStatusView));
+    }
+
     [Theory]
     [InlineData("SNAPSHOT_REQUIRED", 400)]
     [InlineData("SNAPSHOT_EXPIRED", 409)]

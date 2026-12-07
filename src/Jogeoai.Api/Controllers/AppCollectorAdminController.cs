@@ -1,8 +1,3 @@
-using System.Globalization;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -18,11 +13,10 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="reports">每日汇报的存档。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 /// <param name="logger">日志；不记录令牌、提问原文或排除原因。</param>
-[ApiController]
-[Route("api/v1/admin/collector-app")]
+[ApiController, Route("api/v1/admin/collector-app")]
 public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAppCollectorAdminStore admin, IAppCollectionStore collection,
     IAppCapacityQuery capacity, IAppAlertQuery alerts, IAppDailyReportStore reports, IResearchStore adminStore,
-    ILogger<AppCollectorAdminController> logger) : ControllerBase
+    ILogger<AppCollectorAdminController> logger) : JogeoaiController
 {
     // ---------------- 节点 ----------------
 
@@ -32,11 +26,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="503">迁移 049 或 052 未部署（APP_CHANNEL_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpGet("nodes")]
-    [ProducesResponseType(typeof(IReadOnlyList<AppNodeView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("nodes"), ProducesResponseType<IReadOnlyList<AppNodeView>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<ActionResult<IReadOnlyList<AppNodeView>>> ListNodes(CancellationToken cancellationToken)
         => RunAsync(() => admin.ListNodesAsync(cancellationToken), cancellationToken);
 
@@ -48,18 +39,11 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="409">节点已登记（APP_NODE_EXISTS）。</response>
-    [HttpPost("nodes")]
-    [ProducesResponseType(typeof(AppNodeCredential), StatusCodes.Status201Created)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    public async Task<ActionResult<AppNodeCredential>> RegisterNode([FromBody] RegisterAppNodeRequest request, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return StatusCode(StatusCodes.Status201Created, await pool.RegisterNodeAsync(request?.NodeId ?? "", OperatorId(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+    [HttpPost("nodes"), ProducesResponseType<AppNodeCredential>(201), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    public Task<ActionResult<AppNodeCredential>> RegisterNode([FromBody] RegisterAppNodeRequest request, CancellationToken cancellationToken)
+        => RunAsync(() => pool.RegisterNodeAsync(request?.NodeId ?? "", OperatorId(), cancellationToken), cancellationToken, 201);
 
     /// <summary>轮换节点令牌：签发新令牌，旧令牌立即失效。新令牌明文只在这个响应里出现一次。</summary>
     /// <param name="nodeId">节点标识。</param>
@@ -68,11 +52,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">节点不存在（APP_NODE_NOT_FOUND）。</response>
-    [HttpPost("nodes/{nodeId}/token")]
-    [ProducesResponseType(typeof(AppNodeCredential), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("nodes/{nodeId}/token"), ProducesResponseType<AppNodeCredential>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppNodeCredential>> RotateNodeToken(string nodeId, CancellationToken cancellationToken)
         => RunAsync(() => pool.RotateNodeTokenAsync(nodeId, OperatorId(), cancellationToken), cancellationToken);
 
@@ -83,11 +64,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">节点不存在（APP_NODE_NOT_FOUND）。</response>
-    [HttpPost("nodes/{nodeId}/disable")]
-    [ProducesResponseType(typeof(AppNodeChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("nodes/{nodeId}/disable"), ProducesResponseType<AppNodeChange>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppNodeChange>> DisableNode(string nodeId, CancellationToken cancellationToken)
         => RunAsync(() => SetNodeStatusAsync(nodeId, AppNodeStatus.Disabled, cancellationToken), cancellationToken);
 
@@ -98,11 +76,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">节点不存在（APP_NODE_NOT_FOUND）。</response>
-    [HttpPost("nodes/{nodeId}/resume")]
-    [ProducesResponseType(typeof(AppNodeChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("nodes/{nodeId}/resume"), ProducesResponseType<AppNodeChange>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppNodeChange>> ResumeNode(string nodeId, CancellationToken cancellationToken)
         => RunAsync(() => SetNodeStatusAsync(nodeId, AppNodeStatus.Active, cancellationToken), cancellationToken);
 
@@ -120,14 +95,10 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="404">节点不存在（APP_NODE_NOT_FOUND）。</response>
     /// <response code="409">新的上限低于该节点已登记的设备数（APP_NODE_MAX_DEVICES_BELOW_REGISTERED）。</response>
     /// <response code="503">迁移 049 或 052 未部署（APP_CHANNEL_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpPut("nodes/{nodeId}/max-devices")]
-    [ProducesResponseType(typeof(AppNodeChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("nodes/{nodeId}/max-devices"), ProducesResponseType<AppNodeChange>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<ActionResult<AppNodeChange>> SetNodeMaxDevices(string nodeId, [FromBody] AppNodeMaxDevicesRequest request,
         CancellationToken cancellationToken)
         => RunAsync(async () =>
@@ -160,11 +131,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">筛选条件不合法（INVALID_FILTER、INVALID_PLATFORM、INVALID_APP_NODE）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("bindings")]
-    [ProducesResponseType(typeof(IReadOnlyList<AppBindingAdminView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("bindings"), ProducesResponseType<IReadOnlyList<AppBindingAdminView>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<IReadOnlyList<AppBindingAdminView>>> ListBindings([FromQuery] string? nodeId, [FromQuery] string? platformCode,
         [FromQuery] string? status, CancellationToken cancellationToken)
         => RunAsync(() =>
@@ -187,11 +155,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">绑定不存在（APP_BINDING_NOT_FOUND）。</response>
-    [HttpPost("bindings/{bindingId:guid}/disable")]
-    [ProducesResponseType(typeof(AppBindingChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("bindings/{bindingId:guid}/disable"), ProducesResponseType<AppBindingChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppBindingChange>> DisableBinding(Guid bindingId, CancellationToken cancellationToken)
         => RunAsync(async () => new AppBindingChange(await admin.DisableBindingAsync(bindingId, OperatorId(), cancellationToken),
             await admin.GetBindingAsync(bindingId, cancellationToken)), cancellationToken);
@@ -208,11 +174,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">绑定不存在（APP_BINDING_NOT_FOUND）。</response>
-    [HttpPost("bindings/{bindingId:guid}/resume")]
-    [ProducesResponseType(typeof(AppBindingChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPost("bindings/{bindingId:guid}/resume"), ProducesResponseType<AppBindingChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppBindingChange>> ResumeBinding(Guid bindingId, CancellationToken cancellationToken)
         => RunAsync(async () => new AppBindingChange(await pool.ResumeBindingAsync(bindingId, OperatorId(), cancellationToken),
             await admin.GetBindingAsync(bindingId, cancellationToken)), cancellationToken);
@@ -228,12 +192,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="409">旧限速设置已退役（APP_LEGACY_LIMITS_RETIRED）。</response>
-    [HttpPut("bindings/{bindingId:guid}/limits")]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpPut("bindings/{bindingId:guid}/limits"), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppBindingChange>> SetBindingLimits(Guid bindingId, [FromBody] AppBindingLimitsRequest request,
         CancellationToken cancellationToken)
         => RunAsync(async () =>
@@ -250,10 +211,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="200">平台列表，按平台顺序。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("platforms")]
-    [ProducesResponseType(typeof(IReadOnlyList<AppPlatformStateView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("platforms"), ProducesResponseType<IReadOnlyList<AppPlatformStateView>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<IReadOnlyList<AppPlatformStateView>>> ListPlatforms(CancellationToken cancellationToken)
         => RunAsync(() => admin.ListPlatformsAsync(cancellationToken), cancellationToken);
 
@@ -264,11 +223,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">不是 App 平台（INVALID_PLATFORM）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpPost("platforms/{platformCode}/pause")]
-    [ProducesResponseType(typeof(AppPlatformChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpPost("platforms/{platformCode}/pause"), ProducesResponseType<AppPlatformChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<AppPlatformChange>> PausePlatform(string platformCode, CancellationToken cancellationToken)
         => RunAsync(async () => new AppPlatformChange(await admin.PausePlatformAsync(platformCode, OperatorId(), cancellationToken),
             await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
@@ -280,11 +237,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">不是 App 平台（INVALID_PLATFORM）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpPost("platforms/{platformCode}/resume")]
-    [ProducesResponseType(typeof(AppPlatformChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpPost("platforms/{platformCode}/resume"), ProducesResponseType<AppPlatformChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<AppPlatformChange>> ResumePlatform(string platformCode, CancellationToken cancellationToken)
         => RunAsync(async () => new AppPlatformChange(await pool.ResumePlatformAsync(platformCode, OperatorId(), cancellationToken),
             await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
@@ -299,11 +254,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">不是 App 平台（INVALID_PLATFORM），或取值超出范围（INVALID_APP_LIMITS）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpPut("platforms/{platformCode}/limits")]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpPut("platforms/{platformCode}/limits"), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<AppPlatformChange>> SetPlatformLimits(string platformCode, [FromBody] AppPlatformLimitsRequest request,
         CancellationToken cancellationToken)
         => RunAsync(async () =>
@@ -324,12 +277,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="409">入口不是因为 App 拒绝模拟器而停用（APP_ENTRY_NOT_RESTORABLE）。</response>
-    [HttpPost("platforms/{platformCode}/entry/restore")]
-    [ProducesResponseType(typeof(AppPlatformChange), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
+    [HttpPost("platforms/{platformCode}/entry/restore"), ProducesResponseType<AppPlatformChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     public Task<ActionResult<AppPlatformChange>> RestorePlatformEntry(string platformCode, CancellationToken cancellationToken)
         => RunAsync(async () => new AppPlatformChange(await admin.RestorePlatformEntryAsync(platformCode, OperatorId(), cancellationToken),
             await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
@@ -348,10 +298,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="200">每个平台一行，按平台顺序。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("capacity")]
-    [ProducesResponseType(typeof(IReadOnlyList<AppPlatformCapacityQueueView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("capacity"), ProducesResponseType<IReadOnlyList<AppPlatformCapacityQueueView>>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<IReadOnlyList<AppPlatformCapacityQueueView>>> Capacity(CancellationToken cancellationToken)
         => RunAsync<IReadOnlyList<AppPlatformCapacityQueueView>>(async () =>
         {
@@ -374,12 +322,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">任务不存在，或不是 App 渠道的任务（APP_TASK_NOT_FOUND）。</response>
     /// <response code="503">迁移 049 或 051 未部署（APP_CHANNEL_SCHEMA_NOT_MIGRATED）。</response>
-    [HttpGet("tasks/{taskId:guid}/attempts")]
-    [ProducesResponseType(typeof(AppTaskAttemptsView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet("tasks/{taskId:guid}/attempts"), ProducesResponseType<AppTaskAttemptsView>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     public Task<ActionResult<AppTaskAttemptsView>> TaskAttempts(Guid taskId, CancellationToken cancellationToken)
         => RunAsync(() => admin.GetTaskAttemptsAsync(taskId, cancellationToken), cancellationToken);
 
@@ -397,27 +342,19 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">提问不存在或不属于该租户的该品牌（RESOURCE_NOT_FOUND）。</response>
     /// <response code="409">该提问已有生效中的排除（APP_PROMPT_ALREADY_EXCLUDED）。</response>
-    [HttpPost("prompt-exclusions")]
-    [ProducesResponseType(typeof(AppPromptExclusionView), StatusCodes.Status201Created)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status409Conflict)]
-    public async Task<ActionResult<AppPromptExclusionView>> ExcludePrompt([FromBody] AppPromptExclusionRequest request,
+    [HttpPost("prompt-exclusions"), ProducesResponseType<AppPromptExclusionView>(201), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
+    public Task<ActionResult<AppPromptExclusionView>> ExcludePrompt([FromBody] AppPromptExclusionRequest request,
         CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        if (request is null) return Error(new CollectorStoreException("INVALID_REQUEST", "请求体不能为空。", 400));
-        try
+        => RunAsync(async () =>
         {
+            if (request is null) throw new CollectorStoreException("INVALID_REQUEST", "请求体不能为空。", 400);
             var view = await collection.ExcludePromptAsync(request.TenantId, request.SiteId, request.PromptId, request.Reason ?? "",
                 OperatorId() ?? Guid.Empty, cancellationToken);
             await AuditExclusionAsync(request.TenantId, view, revoked: false, cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, view);
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+            return view;
+        }, cancellationToken, 201);
 
     /// <summary>撤销一条提问生效中的 App 渠道排除；记录保留，只写入撤销人和撤销时间，另外追加一条审计事件。</summary>
     /// <param name="request">租户、品牌与提问。</param>
@@ -426,25 +363,19 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">该提问没有生效中的排除（APP_PROMPT_EXCLUSION_NOT_FOUND）。</response>
-    [HttpPost("prompt-exclusions/revoke")]
-    [ProducesResponseType(typeof(AppPromptExclusionView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<AppPromptExclusionView>> RevokePromptExclusion([FromBody] AppPromptExclusionRevokeRequest request,
+    [HttpPost("prompt-exclusions/revoke"), ProducesResponseType<AppPromptExclusionView>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    public Task<ActionResult<AppPromptExclusionView>> RevokePromptExclusion([FromBody] AppPromptExclusionRevokeRequest request,
         CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        if (request is null) return Error(new CollectorStoreException("INVALID_REQUEST", "请求体不能为空。", 400));
-        try
+        => RunAsync(async () =>
         {
+            if (request is null) throw new CollectorStoreException("INVALID_REQUEST", "请求体不能为空。", 400);
             var view = await collection.RevokePromptExclusionAsync(request.TenantId, request.SiteId, request.PromptId, OperatorId() ?? Guid.Empty,
                 cancellationToken);
             await AuditExclusionAsync(request.TenantId, view, revoked: true, cancellationToken);
-            return Ok(view);
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+            return view;
+        }, cancellationToken);
 
     // The exclusion is committed by its own store; the event is a second, separate write. If it fails the exclusion stands
     // (prompt_app_exclusions is itself the audit record of who excluded or revoked what), and only a warning is logged.
@@ -476,11 +407,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">筛选条件或游标不合法（INVALID_FILTER、INVALID_CURSOR）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("events")]
-    [ProducesResponseType(typeof(CursorPage<AppEventView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("events"), ProducesResponseType<CursorPage<AppEventView>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<CursorPage<AppEventView>>> Events([FromQuery] DateTimeOffset? from, [FromQuery] DateTimeOffset? to,
         [FromQuery] string? nodeId, [FromQuery] Guid? bindingId, [FromQuery] string? platformCode, [FromQuery] string? eventKind,
         [FromQuery] string? cursor, [FromQuery] int? limit, CancellationToken cancellationToken)
@@ -497,10 +425,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="200">告警信息。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("alerts")]
-    [ProducesResponseType(typeof(AppAlertsView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("alerts"), ProducesResponseType<AppAlertsView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<AppAlertsView>> Alerts(CancellationToken cancellationToken)
         => RunAsync(() => alerts.GetAlertsAsync(cancellationToken), cancellationToken);
 
@@ -512,11 +438,8 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="400">游标或条数不合法（INVALID_CURSOR、INVALID_FILTER）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    [HttpGet("daily-reports")]
-    [ProducesResponseType(typeof(CursorPage<AppDailyReportItem>), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
+    [HttpGet("daily-reports"), ProducesResponseType<CursorPage<AppDailyReportItem>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     public Task<ActionResult<CursorPage<AppDailyReportItem>>> DailyReports([FromQuery] string? cursor, [FromQuery] int? limit,
         CancellationToken cancellationToken)
         => RunAsync(() => reports.ListAsync(cursor, limit ?? AppAdminRules.DefaultReportPageSize, cancellationToken), cancellationToken);
@@ -529,12 +452,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     /// <response code="404">这一天没有汇报（APP_DAILY_REPORT_NOT_FOUND）。</response>
-    [HttpGet("daily-reports/{reportDate}")]
-    [ProducesResponseType(typeof(AppDailyReportView), StatusCodes.Status200OK)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(typeof(MonitoringAnswerErrorResponse), StatusCodes.Status404NotFound)]
+    [HttpGet("daily-reports/{reportDate}"), ProducesResponseType<AppDailyReportView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
     public Task<ActionResult<AppDailyReportView>> DailyReport(string reportDate, CancellationToken cancellationToken)
         => RunAsync(async () =>
         {
@@ -547,16 +467,14 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     // ---------------- 共用 ----------------
 
     /// <summary>先做系统管理员校验（未通过时不调用任何 Store），再执行读写；业务异常映射为 { error: { code, message } }。</summary>
-    private async Task<ActionResult<T>> RunAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken)
+    private async Task<ActionResult<T>> RunAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken, int status = 200)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await work()); }
+        try { return status == 200 ? Ok(await work()) : StatusCode(status, await work()); }
         catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     private Guid? OperatorId() => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.UserId;
-
-    private ObjectResult Error(CollectorStoreException exception) => StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception));
 }
 
 /// <summary>登记 App 采集节点的请求。</summary>

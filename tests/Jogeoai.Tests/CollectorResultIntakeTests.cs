@@ -162,6 +162,16 @@ public sealed class CollectorResultIntakeTests
         // 有效链接多于页面显示的来源数仍拒绝。
         AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(1, "https://news.example.com/a", "https://example.org/b")));
         AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(-1)));
+        // 安卓网页已标明部分读取或无法读取时，两个数都是观测值，按原样保存；负数仍拒绝。
+        foreach (var status in new[] { "partial", "unreadable" })
+        {
+            var observed = DomesticCollectorStore.ValidateResultCommand(
+                With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = status });
+            Assert.Equal((1, 2), (observed.ReportedCitationCount, observed.Citations.Count));
+            AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(-1) with { SourceStatus = status }));
+        }
+        AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(
+            With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = "complete" }));
     }
 
     [Fact]

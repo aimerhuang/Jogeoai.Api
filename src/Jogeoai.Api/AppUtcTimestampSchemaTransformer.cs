@@ -1,7 +1,3 @@
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.OpenApi;
-using Microsoft.OpenApi;
-
 namespace Jogeoai.Api;
 
 /// <summary>为终端时间和上报时长的自定义转换器声明 OpenAPI 类型和可空性。</summary>

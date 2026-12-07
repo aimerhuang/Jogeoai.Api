@@ -11,6 +11,8 @@ namespace Jogeoai.Infrastructure;
 /// <summary>以数据库事务协调安卓浏览器的账号、设备、题文快照与发送边界。</summary>
 public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions<AndroidWebQueueOptions> options) : IAndroidWebNodeStore
 {
+    // Placeholder sent by Windows nodes that failed before identifying the emulator.
+    internal const string UnidentifiedBrowserVersion = "unknown";
     private static readonly string[] Health = ["ready", "login_required", "challenge_required", "rate_limited", "contract_invalid", "device_offline", "identity_mismatch"];
     private sealed record Binding(Guid Id, Guid Tenant, Guid Site, string Node, string Device, string Platform,
         string Package, Guid Account, string Contract, bool Enabled, bool Ready, string SessionState);
@@ -97,7 +99,10 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
         if (!CollectorSessionDispatch.ParseBool(admissible![0])) return "stale";
         // A probe establishes physical liveness only after the approved instance and package have matched.
         // A newer native observation always wins; a conflicting identity must never turn another device online.
-        if (state != "identity_mismatch" && b.Package == probe.BrowserPackage)
+        // The placeholder version means the node never identified the emulator: it can still report it offline,
+        // but cannot prove it online or replace the recorded browser version.
+        var identified = probe.BrowserVersion != UnidentifiedBrowserVersion;
+        if (state != "identity_mismatch" && b.Package == probe.BrowserPackage && (identified || state == "device_offline"))
             await ExecuteAsync(c, t, """
                 UPDATE collector_app_devices SET status_changed_at=IF(online<>@online,@obs,status_changed_at),
                   detail_changed_at=IF(NOT(detail_state<=>@detail),@obs,detail_changed_at),online=@online,detail_state=@detail,
@@ -106,8 +111,8 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
                 """, token, ("@obs", probe.ObservedAt.UtcDateTime), ("@node", b.Node), ("@device", b.Device),
                 ("@online", state != "device_offline"), ("@detail", state == "device_offline" ? "not_running" : "ready"));
         await ReportHealth(c, t, b, state, token);
-        await ExecuteAsync(c, t, "UPDATE collector_android_web_bindings SET observed_at=@obs,browser_version=@v WHERE id=UUID_TO_BIN(@b);",
-            token, ("@obs", probe.ObservedAt.UtcDateTime), ("@v", probe.BrowserVersion), ("@b", b.Id.ToString()));
+        await ExecuteAsync(c, t, "UPDATE collector_android_web_bindings SET observed_at=@obs,browser_version=IF(@identified,@v,browser_version) WHERE id=UUID_TO_BIN(@b);",
+            token, ("@obs", probe.ObservedAt.UtcDateTime), ("@v", probe.BrowserVersion), ("@identified", identified), ("@b", b.Id.ToString()));
         return "accepted";
     }, ct);
 

@@ -1,11 +1,3 @@
-using System.Globalization;
-using Jogeoai.Api.Security;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -18,11 +10,7 @@ namespace Jogeoai.Api.Controllers;
 /// 每个动作都有请求体大小上限（<see cref="CollectorRequestLimits"/>，超限返回 413），整个控制器按客户端 IP 限流
 /// （<see cref="CollectorRateLimit"/>，超限返回 429 并带 Retry-After）。新增 action 必须标注 <c>[RequestSizeLimit]</c>。
 /// </remarks>
-[ApiController]
-[AllowAnonymous]
-[AppNodeAuthenticationFilter]
-[EnableRateLimiting(CollectorRateLimit.Policy)]
-[Route("internal/collector/app")]
+[ApiController, AllowAnonymous, AppNodeAuthenticationFilter, EnableRateLimiting(CollectorRateLimit.Policy), Route("internal/collector/app")]
 public sealed class AppCollectorController(IAppCollectorPoolStore store) : ControllerBase
 {
     /// <summary>
@@ -31,97 +19,68 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 新登记的绑定默认在配额内自动批准。关闭自动批准时和已有的待批准绑定一样，需要运营恢复。
     /// 节点已登记的不同设备数达到上限（默认 4 台）时，新设备的绑定出现在 rejected 里，code 为 device_limit_exceeded，不会被登记。
     /// </summary>
-    [HttpPost("bindings/report")]
-    [RequestSizeLimit(CollectorRequestLimits.AppBindingReport)]
-    [ProducesResponseType(typeof(AppBindingReportResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<AppBindingReportResponse>> ReportBindings([FromBody] AppBindingReportRequest request,
+    [HttpPost("bindings/report"), RequestSizeLimit(CollectorRequestLimits.AppBindingReport), ProducesResponseType<AppBindingReportResponse>(200)]
+    public Task<ActionResult<AppBindingReportResponse>> ReportBindings([FromBody] AppBindingReportRequest request,
         CancellationToken cancellationToken)
-    {
-        try
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
-            var result = await store.ReportBindingsAsync(
-                new AppBindingReportCommand(nodeId, request.CollectorBuildRevision ?? "", request.Bindings ?? [], HttpContext.Connection.RemoteIpAddress?.ToString(),
-                    request.Terminal, request.Devices), cancellationToken);
-            return Ok(new AppBindingReportResponse(result.Bindings.Select(binding => new AppBindingResponse(binding.DeviceId, binding.PlatformCode,
-                binding.BindingId, binding.Status, binding.StopReason, binding.CooldownUntil is { } until ? IsoUtc(until) : null,
+            var result = await store.ReportBindingsAsync(new AppBindingReportCommand(nodeId, request.CollectorBuildRevision ?? "", request.Bindings ?? [],
+                HttpContext.Connection.RemoteIpAddress?.ToString(), request.Terminal, request.Devices), cancellationToken);
+            return new AppBindingReportResponse(result.Bindings.Select(binding => new AppBindingResponse(binding.DeviceId, binding.PlatformCode,
+                binding.BindingId, binding.Status, binding.StopReason, IsoUtc(binding.CooldownUntil),
                 binding.MinIntervalSeconds, binding.DailyQuota)).ToArray(), result.Rejected)
-                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices });
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices };
+        }, cancellationToken);
 
     /// <summary>为一个绑定领取至多一条 App 任务；没有领到时 task 为 null，并给出原因和建议的重试间隔。</summary>
-    [HttpPost("leases")]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(AppLeaseResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<AppLeaseResponse>> Lease([FromBody] AppLeaseRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("leases"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppLeaseResponse>(200)]
+    public Task<ActionResult<AppLeaseResponse>> Lease([FromBody] AppLeaseRequest request, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             var binding = ParseBinding(request.BindingId);
             if (request.DispatchProtocol is not null && request.DispatchProtocol != AppPoolRules.DispatchProtocol)
                 throw new CollectorStoreException("DISPATCH_PROTOCOL_REQUIRED", "请使用支持设备级派单的采集端。", 409);
             if (request.DeviceOnline == false)
-                return Ok(new AppLeaseResponse(null, AppLeaseEmptyReason.DeviceOffline, AppPoolRules.NoTaskRetrySeconds));
+                return new AppLeaseResponse(null, AppLeaseEmptyReason.DeviceOffline, AppPoolRules.NoTaskRetrySeconds);
             var result = await store.LeaseAsync(new AppLeaseCommand(nodeId, binding, request.LeaseSeconds), cancellationToken);
-            return Ok(new AppLeaseResponse(result.Task is { } task ? ToResponse(task) : null, result.Reason, result.RetryAfterSeconds));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return new AppLeaseResponse(result.Task is { } task ? ToResponse(task) : null, result.Reason, result.RetryAfterSeconds);
+        }, cancellationToken);
 
     /// <summary>确认当前设备实际发题的时刻；重放不会延长设备冷却。</summary>
-    [HttpPost("sent")]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(AppSentResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<AppSentResponse>> Sent([FromBody] AppSentRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("sent"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppSentResponse>(200)]
+    public Task<ActionResult<AppSentResponse>> Sent([FromBody] AppSentRequest request, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             if (!Guid.TryParse(request.TaskId, out var taskId) || request.LeaseVersion < 1 || request.SentAt is not { } at)
                 throw new CollectorStoreException("INVALID_SENT", "需要有效任务、租约版本和发送时间。", 400);
-            return Ok(new AppSentResponse(await store.ReportSentAsync(
-                new AppSentCommand(nodeId, ParseBinding(request.BindingId), taskId, request.LeaseVersion, at), cancellationToken)));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return new AppSentResponse(await store.ReportSentAsync(
+                new AppSentCommand(nodeId, ParseBinding(request.BindingId), taskId, request.LeaseVersion, at), cancellationToken));
+        }, cancellationToken);
 
     /// <summary>
     /// 续租当前任务；租约已不是当前租约或已过期时返回 409 STALE_LEASE。
     /// 一次租约从领取起最多续到总时长上限（默认 1800 秒），也不超过任务的截止时点：返回的截止时间可能早于“现在 + extendSeconds”；
     /// 已超过上限或截止时点时同样返回 409 STALE_LEASE。
     /// </summary>
-    [HttpPost("heartbeats")]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(CollectorHeartbeatResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<CollectorHeartbeatResponse>> Heartbeat([FromBody] AppHeartbeatRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("heartbeats"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<CollectorHeartbeatResponse>(200)]
+    public Task<ActionResult<CollectorHeartbeatResponse>> Heartbeat([FromBody] AppHeartbeatRequest request, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             if (!Guid.TryParse(request.TaskId, out var taskId) || request.LeaseVersion < 1)
                 throw new CollectorStoreException("INVALID_LEASE", "taskId 必须是 UUID，leaseVersion 必须是正整数。", 400);
             var expiry = await store.HeartbeatAsync(new AppHeartbeatCommand(nodeId, taskId, request.LeaseVersion, request.ExtendSeconds), cancellationToken);
-            return Ok(new CollectorHeartbeatResponse(IsoUtc(expiry)));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return new CollectorHeartbeatResponse(IsoUtc(expiry));
+        }, cancellationToken);
 
     /// <summary>
     /// 上报分类失败：立即释放租约，按失败码处理绑定（停止或冷却）、任务（重新排队或终态）和平台（暂停或入口不可用）。
     /// 响应里的 cooldownUntil 是处理后绑定仍在生效的冷却截止时间；任务终态时它预留的积分随即释放。
     /// 还没有被运营批准的绑定的上报不生效：响应是绑定的当前状态，带任务时 taskDisposition 为 stale。
     /// </summary>
-    [HttpPost("failures")]
-    [RequestSizeLimit(CollectorRequestLimits.SmallBody)]
-    [ProducesResponseType(typeof(AppFailureResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<AppFailureResponse>> Failure([FromBody] AppFailureRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("failures"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppFailureResponse>(200)]
+    public Task<ActionResult<AppFailureResponse>> Failure([FromBody] AppFailureRequest request, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             var bindingId = ParseBinding(request.BindingId);
             if (!Exact<AppFailureCode>(request.FailureCode, out var failureCode))
                 throw new CollectorStoreException("INVALID_FAILURE", "failureCode 不是 App 采集器可上报的失败码。", 400);
@@ -144,11 +103,9 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
                 throw new CollectorStoreException("INVALID_FAILURE", "发送状态、阶段和发送时间不一致。", 400);
             var result = await store.ReportFailureAsync(new AppFailureCommand(nodeId, bindingId, failureCode, phase, task,
                 request.SendState, request.SentAt), cancellationToken);
-            return Ok(new AppFailureResponse(result.BindingStatus, result.StopReason, result.CooldownUntil is { } until ? IsoUtc(until) : null,
-                result.TaskDisposition, result.PlatformPaused, result.PlatformUnavailable));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
-    }
+            return new AppFailureResponse(result.BindingStatus, result.StopReason, IsoUtc(result.CooldownUntil),
+                result.TaskDisposition, result.PlatformPaused, result.PlatformUnavailable);
+        }, cancellationToken);
 
     /// <summary>
     /// 提交一条采集结果。节点必须持有任务的当前租约，否则返回 stale（只保留审计记录，sampleId 为 null）。
@@ -156,18 +113,18 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 回答与提问原文相同（忽略空白）返回 400 ECHO_ANSWER；校验或上限不满足返回 400 INVALID_RESULT；任务不存在返回 404 TASK_NOT_FOUND。
     /// 接受后该检测扣 10 积分；没有 URL 的引用不进入引用表，只随回答保存。绑定和账号代号由控制面从租约取，不在请求里。
     /// </summary>
-    [HttpPost("results")]
-    [RequestSizeLimit(CollectorRequestLimits.AppResult)]
-    [ProducesResponseType(typeof(AppResultResponse), StatusCodes.Status200OK)]
-    public async Task<ActionResult<AppResultResponse>> Result([FromBody] AppResultRequest request, CancellationToken cancellationToken)
-    {
-        try
+    [HttpPost("results"), RequestSizeLimit(CollectorRequestLimits.AppResult), ProducesResponseType<AppResultResponse>(200)]
+    public Task<ActionResult<AppResultResponse>> Result([FromBody] AppResultRequest request, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
         {
-            var nodeId = await AuthenticateAsync(request.NodeId, cancellationToken);
             var result = await store.SubmitResultAsync(ToCommand(nodeId, request), cancellationToken);
-            return Ok(new AppResultResponse(result.Disposition, result.CheckId));
-        }
-        catch (CollectorStoreException exception) { return StatusCode(exception.StatusCode, Error(exception)); }
+            return new AppResultResponse(result.Disposition, result.CheckId);
+        }, cancellationToken);
+
+    private async Task<ActionResult<T>> Run<T>(string? claimedNodeId, Func<string, Task<T>> action, CancellationToken cancellationToken)
+    {
+        try { return Ok(await action(await AuthenticateAsync(claimedNodeId, cancellationToken))); }
+        catch (CollectorStoreException exception) { return ErrorResult(exception); }
     }
 
     // Shape only: required members, UUID, exact wire names of the enums. Lengths and consistency are checked by AppResultRules.
@@ -248,6 +205,8 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 
     /// <summary>ISO 8601 UTC，毫秒精度并以 Z 结尾。</summary>
     private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
+
+    private static string? IsoUtc(DateTimeOffset? value) => value is { } at ? IsoUtc(at) : null;
 }
 
 /// <summary>App 采集节点的绑定上报。</summary>

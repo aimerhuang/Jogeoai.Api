@@ -1,6 +1,3 @@
-using System.Diagnostics;
-using Jogeoai.Domain;
-
 namespace Jogeoai.Api.Mcp;
 
 /// <summary>
@@ -22,36 +19,19 @@ public static class McpToolAudit
     {
         var stopwatch = Stopwatch.StartNew();
         var outcome = "ok";
-        try
-        {
-            return await action();
-        }
-        catch (McpToolException exception)
-        {
-            outcome = exception.Outcome;
-            throw;
-        }
+        try { return await action(); }
         catch (CollectorStoreException exception)
         {
             var translated = Translate(exception);
             outcome = translated.Outcome;
             throw translated;
         }
-        catch (OperationCanceledException)
+        catch (Exception exception)
         {
-            outcome = "cancelled";
+            outcome = exception switch { McpToolException mcp => mcp.Outcome, OperationCanceledException => "cancelled", _ => "error" };
             throw;
         }
-        catch (Exception)
-        {
-            outcome = "error";
-            throw;
-        }
-        finally
-        {
-            logger.LogInformation(MessageTemplate, caller.TokenId, caller.TenantId, tool, siteId, outcome,
-                stopwatch.ElapsedMilliseconds);
-        }
+        finally { logger.LogInformation(MessageTemplate, caller.TokenId, caller.TenantId, tool, siteId, outcome, stopwatch.ElapsedMilliseconds); }
     }
 
     /// <summary>把 Store 的稳定业务错误转换为工具错误；404 / 401 / 403 统一为「不存在或无权访问」。</summary>

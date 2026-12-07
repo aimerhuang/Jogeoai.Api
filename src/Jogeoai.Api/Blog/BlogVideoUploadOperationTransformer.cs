@@ -1,8 +1,3 @@
-using Jogeoai.Api.Controllers;
-using Microsoft.AspNetCore.Mvc.Controllers;
-using Microsoft.AspNetCore.OpenApi;
-using Microsoft.OpenApi;
-
 namespace Jogeoai.Api.Blog;
 
 /// <summary>为 Microsoft OpenAPI 补齐视频 multipart 表单必填文件与请求体说明。</summary>

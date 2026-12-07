@@ -1,29 +1,18 @@
-using Jogeoai.Api;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>管理站点的每日或每周采集计划。</summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/collection-schedules")]
-public sealed class CollectionSchedulesController(ICollectionScheduleStore schedules, TenantContextResolver tenantContext) : ControllerBase
+[ApiController, Route("api/v1/sites/{siteId:guid}/collection-schedules")]
+public sealed class CollectionSchedulesController(ICollectionScheduleStore schedules, TenantContextResolver tenantContext) : JogeoaiController
 {
     /// <summary>按创建顺序列出当前站点的采集计划。</summary>
     /// <param name="siteId">站点标识。</param>
     /// <param name="cursor">上一页返回的游标。</param>
     /// <param name="limit">每页数量，范围 1–100，默认 50。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet]
-    [ProducesResponseType(typeof(CursorPage<CollectionScheduleView>), StatusCodes.Status200OK)]
+    [HttpGet, ProducesResponseType<CursorPage<CollectionScheduleView>>(200)]
     public async Task<ActionResult<CursorPage<CollectionScheduleView>>> List(Guid siteId,
         [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
-    {
-        if (!TryTenant(out var tenantId, out var failure)) return failure!;
-        try { return Ok(await schedules.ListAsync(tenantId, siteId, cursor, limit, cancellationToken)); }
-        catch (CollectorStoreException exception) { return StoreError(exception); }
-    }
+        => await Query(() => schedules.ListAsync(tenantContext.Resolve(HttpContext), siteId, cursor, limit, cancellationToken));
 
     /// <summary>
     /// 创建自定义采集计划；未指定 enabled 时保持关闭。计划的每个时隙运行都按每日监控同价预占积分（检测数 × 10），余额不足时该时隙
@@ -34,22 +23,18 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <param name="siteId">站点标识。</param>
     /// <param name="request">计划时区、频率和固定采集选择。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost]
-    [ProducesResponseType(typeof(CollectionScheduleView), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [HttpPost, ProducesResponseType<CollectionScheduleView>(201), ProducesResponseType(400), ProducesResponseType(409)]
     public async Task<ActionResult<CollectionScheduleView>> Create(Guid siteId,
         [FromBody] CreateCollectionScheduleRequest request, CancellationToken cancellationToken)
     {
-        if (!TryTenant(out var tenantId, out var failure, requireWriter: true)) return failure!;
         try
         {
-            var result = await schedules.CreateAsync(new CreateCollectionScheduleCommand(tenantId, siteId,
+            var result = await schedules.CreateAsync(new CreateCollectionScheduleCommand(Writer(), siteId,
                 request.Name, request.Cadence, request.DayOfWeek, request.LocalTime, request.TimeZone,
                 request.Selection, request.Enabled), cancellationToken);
             return CreatedAtAction(nameof(List), new { siteId }, result);
         }
-        catch (CollectorStoreException exception) { return StoreError(exception); }
+        catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     /// <summary>
@@ -65,52 +50,31 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <param name="id">计划标识。</param>
     /// <param name="request">要修改的属性；未传属性保持原值。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPatch("{id:guid}")]
-    [ProducesResponseType(typeof(CollectionScheduleView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
+    [HttpPatch("{id:guid}"), ProducesResponseType<CollectionScheduleView>(200), ProducesResponseType(400), ProducesResponseType(404)]
+    [ProducesResponseType(409)]
     public async Task<ActionResult<CollectionScheduleView>> Update(Guid siteId, Guid id,
         [FromBody] UpdateCollectionScheduleRequest request, CancellationToken cancellationToken)
     {
-        if (!TryTenant(out var tenantId, out var failure, requireWriter: true)) return failure!;
         try
         {
-            var result = await schedules.UpdateAsync(new UpdateCollectionScheduleCommand(tenantId, siteId, id, request.ExpectedVersion,
+            var result = await schedules.UpdateAsync(new UpdateCollectionScheduleCommand(Writer(), siteId, id, request.ExpectedVersion,
                 request.Name, request.Cadence, request.DayOfWeek, request.LocalTime, request.TimeZone,
                 request.Selection, request.Enabled), cancellationToken);
             return result is null ? NotFound(new { error = new { code = "RESOURCE_NOT_FOUND", message = "计划不存在。" } }) : Ok(result);
         }
-        catch (CollectorStoreException exception) { return StoreError(exception); }
+        catch (CollectorStoreException exception) { return Error(exception); }
     }
 
-    private bool TryTenant(out Guid tenantId, out ActionResult? failure, bool requireWriter = false)
+    // 只读角色（viewer）不能写；其他角色与开发环境兼容桥放行。
+    private Guid Writer()
     {
-        tenantId = Guid.Empty;
-        try
-        {
-            tenantId = tenantContext.Resolve(HttpContext);
-            if (requireWriter)
-            {
-                var identity = SessionAuthenticationMiddleware.GetContext(HttpContext);
-                var resolvedTenantId = tenantId;
-                var membership = identity?.User.Memberships.FirstOrDefault(item => item.TenantId == resolvedTenantId && item.Status == "active");
-                if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
-                    throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改监控计划。", 403);
-            }
-            failure = null;
-            return true;
-        }
-        catch (CollectorStoreException exception)
-        {
-            failure = StatusCode(exception.StatusCode,
-                new { error = new { code = exception.Code, message = exception.Message } });
-            return false;
-        }
+        var tenantId = tenantContext.Resolve(HttpContext);
+        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
+            .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active");
+        if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
+            throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改监控计划。", 403);
+        return tenantId;
     }
-
-    private ActionResult StoreError(CollectorStoreException exception) =>
-        StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } });
 }
 
 /// <summary>创建采集计划的请求。</summary>

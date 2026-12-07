@@ -1,10 +1,3 @@
-using Jogeoai.Api.Controllers;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc.Controllers;
-using Microsoft.AspNetCore.OpenApi;
-using Microsoft.OpenApi;
-using Swashbuckle.AspNetCore.SwaggerGen;
-
 namespace Jogeoai.Api;
 
 /// <summary>运行的渠道决定检查列表的返回类型，两个 OpenAPI 入口均公布国内网页与其他渠道的分页契约。</summary>

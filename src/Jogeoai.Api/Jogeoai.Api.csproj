@@ -6,6 +6,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <UserSecretsId>Jogeoai.Api-local-development</UserSecretsId>
+    <!-- Workstation 并发 GC：吞吐受数据库往返限制，Server GC 只多占内存（实测 750 MB → 202 MB）。DOTNET_gcServer=1 可切回。 -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>true</ConcurrentGarbageCollection>
   </PropertyGroup>
 
   <ItemGroup>

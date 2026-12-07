@@ -1,13 +1,8 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>引用来源站点图标：由后端抓取并缓存公开站点的位图图标，前端统一通过本接口展示。</summary>
-[ApiController]
-[Route("api/v1/site-icons")]
-public sealed class SiteIconsController(ISiteIconService icons) : ControllerBase
+[ApiController, Route("api/v1/site-icons")]
+public sealed class SiteIconsController(ISiteIconService icons) : JogeoaiController
 {
     /// <summary>found 响应的浏览器缓存头（7 天）。</summary>
     public const string FoundCacheControl = "private, max-age=604800";
@@ -30,12 +25,8 @@ public sealed class SiteIconsController(ISiteIconService icons) : ControllerBase
     /// <response code="400">INVALID_SITE_DOMAIN：域名不合法，不发出出站请求。</response>
     /// <response code="401">AUTHENTICATION_REQUIRED：未登录。</response>
     /// <response code="404">SITE_ICON_NOT_FOUND：所有来源都拿不到图标。</response>
-    [HttpGet("{domain}")]
-    [ProducesResponseType(typeof(FileContentResult), StatusCodes.Status200OK,
-        "image/png", "image/x-icon", "image/gif", "image/jpeg", "image/webp", "image/bmp")]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
+    [HttpGet("{domain}"), ProducesResponseType<FileContentResult>(200, "image/png", "image/x-icon", "image/gif", "image/jpeg", "image/webp", "image/bmp")]
+    [ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(404)]
     public async Task<IActionResult> Get([FromRoute] string domain, CancellationToken cancellationToken)
     {
         Response.Headers.XContentTypeOptions = "nosniff";
@@ -47,8 +38,7 @@ public sealed class SiteIconsController(ISiteIconService icons) : ControllerBase
 
         SiteIconRecord record;
         try { record = await icons.GetAsync(normalized, cancellationToken); }
-        catch (CollectorStoreException exception)
-        { return StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception)); }
+        catch (CollectorStoreException exception) { return Error(exception); }
 
         if (record.IsFound)
         {
@@ -58,7 +48,4 @@ public sealed class SiteIconsController(ISiteIconService icons) : ControllerBase
         Response.Headers.CacheControl = MissingCacheControl;
         return Error(404, "SITE_ICON_NOT_FOUND", "没有找到该站点的图标。");
     }
-
-    private ObjectResult Error(int status, string code, string message) =>
-        StatusCode(status, new { error = new { code, message } });
 }

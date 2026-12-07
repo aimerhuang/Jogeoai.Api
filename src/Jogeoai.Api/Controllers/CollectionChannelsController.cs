@@ -1,7 +1,3 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
@@ -14,22 +10,16 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">采集渠道开关存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
-[ApiController]
-[Route("api/v1/admin/collection-channels")]
-public sealed class CollectionChannelsController(ICollectionChannelStore store, IResearchStore adminStore) : ControllerBase
+[ApiController, Route("api/v1/admin/collection-channels")]
+public sealed class CollectionChannelsController(ICollectionChannelStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出已迁移的采集渠道开关：显示名、说明、是否开启、最后修改人与时间，以及已启用该渠道目标的活动品牌数。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet]
-    [ProducesResponseType(typeof(CollectionChannelListView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpGet, ProducesResponseType<CollectionChannelListView>(200), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(503)]
     public async Task<ActionResult<CollectionChannelListView>> List(CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListAsync(cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.ListAsync(cancellationToken));
     }
 
     /// <summary>
@@ -39,14 +29,8 @@ public sealed class CollectionChannelsController(ICollectionChannelStore store, 
     /// <param name="channel">渠道代码：api（国内 API 提问）、app（App 采集）或 cloro_android（Cloro 安卓移动网页）。</param>
     /// <param name="request">是否开启，以及可选的预期最后修改时间。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("{channel}")]
-    [ProducesResponseType(typeof(CollectionChannelView), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+    [HttpPut("{channel}"), ProducesResponseType<CollectionChannelView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
     public async Task<ActionResult<CollectionChannelView>> Update(string channel, [FromBody] CollectionChannelUpdateRequest request,
         CancellationToken cancellationToken)
     {
@@ -55,10 +39,8 @@ public sealed class CollectionChannelsController(ICollectionChannelStore store, 
             return BadRequest(new { error = new { code = "INVALID_REQUEST", message = "请求体不能为空。" } });
         if (!CollectionChannelRules.TryParseSwitchable(channel, out _))
             return NotFound(new { error = new { code = CollectionChannelRules.ChannelNotFoundCode, message = "采集渠道不存在。" } });
-        try { return Ok(await store.SetAsync(channel, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
+        return await Query(() => store.SetAsync(channel, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken));
     }
 
     private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
-    private ObjectResult Error(CollectorStoreException exception) => StatusCode(exception.StatusCode, StoreErrorResponse.Body(exception));
 }

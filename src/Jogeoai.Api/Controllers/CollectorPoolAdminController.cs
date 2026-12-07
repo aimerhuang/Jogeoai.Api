@@ -1,144 +1,94 @@
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
 /// 系统管理员运维采集器账号池（迁移 035）：登记 / 启停账号、设置平台闸门、解除熔断、按账号查看指标。
 /// 只保存非敏感元数据；label 是运维别名，不得填写手机号、邮箱或账号名。每个写操作都追加一条健康事件。
 /// </summary>
-[ApiController]
-[Route("api/v1/admin/collector-pool")]
-public sealed class CollectorPoolAdminController(ICollectorSessionPoolStore store, IResearchStore adminStore) : ControllerBase
+[ApiController, Route("api/v1/admin/collector-pool")]
+public sealed class CollectorPoolAdminController(ICollectorSessionPoolStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>按账号列出状态、配额与近 1 / 24 小时领取、成功、验证码指标。</summary>
     /// <param name="tenantId">租户标识。</param>
     /// <param name="platformCode">可选，按平台过滤。</param>
     /// <param name="region">可选，按区域过滤（cn）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("session-profiles")]
-    [ProducesResponseType(typeof(IReadOnlyList<CollectorSessionProfileMetrics>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
-    public async Task<ActionResult<IReadOnlyList<CollectorSessionProfileMetrics>>> ListProfiles([FromQuery] Guid tenantId,
+    [HttpGet("session-profiles"), ProducesResponseType<IReadOnlyList<CollectorSessionProfileMetrics>>(200), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(503)]
+    public Task<ActionResult<IReadOnlyList<CollectorSessionProfileMetrics>>> ListProfiles([FromQuery] Guid tenantId,
         [FromQuery] string? platformCode, [FromQuery] string? region, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListProfileMetricsAsync(tenantId, platformCode, region, cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => RunAsync(() => store.ListProfileMetricsAsync(tenantId, platformCode, region, cancellationToken), cancellationToken);
 
     /// <summary>登记一个授权账号，返回其标识（即 Collector 的 COLLECTOR_SESSION_PROFILE_ID）。</summary>
     /// <remarks>登记后，该租户该平台不带账号标识的领取请求不再派发任务（含账号停用后）。</remarks>
     /// <param name="request">租户、平台、区域、别名与可选配额。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("session-profiles")]
-    [ProducesResponseType(typeof(CollectorSessionProfileCreated), StatusCodes.Status201Created)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    [ProducesResponseType(StatusCodes.Status409Conflict)]
-    public async Task<ActionResult<CollectorSessionProfileCreated>> RegisterProfile([FromBody] RegisterCollectorSessionProfileRequest request,
+    [HttpPost("session-profiles"), ProducesResponseType<CollectorSessionProfileCreated>(201), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409)]
+    public Task<ActionResult<CollectorSessionProfileCreated>> RegisterProfile([FromBody] RegisterCollectorSessionProfileRequest request,
         CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
-        {
-            var id = await store.RegisterProfileAsync(new RegisterCollectorSessionProfileCommand(request.TenantId, request.PlatformCode,
-                request.Region, request.Label, request.HourlyQuota, request.DailyQuota, request.MinIntervalSeconds, OperatorId()), cancellationToken);
-            return StatusCode(StatusCodes.Status201Created, new CollectorSessionProfileCreated(id));
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => RunAsync(async () => new CollectorSessionProfileCreated(await store.RegisterProfileAsync(new RegisterCollectorSessionProfileCommand(
+            request.TenantId, request.PlatformCode, request.Region, request.Label, request.HourlyQuota, request.DailyQuota,
+            request.MinIntervalSeconds, OperatorId()), cancellationToken)), cancellationToken, 201);
 
     /// <summary>启用或停用账号。启用同时清除冷却和连续验证码次数，应先确认账号健康（优先使用 Collector probe）。</summary>
     /// <param name="id">账号标识。</param>
     /// <param name="request">租户与目标状态（active 或 disabled）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("session-profiles/{id:guid}/status")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult> SetProfileStatus(Guid id, [FromBody] SetCollectorSessionProfileStatusRequest request,
+    [HttpPut("session-profiles/{id:guid}/status"), ProducesResponseType(204), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403), ProducesResponseType(404)]
+    public Task<ActionResult> SetProfileStatus(Guid id, [FromBody] SetCollectorSessionProfileStatusRequest request,
         CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
-        {
-            await store.SetProfileStatusAsync(request.TenantId, id, request.Status, OperatorId(), cancellationToken);
-            return NoContent();
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => RunAsync(() => store.SetProfileStatusAsync(request.TenantId, id, request.Status, OperatorId(), cancellationToken), cancellationToken);
 
     /// <summary>列出租户的平台闸门状态；没有记录的平台按默认值运行。</summary>
     /// <param name="tenantId">租户标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpGet("platform-dispatch-states")]
-    [ProducesResponseType(typeof(IReadOnlyList<CollectorPlatformDispatchStateView>), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    public async Task<ActionResult<IReadOnlyList<CollectorPlatformDispatchStateView>>> ListPlatforms([FromQuery] Guid tenantId,
+    [HttpGet("platform-dispatch-states"), ProducesResponseType<IReadOnlyList<CollectorPlatformDispatchStateView>>(200), ProducesResponseType(401)]
+    [ProducesResponseType(403)]
+    public Task<ActionResult<IReadOnlyList<CollectorPlatformDispatchStateView>>> ListPlatforms([FromQuery] Guid tenantId,
         CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try { return Ok(await store.ListPlatformStatesAsync(tenantId, cancellationToken)); }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+        => RunAsync(() => store.ListPlatformStatesAsync(tenantId, cancellationToken), cancellationToken);
 
     /// <summary>设置平台闸门参数；省略的字段保持当前值（或默认值）。</summary>
     /// <param name="request">租户、区域、平台与要修改的参数。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPut("platform-dispatch-states")]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult> ConfigurePlatform([FromBody] ConfigureCollectorPlatformDispatchRequest request, CancellationToken cancellationToken)
-    {
-        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
-        try
-        {
-            await store.ConfigurePlatformAsync(new ConfigureCollectorPlatformDispatchCommand(request.TenantId, request.Region, request.PlatformCode,
-                request.MinIntervalSeconds, request.DailyCap, request.BreakerProfileThreshold, request.BreakerWindowMinutes,
-                request.RetryBackoffSeconds, request.MaxTaskFailures, request.RateLimitCooldownBaseSeconds,
-                request.RateLimitCooldownMaxSeconds, request.ProbeFailureOfflineMinutes, OperatorId()), cancellationToken);
-            return NoContent();
-        }
-        catch (CollectorStoreException exception) { return Error(exception); }
-    }
+    [HttpPut("platform-dispatch-states"), ProducesResponseType(204), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403)]
+    [ProducesResponseType(404)]
+    public Task<ActionResult> ConfigurePlatform([FromBody] ConfigureCollectorPlatformDispatchRequest request, CancellationToken cancellationToken)
+        => RunAsync(() => store.ConfigurePlatformAsync(new ConfigureCollectorPlatformDispatchCommand(request.TenantId, request.Region,
+            request.PlatformCode, request.MinIntervalSeconds, request.DailyCap, request.BreakerProfileThreshold, request.BreakerWindowMinutes,
+            request.RetryBackoffSeconds, request.MaxTaskFailures, request.RateLimitCooldownBaseSeconds,
+            request.RateLimitCooldownMaxSeconds, request.ProbeFailureOfflineMinutes, OperatorId()), cancellationToken), cancellationToken);
 
     /// <summary>人工解除平台熔断；熔断不会自动恢复。</summary>
     /// <param name="request">租户、区域与平台。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("platform-dispatch-states/resume")]
-    [ProducesResponseType(typeof(CollectorPlatformResumeResult), StatusCodes.Status200OK)]
-    [ProducesResponseType(StatusCodes.Status400BadRequest)]
-    [ProducesResponseType(StatusCodes.Status401Unauthorized)]
-    [ProducesResponseType(StatusCodes.Status403Forbidden)]
-    [ProducesResponseType(StatusCodes.Status404NotFound)]
-    public async Task<ActionResult<CollectorPlatformResumeResult>> ResumePlatform([FromBody] CollectorPlatformRequest request,
+    [HttpPost("platform-dispatch-states/resume"), ProducesResponseType<CollectorPlatformResumeResult>(200), ProducesResponseType(400)]
+    [ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(404)]
+    public Task<ActionResult<CollectorPlatformResumeResult>> ResumePlatform([FromBody] CollectorPlatformRequest request,
         CancellationToken cancellationToken)
+        => RunAsync(async () => new CollectorPlatformResumeResult(
+            await store.ResumePlatformAsync(request.TenantId, request.Region, request.PlatformCode, OperatorId(), cancellationToken)), cancellationToken);
+
+    private async Task<ActionResult<T>> RunAsync<T>(Func<Task<T>> work, CancellationToken cancellationToken, int status = 200)
+    {
+        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
+        try { return status == 200 ? Ok(await work()) : StatusCode(status, await work()); }
+        catch (CollectorStoreException exception) { return Error(exception); }
+    }
+
+    private async Task<ActionResult> RunAsync(Func<Task> work, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
         try
         {
-            return Ok(new CollectorPlatformResumeResult(
-                await store.ResumePlatformAsync(request.TenantId, request.Region, request.PlatformCode, OperatorId(), cancellationToken)));
+            await work();
+            return NoContent();
         }
         catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     private Guid? OperatorId() => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.UserId;
-
-    private ObjectResult Error(CollectorStoreException exception)
-        => StatusCode(exception.StatusCode, new { error = new { code = exception.Code, message = exception.Message } });
 }
 
 /// <summary>登记账号请求。</summary>

@@ -1,11 +1,3 @@
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Authorization.Policy;
-using Microsoft.AspNetCore.Builder;
-using Microsoft.AspNetCore.Http;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
-using Microsoft.Extensions.Hosting;
-
 namespace Jogeoai.Api.Authorization;
 
 /// <summary>
@@ -88,20 +80,18 @@ public sealed class SessionAuthorizationResultHandler : IAuthorizationMiddleware
     /// <param name="authorizeResult">策略评估结果。</param>
     public async Task HandleAsync(RequestDelegate next, HttpContext context, AuthorizationPolicy policy, PolicyAuthorizationResult authorizeResult)
     {
-        if (authorizeResult.Challenged)
+        var (status, code, message) = authorizeResult switch
         {
-            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
-            await context.Response.WriteAsJsonAsync(new { error = new { code = "AUTHENTICATION_REQUIRED", message = "请先登录。" } },
-                context.RequestAborted);
+            { Challenged: true } => (StatusCodes.Status401Unauthorized, "AUTHENTICATION_REQUIRED", "请先登录。"),
+            { Forbidden: true } => (StatusCodes.Status403Forbidden, "CONTENT_FORBIDDEN", "当前角色无权执行此操作。"),
+            _ => (0, "", ""),
+        };
+        if (status == 0)
+        {
+            await next(context);
             return;
         }
-        if (authorizeResult.Forbidden)
-        {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new { error = new { code = "CONTENT_FORBIDDEN", message = "当前角色无权执行此操作。" } },
-                context.RequestAborted);
-            return;
-        }
-        await next(context);
+        context.Response.StatusCode = status;
+        await context.Response.WriteAsJsonAsync(new { error = new { code, message } }, context.RequestAborted);
     }
 }

@@ -1,14 +1,8 @@
-using Jogeoai.Api.Authorization;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Mvc;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>品牌监控目标（模型 × 回答模式 × 采集频率）配置的积分预估。</summary>
-[ApiController]
-[Route("api/v1/sites/{siteId:guid}/targets")]
-public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : ControllerBase
+[ApiController, Route("api/v1/sites/{siteId:guid}/targets")]
+public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : JogeoaiController
 {
     /// <summary>
     /// 预估监控目标草稿保存后的每周与下一轮检测次数、积分；只计算，不保存目标、不创建计划或任务。
@@ -20,19 +14,13 @@ public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="request">监控目标草稿。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("estimate")]
-    [ProducesResponseType(typeof(MonitoringTargetsEstimateView), StatusCodes.Status200OK)]
+    [HttpPost("estimate"), ProducesResponseType<MonitoringTargetsEstimateView>(200)]
     public async Task<ActionResult<MonitoringTargetsEstimateView>> Estimate(Guid siteId, [FromBody] MonitoringTargetsEstimateRequest request,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken) => await Query(() =>
     {
-        try
-        {
-            var tenantId = tenants.Resolve(HttpContext);
-            // Same write boundary as PUT /targets: viewers cannot edit targets, nor see the shared balance.
-            TenantWriteAccess.Require(HttpContext, tenantId, message: "当前角色无权修改监控目标。");
-            return Ok(await monitoring.EstimateTargetsAsync(tenantId, siteId, request, cancellationToken));
-        }
-        catch (CollectorStoreException error)
-        { return StatusCode(error.StatusCode, StoreErrorResponse.Body(error)); }
-    }
+        var tenantId = tenants.Resolve(HttpContext);
+        // Same write boundary as PUT /targets: viewers cannot edit targets, nor see the shared balance.
+        TenantWriteAccess.Require(HttpContext, tenantId, message: "当前角色无权修改监控目标。");
+        return monitoring.EstimateTargetsAsync(tenantId, siteId, request, cancellationToken);
+    });
 }

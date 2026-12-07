@@ -1,10 +1,3 @@
-using System.Globalization;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Authorization;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>发起免费体检所需的品牌、核心品类与竞品。</summary>
@@ -14,9 +7,8 @@ namespace Jogeoai.Api.Controllers;
 public sealed record FreeCheckRequest(string? BrandName, string? Category, string? CompetitorName);
 
 /// <summary>首页免费 AI 可见度体检与报告。</summary>
-[ApiController]
-[Route("api/v1/public/visibility-checks")]
-public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportService reports) : ControllerBase
+[ApiController, Route("api/v1/public/visibility-checks")]
+public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportService reports) : JogeoaiController
 {
     /// <summary>查询当前可用平台、剩余名额及无法发起体检的原因。</summary>
     [AllowAnonymous, HttpGet("availability"), EnableRateLimiting(FreeCheckRateLimit.Read)]
@@ -24,8 +16,7 @@ public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportS
         Ok(await store.AvailabilityAsync(FreeCheckRateLimit.ClientIp(HttpContext), ct));
 
     /// <summary>创建体检并取得报告令牌。</summary>
-    [AllowAnonymous, HttpPost, RequestSizeLimit(4096), EnableRateLimiting(FreeCheckRateLimit.Create)]
-    [ProducesResponseType<FreeCheckCreated>(StatusCodes.Status201Created)]
+    [AllowAnonymous, HttpPost, RequestSizeLimit(4096), EnableRateLimiting(FreeCheckRateLimit.Create), ProducesResponseType<FreeCheckCreated>(201)]
     public async Task<ActionResult<FreeCheckCreated>> Create([FromBody] FreeCheckRequest? request, CancellationToken ct)
     {
         try
@@ -50,8 +41,7 @@ public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportS
     }
 
     /// <summary>记录首次登录认领报告的用户。</summary>
-    [HttpPost("{token}/claim"), EnableRateLimiting(FreeCheckRateLimit.Read)]
-    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [HttpPost("{token}/claim"), EnableRateLimiting(FreeCheckRateLimit.Read), ProducesResponseType(204)]
     public async Task<IActionResult> Claim(string token, CancellationToken ct)
     {
         var session = SessionAuthenticationMiddleware.GetContext(HttpContext);
@@ -67,9 +57,9 @@ public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportS
 
     private NotFoundObjectResult UnknownReport() => NotFound(new { error = new { code = "FREE_CHECK_NOT_FOUND", message = "未找到这份体检报告。" } });
 
-    private ObjectResult Error(CollectorStoreException ex)
+    private new ObjectResult Error(CollectorStoreException ex)
     {
         if (ex is FreeCheckLimitException limit) Response.Headers.RetryAfter = limit.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
-        return StatusCode(ex.StatusCode, StoreErrorResponse.Body(ex));
+        return base.Error(ex);
     }
 }

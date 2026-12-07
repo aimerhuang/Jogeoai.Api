@@ -240,7 +240,16 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec -T mysql \
 
 回滚前先核对模块的数据库和在途任务兼容条件，尤其是已存在安卓任务的 062 / 063。符合回退条件后恢复旧标签，用同一套 Compose 配置执行 `up -d --no-build`。镜像回滚不会改变数据库；涉及数据移除时按模块说明确认对象、备份与回滚步骤。每日备份 MySQL 和存放知识库文件的 `knowledge_data` 卷，并异地保存。
 
-### 2.7 日志
+### 2.7 内存与 GC
+
+API 默认使用 Workstation 并发 GC（`src/Jogeoai.Api/Jogeoai.Api.csproj`），Worker 不变。2026-12-07 本机实测：
+
+- 压测后 API 常驻内存约 205 MB；改动前使用 Server GC 时为约 750 MB。
+- 并发 32 时，不查库的接口峰值吞吐低约 13%；查库接口吞吐不受影响，耗时主要在数据库往返。
+
+需要更高的纯 CPU 吞吐时，在 `deploy/.env` 的 api 环境里设置 `DOTNET_gcServer=1` 并重启 api，不需要重新构建。数据见 [实测报告](../tests/perf/api-slim-perf-20261207.md)。
+
+### 2.8 日志
 
 ```bash
 docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker

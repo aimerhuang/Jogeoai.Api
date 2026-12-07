@@ -1,6 +1,3 @@
-using Jogeoai.Domain;
-using Microsoft.AspNetCore.Http;
-
 namespace Jogeoai.Api.Authorization;
 
 /// <summary>

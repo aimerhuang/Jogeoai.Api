@@ -7,8 +7,10 @@ namespace Jogeoai.Infrastructure;
 
 public sealed partial class AndroidWebNodeStore
 {
+    // Held: this node still owns the attempt before its execution limit, whatever the short heartbeat lease says.
+    // Live additionally requires the short lease to be current.
     private sealed record Attempt(Guid Tenant, Guid Check, string State, bool Intent, bool Live, bool Ended, bool Current,
-        bool BeforeQueueDeadline, DateTimeOffset LeaseUntil, string Phase, string Failure);
+        bool BeforeQueueDeadline, DateTimeOffset LeaseUntil, string Phase, string Failure, bool Held);
 
     private static async Task<Attempt> OwnedAttempt(MySqlConnection c, MySqlTransaction t, Binding b, Guid task, int version, CancellationToken ct)
     {
@@ -18,7 +20,9 @@ public sealed partial class AndroidWebNodeStore
                a.ended_at IS NULL AND q.lease_until>UTC_TIMESTAMP(6) AND a.execution_deadline_at>UTC_TIMESTAMP(6)) IS TRUE,
               a.ended_at IS NOT NULL,q.lease_version=a.lease_version,
               q.web_queue_deadline_at>UTC_TIMESTAMP(6),DATE_FORMAT(COALESCE(q.lease_until,a.execution_deadline_at),'%Y-%m-%dT%H:%i:%s.%fZ'),
-              a.failure_phase,a.failure_code
+              a.failure_phase,a.failure_code,
+              (q.lease_version=a.lease_version AND q.lease_owner=@n AND q.status IN ('leased','collecting') AND
+               a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6)) IS TRUE
             FROM collector_tasks q JOIN collector_android_web_attempts a ON a.task_id=q.id AND a.lease_version=@v
             JOIN visibility_runs r ON r.id=q.run_id AND r.site_id=UUID_TO_BIN(@site)
             WHERE q.id=UUID_TO_BIN(@id) AND q.tenant_id=UUID_TO_BIN(@tenant) AND q.required_web_executor='android_browser'
@@ -26,7 +30,7 @@ public sealed partial class AndroidWebNodeStore
             """, ct, ("@id", task.ToString()), ("@v", version), ("@b", b.Id.ToString()), ("@n", b.Node), ("@d", b.Device),
             ("@tenant", b.Tenant.ToString()), ("@site", b.Site.ToString()), ("@account", b.Account.ToString()));
         if (r is null) throw Forbidden();
-        return new(Uuid(r[0]), Uuid(r[1]), r[2], Flag(r[3]), Flag(r[4]), Flag(r[5]), Flag(r[6]), Flag(r[7]), Time(r[8]), r[9], r[10]);
+        return new(Uuid(r[0]), Uuid(r[1]), r[2], Flag(r[3]), Flag(r[4]), Flag(r[5]), Flag(r[6]), Flag(r[7]), Time(r[8]), r[9], r[10], Flag(r[11]));
     }
     private static bool Flag(string value) => CollectorSessionDispatch.ParseBool(value);
 
@@ -48,7 +52,9 @@ public sealed partial class AndroidWebNodeStore
             }
             if (action == "fail" && a.Failure.Length > 0 && a.Failure == req.Code && a.Phase == req.Phase && a.State == req.SendState)
                 return new AndroidWebReceipt("duplicate", AttemptEnded: a.Ended);
-            if (!a.Live) throw Stale();
+            // A failure for a registered send is judged like a result: the node may report it after the short lease lapsed,
+            // for example a rejected upload. Heartbeat, intent and sent still need a current short lease.
+            if (!(a.Live || action == "fail" && a.Intent && a.Held)) throw Stale();
             object[] args = [("@id", task.ToString()), ("@v", req.LeaseVersion)];
             if (req.ClickObserved)
             {
@@ -93,7 +99,8 @@ public sealed partial class AndroidWebNodeStore
         if (a.Intent && req.SendState == "not_sent" || !a.Intent && req.SendState != "not_sent" || a.State == "sent" && req.SendState != "sent")
             throw Invalid("发送状态与持久化意图不一致。");
         if (Health.Contains(req.Code) && req.Code != "ready") await ReportHealth(c, t, b, req.Code, ct);
-        bool recover = a.Intent && (req.SendState == "unknown" || req.Code is "send_unknown" or "device_offline" or "upload_failed");
+        // A transient control-plane failure is no evidence about the page. The original device keeps the attempt until its execution limit.
+        bool recover = a.Intent && (req.SendState == "unknown" || req.Code is "send_unknown" or "device_offline" or "upload_failed" or "node_request_failed");
         object[] args = [("@id", task.ToString()), ("@v", req.LeaseVersion), ("@s", req.SendState), ("@p", req.Phase), ("@code", req.Code), ("@recover", recover)];
         await ExecuteAsync(c, t, """
             UPDATE collector_android_web_attempts SET send_state=@s,failure_phase=@p,failure_code=@code,
@@ -147,11 +154,26 @@ public sealed partial class AndroidWebNodeStore
                 if (urls.Length == 0 || urls.Any(url => url is null) || req.ReportedCitationCount is { } expected && expected != urls.Distinct(StringComparer.Ordinal).Count())
                     throw Invalid("已完整读取的来源应有可保存的真实链接，且与页面标示的来源总数相符。");
             }
+            // The node's capture time is used only inside this attempt's window. An implausible value is audited and replaced by
+            // the receive time rather than rejected, so a clock fault never turns a complete answer into a stuck upload.
+            var received = DateTimeOffset.UtcNow;
+            var reported = req.CompletedAt?.ToUniversalTime();
+            var plausible = reported is { } at && Flag((await QuerySingleAsync(c, t, """
+                SELECT (@at>=lease_started_at AND @at<=UTC_TIMESTAMP(6)+INTERVAL 5 SECOND) IS TRUE
+                FROM collector_android_web_attempts WHERE task_id=UUID_TO_BIN(@id) AND lease_version=@v;
+                """, token, ("@at", at.UtcDateTime), ("@id", task.ToString()), ("@v", req.LeaseVersion)))![0]);
             var result = await SubmitWebResultAsync(c, t, new CollectorResultCommand(a.Tenant, task, node, CollectorRegion.Cn,
                 req.LeaseVersion, req.IdempotencyKey, "CN", req.CollectorBuildRevision ?? "android-browser", req.AnswerText, req.Citations,
-                req.CompletedAt ?? DateTimeOffset.UtcNow, null, req.SearchQueries, req.QueryAvailability, req.ReportedCitationCount, req.SourceStatus), true, token);
+                plausible ? reported!.Value : received, null, req.SearchQueries, req.QueryAvailability, req.ReportedCitationCount, req.SourceStatus), true, token);
             if (result.Disposition == CollectorResultDisposition.Accepted)
             {
+                await ExecuteAsync(c, t, """
+                    UPDATE visibility_checks SET result_metadata=IF(@rejected IS NULL,
+                      JSON_SET(result_metadata,'$.webEvidence.capturedAtSource',@source),
+                      JSON_SET(result_metadata,'$.webEvidence.capturedAtSource',@source,'$.webEvidence.rejectedCompletedAt',@rejected))
+                    WHERE id=UUID_TO_BIN(@ch) AND tenant_id=UUID_TO_BIN(@t);
+                    """, token, ("@source", plausible ? "node" : "received"), ("@ch", a.Check.ToString()), ("@t", a.Tenant.ToString()),
+                    ("@rejected", reported is { } bad && !plausible ? bad.ToString("yyyy-MM-dd'T'HH:mm:ss.ffffff'Z'", System.Globalization.CultureInfo.InvariantCulture) : null));
                 object[] args = [("@id", task.ToString()), ("@v", req.LeaseVersion), ("@s", req.SourceStatus), ("@b", b.Id.ToString())];
                 await ExecuteAsync(c, t, """
                     UPDATE collector_android_web_attempts SET send_state='sent',sent_at=COALESCE(sent_at,UTC_TIMESTAMP(6)),

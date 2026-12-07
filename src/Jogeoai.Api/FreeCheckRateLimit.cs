@@ -1,7 +1,3 @@
-using System.Threading.RateLimiting;
-using Jogeoai.Api.Security;
-using Microsoft.AspNetCore.RateLimiting;
-
 namespace Jogeoai.Api;
 
 /// <summary>

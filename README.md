@@ -12,6 +12,23 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## API 提速、内存与代码压缩（2026-12-07，源码与本机实测；本机 5260 的 API 容器已于 20:23 重建为新代码，Worker 未重建）
+
+Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v1/swagger.json` 与 `/openapi/v1.json` 逐项相同，没有数据库迁移。
+
+- **会话校验**：一次往返读取会话与成员关系（原来查库 3 次）。`last_seen_at` 距上次写入不足 60 秒且不续期时不再写库，因此精度为 1 分钟。撤销、过期、停用和滑动续期规则不变。
+- **列表查询**：提问词列表按整页批量读取标签与自定义目标范围；品牌列表复用同一连接。
+- **内存**：API 改用 Workstation GC。设置 `DOTNET_gcServer=1` 可切回，见 [部署说明 2.7](docx/deployment.md)。
+- **代码量**：`src/Jogeoai.Api` 从 12,035 行减到 9,905 行（−17.7%），XML 注释未删。
+  - 命名空间集中在 `GlobalUsings.cs`。
+  - 控制器共用 `Controllers/JogeoaiController.cs` 的 `Error` / `Execute` / `Query` / `Found`。
+  - 业务异常统一由 `StoreErrorResponse.Body` 生成。因此套餐上限、研究任务进行中、体检输入错误这三类错误，在原来省略 `details` 的接口上现在也带 `details`，这是唯一的响应差异。
+  - 采集节点接口（`/internal/collector/*`）的错误体保持原样，不带 `details`。
+- **实测**（并发 8，带会话）：
+  - `sites` 15.1 → 5.5 ms，`auth/me` 11.5 → 2.2 ms，`prompts` 27.8 → 8.0 ms。
+  - 压测后内存 约 758 MB → 约 205 MB。
+  - 方法、并发 32 结果、全量 GET 比对与未覆盖项见 [实测报告](tests/perf/api-slim-perf-20261207.md)。
+
 ## 手动安卓网页采集（2026-12-04，开发与隔离联调）
 
 Windows 常驻采集端配置和启动命令见[节点运行手册](collector/docs/runbooks/android-web-node.md)。
@@ -31,6 +48,8 @@ $requestKey = [guid]::NewGuid().ToString()
 5. 租户成员可按原有运行与检查接口读取回答、引用、来源读取状态、排队和执行进度。管理员可从品牌网页采集前缀查询 `bindings`、`metrics` 和 `checks/{checkId}/attempts`，分别查看设备状态、十四天批次统计和尝试明细。已有运营告警接口 `GET /api/v1/admin/collector-app/alerts` 增加 `androidWebAlerts`；系统管理员核对绑定后可用 `POST /api/v1/admin/web-collection/circuits/{platform}/reset` 恢复该平台的安卓路由。
 
 API 和 Worker 的 `AndroidWeb` 节统一配置 `QueueGraceMinutes=30`、`ExecutionMinutes=15`、`MaxChecks=100`、`MaxForecastHours=4`。默认单条用时 180 秒，有历史后取最近七天平台成功耗时中位数。调度按共享设备、账号配额与平台间隔预估，设备之间的站点绑定不能相加当作前台并发数。在单台设备串行执行 14 条、每条 180 秒且每次释放后冷却 100 秒的假设下，末条约在 63 分 40 秒完成。离线时仍可按已开启路由排队，截止固定在建单时。
+
+2026-12-07 故障复验后的 API 侧修复（源码与隔离库定向测试已通过，未迁移、未重启本机 API / Worker，不需要新迁移）：安卓结果与失败上报按尝试归属判定，已登记意图、未结束且未过执行截止即可提交，不再要求短租约未到期；心跳、意图和 `sent` 仍要求短租约有效。已登记意图后上报 `node_request_failed` 按可恢复处理，等原设备恢复领取。来源读取状态为 `partial` 或 `unreadable` 时，页面声明数和链接数按观测值保存，不再要求前者不小于后者。浏览器版本为占位值 `unknown` 的探测只能把设备写为离线，不能写为在线，也不覆盖已记录的版本。节点提供的 `completedAt` 在本次领取到服务器当前时间（含 5 秒容差）之内时作为采集时间，否则改用接收时间，并在 `result_metadata.webEvidence` 写入 `capturedAtSource` 与 `rejectedCompletedAt`。回传被拒的失败原因码 `result_rejected` 使用现有 `code` 字段，检查以 `WEB_ANDROID_FAILED` 收尾。API 与 Worker 共用这部分 Infrastructure，应同时发布。
 
 ## App、API 与网页全渠道统计（2026-12-03）
 
@@ -88,6 +107,24 @@ Worker 每轮最多从最早的 100 个待处理时隙中尝试 20 个。单个�
   - App 渠道：插入一个带 `backfill` 标记的即时时隙。只重新排队本周期已记为未采集（积分已释放）或还没有任务的组合，不碰仍在排队的组合，跳过已暂停的平台。补采任务的截止为本周期结束（下一个到期时隙），不会挡住当天随后的常规时隙。离周期结束很近时可能来不及采，到截止记为未采集、不扣费。
   - 同一个键对每个渠道最多建一轮 Run 或一个补采时隙，重复调用返回它们。服务端只保存键的摘要。
 - 无迁移。**API 与 Worker 必须同版本发布，先停旧 Worker。** 旧 Worker 会把补采时隙当普通即时时隙处理，未采集的组合仍算已覆盖，最坏结果是跳过、不扣费。细节见[品牌监控配置](docx/brand-monitoring-config.md#10-复核与一键补采)与 [App 渠道说明](docx/app-channel.md)。
+
+### 任务透视：采集任务运行状态（2026-12-07，源码、定向单测与隔离库 SQL 测试；真实运行态见本机状态核对）
+
+`GET /api/v1/sites/{siteId}/monitoring/task-status` 是回答记录页「任务透视」状态条使用的只读计数接口（Trellis `12-07-collection-task-status-panel`）。所有成员可读。
+
+- **实时计数（不受 `from` / `to` 影响）**：
+  - `live.queued`：排队中。
+  - `live.running`：执行中。API 检测看检测状态是否为 running；App 和网页检测看采集任务是否已被领取（leased / collecting）。
+  - `live.analyzing`：采集成功后还在解析的检测，按检测去重，另外分别给出 `analyzingMentions`（规则解析）和 `analyzingReputation`（口碑判定）。只统计已发布的分析版本，064 历史补算不计入。
+  - 只统计状态为 queued / running 的轮次。已结束轮次中残留的未结束检测不计入。
+- **区间计数**：
+  - `window.completed`：与回答记录列表同源（arrivals + succeeded）。
+  - `window.failed`：采集失败。
+  - `window.notCollected`：App 未采集。为覆盖 App 每周截止，按轮次创建时间向前回看 9 天，再按 `COALESCE(captured_at, created_at)` 精确落入窗口。
+- **参数**：只接受 `from`、`to`、`timeZone`、`provider`、`captureMode`、`evidenceClass`、`engine`、`device`、`collectionScope`，其他参数返回 400 `INVALID_FILTER`。
+  - 未传 `collectionScope` 时默认不含 App，并应用 057/060 排除。
+  - 显式传 `collectionScope` 时与回答记录列表一致，不做排除。前端总是带 `collectionScope`。
+- **部署**：无迁移，Worker 无变化，只需发布 API。三条查询都只读，在一个只读事务中执行，2026-12-07 在本机 `jogeoai` 上 EXPLAIN 确认均走索引。
 
 ## 采集渠道全局开关（060 / 062）
 

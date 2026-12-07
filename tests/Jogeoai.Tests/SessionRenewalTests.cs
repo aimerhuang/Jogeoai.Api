@@ -35,6 +35,18 @@ public sealed class SessionRenewalTests
         Assert.Equal(full, IdentityStore.RenewedExpiry(now.AddHours(2), now));
     }
 
+    [Fact]
+    public void ShouldTouch_WritesLastSeenAtAtMostOncePerInterval()
+    {
+        // 是否已满间隔由读取会话的 SQL 用数据库时钟判定（touchDue）；间隔为 60 秒。
+        Assert.Equal(TimeSpan.FromSeconds(60), IdentityStore.SessionTouchInterval);
+        Assert.True(IdentityStore.ShouldTouch(touchDue: true, renewing: false));
+        // 间隔内的重复请求：不写。
+        Assert.False(IdentityStore.ShouldTouch(touchDue: false, renewing: false));
+        // 需要续期时总是写入，过期时间不会因节流丢失。
+        Assert.True(IdentityStore.ShouldTouch(touchDue: false, renewing: true));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

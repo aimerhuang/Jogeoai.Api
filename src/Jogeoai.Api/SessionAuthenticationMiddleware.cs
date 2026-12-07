@@ -1,8 +1,3 @@
-using System.Security.Claims;
-using Jogeoai.Application;
-using Jogeoai.Api.Controllers;
-using Jogeoai.Domain;
-
 namespace Jogeoai.Api;
 
 /// <summary>从 Cookie 或 Bearer 令牌加载服务端会话身份。</summary>

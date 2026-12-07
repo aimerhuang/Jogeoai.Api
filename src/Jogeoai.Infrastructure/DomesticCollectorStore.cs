@@ -407,11 +407,12 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         if (androidBrowser)
             command = command with { Citations = command.Citations.Select((citation, index) =>
                 citation.Position > 0 ? citation : citation with { Position = index + 1 }).ToArray() };
+        // 安卓结果按尝试归属判定，不看短租约：已登记意图的尝试在执行截止前不会被其他设备领取，
+        // 短租约到期只说明心跳中断。持有者、租约版本和任务状态在下方另行核对。
         var liveAndroidAttempt = androidBrowser ? """
             EXISTS (SELECT 1 FROM collector_android_web_attempts a
                 WHERE a.task_id=collector_tasks.id AND a.lease_version=collector_tasks.lease_version
-                  AND a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6)
-                  AND collector_tasks.lease_until>UTC_TIMESTAMP(6))
+                  AND a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6) AND a.intent_at IS NOT NULL)
             """ : "1";
         var task = await QuerySingleAsync(connection, transaction, $"""
             SELECT BIN_TO_UUID(id), BIN_TO_UUID(check_id), status, lease_owner, lease_version, lease_until, region,
@@ -736,7 +737,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             || (status == "available") != (queries is { Length: > 0 }) || (status == "empty" && queries is null)))
             throw new CollectorStoreException("INVALID_RESULT", "Query availability must match the reported search queries.", 400);
         // 页面显示的来源数只需覆盖最终会入库的链接：无效、内网或超长链接在写入时被丢弃，不计入下限，避免整条样本被拒。
-        if (command.ReportedCitationCount is { } count && (count < 0 || count < citations
+        // 安卓网页已标明 partial 或 unreadable 时，声明数与读到的链接数都只是观测值，两者按原样保存，不再要求前者覆盖后者。
+        var observedOnly = command.SourceStatus is "partial" or "unreadable";
+        if (command.ReportedCitationCount is { } count && (count < 0 || !observedOnly && count < citations
                 .Select(c => NormalizeUrl(c.Url)?.Url).OfType<string>().Distinct(StringComparer.Ordinal).Count()))
             throw new CollectorStoreException("INVALID_RESULT", "The reported citation count must cover the submitted sources.", 400);
         return command with { Citations = citations, SearchQueries = queries };

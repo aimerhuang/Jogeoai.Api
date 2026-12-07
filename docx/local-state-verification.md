@@ -2,6 +2,57 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-07 API 提速与代码压缩（20:23 北京时间已重建 5260 的 API 容器）
+
+- **部署**：Trellis `12-07-api-slim-perf`。没有执行迁移。
+  - 只重建了 api：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`。新镜像 `jogeoai-api:local` 为 `440f0769eb3e`。
+  - Worker 容器没有重建，仍是 4 小时前的镜像。Worker 不使用会话校验，提问词列表的改动也不影响它的运行逻辑。
+- **回滚**：改动前的镜像已另打标签 `jogeoai-api:pre-slim-20261207`（`a7322814eb5b`）。
+  - 回滚时把它重新标为 `jogeoai-api:local`，再用同一文件执行 `up -d --no-build --no-deps api`。
+  - 注意不要用 `docker run --env-file .env` 直接启动镜像：它不去掉 `.env` 值两侧的引号，连接串会解析失败。
+- **重建后核对**：
+  - `/health/live`、`/health/ready` 返回 200。
+  - 运行时 `System.GC.Server=false`。
+  - 用备份源码发布的改动前构建在临时端口运行，与 5260 比对两份 OpenAPI 文档，逐项相同。
+  - 无会话和无效令牌访问 `auth/me` 都返回 401。
+  - 经开发租户桥访问 `sites` / `prompts` / `targets` / `analytics/overview`、`/blog`、`/internal/collector/health` 都返回 200。
+  - 提问词列表 16 并发 3,000 次：0 失败，平均 10.4 ms。之后容器内存 305 MiB；重建前空闲时为 434–484 MiB。
+  - 启动日志没有错误。
+  - 没有用真实会话在 5260 上复测，会话路径的证据来自下面的临时端口对比。
+- **重建前的验证方式**：用临时端口 5290 / 5291 运行改动前和改动后两个 Release 构建，连接本机 `jogeoai` 库对比。
+  - 为 owner 用户临时插入过 `auth_sessions` 行（`user_agent = claude-perf-bench-20261207`），每次测完都已删除，核对剩余 0 行。
+  - 除这些临时行和 `last_seen_at` 写入外，没有写业务数据。
+- **结果**：见 [实测报告](../tests/perf/api-slim-perf-20261207.md)。
+
+## 2026-12-07 合并安卓网页采集、执行 066/067、5260 改为 Docker 运行
+
+- **代码**：GitHub `main` 的 `cef98b5`（安卓网页采集 API）与本地 `0fe64f2` 合并为 `2398a02` 并推送；本目录按文件三方合并同一批改动，保留任务透视接口的本地改动，合并前文件备份在 `.backups/pre-merge-cef98b5-20261207-153455.tar.gz`。`dotnet build` 0 错误；定向测试 243 项中 221 通过、0 失败，22 项 SQL 用例因没有配置测试库跳过（含 `AndroidWebNodeSqlTests`）。
+- **迁移**：16:01 先用 root 全库备份到 `.backups/jogeoai-db-pre-066-067-20261207-160126.sql.gz`（65 MB），再用应用账号、utf8mb4 对 `jogeoai` 执行 [066](../db/migrations/066_android_web_routing.sql)、[067](../db/migrations/067_android_web_nodes.sql)。新增 `collector_android_web_routes`、`_bindings`、`_attempts`、`_circuits` 四张表，熔断表 7 行；`collector_tasks` 新增 `required_web_executor` 等 5 列；表数 133 → 137。安卓网页路由默认 `off`，没有登记任何绑定。回滚脚本在 `db/migrations/rollback/`。
+- **5260 改为 Docker**：用 `.local/docker/compose.local.yml`（项目名 `jogeoai-local-app`）以 `deploy/Dockerfile.api`、`Dockerfile.worker` 构建 `jogeoai-api:local`、`jogeoai-worker:local`，加入 `jogeoai_default` 网络、以服务名 `mysql` 连现有库，沿用 `.env`（Development），`TZ=UTC`，API 映射 `127.0.0.1:5260`。停掉了原 `dotnet run` 的 API（pid 24941/24972）与 Worker（pid 7678/7691，SIGINT）。
+  - Docker Desktop 未共享 `/Library`，知识库文件改放命名卷 `jogeoai-local-app_knowledge_data`（挂载 `/app/data`），启动前从 `.data/` 复制一次；此后容器写入的知识库文件不会回到宿主 `.data/`。
+  - 启动后 `/health/live`、`/health/ready` 为 200；`/openapi/v1.json` 含 7 个 `internal/collector/android-web/*` 与 8 个 `web-collection/*` 路由及 `monitoring/task-status`；不带令牌请求 `android-web/probe`、`app/leases` 与不带会话请求 `web-collection/availability` 均为 401。API 日志只有 URLS 覆盖端口的提示，Worker 正常启动。
+  - 切回 `dotnet run`：`docker compose -f .local/docker/compose.local.yml --env-file .env down` 后照旧启动；代码更新后用同一文件加 `up -d --build` 重建。
+- **补执行 061、065（官网文章）**：后台「文章管理」报 503「迁移 061 尚未部署」。16:14 先全库备份到 `.backups/jogeoai-db-pre-061-065-20261207-161433.sql.gz`，再用应用账号执行 [061](../db/migrations/061_blog_articles.sql)、[065](../db/migrations/065_blog_articles_cms.sql)，新增 `blog_articles`、`blog_images`、`blog_categories`、`blog_videos`。`BlogCmsSchema` 只缓存已迁移的结果，API 无需重启；按其两条探测 SQL 在库上核对均为真。没有系统管理员会话，未直接请求管理接口；图片、视频上传未验证。063（Cloro 安卓回填）仍未执行。
+- **未验证**：真实网页节点或 App 节点连本机 5260 领取任务；Docker 版下的前端页面；Worker 的定时时隙在容器里的实际执行。
+
+## 2026-12-07 任务透视接口（monitoring/task-status）核对
+
+Trellis 任务 `12-07-collection-task-status-panel`，本次无迁移。
+
+- **先在临时端口核对**：新构建先在临时端口 5281 启动，连本机 `jogeoai`。经 Development `X-Tenant-Id` 只读请求，核对完毕后停止，没有写库，没有插入会话。
+- **优联（site `ded1a716…`）12:17 的真实结果**：
+  - 实时：`queued=70`（App 待领取 60，capture_mode 为空的待处理检测 10），`running=10`（API），`analyzing=0`，`active=true`，期间有 3 个活跃轮次。
+  - 近 30 天：`completed=1378`，`failed=265`，`notCollected=351`。
+  - 同一时刻的直接 SQL 抽查逐项相同。
+  - 口碑判定未在运行，口碑待处理为 0，所以「解析中」大于 0 的情形没有在真实库上出现过，只有隔离库 SQL 测试覆盖。
+- **EXPLAIN**：三条查询在 `jogeoai` 上只读 EXPLAIN，都走索引，没有对 `visibility_checks` 全表扫描。区间「已完成」加了 `STRAIGHT_JOIN`，由 arrivals 驱动。
+- **测试**：
+  - 隔离库 `jogeoai_task_status_test_20261207` 执行 001–065 后，`MonitoringTaskStatusSqlTests` 5/5 通过。该库及授权已在用户同意后当日删除。
+  - 后端定向测试：`CollectionTaskStatusRulesTests`、`SessionAuthorizationEndpointTests`、`MonitoringAnswerApiTests`，共 109 通过。
+  - 前端：3 个定向测试文件 67 通过，`npm run build` 通过。夹具预览 3003/5272 已核对状态条、切换页签、新回答提示和刷新。
+- **12:40 已在 5260 切换到新构建**：经用户同意，停掉本会话外启动的旧 API（`dotnet run` pid 84960/84986，SIGINT），在 Claude 终端标签 c2 用 `./scripts/run-local.sh api` 重新启动。`/health/live`、`/health/ready` 都返回 200。优联 task-status 返回 200，数字与 5281 上一致；`search=x` 返回 400 `INVALID_FILTER`。Worker（12:01 启动，pid 7691）没有动。
+- **未验证**：真实浏览器页面连接真实 API、「解析中」大于 0 的真实数据。
+
 ## 2026-12-03 本机服务与迁移核对
 
 本次只读核对本机 5260、Worker 和 Compose 开发库 `jogeoai`（MySQL 8.4.11）。`curl` 请求 `/health/live`、`/health/ready` 均返回 200；`docker compose ps --status running --services` 列出 `mysql`，进程表中可见本仓库的 Worker。

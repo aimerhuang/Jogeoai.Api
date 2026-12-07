@@ -1,14 +1,3 @@
-using System.Globalization;
-using System.Net;
-using System.Text;
-using System.Text.Encodings.Web;
-using System.Text.Json;
-using System.Xml;
-using System.Text.RegularExpressions;
-using Jogeoai.Infrastructure;
-using Jogeoai.Application;
-using Jogeoai.Domain;
-
 namespace Jogeoai.Api.Blog;
 
 /// <summary>
@@ -49,8 +38,7 @@ public static partial class BlogPageRenderer
         var pages = Math.Max(1, (int)Math.Ceiling((double)page.Total / pageSize));
         var crumbs = BaseBreadcrumb();
         if (category is not null) crumbs.Add((name, basePath));
-        var body = new StringBuilder();
-        body.Append("<main id=\"main-content\" class=\"blog-main\"><div class=\"blog-wrap\">");
+        var body = new StringBuilder("<main id=\"main-content\" class=\"blog-main\"><div class=\"blog-wrap\">");
         AppendBreadcrumb(body, crumbs);
         body.Append("<header class=\"blog-list-header\"><h1 class=\"blog-title\">").Append(Text(name)).Append("</h1>");
         if (!string.IsNullOrEmpty(category?.Description)) body.Append("<p>").Append(Text(category.Description)).Append("</p>");
@@ -63,9 +51,7 @@ public static partial class BlogPageRenderer
             body.Append("</ul></nav>");
         }
         if (page.Items.Count == 0)
-        {
             body.Append("<p class=\"blog-empty\">").Append(pageNumber > 1 ? "这一页没有文章。" : "暂时还没有文章。").Append("</p>");
-        }
         else
         {
             body.Append("<ul class=\"blog-list\">");
@@ -102,8 +88,7 @@ public static partial class BlogPageRenderer
         var description = article.SeoDescription ?? article.Summary;
         var cover = article.CoverImageUrl is null ? null : options.BaseUrl + article.CoverImageUrl;
 
-        var body = new StringBuilder();
-        body.Append("<main id=\"main-content\" class=\"blog-main\"><div class=\"blog-wrap\">");
+        var body = new StringBuilder("<main id=\"main-content\" class=\"blog-main\"><div class=\"blog-wrap\">");
         var crumbs = BaseBreadcrumb();
         if (article.CategorySlug is not null && article.CategoryName is not null)
             crumbs.Add((article.CategoryName, CategoryPath(article.CategorySlug)));
@@ -256,24 +241,19 @@ public static partial class BlogPageRenderer
             if (head.Keywords is { Count: > 0 })
             {
                 html.Append("<meta name=\"keywords\" content=\"").Append(Attr(string.Join(", ", head.Keywords))).Append("\">\n");
-                foreach (var word in head.Keywords)
-                    html.Append("<meta property=\"article:tag\" content=\"").Append(Attr(word)).Append("\">\n");
+                foreach (var word in head.Keywords) Meta(html, "article:tag", Attr(word));
             }
-            if (head.Section is not null)
-                html.Append("<meta property=\"article:section\" content=\"").Append(Attr(head.Section)).Append("\">\n");
-            if (head.OgImage is not null && head.ImageAlt is not null)
-                html.Append("<meta property=\"og:image:alt\" content=\"").Append(Attr(head.ImageAlt)).Append("\">\n");
-            html.Append("<meta property=\"og:type\" content=\"").Append(head.OgType).Append("\">\n");
-            html.Append("<meta property=\"og:site_name\" content=\"").Append(Attr(options.SiteName)).Append("\">\n");
-            html.Append("<meta property=\"og:title\" content=\"").Append(Attr(head.Title)).Append("\">\n");
-            html.Append("<meta property=\"og:description\" content=\"").Append(Attr(head.Description)).Append("\">\n");
-            html.Append("<meta property=\"og:url\" content=\"").Append(Attr(head.Canonical)).Append("\">\n");
-            html.Append("<meta property=\"og:locale\" content=\"zh_CN\">\n");
-            if (head.OgImage is not null) html.Append("<meta property=\"og:image\" content=\"").Append(Attr(head.OgImage)).Append("\">\n");
-            if (head.PublishedAt is { } published)
-                html.Append("<meta property=\"article:published_time\" content=\"").Append(Iso(published)).Append("\">\n");
-            if (head.ModifiedAt is { } modified)
-                html.Append("<meta property=\"article:modified_time\" content=\"").Append(Iso(modified)).Append("\">\n");
+            if (head.Section is not null) Meta(html, "article:section", Attr(head.Section));
+            if (head.OgImage is not null && head.ImageAlt is not null) Meta(html, "og:image:alt", Attr(head.ImageAlt));
+            Meta(html, "og:type", head.OgType);
+            Meta(html, "og:site_name", Attr(options.SiteName));
+            Meta(html, "og:title", Attr(head.Title));
+            Meta(html, "og:description", Attr(head.Description));
+            Meta(html, "og:url", Attr(head.Canonical));
+            Meta(html, "og:locale", "zh_CN");
+            if (head.OgImage is not null) Meta(html, "og:image", Attr(head.OgImage));
+            if (head.PublishedAt is { } published) Meta(html, "article:published_time", Iso(published));
+            if (head.ModifiedAt is { } modified) Meta(html, "article:modified_time", Iso(modified));
         }
         html.Append("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">\n");
         html.Append("<link rel=\"stylesheet\" href=\"").Append(Attr(options.StylesheetUrl)).Append("\">\n");
@@ -298,6 +278,10 @@ public static partial class BlogPageRenderer
         html.Append("</body>\n</html>\n");
         return html.ToString();
     }
+
+    // content 须已编码；与原先逐行拼接的输出逐字节相同。
+    private static void Meta(StringBuilder html, string property, string content)
+        => html.Append("<meta property=\"").Append(property).Append("\" content=\"").Append(content).Append("\">\n");
 
     private static void AppendCard(StringBuilder body, BlogPublishedArticle item, string headingTag)
     {
