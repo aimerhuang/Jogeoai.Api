@@ -1,15 +1,17 @@
-import { mkdtemp, readFile, rm, copyFile, readdir } from "node:fs/promises";
+import { mkdtemp, readFile, rm, copyFile, readdir, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID, randomBytes } from "node:crypto";
-import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { lockDevice } from "../device-foreground.ts";
-import { WebApi } from "./api.ts";
+import { WebApi, WebApiError } from "./api.ts";
 import {
+  configSchema,
   contractSchema,
   hash,
+  leaseSchema,
   sites,
   verifyContract,
   verifyLease,
@@ -19,9 +21,10 @@ import {
 import { Journal, type State } from "./journal.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
 import { deliveryBody, resultHash, upload, verifyReceipt } from "./receipt.ts";
-import { runLease, conversationHash } from "./node.ts";
+import { runLease, bindingStep, conversationHash } from "./node.ts";
 import { composerText, prepare, readAnswer, waitForReadyPage } from "./page.ts";
 import { ownedTarget } from "./device.ts";
+import * as deviceTransport from "./device.ts";
 
 const c = contractSchema.parse({
   platformCode: "kimi",
@@ -126,6 +129,23 @@ afterEach(async () => {
   await rm(spool, { recursive: true, force: true });
 });
 
+it("accepts leases without a versioned prompt and keeps the frozen question checks", () => {
+  for (const promptVersionId of [null, undefined]) {
+    const lease = leaseSchema.parse({ ...task(), promptVersionId });
+    verifyLease(lease, d, b, c);
+    expect(() => verifyLease({ ...lease, promptText: "different question" }, d, b, c)).toThrow(
+      "lease_mismatch",
+    );
+  }
+});
+
+it("rejects the Mock and fixture queues in Android web configurations", () => {
+  for (const api of ["http://127.0.0.1:4311", "https://fixture.example:4312"]) {
+    expect(configSchema.safeParse({ ...config, api }).success).toBe(false);
+  }
+  expect(configSchema.safeParse({ ...config, api: "http://localhost:5260" }).success).toBe(true);
+});
+
 it("checks device, scope, prompt snapshot, contract age and lease duration", () => {
   const t = task();
   verifyLease(t, d, b, c);
@@ -169,6 +189,93 @@ it("retains pending evidence on transport failure, then archives the same cipher
     ),
   ).toEqual(before);
 });
+it("archives a deterministically rejected answer after the API ends the attempt", async () => {
+  const s = { ...state(), sent: true, clicked: true, answer: testAnswer };
+  await journal.put(s);
+  const api = new WebApi(config, "fake-key");
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response(null, { status: 400 }))
+    .mockResolvedValueOnce(Response.json({ disposition: "accepted", attemptEnded: true }));
+  try {
+    await upload(api, s, journal);
+    expect(
+      fetch.mock.calls.map(([url]) => new URL(String(url)).pathname.split("/").at(-1)),
+    ).toEqual(["results", "fail"]);
+    expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toMatchObject({
+      code: "result_rejected",
+      phase: "upload",
+      sendState: "sent",
+      leaseVersion: s.task.leaseVersion,
+    });
+    expect(await journal.read(s.task.bindingId)).toBeUndefined();
+    expect(await readdir(join(spool, "review"))).toHaveLength(1);
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("replays a captured answer with its original key and capture time across a 503", async () => {
+  const answer = { ...testAnswer, completedAt: new Date(Date.now() - 30_000).toISOString() };
+  const s = { ...state(), sent: true, answer };
+  await journal.put(s);
+  const api = new WebApi(config, "fake-key");
+  const fetch = vi
+    .spyOn(globalThis, "fetch")
+    .mockResolvedValueOnce(new Response(null, { status: 503 }))
+    .mockResolvedValueOnce(
+      Response.json({
+        disposition: "duplicate",
+        originalDisposition: "accepted",
+        resultHash: fixedHash,
+        checkId: s.task.checkId,
+        idempotencyKey: s.idempotencyKey,
+      }),
+    );
+  try {
+    await expect(upload(api, s, journal)).rejects.toThrow("node_request_failed");
+    await upload(api, (await journal.read(s.task.bindingId))!, journal);
+    const bodies = fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies[1]).toEqual(bodies[0]);
+    expect(bodies[0]).toMatchObject({
+      completedAt: answer.completedAt,
+      idempotencyKey: s.idempotencyKey,
+    });
+    expect(await journal.read(s.task.bindingId)).toBeUndefined();
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each(["stale", "expired-and-offline"])(
+  "keeps the encrypted answer for review after %s",
+  async (reason) => {
+    const s = { ...state(), sent: true, answer: testAnswer };
+    s.task.executionDeadlineAt = new Date(Date.now() - 1000).toISOString();
+    await journal.put(s);
+    const api = new WebApi(config, "fake-key");
+    const fetch = vi.spyOn(globalThis, "fetch");
+    if (reason === "stale")
+      fetch.mockResolvedValue(
+        Response.json({
+          disposition: "duplicate",
+          originalDisposition: "stale",
+          resultHash: fixedHash,
+          checkId: null,
+          idempotencyKey: s.idempotencyKey,
+        }),
+      );
+    else fetch.mockRejectedValue(new Error("offline"));
+    try {
+      await upload(api, s, journal);
+      expect(await journal.read(s.task.bindingId)).toBeUndefined();
+      expect(await readdir(join(spool, "review"))).toHaveLength(1);
+    } finally {
+      fetch.mockRestore();
+    }
+  },
+);
+
 it("binds AES-GCM records to node and binding and keeps the original result key", async () => {
   const s = state();
   s.answer = testAnswer;
@@ -181,6 +288,26 @@ it("binds AES-GCM records to node and binding and keeps the original result key"
   const other = randomUUID();
   await copyFile(file, join(spool, other + ".web.enc"));
   await expect(journal.read(other)).rejects.toThrow();
+});
+it("retries an unconfirmed pre-click failure after restart without opening the page", async () => {
+  const s = { ...state(), intentAcknowledged: false };
+  await journal.put(s);
+  const api = new WebApi(config, "synthetic-token");
+  const action = vi
+    .spyOn(api, "task")
+    .mockRejectedValueOnce(new WebApiError(503))
+    .mockResolvedValueOnce({ disposition: "duplicate", attemptEnded: true });
+  const poll = () => bindingStep({ config, journal, api }, d, b, new AbortController().signal);
+  await expect(poll()).rejects.toThrow("node_request_failed");
+  expect(await journal.read(b.bindingId)).toEqual(s);
+  await poll();
+  expect(action.mock.calls.map(([, kind, body]) => [kind, body])).toEqual(
+    Array(2).fill([
+      "fail",
+      { phase: "send", code: "node_request_failed", sendState: "not_sent", clickObserved: false },
+    ]),
+  );
+  expect(await journal.read(b.bindingId)).toBeUndefined();
 });
 it("verifies cross-language receipt vector and the original disposition on duplicates", () => {
   expect(resultHash(deliveryBody(testAnswer))).toBe(fixedHash);
@@ -310,7 +437,7 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
     return {
       events,
       mock,
-      run: (s?: State) =>
+      run: (s?: State, signal = new AbortController().signal) =>
         runLease(
           { api, config, journal, diagnostics },
           d,
@@ -324,10 +451,95 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
           c,
           t,
           s,
-          new AbortController().signal,
+          signal,
         ),
     };
   }
+  it("leases the next question on the same binding after archiving a rejected result", async () => {
+    const first = task(),
+      second = task();
+    second.promptText = "第二条合成提问";
+    second.promptSha256 = hash(second.promptText);
+    const binding = { ...b, contract: join(spool, "contract.json") };
+    await writeFile(binding.contract, JSON.stringify(c));
+    const clicks: string[] = [];
+    await page.exposeFunction("observeClick", (question: string) => clicks.push(question));
+    documentHtml =
+      shell +
+      `<script>document.querySelector("button").onclick = () => {
+      const question = document.querySelector("textarea").value;
+      observeClick(question);
+      document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(response)});
+      document.querySelector(".user").textContent = question;
+      document.querySelector(".body").textContent = "回答：" + question;
+    };</script>`;
+    const identify = vi.spyOn(deviceTransport, "identify").mockResolvedValue({
+      serial: randomUUID(),
+      version: "9",
+      adb: async () => "mCurrentFocus=Window{00 u0 com.android.browser/.Browser}",
+    });
+    const start = vi.spyOn(deviceTransport, "startBrowserIfStopped").mockResolvedValue();
+    const connect = vi
+      .spyOn(deviceTransport, "connectDevice")
+      .mockResolvedValue({ context, close: async () => {} });
+    try {
+      const api = new WebApi(config, "synthetic");
+      vi.spyOn(api, "probe").mockResolvedValue({ disposition: "accepted" });
+      const lease = vi
+        .spyOn(api, "lease")
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce(second);
+      const keys = new Map<string, string>();
+      const action = vi.spyOn(api, "task").mockImplementation(async (t, kind, payload) => {
+        if (kind === "heartbeat") return { disposition: "accepted", leaseUntil: t.leaseUntil };
+        if (kind === "fail") return { disposition: "accepted", attemptEnded: true };
+        if (kind !== "results") return { disposition: "accepted" };
+        const saved = await journal.read(binding.bindingId);
+        expect(saved?.task.checkId).toBe(t.checkId);
+        expect(payload).toMatchObject({
+          idempotencyKey: saved!.idempotencyKey,
+          answerText: "回答：" + t.promptText,
+        });
+        keys.set(t.checkId, saved!.idempotencyKey);
+        if (t.checkId === first.checkId) throw new WebApiError(400, "INVALID_RESULT");
+        return {
+          disposition: "accepted",
+          originalDisposition: "accepted",
+          checkId: t.checkId,
+          idempotencyKey: saved!.idempotencyKey,
+          resultHash: resultHash(deliveryBody(saved!.answer!)),
+        };
+      });
+      const poll = () =>
+        bindingStep({ config, journal, api }, d, binding, new AbortController().signal);
+      await poll();
+      expect(action).toHaveBeenCalledWith(first, "fail", {
+        code: "result_rejected",
+        phase: "upload",
+        sendState: "sent",
+        clickObserved: true,
+      });
+      expect(await journal.read(binding.bindingId)).toBeUndefined();
+      const archived = `${binding.bindingId}.${first.taskId}.${first.leaseVersion}.web.enc`;
+      expect(await readdir(join(spool, "review"))).toEqual([archived]);
+      await poll();
+      expect(lease.mock.calls).toEqual([
+        [d, binding, undefined],
+        [d, binding, undefined],
+      ]);
+      expect(
+        action.mock.calls.filter(([, kind]) => kind === "results").map(([t]) => t.checkId),
+      ).toEqual([first.checkId, second.checkId]);
+      expect(new Set(keys.values()).size).toBe(2);
+      expect(clicks).toEqual([first.promptText, second.promptText]);
+      expect(await journal.read(binding.bindingId)).toBeUndefined();
+      expect(await readdir(join(spool, "review"))).toEqual([archived]);
+    } finally {
+      connect.mockRestore();
+      start.mockRestore();
+      identify.mockRestore();
+    }
+  }, 20_000);
   it("captures an authorized failure only on the bound synthetic page and sends no image or path to the API", async () => {
     const t = task(),
       diag = new LocalDiagnostics(spool, config.nodeId, key, true),
@@ -380,6 +592,61 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
     expect(result.answerText).toContain("结尾");
     expect(await page.locator(".body").evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
   });
+  it.each(["unrelated", "collapsed", "nested", "controlled", "closed"] as const)(
+    "attributes the %s sources panel to the current answer before reading its evidence",
+    async (kind) => {
+      const trusted = ["nested", "controlled", "closed"].includes(kind);
+      const panel = (id: string, hidden = false) =>
+        `<aside class="sources" id="${id}" ${hidden ? "hidden" : ""}><a class="row" data-url="https://example.org/${id}">${id}</a><span class="query">${id}</span></aside>`;
+      const external = {
+        unrelated: panel("prior"),
+        collapsed: panel("prior"),
+        nested: panel("prior"),
+        controlled: panel("prior") + panel("current"),
+        closed: panel("current", true),
+      }[kind];
+      const attributes =
+        kind === "controlled"
+          ? 'aria-expanded="true" aria-controls="current"'
+          : kind === "collapsed"
+            ? 'aria-expanded="false" aria-controls="prior"'
+            : "";
+      await page.setContent(
+        shell +
+          '<div class="user">合成示例</div><div class="assistant"><span class="body">本轮正文</span>' +
+          '<span class="done">完成</span><span class="count" aria-label="1 reference">来源</span>' +
+          `<button class="toggle" ${attributes} onclick="this.dataset.clicked='yes';document.getElementById('current').hidden=false">来源</button>` +
+          (kind === "nested" ? panel("current") : "") +
+          "</div>" +
+          external,
+      );
+      const result = await readAnswer(
+        page,
+        {
+          ...c,
+          selectors: {
+            ...c.selectors,
+            sourcesToggle: ".toggle",
+            sourceContainer: ".sources",
+            searchQueries: ".query",
+          },
+        },
+        task(),
+        async () => {},
+        new AbortController().signal,
+      );
+      expect(result).toEqual({
+        answerText: "本轮正文",
+        reportedCitationCount: 1,
+        sourceStatus: trusted ? "complete" : "unreadable",
+        citations: trusted ? [{ url: "https://example.org/current", title: "current" }] : [],
+        ...(trusted ? { searchQueries: ["current"] } : {}),
+      });
+      expect(await page.locator(".toggle").getAttribute("data-clicked")).toBe(
+        kind === "closed" ? "yes" : null,
+      );
+    },
+  );
   it("stops at the earlier of the reviewed time limit and execution deadline", async () => {
     await page.setContent(
       shell + "<div class=user>合成示例</div><span class=stream>writing</span>",
@@ -420,6 +687,23 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
     });
     expect(await journal.read(b.bindingId)).toBeUndefined();
   });
+  it("ends an unsent attempt when the intent request fails before reaching the API", async () => {
+    const t = task(),
+      r = runtime(t);
+    r.mock.mockImplementation(async (_task, action) => {
+      if (action === "intent") throw new WebApiError(503);
+      return { disposition: "accepted", attemptEnded: true };
+    });
+    await expect(r.run()).rejects.toThrow("node_request_failed");
+    expect(r.mock.mock.calls.map(([, action]) => action)).toEqual(["intent", "fail"]);
+    expect(r.mock.mock.calls[1]?.[2]).toMatchObject({
+      phase: "send",
+      sendState: "not_sent",
+      clickObserved: false,
+    });
+    expect(await journal.read(b.bindingId)).toBeUndefined();
+    expect(await page.locator(".user").count()).toBe(0);
+  });
   it("rejects a changed target with a matching prompt but no previously bound conversation", async () => {
     const t = task();
     t.recoveryOnly = true;
@@ -428,6 +712,241 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
     const r = runtime(t);
     await expect(r.run(s)).rejects.toThrow("send_unknown");
     expect(r.events).toEqual(["fail"]);
+  });
+  it.each(["missing", "different entry", "different conversation"])(
+    "rejects same-target recovery with %s URL evidence even when the prompt matches",
+    async (evidence) => {
+      const t = task();
+      t.recoveryOnly = true;
+      const s = state(t);
+      s.targetId = await ownedTarget(page);
+      if (evidence !== "missing") s.initialUrlHash = hash(chat);
+      if (evidence === "different conversation") {
+        s.initialUrlHash = hash(entry);
+        s.conversationHash = hash(chat);
+      }
+      await page.setContent(shell + response);
+      const r = runtime(t);
+      await expect(r.run(s)).rejects.toThrow("send_unknown");
+      expect(r.events).toEqual(["fail"]);
+    },
+  );
+  it.each([
+    ["temporary HTTP failure", () => new Response(null, { status: 503 })],
+    ["missing disposition", () => Response.json({})],
+  ] as const)("delivers the answer after a sent %s with a single click", async (_cause, reply) => {
+    const t = task();
+    const r = runtime(t);
+    const real = new WebApi(config, "synthetic-token");
+    const stub = r.mock.getMockImplementation()!;
+    const fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(reply())
+      .mockResolvedValueOnce(Response.json({ disposition: "duplicate" }));
+    let clicks = 0;
+    try {
+      await page.exposeFunction("observeClick", () => ++clicks);
+      documentHtml =
+        shell +
+        '<script>document.querySelector("button").onclick=()=>{observeClick();document.body.insertAdjacentHTML("beforeend",' +
+        JSON.stringify(response) +
+        ")}</script>";
+      r.mock.mockImplementation(async (...args) => {
+        if (args[1] !== "sent") return stub(...args);
+        expect((await journal.read(b.bindingId))?.sent).toBe(true);
+        r.events.push("sent");
+        return real.task(...args);
+      });
+      await r.run();
+      expect(clicks).toBe(1);
+      expect(r.events).toEqual(["intent", "heartbeat", "sent", "sent", "results"]);
+      expect(await journal.read(b.bindingId)).toBeUndefined();
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+  it("resumes an interrupted send on the original tab and entry without clicking again", async () => {
+    const t = task();
+    const r = runtime(t);
+    const controller = new AbortController();
+    const mock = r.mock.getMockImplementation()!;
+    let clicks = 0;
+    await page.exposeFunction("observeClick", () => ++clicks);
+    documentHtml =
+      shell +
+      '<script>document.querySelector("button").onclick=()=>{observeClick();document.body.insertAdjacentHTML("beforeend",' +
+      JSON.stringify(response) +
+      ")}</script>";
+    r.mock.mockImplementation(async (...args) => {
+      if (args[1] === "sent") {
+        controller.abort(new Error("process stopping"));
+        throw controller.signal.reason;
+      }
+      return mock(...args);
+    });
+    await expect(r.run(undefined, controller.signal)).rejects.toThrow("process stopping");
+    const saved = await journal.read(b.bindingId);
+    expect(saved).toMatchObject({ sent: true, clicked: true, initialUrlHash: hash(entry) });
+    expect(r.events).not.toContain("fail");
+    const recovery = runtime({ ...t, recoveryOnly: true });
+    await recovery.run(saved);
+    expect(recovery.events).toEqual(["sent", "results"]);
+    expect(clicks).toBe(1);
+    expect(await journal.read(b.bindingId)).toBeUndefined();
+  });
+  it("refuses a different live conversation after the original turn is confirmed", async () => {
+    const t = task(),
+      r = runtime(t),
+      stub = r.mock.getMockImplementation()!;
+    documentHtml =
+      shell +
+      '<script>document.querySelector("button").onclick=()=>{history.pushState({}, "", "/chat/fixture-1234567890");document.body.insertAdjacentHTML("beforeend",' +
+      JSON.stringify(response) +
+      ")};</script>";
+    r.mock.mockImplementation(async (...args) => {
+      const ack = await stub(...args);
+      if (args[1] === "sent") {
+        await page.evaluate(
+          'history.pushState({}, "", "/chat/different-123456789");document.querySelector(".body").textContent="旧回答"',
+        );
+      }
+      return ack;
+    });
+    await expect(r.run()).rejects.toThrow("send_unknown");
+    expect(r.events).toEqual(["intent", "heartbeat", "sent", "fail"]);
+    expect((await journal.read(b.bindingId))?.conversationHash).toBe(hash(chat));
+  });
+  it("does not confirm a prompt observed across a navigation or bind the new location", async () => {
+    const t = task(),
+      r = runtime(t);
+    documentHtml =
+      shell +
+      '<script>document.querySelector("button").onclick=()=>document.body.insertAdjacentHTML("beforeend",' +
+      JSON.stringify(response) +
+      ")</script>";
+    const locator = Object.getPrototypeOf(page.locator(".user")) as Locator;
+    const original = locator.innerText;
+    const read = vi.spyOn(locator, "innerText").mockImplementation(async function (
+      this: Locator,
+      ...args
+    ) {
+      const observed = await original.call(this, ...args);
+      if (observed === t.promptText)
+        await page.evaluate('history.pushState({}, "", "/chat/unrelated-1234567890")');
+      return observed;
+    });
+    try {
+      await expect(r.run()).rejects.toThrow("send_unknown");
+      expect(r.events).toEqual(["intent", "heartbeat", "fail"]);
+      const saved = await journal.read(b.bindingId);
+      expect(saved?.sent).toBe(false);
+      expect(saved?.conversationHash).toBeUndefined();
+    } finally {
+      read.mockRestore();
+    }
+  });
+  it.each(["temporary failure", "incomplete reply"])(
+    "keeps reading after one heartbeat %s and renews on the next pulse",
+    async (cause) => {
+      const t = task(),
+        r = runtime(t),
+        stub = r.mock.getMockImplementation()!;
+      documentHtml =
+        shell +
+        '<script>document.querySelector("button").onclick=()=>document.body.insertAdjacentHTML("beforeend",' +
+        JSON.stringify(response) +
+        ")</script>";
+      let beats = 0;
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+      try {
+        r.mock.mockImplementation(async (...args) => {
+          if (args[1] === "heartbeat" && ++beats === 1) {
+            r.events.push("heartbeat");
+            if (cause === "temporary failure") throw new WebApiError(503);
+            return { disposition: "accepted" };
+          }
+          if (args[1] === "sent") await vi.advanceTimersByTimeAsync(15_000);
+          return stub(...args);
+        });
+        await r.run();
+        expect(beats).toBe(2);
+        expect(r.events.at(-1)).toBe("results");
+        expect(r.events).not.toContain("fail");
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+  it("captures a completed answer while the sent acknowledgement is still unavailable", async () => {
+    const t = task(),
+      r = runtime(t),
+      stub = r.mock.getMockImplementation()!;
+    t.recoveryOnly = true;
+    const s = state(t);
+    s.targetId = await ownedTarget(page);
+    s.initialUrlHash = hash(page.url());
+    await page.setContent(shell + response);
+    r.mock.mockImplementation(async (...args) => {
+      if (args[1] !== "sent") return stub(...args);
+      r.events.push("sent");
+      const signal = args[3]!;
+      return new Promise((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
+      );
+    });
+    await r.run(s);
+    expect(r.events).toEqual(["sent", "results"]);
+    expect(await journal.read(b.bindingId)).toBeUndefined();
+  });
+  it("stops after a definitive sent rejection and keeps the confirmed turn for recovery", async () => {
+    const t = task(),
+      r = runtime(t),
+      stub = r.mock.getMockImplementation()!;
+    t.recoveryOnly = true;
+    const s = state(t);
+    s.targetId = await ownedTarget(page);
+    s.initialUrlHash = hash(page.url());
+    await page.setContent(shell + response);
+    r.mock.mockImplementation(async (...args) => {
+      if (args[1] !== "sent") return stub(...args);
+      r.events.push("sent");
+      throw new WebApiError(403);
+    });
+    await expect(r.run(s)).rejects.toThrow();
+    expect(r.events).toEqual(["sent"]);
+    expect(await journal.read(b.bindingId)).toMatchObject({
+      sent: true,
+      task: { checkId: t.checkId },
+    });
+  });
+  it("preserves an answer when the short lease expires during final source extraction", async () => {
+    const t = task();
+    t.leaseUntil = new Date(Date.now() + 20_000).toISOString();
+    t.recoveryOnly = true;
+    const s = state(t);
+    s.initialUrlHash = hash(page.url());
+    s.targetId = await ownedTarget(page);
+    await page.setContent(shell + response);
+    const locator = Object.getPrototypeOf(page.locator(".row")) as Locator;
+    const original = locator.getAttribute;
+    const clock = vi.spyOn(Date, "now"),
+      read = vi.spyOn(locator, "getAttribute").mockImplementation(async function (
+        this: Locator,
+        ...args
+      ) {
+        const value = await original.call(this, ...args);
+        if (args[0] === "data-url") clock.mockReturnValue(Date.parse(t.leaseUntil) + 1);
+        return value;
+      });
+    try {
+      const r = runtime(t);
+      await r.run(s);
+      expect(Date.now()).toBeGreaterThan(Date.parse(t.leaseUntil));
+      expect(r.events).toEqual(["sent", "results"]);
+    } finally {
+      read.mockRestore();
+      clock.mockRestore();
+    }
   });
   it("sends the journal's original task and version on a recovery lease", async () => {
     const api = new WebApi(config, "fake-key");
@@ -450,6 +969,7 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
       const s = state(t);
       s.sent = true;
       s.targetId = await ownedTarget(page);
+      s.initialUrlHash = hash(page.url());
       await journal.put(s);
       await page.setContent(shell + '<div class="gate">login</div>');
       const r = runtime(t);

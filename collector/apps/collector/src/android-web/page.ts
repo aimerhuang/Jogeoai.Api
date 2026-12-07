@@ -149,7 +149,28 @@ async function readSources(page: Page, c: Contract, answer: Locator): Promise<So
       }
       if (!s.sourceContainer) throw new Error("missing_panel");
       root = page.locator(s.sourceContainer).filter({ visible: true });
-      if (!(await root.count())) await toggle.click({ timeout: 3000 });
+      if (!(await root.count())) {
+        await toggle.click({ timeout: 3000 });
+      } else {
+        const inline = answer.locator(s.sourceContainer).filter({ visible: true });
+        if (await inline.count()) {
+          root = inline;
+        } else {
+          // A visible sidebar can belong to the previous turn, even when its count matches.
+          const controlled = await toggle.evaluate((el) => {
+            if (el.getAttribute("aria-expanded") !== "true") return "";
+            const ids: string = el.getAttribute("aria-controls") ?? "";
+            return ids
+              .split(/\s+/u)
+              .filter(Boolean)
+              .map((id) => "#" + el.ownerDocument.defaultView!.CSS.escape(id))
+              .join(",");
+          });
+          if (!controlled) throw new Error("unowned_panel");
+          root = root.and(page.locator(controlled));
+          if ((await root.count()) !== 1) throw new Error("unowned_panel");
+        }
+      }
       await root.waitFor({ timeout: 5000 });
     }
     const rows = root.locator(s.sourceRows);
@@ -206,9 +227,9 @@ export async function readAnswer(
   page: Page,
   c: Contract,
   task: Lease,
-  onSent: () => Promise<void>,
+  onSent: (turnUrl: string) => Promise<void>,
   signal: AbortSignal,
-  onLocation?: () => Promise<void>,
+  onLocation?: (hasOriginalPrompt: boolean) => Promise<void>,
 ) {
   const s = c.selectors;
   const end = Math.min(
@@ -229,13 +250,15 @@ export async function readAnswer(
     !(await shown(page.locator(s.generating).filter({ visible: true })));
   while (Date.now() < end) {
     signal.throwIfAborted();
-    await onLocation?.();
+    await onLocation?.(false);
     await checkPage(page, c);
+    const turnUrl = page.url();
     if (await originalTurn()) {
+      if (page.url() !== turnUrl) throw new Error("send_unknown");
       if (!confirmed) {
-        await onSent();
+        await onSent(turnUrl);
         confirmed = true;
-      }
+      } else await onLocation?.(true);
       if (await completeAnswer()) {
         const body = assistant.locator(s.body);
         if (!expanded && s.expandAnswer) {
@@ -280,6 +303,7 @@ export async function readAnswer(
             (await body.allInnerTexts()).join("\n\n").trim() !== current
           )
             throw new Error("answer_incomplete");
+          if (page.url() !== turnUrl) throw new Error("send_unknown");
           return { answerText: current, ...sources };
         }
         if (current !== previous) {

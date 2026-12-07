@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { controlPlaneUrlProblem } from "../app-channel/control-plane.ts";
 import { DOUBAO_URL } from "../adapters/doubao.ts";
 import { ERNIE_URL } from "../adapters/ernie.ts";
 import { KIMI_URL } from "../adapters/kimi.ts";
@@ -47,10 +48,7 @@ export const configSchema = z
       return (
         (u.protocol === "https:" ||
           (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) &&
-        !u.password &&
-        !u.username &&
-        !u.search &&
-        !u.hash &&
+        !controlPlaneUrlProblem(s) &&
         u.pathname === "/"
       );
     }),
@@ -125,7 +123,7 @@ export const leaseSchema = z.object({
   tenantId: z.uuid(),
   siteId: z.uuid(),
   promptId: z.uuid(),
-  promptVersionId: z.uuid(),
+  promptVersionId: z.uuid().nullish(),
   promptText: z.string().min(1),
   promptSha256: z.string().regex(/^[0-9a-f]{64}$/u),
   platformCode: platform,

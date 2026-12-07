@@ -1,5 +1,24 @@
 import { z } from "zod";
 import { leaseSchema, type Config, type Binding, type Device, type Lease } from "./contracts.ts";
+
+export class WebApiError extends Error {
+  readonly retryable: boolean;
+
+  constructor(
+    readonly status?: number,
+    readonly apiCode?: string,
+  ) {
+    super(
+      status === 401 || status === 403
+        ? "node_forbidden"
+        : status === 409
+          ? "stale_lease"
+          : "node_request_failed",
+    );
+    this.retryable = status === undefined || status === 408 || status === 429 || status >= 500;
+  }
+}
+
 export class WebApi {
   constructor(
     private readonly config: Config,
@@ -9,22 +28,37 @@ export class WebApi {
   }
   async post(path: string, body: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
     const timeout = AbortSignal.timeout(12000);
-    const r = await fetch(new URL("/internal/collector/android-web/" + path, this.config.api), {
-      method: "POST",
-      redirect: "error",
-      headers: { Authorization: "Bearer " + this.token, "Content-Type": "application/json" },
-      body: JSON.stringify({ nodeId: this.config.nodeId, ...body }),
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-    });
-    if (!r.ok)
-      throw new Error(
-        r.status === 409
-          ? "stale_lease"
-          : r.status === 403 || r.status === 401
-            ? "node_forbidden"
-            : "node_request_failed",
-      );
-    return r.status === 204 ? {} : await r.json();
+    try {
+      const r = await fetch(new URL("/internal/collector/android-web/" + path, this.config.api), {
+        method: "POST",
+        redirect: "error",
+        headers: { Authorization: "Bearer " + this.token, "Content-Type": "application/json" },
+        body: JSON.stringify({ nodeId: this.config.nodeId, ...body }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (!r.ok) {
+        if (!path.endsWith("/results") || r.status < 400 || r.status >= 500)
+          throw new WebApiError(r.status);
+        const errorBody = await r.json().catch(() => null);
+        const parsed = z
+          .object({ error: z.object({ code: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/u) }) })
+          .safeParse(errorBody);
+        throw new WebApiError(r.status, parsed.success ? parsed.data.error.code : undefined);
+      }
+      if (r.status === 204) return {};
+      try {
+        return await r.json();
+      } catch (error) {
+        // A complete but malformed result receipt must pass through receipt verification.
+        // An interrupted response body can still recover its original receipt on replay.
+        if (path.endsWith("/results") && error instanceof SyntaxError) return null;
+        throw error;
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof WebApiError) throw error;
+      throw new WebApiError();
+    }
   }
   async probe(d: Device, b: Binding, version: string, revision: string, state: string) {
     return await this.post("probe", {

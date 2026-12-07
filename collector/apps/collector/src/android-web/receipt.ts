@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { hash } from "./contracts.ts";
 import type { Journal, State } from "./journal.ts";
-import type { WebApi } from "./api.ts";
+import { WebApiError, type WebApi } from "./api.ts";
 type Answer = NonNullable<State["answer"]>;
 export function deliveryBody(answer: Answer) {
   const searchQueries =
@@ -21,6 +21,9 @@ export function deliveryBody(answer: Answer) {
   };
 }
 export function resultHash(body: ReturnType<typeof deliveryBody>) {
+  // The API trims each title and query with .NET String.Trim before hashing.
+  // Keep the original wire payload unchanged for retries of existing journals.
+  const serverTrim = (value: string) => value.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, "");
   const parts: (string | number | null)[] = [
     body.answerText,
     body.sourceStatus,
@@ -28,8 +31,8 @@ export function resultHash(body: ReturnType<typeof deliveryBody>) {
     body.queryAvailability,
     body.citations.length,
   ];
-  for (const c of body.citations) parts.push(c.url, c.title, c.position);
-  parts.push(body.searchQueries?.length ?? null, ...(body.searchQueries ?? []));
+  for (const c of body.citations) parts.push(c.url, serverTrim(c.title ?? "") || null, c.position);
+  parts.push(body.searchQueries?.length ?? null, ...(body.searchQueries ?? []).map(serverTrim));
   return hash(
     parts
       .map((v) => (v === null ? "-1:" : Buffer.byteLength(String(v), "utf8") + ":" + v))
@@ -57,17 +60,45 @@ export function verifyReceipt(raw: unknown, state: State, expectedHash: string) 
     throw new Error("receipt_unverified");
   return r.originalDisposition;
 }
-export async function upload(api: WebApi, state: State, journal: Journal) {
-  if (!state.answer) throw new Error("answer_incomplete");
-  const body = deliveryBody(state.answer),
-    expected = resultHash(body);
-  const raw = await api.task(state.task, "results", {
-    ...body,
-    idempotencyKey: state.idempotencyKey,
-    collectorBuildRevision: "android-browser-v1",
-  });
+async function submit(api: WebApi, state: State, answer: Answer) {
+  const body = deliveryBody(answer);
+  let raw: unknown;
   try {
-    verifyReceipt(raw, state, expected);
+    raw = await api.task(state.task, "results", {
+      ...body,
+      idempotencyKey: state.idempotencyKey,
+      collectorBuildRevision: "android-browser-v1",
+    });
+  } catch (error) {
+    if (
+      !(error instanceof WebApiError) ||
+      error.retryable ||
+      error.status === 401 ||
+      error.status === 403
+    )
+      throw error;
+    console.warn(
+      JSON.stringify({
+        event: "result_rejected",
+        apiCode: error.apiCode ?? `HTTP_${error.status}`,
+      }),
+    );
+    const ack = await api.task(state.task, "fail", {
+      code: "result_rejected",
+      phase: "upload",
+      sendState: "sent",
+      clickObserved: state.clicked === true,
+    });
+    if (
+      !z
+        .object({ disposition: z.enum(["accepted", "duplicate"]), attemptEnded: z.literal(true) })
+        .safeParse(ack).success
+    )
+      throw new Error("receipt_unverified");
+    return "result_rejected";
+  }
+  try {
+    return verifyReceipt(raw, state, resultHash(body));
   } catch {
     const ack = await api.task(state.task, "fail", {
       code: "receipt_unverified",
@@ -84,8 +115,23 @@ export async function upload(api: WebApi, state: State, journal: Journal) {
         .safeParse(ack).success
     )
       throw new Error("receipt_unverified");
-    await journal.retainForReview(state.task);
-    return;
+    return "receipt_unverified";
   }
-  await journal.clear(state.task);
+}
+
+export async function upload(api: WebApi, state: State, journal: Journal) {
+  if (!state.answer) throw new Error("answer_incomplete");
+  let outcome;
+  try {
+    // Even after the deadline the original key can recover a previously accepted receipt.
+    outcome = await submit(api, state, state.answer);
+  } catch (error) {
+    if (Date.now() < Date.parse(state.task.executionDeadlineAt)) throw error;
+    outcome = "delivery_deadline";
+  }
+  if (outcome === "accepted") await journal.clear(state.task);
+  else {
+    await journal.retainForReview(state.task);
+    console.warn(JSON.stringify({ event: outcome, checkId: state.task.checkId, archived: true }));
+  }
 }

@@ -6,6 +6,7 @@ import { writeJsonAtomic } from "../app-channel/evidence.ts";
 import { leaseSchema, type Lease } from "./contracts.ts";
 const response = z.object({
   answerText: z.string().min(1),
+  completedAt: z.iso.datetime({ offset: true }).optional(),
   sourceStatus: z.enum(["complete", "empty", "partial", "unreadable", "not_exposed"]),
   citations: z.array(z.object({ url: z.url(), title: z.string().nullable() })),
   reportedCitationCount: z.number().optional(),
@@ -19,6 +20,7 @@ export const stateSchema = z.object({
   initialUrlHash: z.string().optional(),
   clicked: z.boolean().optional(),
   intent: z.boolean(),
+  intentAcknowledged: z.boolean().optional(),
   sent: z.boolean(),
   answer: response.optional(),
   idempotencyKey: z.string(),

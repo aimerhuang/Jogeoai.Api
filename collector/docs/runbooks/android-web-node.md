@@ -1,6 +1,6 @@
 # 雷电 9 安卓网页节点
 
-在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。控制面为 Jogeoai .NET API 的 `/internal/collector/android-web`。先在管理员端配置租户、账号、虚机、平台和执行方式，并启用验收路由。各平台的验证情况见本文末尾的本机记录。
+在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。节点主动向 Jogeoai .NET API 的 `/internal/collector/android-web` 领题。目标库需要迁移 066、067，API 和 Worker 均使用配套版本。管理员先登记账号、节点及品牌平台绑定，再将返回的 `bindingId` 填入配置。新绑定须由节点探测通过才能开启单机验收路由。
 
 ## Windows 配置
 
@@ -34,13 +34,37 @@
 }
 ```
 
-为该节点进程注入服务端配置的 ANDROID_WEB_NODE_TOKEN 和专用 COLLECTOR_SPOOL_KEY。后者为 32 字节随机密钥，接受 64 位十六进制或 Base64 编码。同一加密目录须沿用同一节点 ID 和密钥。将目录 NTFS 权限限制到服务账号和运维人员。开发验收可使用回环 HTTP，其他主机使用 HTTPS。
+将该终端在目标 API 登记或激活时取得的节点令牌注入 `ANDROID_WEB_NODE_TOKEN`，配置中的 `nodeId` 使用同一终端 ID。`COLLECTOR_SPOOL_KEY` 为该节点专用的 32 字节随机密钥，接受 64 位十六进制或 Base64 编码。同一加密目录须沿用同一节点 ID 和密钥。将目录 NTFS 权限限制到服务账号和运维人员。开发验收可使用回环 HTTP，其他主机使用 HTTPS。使用部署示例的网关时，需要允许雷电宿主机的出口 IP 访问网页采集路径。节点配置会拒绝 4311 和 4312 端口。
 
 ```powershell
 pnpm collector:android-web:serve D:/collector-private/config.json
 ```
 
 节点并行处理不同虚机，同一台虚机依序运行绑定。原生 App 节点与网页节点按当前 ADB serial 争用同一前台锁。在调查登录、验证码或设备验证前先暂停相应绑定，由操作人员处理。节点只连接指定包当前进程已有的调试套接字。浏览器无进程时，使用其正常启动入口恢复标签页。
+
+## 从 API 派单并确认发送
+
+节点上报 `ready` 后，管理员可通过品牌的 `PUT /api/v1/sites/{siteId}/web-collection/routes/{platform}` 将 `mode` 设为 `qualification`，并在 `candidateDevices` 中填写这台设备的 `deviceId`。在可访问管理 API 的终端，向进程注入 `JOGEOAI_ADMIN_SESSION` 系统管理员会话。以下命令在 `collector` 目录执行，`$apiBase` 为该环境的 API 根地址，`$siteId` 和 `$promptId` 分别为目标品牌及该品牌已启用提问的 UUID。
+
+```powershell
+$order = @{
+    ApiBase = $apiBase
+    SiteId = $siteId
+    PromptIds = @($promptId)
+    Platforms = @('deepseek')
+    IdempotencyKey = [guid]::NewGuid().ToString()
+}
+# 多租户管理员可在 $order 中补上 TenantId。
+../scripts/submit-android-web-run.ps1 @order -EstimateOnly
+# 确认预检 canSubmit 后提交。重试同一单时保留 $order。
+$run = ../scripts/submit-android-web-run.ps1 @order
+$headers = @{ Authorization = "Bearer $env:JOGEOAI_ADMIN_SESSION" }
+if ($order.TenantId) { $headers['X-Tenant-Id'] = $order.TenantId }
+$page = Invoke-RestMethod -Uri $run.checksUrl -Headers $headers -MaximumRedirection 0
+$page.items | Select-Object checkId, status, @{n='sendState';e={$_.webProgress.sendState}}, @{n='receipt';e={$_.webProgress.receiptStatus}}, @{n='waitReason';e={$_.webProgress.waitReason}}
+```
+
+脚本先查询 `availability`，再用 `requiredWebExecutor=android_browser` 创建运行。HTTP 202 表示已排队。运行中的检查可反复用最后两行查询，`sendState=sent` 表示已核实发题，`status=succeeded` 且 `receipt=accepted` 表示回答已入库。若一直排队，检查 `waitReason`、绑定探测时间及设备是否被占用。完整建单、绑定和试点步骤见[后端说明](../../../README.md#手动安卓网页采集2026-12-04开发与隔离联调)。
 
 ## 无发题巡检与页面契约
 
@@ -57,9 +81,30 @@ pnpm collector:android-web:survey 2 deepseek D:/collector-private/contracts/deep
 
 ## 回答、来源与恢复
 
-发送前先在加密账本中保存原题快照与幂等键，再等待控制面接受意图。点击返回时记录 clickObserved，找到唯一、逐字相符的用户气泡后上报 sent。收到完成标记、生成结束且正文稳定后采集结果。来源分别记录完整、明确为空、未展示、部分取得或不可读。正文提供的链接与独立来源面板中的卡片有不同含义。
+节点先把原题快照和幂等键写入加密账本，再向 API 登记发送意图。首次确认登记成功且写入账本后才可点击一次。若请求失败且账本明确记录仍未点击，节点上报 `not_sent`。回执丢失时会用原任务和租约版本重试这项失败上报。旧账本缺少确认标记时，沿用只读恢复。
 
-遇到意图后中断，后续租约只读恢复。原标签身份丢失时，需要断开前已绑定的同域会话 URL 摘要、唯一原题及原设备前台。证据不足时保留未知发送状态，等待服务端截止处理。已捕获的回答使用原幂等键和结果摘要重传，确认签收或确认为过期回执后释放本地账本。维护期间须保留未决账本及原密钥。默认关闭截图。管理员在宿主机的节点配置中显式设置 `"diagnosticScreenshots": true` 并重启后，节点在已核实的本机前台网页发生任务失败时，每个检查最多保存一张视口 PNG，遮盖密码、电话和一次性验证码输入框。截图只写入本地固定磁盘 spool 下属于该节点的专用子目录，API 请求不含图片或文件路径。Windows 目录 ACL 限制为节点服务账号、SYSTEM 和本机管理员。路径重定向、目录权限过宽或页面身份不符时跳过截图。节点启动和此后每分钟清理满七天的自有截图，关闭截图开关后仍会清理；节点停机期间逾期的文件于下次启动时处理。保留原 spool、节点 ID 和密钥直至最后一张截图完成清理。
+点击后，节点核实当前会话中唯一的用户气泡与原题逐字一致，并上报 `sent`。确认请求遇到临时错误时，节点继续读页，并在后续轮询中重试确认。心跳遇到临时错误时，继续使用最近一次已确认的有效租约。页面须显示生成结束、完成标记和稳定正文。来源状态按页面证据记录；标为 `partial` 时，页面声明数和实际取得的链接数分别上报。
+
+若来源侧栏已打开，节点会核对它是否属于本轮回答：内嵌面板按回答容器定位，外置面板按本轮按钮的展开状态及 `aria-controls` 指向定位。归属不明时，结果仍保留正文和可见的来源声明数，来源状态记为 `unreadable`。
+
+重启后，已绑定的会话须匹配账本中的地址摘要。原标签还在、但账本缺少会话指纹时，仅可在发题时的原入口核对并读取。原标签已更换时，还须找到唯一匹配的同域会话并核对原设备前台及原题。运行中已绑定的标签切换会话后，也会停止读取并上报 `send_unknown`。可在执行截止前将原会话切回前台，等待节点只读恢复。
+
+完整回答及其 UTC 采集时间 `completedAt` 一起写入加密账本。Windows 宿主机应启用系统时间同步，可用 `w32tm /query /status` 检查上次成功同步时间。重传沿用原时间和幂等键；旧账本缺少时间时由 API 按兼容规则处理。
+
+| 结果回传情况                                               | 节点处理                                                                                    |
+| ---------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| 首次签收，或重放后原处置为 `accepted`                      | 核对检查 ID、幂等键和结果摘要，成功后清除活动账本。                                         |
+| 网络错误、超时、429、5xx、401 或 403                       | 保留密文，下轮重传。即使短租约已过期，仍可在执行截止前向 API 提交属于原尝试的回答。         |
+| 400、404、409、413 等确定性拒收                            | 上报 `result_rejected`、阶段 `upload`。API 确认尝试已结束后归档；本机拒收日志只记录错误码。 |
+| 回执无法核实、原处置为 `stale`，或执行截止后仍无法确认签收 | 收到服务端待核对确认、核实过期回执，或最后一次重传仍无结果后，将密文归档并释放绑定。        |
+
+待核对文件位于 `spool/review/`，文件名包含绑定 ID、任务 ID 与租约版本，可用来关联运行详情。复核前应保留密文和原节点密钥，并沿用 spool 的访问权限。下文的七天自动清理仅适用于诊断截图。
+
+默认关闭截图。管理员在宿主机的节点配置中显式设置 `"diagnosticScreenshots": true` 并重启后，节点在已核实的本机前台网页发生任务失败时，每个检查最多保存一张视口 PNG，遮盖密码、电话和一次性验证码输入框。截图只写入本地固定磁盘 spool 下属于该节点的专用子目录，API 请求不含图片或文件路径。Windows 目录 ACL 限制为节点服务账号、SYSTEM 和本机管理员。路径重定向、目录权限过宽或页面身份不符时跳过截图。节点启动和此后每分钟清理满七天的自有截图，关闭截图开关后仍会清理；节点停机期间逾期的文件于下次启动时处理。保留原 spool、节点 ID 和密钥直至最后一张截图完成清理。
+
+## 2026-12-07 API 联调
+
+用管理员派单脚本向当前 .NET API 建立一条隔离库任务。生产采集节点的领题、发送与回传逻辑驱动本机 Edge 中的合成页面，点击一次。API 已收到发送确认后，测试模拟客户端丢失该回执，最终仍读回完整回答。同键重传得到 `duplicate`，原处置为 `accepted`。MySQL 中检查 `e16ca381-5565-40eb-b678-2656403c176b` 仅有一次采集尝试，入库的采集时间与节点记录一致。这次使用合成页面，雷电真机与各平台的历史记录见下表。
 
 ## 2026-12-04 本机记录
 

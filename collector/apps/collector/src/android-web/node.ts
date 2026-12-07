@@ -26,7 +26,7 @@ import {
   type Identity,
 } from "./device.ts";
 import { waitForReadyPage, prepare, assertPrepared, readAnswer } from "./page.ts";
-import { WebApi } from "./api.ts";
+import { WebApi, WebApiError } from "./api.ts";
 import { Journal, type State } from "./journal.ts";
 import { upload } from "./receipt.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
@@ -101,6 +101,30 @@ async function startPage(id: Identity, device: Device, b: Binding, session: Sess
   await assertForeground(id, device, page, entry);
   return page;
 }
+// Only new journals explicitly marked false prove that execution could not have reached click().
+async function finishBeforeClick(api: WebApi, journal: Journal, task: Lease) {
+  try {
+    const ack = await api.task(task, "fail", {
+      code: "node_request_failed",
+      phase: "send",
+      sendState: "not_sent",
+      clickObserved: false,
+    });
+    if (
+      !z
+        .object({ disposition: z.enum(["accepted", "duplicate"]), attemptEnded: z.literal(true) })
+        .safeParse(ack).success
+    )
+      throw new Error("receipt_unverified");
+  } catch (error) {
+    const expiredLease =
+      error instanceof WebApiError &&
+      error.status === 409 &&
+      Date.now() >= Date.parse(task.leaseUntil);
+    if (!expiredLease && Date.now() < Date.parse(task.executionDeadlineAt)) throw error;
+  }
+  await journal.clear(task);
+}
 export async function runLease(
   sv: Services,
   device: Device,
@@ -122,12 +146,40 @@ export async function runLease(
       saved.task.promptSha256 !== task.promptSha256)
   )
     throw new Error("lease_mismatch");
+  if (saved?.intentAcknowledged === false) {
+    await finishBeforeClick(api, journal, saved.task);
+    return;
+  }
   let state = saved,
     phase = "open";
   let leaseUntil = Date.parse(task.leaseUntil);
   const controller = new AbortController(),
     signal = AbortSignal.any([stop, controller.signal]);
   let heartbeat: Promise<void> | undefined;
+  const sentController = new AbortController();
+  const sentSignal = AbortSignal.any([signal, sentController.signal]);
+  let sentRequest: Promise<void> | undefined;
+  let sentAcknowledged = false;
+  let nextSentAttempt = 0;
+  const reportSent = () => {
+    if (sentAcknowledged || sentRequest || Date.now() < nextSentAttempt) return;
+    sentRequest = (async () => {
+      const ack = z
+        .object({ disposition: z.string() })
+        .safeParse(await api.task(task, "sent", {}, sentSignal));
+      if (!ack.success) throw new WebApiError();
+      if (!["accepted", "duplicate"].includes(ack.data.disposition)) throw new Error("stale_lease");
+      sentAcknowledged = true;
+    })()
+      .catch((error: unknown) => {
+        if (sentSignal.aborted) return;
+        if (error instanceof WebApiError && error.retryable) nextSentAttempt = Date.now() + 1000;
+        else controller.abort(error);
+      })
+      .finally(() => {
+        sentRequest = undefined;
+      });
+  };
   const pulse = () => {
     if (Date.now() >= Math.min(leaseUntil, Date.parse(task.executionDeadlineAt))) {
       controller.abort();
@@ -135,23 +187,27 @@ export async function runLease(
     }
     if (heartbeat) return;
     heartbeat = (async () => {
+      const raw = await api.task(
+        task,
+        "heartbeat",
+        { leaseSeconds: 180, clickObserved: state?.clicked === true },
+        signal,
+      );
+      const disposition = z.object({ disposition: z.string() }).safeParse(raw);
+      if (disposition.success && disposition.data.disposition !== "accepted")
+        throw new Error("stale_lease");
       const ack = z
         .object({
           disposition: z.literal("accepted"),
           leaseUntil: z.iso.datetime({ offset: true }),
         })
-        .parse(
-          await api.task(
-            task,
-            "heartbeat",
-            { leaseSeconds: 180, clickObserved: state?.clicked === true },
-            signal,
-          ),
-        );
-      leaseUntil = Date.parse(ack.leaseUntil);
+        .safeParse(raw);
+      if (!ack.success) throw new WebApiError();
+      leaseUntil = Date.parse(ack.data.leaseUntil);
     })()
-      .catch(() => {
-        controller.abort();
+      .catch((e: unknown) => {
+        // A temporary failure does not revoke the last acknowledged lease.
+        if (!(e instanceof WebApiError && e.retryable)) controller.abort(e);
       })
       .finally(() => {
         heartbeat = undefined;
@@ -165,16 +221,23 @@ export async function runLease(
   };
   const entry = sites[b.platformCode];
   let page: Page | undefined;
+  const recovering = task.recoveryOnly || saved?.intent === true;
   try {
-    const recordLocation = async () => {
-      if (!state || !page || state.conversationHash) return;
+    const recordLocation = async (hasOriginalPrompt = false) => {
+      if (!state || !page) return;
+      if (recovering || state.conversationHash) {
+        if (hash(page.url()) !== (state.conversationHash ?? state.initialUrlHash))
+          throw new Error("send_unknown");
+        return;
+      }
+      if (!hasOriginalPrompt) return;
       const fingerprint = conversationHash(page.url(), entry, state.initialUrlHash);
       if (fingerprint) {
         state.conversationHash = fingerprint;
         await journal.put(state);
       }
     };
-    if (task.recoveryOnly || state?.intent) {
+    if (recovering) {
       if (!state?.intent) throw new Error("send_unknown");
       const candidates = sitePages(session.context.pages(), entry);
       for (const candidate of candidates)
@@ -197,8 +260,8 @@ export async function runLease(
             page = candidate;
         }
       }
-      if (!page || (state.conversationHash && hash(page.url()) !== state.conversationHash))
-        throw new Error("send_unknown");
+      if (!page) throw new Error("send_unknown");
+      await recordLocation();
       // A different foreground app or conversation needs an operator. Never navigate on recovery.
       await assertForeground(id, device, page, entry);
     } else {
@@ -216,6 +279,7 @@ export async function runLease(
         targetId: await ownedTarget(page),
         initialUrlHash: hash(page.url()),
         intent: true,
+        intentAcknowledged: false,
         sent: false,
         idempotencyKey: randomUUID(),
       };
@@ -223,6 +287,10 @@ export async function runLease(
       phase = "send";
       active();
       const ack = disposition(await api.task(task, "intent", {}, signal));
+      if (ack === "accepted" || ack === "duplicate") {
+        state.intentAcknowledged = true;
+        await journal.put(state);
+      }
       if (ack !== "accepted") throw new Error("send_unknown");
       await assertPrepared(page, c, task.promptText);
       await assertForeground(id, device, page, entry);
@@ -243,25 +311,39 @@ export async function runLease(
       used,
       c,
       task,
-      async () => {
+      async (turnUrl) => {
         active();
         await assertForeground(id, device, used, entry);
-        await recordLocation();
-        issued.sent = true;
-        await journal.put(issued);
-        const sent = disposition(await api.task(task, "sent", {}, signal));
-        if (sent !== "accepted" && sent !== "duplicate") throw new Error("stale_lease");
+        if (used.url() !== turnUrl) throw new Error("send_unknown");
+        await recordLocation(true);
+        if (!issued.sent) {
+          issued.sent = true;
+          await journal.put(issued);
+        }
+        reportSent();
       },
       signal,
-      recordLocation,
+      async (hasOriginalPrompt) => {
+        active();
+        await recordLocation(hasOriginalPrompt);
+        if (hasOriginalPrompt && issued.sent) reportSent();
+      },
     );
-    active();
-    issued.answer = answer;
+    const completedAt = new Date().toISOString();
+    await recordLocation(true);
+    issued.answer = { ...answer, completedAt };
     await journal.put(issued);
+    signal.throwIfAborted();
     phase = "upload";
     await upload(api, issued, journal);
   } catch (e) {
     if (phase === "upload" || state?.answer) throw e;
+    if (state?.intentAcknowledged === false) {
+      await finishBeforeClick(api, journal, task);
+      throw e;
+    }
+    if (state?.intent) signal.throwIfAborted();
+    if (state?.intent && (e instanceof WebApiError || code(e, "") === "stale_lease")) throw e;
     const failure =
       session.context.browser()?.isConnected() === false
         ? "browser_unavailable"
@@ -309,7 +391,8 @@ export async function runLease(
     throw e;
   } finally {
     clearInterval(timer);
-    await heartbeat;
+    sentController.abort();
+    await Promise.all([heartbeat, sentRequest]);
   }
 }
 async function step(sv: Services, d: Device, b: Binding, stop: AbortSignal) {
@@ -321,7 +404,15 @@ async function step(sv: Services, d: Device, b: Binding, stop: AbortSignal) {
     await unlock();
   }
 }
-async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSignal) {
+async function readContract(binding: Binding) {
+  try {
+    return contractSchema.parse(JSON.parse(await readFile(binding.contract, "utf8")));
+  } catch {
+    throw new Error("contract_invalid");
+  }
+}
+
+export async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSignal) {
   const { api, config, journal } = sv;
   let c: Contract | undefined,
     id: Identity | undefined,
@@ -332,13 +423,20 @@ async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSigna
     await upload(api, saved, journal);
     return;
   }
+  if (saved?.intentAcknowledged === false) {
+    await finishBeforeClick(api, journal, saved.task);
+    return;
+  }
   try {
     try {
-      c = contractSchema.parse(JSON.parse(await readFile(b.contract, "utf8")));
-    } catch {
-      throw new Error("contract_invalid");
+      id = await identify(config, d);
+    } catch (error) {
+      // An unreadable contract must not replace the physical error. Its version, if known,
+      // still lets the control plane associate the observation with the registered binding.
+      c = await readContract(b).catch(() => undefined);
+      throw error;
     }
-    id = await identify(config, d);
+    c = await readContract(b);
     verifyContract(c, b, id.version);
     release = await lockDevice(id.serial);
     if (!release) return;
@@ -348,6 +446,7 @@ async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSigna
         const pending = await journal.read(other.bindingId);
         if (
           pending?.intent &&
+          pending.intentAcknowledged !== false &&
           !pending.answer &&
           Date.parse(pending.task.executionDeadlineAt) > Date.now()
         )
@@ -401,7 +500,15 @@ async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSigna
         "challenge_required",
       ].includes(failure)
     )
-      await api.probe(d, b, id?.version ?? "unknown", c?.version ?? "unreviewed", failure);
+      await api.probe(
+        d,
+        b,
+        id?.version ?? "unknown",
+        c?.platformCode === b.platformCode
+          ? c.version
+          : (saved?.task.contractVersion ?? "unreviewed"),
+        failure,
+      );
     throw new Error(failure);
   } finally {
     try {
