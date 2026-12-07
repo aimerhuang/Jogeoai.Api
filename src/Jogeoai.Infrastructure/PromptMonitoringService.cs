@@ -2,6 +2,7 @@ using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Providers.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging;
 using MySqlConnector;
 using System.Globalization;
 
@@ -16,9 +17,10 @@ namespace Jogeoai.Infrastructure;
 /// 立即采集也据此预检豆包、DeepSeek 等 Provider 是否已配置。</param>
 /// <param name="keyPool">可选 Cloro key 池；提供时，含 Cloro 目标且池耗尽的立即采集在预留积分前跳过（与时隙预检相同）。</param>
 /// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放。</param>
+/// <param name="logger">记录未建主计划及部分采集的原因。</param>
 public sealed class PromptMonitoringService(MySqlDatabase database, IManagementStore management,
     ICollectionScheduleStore schedules, ICloroVisibilityStore runs, IAnswerProviderSettingsStore? providerSettings = null,
-    ICloroKeyPool? keyPool = null, IOptions<AppChannelOptions>? appChannel = null) : IPromptMonitoringService
+    ICloroKeyPool? keyPool = null, IOptions<AppChannelOptions>? appChannel = null, ILogger<PromptMonitoringService>? logger = null) : IPromptMonitoringService
 {
     // Same switch as ManagementStore: closed for everyone unless the tenant is listed in Collector:AppTenantIds.
     private bool AppOpen(Guid tenantId) => appChannel?.Value.IsOpen(tenantId) == true;
@@ -99,12 +101,16 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             {
                 await AppMonitoringPlan.ReconcileAsync(database, tenantId, siteId, true, true, cancellationToken);
                 // App only: no main plan, no initial run, no baseline target.
-                if (selected.Length == 0) return await View(tenantId, siteId, null, cancellationToken);
+                if (selected.Length == 0)
+                {
+                    // A brand that only uses the App channel is a normal state, not a fault.
+                    LogPlanSkipped(tenantId, siteId, "MONITORING_TARGETS_REQUIRED", LogLevel.Information);
+                    return await View(tenantId, siteId, null, cancellationToken);
+                }
             }
             if (selected.Length == 0)
                 throw new CollectorStoreException("MONITORING_TARGETS_REQUIRED", "请启用至少一个可用于每日监控的采集目标。", 409);
-            if (selected.Any(t => !catalog.Any(c => c.Provider == t.Provider && c.Engine == t.Engine && c.Availability == "available")))
-                throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务当前不可用，请联系管理员检查采集配置。", 503);
+            var availableModels = catalog.Where(t => t.Availability == "available").Select(t => (t.Provider, t.Engine)).ToHashSet();
             // Same matrix as the daily slot: 'all' prompts × every target, custom prompts × their enabled scope.
             // Without custom prompts this is exactly the historical cartesian selection.
             var scopes = await PromptScopes(tenantId, siteId, cancellationToken);
@@ -114,11 +120,18 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                     .OrderBy(CollectionIdentity.TargetKey).ToArray(), 1);
             // No prompt is collected on an enabled API target. With an App side this is a valid state (every prompt scoped
             // to App targets): there is no main plan to create. Without one it is refused as before.
-            if (selection.PromptIds.Count == 0 && appSide) return await View(tenantId, siteId, null, cancellationToken);
+            if (selection.PromptIds.Count == 0 && appSide)
+            {
+                LogPlanSkipped(tenantId, siteId, "MONITORING_TARGETS_REQUIRED");
+                return await View(tenantId, siteId, null, cancellationToken);
+            }
             if (selection.PromptIds.Count == 0)
                 throw new CollectorStoreException("MONITORING_TARGETS_REQUIRED", "已启用问题所选的 AI 平台均未启用，请启用平台或调整问题的平台范围。", 409);
             if (selection.Targets.Count > 20 || MonitoringMatrix.CountChecks(selection) > MonitoringMatrix.MaxChecks)
                 throw new CollectorStoreException("MONITORING_TOO_LARGE", "监控目标最多 20 个，每轮最多 1000 次检测。", 400);
+            var initial = MonitoringMatrix.WithoutTargets(selection, t => !availableModels.Contains((t.Provider, t.Engine)));
+            if (MonitoringMatrix.CountChecks(initial) == 0)
+                throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务当前不可用，请联系管理员检查采集配置。", 503);
             // Pause is one brand-level switch: a brand whose App plan is paused gets its main plan paused as well, without an
             // initial run. Without an App plan (every API-only brand) the plan is created enabled, as always.
             var paused = appPlan is { Enabled: false };
@@ -132,17 +145,24 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // next scheduled slot owns the next attempt.
             if (!paused && !await HasMonitoringRunForLocalDateAsync(tenantId, siteId, schedule, cancellationToken))
             {
-                var initialKey = PromptMonitoringIdentity.InitialRunKey(siteId, brand.SubjectConfigVersion, prompts, selection);
+                if (initial.Targets.Count < selection.Targets.Count)
+                {
+                    var providers = selection.Targets.Where(t => !availableModels.Contains((t.Provider, t.Engine)))
+                        .Select(t => t.Provider).Distinct().Order(StringComparer.Ordinal);
+                    logger?.LogInformation("首轮采集裁剪不可用目标，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleName} 原因 {ReasonCode} Provider {Providers}",
+                        tenantId, siteId, schedule.Name, CollectionScheduleStore.ProviderTargetsSkippedCode, string.Join(",", providers));
+                }
+                var initialKey = PromptMonitoringIdentity.InitialRunKey(siteId, brand.SubjectConfigVersion, prompts, initial);
                 try
                 {
-                    await runs.CreateRunAsync(new CreateCloroVisibilityRunCommand(tenantId, siteId, selection.PromptIds,
-                        selection.Targets, initialKey, $"prompt-monitor:{siteId:N}", RequireEnabledTargets: true,
-                        ChargeMonitoringCredits: true, PromptTargetKeys: selection.PromptTargets), cancellationToken);
+                    await runs.CreateRunAsync(new CreateCloroVisibilityRunCommand(tenantId, siteId, initial.PromptIds,
+                        initial.Targets, initialKey, $"prompt-monitor:{siteId:N}", RequireEnabledTargets: true,
+                        ChargeMonitoringCredits: true, PromptTargetKeys: initial.PromptTargets), cancellationToken);
                 }
                 catch (CollectorStoreException exception) when (exception.StatusCode == 402)
                 {
-                    // Keep the plan visible so the UI can show the server-side
-                    // estimate and insufficient balance; the next slot retries.
+                    logger?.LogWarning("首轮监控未运行，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleName} 原因 {ReasonCode}",
+                        tenantId, siteId, schedule.Name, exception.Code);
                 }
             }
             // twice_daily cells also get the 00:05 night plan; it never gets an initial or catch-up run. Runs after the
@@ -155,6 +175,12 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
             return await View(tenantId, siteId, schedule, cancellationToken);
         }
+        catch (CollectorStoreException exception) when (exception.Code is "MONITORING_TARGETS_REQUIRED"
+            or "MONITORING_PROVIDER_UNAVAILABLE" or "MONITORING_TOO_LARGE")
+        {
+            LogPlanSkipped(tenantId, siteId, exception.Code);
+            throw;
+        }
         finally
         {
             await using var release = new MySqlCommand("SELECT RELEASE_LOCK(@name);", connection);
@@ -162,6 +188,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             await release.ExecuteScalarAsync(CancellationToken.None);
         }
     }
+
+    private void LogPlanSkipped(Guid tenantId, Guid siteId, string code, LogLevel level = LogLevel.Warning) =>
+        logger?.Log(level, "监控主计划未创建，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleName} 原因 {ReasonCode}",
+            tenantId, siteId, PromptMonitoringIdentity.ScheduleName, code);
 
     /// <inheritdoc />
     public async Task<PromptMonitoringView> GetAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default)
@@ -453,29 +483,31 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 return new InstantCollectionView(InstantCollectionStatus.AlreadyCollected, null, 0, 0m,
                     Message: "所选提问与模型今天已采集，未重复采集。");
 
-            // Same Cloro rule as the slots: an exhausted pool drops only the Cloro pairs, before the run key, count and
-            // reservation are derived; the instant run is skipped only when nothing else is left.
-            string? cloroNote = null;
-            var cloroKeys = targets.Where(CollectionScheduleStore.IsCloroTarget).Select(CollectionIdentity.TargetKey)
-                .ToHashSet(StringComparer.Ordinal);
-            if (remaining.Any(p => cloroKeys.Contains(p.TargetKey)) && await CollectionScheduleStore.IsKeyPoolExhaustedAsync(keyPool, ct))
-            {
-                remaining = remaining.Where(p => !cloroKeys.Contains(p.TargetKey)).ToArray();
-                if (remaining.Count == 0)
-                    return InstantSkipped("CLORO_KEY_POOL_EXHAUSTED", "Cloro 积分池已耗尽，本次立即采集未提交，也未预留积分。");
-                cloroNote = "Cloro 积分池已耗尽，已跳过 Cloro 模型；";
-            }
-
+            // Filter before deriving the run key, check count and reservation. The plan keeps its full membership.
             var sampleCount = Math.Clamp(schedule.Selection.SampleCount, 1, 10);
+            var selection = InstantCollectionPlanner.BuildRun(remaining, targets, sampleCount);
+            var preflight = await CollectionScheduleStore.PreflightAsync(selection, keyPool, providerSettings, ct, "本次立即采集");
+            if (preflight.Skip is { } unavailable)
+            {
+                if (unavailable.Code != "TARGET_UNAVAILABLE") return InstantSkipped(unavailable.Code, unavailable.Message);
+                // An unconfigured provider reports the size of the request it stopped. Nothing is left here, so every Cloro
+                // pair was dropped by an exhausted pool first and is not part of that size.
+                var stopped = (long)remaining.Count(p => !targets.Any(t => CollectionScheduleStore.IsCloroTarget(t)
+                    && CollectionIdentity.TargetKey(t) == p.TargetKey)) * sampleCount;
+                return InstantSkipped(unavailable.Code, unavailable.Message, stopped, PromptMonitoringPricing.Estimate(stopped));
+            }
+            if (preflight.Note is not null)
+            {
+                var kept = preflight.Selection.Targets.Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
+                remaining = remaining.Where(p => kept.Contains(p.TargetKey)).ToArray();
+                selection = InstantCollectionPlanner.BuildRun(remaining, targets, sampleCount);
+                logger?.LogInformation("立即采集裁剪目标，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleName} 原因 {ReasonCode} Provider {Providers}",
+                    tenantId, siteId, schedule.Name, preflight.Note.Value.Code, preflight.Providers);
+            }
             var checks = (long)remaining.Count * sampleCount;
             var estimated = PromptMonitoringPricing.Estimate(checks);
             if (checks > MonitoringMatrix.MaxChecks)
                 return InstantSkipped("MONITORING_TOO_LARGE", "本次立即采集超过每轮 1000 次检测的上限，未立即采集。", checks, estimated);
-            var selection = InstantCollectionPlanner.BuildRun(remaining, targets, sampleCount);
-            // Same settings pre-flight as the slots: an unconfigured API provider skips before any reservation.
-            if (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync(selection.Targets, providerSettings, ct,
-                    "本次立即采集") is { } unavailable)
-                return InstantSkipped(unavailable.Code, unavailable.Message, checks, estimated);
 
             var baseKey = PromptMonitoringIdentity.InstantRunKey(siteId, localDate, remaining, sampleCount);
             CreateCloroVisibilityRunCommand? command = null;
@@ -502,7 +534,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             {
                 var created = await runs.CreateRunAsync(command, ct);
                 var started = InstantStarted(created.RunId, created.TotalChecks);
-                return cloroNote is null ? started : started with { Message = cloroNote + started.Message };
+                return preflight.Note is null ? started : started with { Message = preflight.Note.Value.Message + started.Message };
             }
             catch (CollectorStoreException exception) when (exception.StatusCode == 402)
             {

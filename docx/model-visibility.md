@@ -18,7 +18,7 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 
 ## 与连接开关的区别
 
-编辑弹窗里原有的「启用」仍是**连接开关**：`cloro_provider_settings.enabled` 与 `answer_provider_settings.enabled`，表示这条接入能否调用，语义不变。连接被停用而目标仍启用时，每日时隙仍会整轮 `TARGET_UNAVAILABLE` 跳过。
+编辑弹窗里原有的「启用」仍是**连接开关**：`cloro_provider_settings.enabled` 与 `answer_provider_settings.enabled`，表示这条接入能否调用，语义不变。国内 Provider 连接被停用而目标仍启用时，时隙剔除该 Provider，继续采集其余可用目标。
 
 全系统显示开关是独立的。它按引擎代码作用于该模型的 API、网页、App 全部渠道，并在可用性判定之前就把模型剔除，因此禁用的模型不会导致整轮跳过。
 

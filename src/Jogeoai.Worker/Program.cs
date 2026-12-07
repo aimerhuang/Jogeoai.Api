@@ -21,6 +21,26 @@ var connectionString = builder.Configuration.GetConnectionString("Default")
 var database = new MySqlDatabase(connectionString);
 // 历史补算只从命令行参数触发，避免同名环境变量或配置文件让普通 Worker 误入一次性命令。
 var historyArguments = new ConfigurationBuilder().AddCommandLine(args).Build();
+// 只有显式命令行才进入数据修复。遇到缺失动作或孤立的 Repair 参数时也应失败退出。
+if (PromptScopeRepairCommand.Requested(args))
+{
+    if (!PromptScopeRepairCommand.ValidArguments(args))
+    {
+        Console.Error.WriteLine("每个提问范围修复参数均须提供一次且带有值。");
+        Environment.ExitCode = 2;
+        return;
+    }
+    using var cancellation = new CancellationTokenSource();
+    Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
+    var appOptions = new AppChannelOptions
+    {
+        AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? []
+    };
+    Environment.ExitCode = await PromptScopeRepairCommand.RunAsync(database, appOptions, historyArguments,
+        researchOnly || monitoringOnly || reputationOnly || reconcileRunId is not null || AnalyticsHistoryCommand.Action(historyArguments) is not null,
+        Console.Out, Console.Error, cancellation.Token);
+    return;
+}
 if (AnalyticsHistoryCommand.Action(historyArguments) is { } historyAction)
 {
     using var cancellation = new CancellationTokenSource();

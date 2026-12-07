@@ -27,7 +27,7 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
         CollectionScheduleSelection Selection);
 
     /// <summary>How the slot ends: completed with <see cref="RunId"/>, or skipped with a code and a message.</summary>
-    internal sealed record CycleOutcome(Guid? RunId, string? SkipCode, string? SkipMessage);
+    internal sealed record CycleOutcome(Guid? RunId, string? SkipCode, string? SkipMessage, SlotRemovalCounts Removed = default);
 
     /// <summary>The tenant-scoped idempotency key of a slot's cycle run; same form as every other schedule run.</summary>
     internal static string CycleRunKey(Guid scheduleId, string localSlotKey) => $"schedule:{scheduleId:N}:{localSlotKey}";
@@ -112,7 +112,10 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
         }, Web);
         var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
         var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, ct);
-        return new(runId, null, null);
+        var removed = new SlotRemovalCounts(selection.Targets.Count - pairs.Select(p => p.TargetKey).Distinct().Count(),
+            selection.PromptIds.Count - pairs.Select(p => p.PromptId).Distinct().Count(), MonitoringMatrix.CountChecks(selection) - pairs.Length);
+        return removed == default ? new(runId, null, null)
+            : new(runId, "APP_SELECTION_TRIMMED", "按本周期可采集的提问与平台生成 App 任务。", removed);
     }
 
     private sealed record AppRunWrite(string Tenant, string Site, string Key, string RequestedBy, DateTime CreatedAt, string Audit);

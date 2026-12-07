@@ -4,6 +4,24 @@
 
 > 2026-11-30 起，品牌统一选择五档频率，含「3天1次」（`every_three_days`），所选频率也适用于手机 App。本机共享库 `jogeoai` 已执行 [055](../db/migrations/055_monitoring_every_three_days.sql)，5260 API 与 Worker 同日用新构建重启。真实 API 的 App 目录行返回 `fixedFrequency=null`。优联的 10 个提问选择 DeepSeek「3天1次」时，预估每周 23.33 次、233.3 积分。部署与回滚见 §6–7，真实时隙待验项见 §8。
 
+## 目标变更与时隙排查
+
+保存品牌目标、下发团队目标或恢复跟随时，同一 Provider、引擎和设备内一对一更换的目标键会同步迁入自定义提问范围。仅停用、多对多以及跨设备的变更保留旧范围，日志记录无法配对的组。新目标从下一次符合激活时间、频率和范围的时隙起生效。
+
+配置部分国内 Provider 后即可建立监控，主计划包含完整选择，首轮 Run 只为可用目标预留。后续时隙若剔除未配置 Provider，将在备注中列出被剔除的 Provider 以及目标、提问、检测数。只发生 Provider 裁剪时说明码为 `PROVIDER_TARGETS_SKIPPED`；同时裁剪 Cloro 时沿用 `CLORO_TARGETS_SKIPPED`。没有可执行检测时，按原因记录为跳过。部署需同时更新 API 与 Worker，真实业务时隙须在发布后核对。
+
+`completed` 时隙的 `skip_code` 是说明码，不表示跳过；只有 `status = skipped` 的时隙才是跳过。除上面两个和已有的 `MODEL_TARGETS_SKIPPED`、`CHANNEL_TARGETS_SKIPPED` 外，还有三个说明码，备注同样带剔除的目标数、提问数和检测数：
+
+| 说明码 | 含义 |
+|---|---|
+| `MONITORING_PAIRS_SKIPPED` | 主时隙冻结时去掉了当天已立即采集过的「提问 × 平台」组合，其余照常采集。 |
+| `RECOVERED_TARGETS_SKIPPED` | Worker 中断后重试，认领了上次已提交的 Run；该 Run 的目标比冻结选择少，备注列出未采集目标所属的 Provider。 |
+| `APP_SELECTION_TRIMMED` | App 周期实际生成的任务少于冻结选择，例如提问不适用于 App，或平台没有可用入口。 |
+
+冻结时就去掉的数量记在 `schedule_slots.selection_snapshot` 的 `removedAtMaterialization` 字段（`targets`、`prompts`、`checks`），只在确有剔除时写入。该字段不参与选择哈希和 Run 请求哈希，旧版本读取时忽略。
+
+立即采集因国内 Provider 未配置而整体跳过（`TARGET_UNAVAILABLE`）时，返回里带被拦下的检测数和预估积分，不预留积分。只启用 App 平台的品牌不建主计划属于正常状态，记 Information 日志。以上行为只在隔离测试库验证过。
+
 ## 1. 用户怎么用
 
 入口：团队管理 →「大模型监控配置」（`/team/monitoring`），在顶部「配置对象」选中品牌（网址带 `?siteId=`）；品牌详情页「配置监控」直接跳到该品牌。owner / admin / member 可以编辑；viewer 只能查看。保存后品牌变为「单独配置」，不再跟随团队默认配置（048 起；团队默认配置、跟随与恢复跟随见 [团队默认监控配置说明](team-monitoring-config.md)。2026-12-01 起页面只按品牌配置，不再提供团队默认配置与恢复跟随入口）。2026-11-30 起品牌与团队默认共用同一套卡片式页面，原「{品牌名}大模型监控」弹窗与矩阵表格已下线（Trellis `11-30-monitoring-config-redesign`；2026-11-30 夹具走查后，已在本机真实 API 上完成优联科技品牌的回显、预估核对、保存与还原；恢复跟随和团队默认保存只有夹具证据，见[验收记录](../.trellis/tasks/archive/2026-11/11-30-monitoring-config-redesign/verification.md)）。

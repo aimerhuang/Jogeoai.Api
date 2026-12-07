@@ -4,6 +4,28 @@
 >
 > **2026-11-03 增量**：`/prompts` 的「创建提问」已改为「新增监测问题」弹窗（Trellis `11-03-prompt-create-wizard`）。弹窗支持三种方式得到候选：AI 推荐（复用 `brand-research`）、核心词拓展（`POST .../prompt-suggestions/keyword`）、批量导入（每行一句或两行一组）。候选通过 `POST .../prompts/batch` 一次批量创建，同一事务内按名称新建或归入分组。每条提问可以单独保存 AI 平台范围（迁移 042：`prompts.target_scope` 与 `prompt_target_scopes`），编辑弹窗也能修改，列表按各提问自己的平台显示头像；创建前由 `POST .../prompt-monitoring/estimate` 预估每轮检测数与积分，与每日监控同一口径。042 已在本机 `jogeoai` 执行，部署顺序、已验证与未验证项见 README「新增监测问题弹窗与按提问平台范围」。本文下方的 018 原始 PRD 不涉及这些能力。
 
+## 批量创建的平台范围
+
+新增提问时选中品牌当前全部可选平台会保存为 `all`，范围表不写行；只选部分则保存为 `custom`。关闭的渠道、隐藏的模型和不可用的 App 入口不要求勾选。后续启用的新目标会自动进入 `all` 提问的后续有效时隙。自定义范围与当轮目标交集为空时，该提问在本轮产生零次检测，Worker 记录数量。单条创建与编辑的调用方继续使用原有范围契约。
+
+## 存量自定义范围审计与修复
+
+在发布新 API、Worker 并观察一个主时隙后，使用与目标环境相同的 Worker 配置运行。先确认连接指向的库，再生成只读清单。可追加 `--RepairTenant=<GUID>` 或 `--RepairSite=<GUID>` 缩小审计范围。
+
+```sh
+dotnet run --no-build --no-launch-profile --project src/Jogeoai.Worker -- --PromptScopeRepair=audit > audit.jsonl
+```
+
+逐项核对品牌、提问、版本、判定依据和新增检测数。系统按创建时间、当时可能启用的目标、平台范围写入时间和编辑版本区分「可转」「保留」「人工核对」。缺少历史证据的行需人工核对。清单含提问摘要，请限制文件访问。确认目标库与清单后才执行以下命令。
+
+```sh
+dotnet run --no-build --no-launch-profile --project src/Jogeoai.Worker -- --PromptScopeRepair=apply --RepairFile=audit.jsonl
+```
+
+审计文件每行包含 `serverUuid`、`database`、租户与品牌标识、提问 ID 与摘要、版本、判定依据、范围键和预估新增检测数。示例节选为 `{"configVersion":1,"classification":"可转","reason":"创建时全选且未编辑","addedChecks":1}`。执行前会核对数据库名称和 MySQL 服务器 UUID。
+
+执行仅转换清单中经复核仍为「可转」的自定义提问。已转为 `all` 的行重复执行不会再次变更。转换从下一时隙生效，新增检测按原单价预留积分。
+
 ## 立即采集增量（2026-11-12 核对）
 
 证据为当前 `ManagementController`、`PromptMonitoringService`、`CollectionScheduleStore` 和 5260 的 `/openapi/v1.json`；对应任务 [实施计划](../.trellis/tasks/11-11-prompt-list-models-instant-collect/implement.md) 尚无 `verification.md`，以下区分代码合同与真实验收。

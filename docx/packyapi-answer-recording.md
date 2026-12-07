@@ -30,7 +30,7 @@ Trellis 任务：`10-29-domestic-52pay-api-provider`（千问 / 智谱清言 / K
   - 千问 / GLM 的 `maxToolCalls` 只做记录，不发给上游（PackyAPI 是否接受这个参数没有实测）。
   - Kimi 必须为 1：`kimi-officially` 渠道只执行第一轮服务端搜索，多轮时会没有正文，或者在正文里漏出 `<|open|>tools…` 标记。
 - 诊断：`POST /api/v1/providers/packy/{qwen|glm|kimi|yuanbao}/test`（系统管理员），返回回答、搜索词、来源、质量和用量，不返回 key。
-- 品牌要单独启用 `packy_*/<engine>/api/CN/zh-CN` 目标。启用后，每日 09:01 的自动监控会按各单元格的回答模式和频率带上它们（2026-11-09 起由 09:00 改为 09:01；「2次/天」的单元格另在 00:05 采一轮，见 [品牌监控模型配置说明](brand-monitoring-config.md)）。**目标已启用但 key 未配置或被禁用时，每日时隙整轮以 `TARGET_UNAVAILABLE` 跳过（同轮的 Cloro 也一起跳过）**，所以撤销 key 之前要先停用目标。
+- 品牌要单独启用 `packy_*/<engine>/api/CN/zh-CN` 目标。启用后，每日 09:01 的自动监控会按各单元格的回答模式和频率带上它们（2026-11-09 起由 09:00 改为 09:01；「2次/天」的单元格另在 00:05 采一轮，见 [品牌监控模型配置说明](brand-monitoring-config.md)）。目标已启用但 key 未配置或被禁用时，每日时隙剔除该 Provider，其余可用目标仍采集和计费。
 - 回滚 Worker：设置 `Packy:Worker:Enabled=false`（三个 Worker 都不注册，已创建的任务保持 pending）。
 
 ## 3. 回答与引用口径
@@ -90,7 +90,7 @@ Run：`packy_qwen` `09753996-…`、`packy_glm` `bd4e27af-…`、`packy_kimi` `9
 - 优联科技品牌目标（2026-10-29 22:33 北京时间按用户要求启用）：`PUT /sites/ded1a716-…/targets`，`expectedVersion` 17 → 18，目标从 12 个变为 15 个，原有 12 个 targetId 不变。新增目标 `packy_qwen` `1e6a0272-…`、`packy_glm` `5f04dfab-…`、`packy_kimi` `8c6580c1-…`，写入时已记录 `monitoring_enabled_at`（14:33 UTC），不会触发 `MONITORING_ACTIVATION_PENDING`。
   - 自动监控计划 `2952952d-…`（`jogeoai:auto-prompt-monitoring:v1`，Asia/Shanghai 09:00）的快照仍是 4 个 Cloro 加 `deepseek_api`：快照只在时隙到期（`ReconcileAsync` 与 `AutomaticMonitoringSelection.Targets`）或提问变化时刷新。**首个包含 PackyAPI 的时隙是 2026-10-30 09:00（北京时间），尚未发生**；之后要核对 slot、Run、积分结算和回答记录页签。
   - 每日积分由 10 题 × 5 目标 × 10 = 500 变为 10 × 8 × 10 = 800；租户可用积分 1,253,200（2026-10-29 核对）。每天还会产生 30 次 PackyAPI 调用的费用。
-  - 撤销任何一把 PackyAPI key 之前，必须先停用对应目标，否则整轮（包括 Cloro）会以 `TARGET_UNAVAILABLE` 跳过。
+  - 撤销 PackyAPI 分组 key 后，后续时隙只跳过该 Provider 的目标；无可用检测时记录 `TARGET_UNAVAILABLE`。
 
 ### 5.2 首个每日轮次（2026-10-30 09:00）
 
@@ -136,7 +136,7 @@ Run：`packy_qwen` `09753996-…`、`packy_glm` `bd4e27af-…`、`packy_kimi` `9
 ### 6.1 停用 Kimi 每日采集
 
 - 用户要求停掉 Kimi 的每日采集。2026-11-08 约 21:30（北京时间）把优联科技（site `ded1a716-…`）目标集合从版本 19 改到 20，只把 `packy_kimi/kimi/api/CN/zh-CN`（target `8c6580c1-…`）停用；Provider 设置行、key 与其他目标都没动，也没有待执行的 Kimi 任务。
-- 没有选择禁用 `packy_kimi` 设置行：已启用目标的 Provider 不可用时，每日时隙会整轮以 `TARGET_UNAVAILABLE` 跳过。
+- 当次处理保留了 `packy_kimi` 设置行。当时单个 Provider 不可用会导致整轮跳过；当前调度按 Provider 分别裁剪。
 - 当天 09:00 的时隙已在停用前完成；计划快照在下一个时隙（2026-11-09 09:00）刷新后不再包含 Kimi。恢复：在品牌目标里重新启用即可（targetId 不变）。
 
 ### 6.2 接入实测与选型

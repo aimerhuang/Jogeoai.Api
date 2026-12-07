@@ -65,7 +65,7 @@ Google 的桌面和安卓目标共用账号、租约和冷却队列。启用安�
 
 **池耗尽**：只有所有启用账号都积分不足、key 无效或因非积分 403 冷却时才算耗尽。未提交任务延后到最早恢复时间（冷却结束、周期重置、10 分钟三者取最早），错误码 `CLORO_KEY_POOL_EXHAUSTED`，用户积分保持预留；累计等待超过 2 小时后终态失败并释放预留。
 
-**池繁忙**：没有可选账号，但至少一个账号只是因 429（并发 / 限流 / 队列满）短暂冷却且仍有积分时，错误码为 `CLORO_KEY_POOL_BUSY`：任务延后到冷却结束，不计入 2 小时上限，也不会终态失败；手动 Run 照常创建，计划时隙照常执行。池不可读（`CLORO_KEY_POOL_UNAVAILABLE`）同样只延后、不计时。手动创建 Cloro Run 返回 503 `CLORO_KEY_POOL_EXHAUSTED`（含 `error.nextAvailableAt`）；池中没有启用 key 时仍返回 `CLORO_NOT_CONFIGURED`。池耗尽时，计划时隙（每日 09:01、00:05 和自定义计划）在预留积分前**只剔除 Cloro 目标**（含提问自定义范围里的 Cloro 目标键），同轮的豆包、DeepSeek、PackyAPI 等国内 API 目标照常建 Run、预留和采集；时隙记为 `completed`，并在 `skip_code` / `skip_message` 留下说明码 `CLORO_TARGETS_SKIPPED`。只有剔除后一个检测都不剩（只启用了 Cloro）时，时隙才记为 `skipped`、`skip_code = CLORO_KEY_POOL_EXHAUSTED`。剩余目标仍要通过 API Provider 配置预检：其中任一 Provider 未配置时整轮以 `TARGET_UNAVAILABLE` 跳过（规则不变）。新提问或新增平台的立即采集同样只剔除 Cloro 的「提问 × 目标」组合，返回消息以「Cloro 积分池已耗尽，已跳过 Cloro 模型；」开头。Run 幂等键不变，崩溃后重试时按完整请求或剔除 Cloro 后的请求都能认领已建的 Run（2026-11-30 起；此前 Cloro 耗尽会整轮跳过，连带停掉国内模型）。首次开通监控时直接创建的首轮 Run 不做此预检，由任务层延后与释放处理。`/health/ready` 不受积分影响。
+**池繁忙**：没有可选账号，但至少一个账号只是因 429（并发 / 限流 / 队列满）短暂冷却且仍有积分时，错误码为 `CLORO_KEY_POOL_BUSY`：任务延后到冷却结束，不计入 2 小时上限，也不会终态失败；手动 Run 照常创建，计划时隙照常执行。池不可读（`CLORO_KEY_POOL_UNAVAILABLE`）同样只延后、不计时。手动创建 Cloro Run 返回 503 `CLORO_KEY_POOL_EXHAUSTED`（含 `error.nextAvailableAt`）；池中没有启用 key 时仍返回 `CLORO_NOT_CONFIGURED`。池耗尽时，计划时隙（每日 09:01、00:05 和自定义计划）在预留积分前**只剔除 Cloro 目标**（含提问自定义范围里的 Cloro 目标键），同轮的豆包、DeepSeek、PackyAPI 等国内 API 目标照常建 Run、预留和采集；时隙记为 `completed`，并在 `skip_code` / `skip_message` 留下说明码 `CLORO_TARGETS_SKIPPED`。只有剔除后一个检测都不剩（只启用了 Cloro）时，时隙才记为 `skipped`、`skip_code = CLORO_KEY_POOL_EXHAUSTED`。剩余目标逐 Provider 检查配置。未配置的国内 Provider 只剔除自己的目标；备注合并各项原因。新提问或新增平台的立即采集同样只剔除 Cloro 的「提问 × 目标」组合，返回消息以「Cloro 积分池已耗尽，已跳过 Cloro 模型；」开头。Run 幂等键不变，崩溃后重试时按完整请求或剔除 Cloro 后的请求都能认领已建的 Run（2026-11-30 起；此前 Cloro 耗尽会整轮跳过，连带停掉国内模型）。首次开通监控时直接创建的首轮 Run 不做此预检，由任务层延后与释放处理。`/health/ready` 不受积分影响。
 
 **余额刷新**：Worker 的 `CloroKeyCreditsWorker` 每 15 秒检查一次，刷新到期（默认 10 分钟）或等待刷新的启用账号。余额 ≤ 阈值 → `exhausted`；已耗尽账号只有在余额增加（充值）、周期推进（重置）或此前余额未知时才恢复为 `active`，避免“余额为正但不够一次任务”的账号反复被拒；401 → `invalid`；其他失败只记录错误码，不改变可用性。
 
@@ -85,7 +85,7 @@ Google 的桌面和安卓目标共用账号、租约和冷却队列。启用安�
 
 **目录可用性**（2026-11-29 起，任务 `.trellis/tasks/11-29-cloro-exhausted-availability/`）：采集目标目录（`GET /api/v1/collection-targets`，以及读取它的预览可用性、每日监控开通、首次默认目标）中 6 个国外模型的 `availability` 与 `unavailableReason` 由 `CloroAvailabilityRules` 决定，依次为：设置停用 → `CLORO_DISABLED`；接口地址无效或没有启用的 key → `CLORO_NOT_CONFIGURED`；有启用 key，但池中没有可选 key、也没有仅在冷却期的 key → 全部无效为 `CLORO_KEYS_INVALID`，否则 `CLORO_KEYS_EXHAUSTED`（「国外模型的采集额度已用完」）。“可选”沿用选 key 的同一条 SQL（余额阈值、周期重置后恢复），目录与 `GET /pool` 读同一份概览，`GET /pool` 的 `unavailableReason` 只覆盖后两种 key 原因。仅因 429/403 冷却的 key 不会让模型变为不可用。
 
-品牌已勾选的国外模型保留，可以保存和取消，前端不允许新勾选；不可用时，开启监控、首次默认目标和预览返回既有的 503 / `unavailable`。Worker 运行时不读目录可用性，已有计划照常排程。本机 2026-11-29 只读核对：6 个启用 key 均为 `exhausted`，新构建的目录 6 行返回 `unavailable` + `CLORO_KEYS_EXHAUSTED`，`GET /pool` 返回同一原因，其他 19 个可用目标不变；5260 上的 API 仍是旧构建，需重启后生效。`PUT /settings` 的 `apiKey` 可选：`default` 不存在则新增，存在且无在途任务则替换，否则 409 `CLORO_KEY_IN_USE`。
+品牌已勾选的国外模型保留，可以保存和取消，前端不允许新勾选；首次开启监控时，提问范围内仍有可用 API 目标即可建立完整主计划，首轮只采可用目标。所选 API 目标全部不可用才返回 503；默认目标和预览继续使用目录可用性。Worker 运行时不读目录可用性，已有计划照常排程。本机 2026-11-29 只读核对：6 个启用 key 均为 `exhausted`，新构建的目录 6 行返回 `unavailable` + `CLORO_KEYS_EXHAUSTED`，`GET /pool` 返回同一原因，其他 19 个可用目标不变；5260 上的 API 仍是旧构建，需重启后生效。`PUT /settings` 的 `apiKey` 可选：`default` 不存在则新增，存在且无在途任务则替换，否则 409 `CLORO_KEY_IN_USE`。
 
 ## key 轮换
 

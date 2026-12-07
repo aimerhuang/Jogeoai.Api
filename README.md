@@ -48,6 +48,16 @@ Trellis `12-01-article-model-fallback`。文章写作用的模型改由系统管
   - 5260 API 已重启为新构建（Claude 终端 c1），`/health/ready` 200，管理接口未登录返回 401。完整 Worker 已于 16:51 在 Claude 终端 c2 重启为新构建（重启前确认无进行中的文章 / Provider / 微调任务）。
 - **未验证**：真实回退链路（需付费调用）、管理员会话下的接口写入（只有进程内与 SQL 测试）、前端真实 API 页面（只做了夹具预览）。
 
+## 采集完整性
+
+批量新增提问时，全选当前可选平台会保存为「全部平台」，以后新启用的平台从下一次符合频率的时隙起参与采集。部分选择保存为自定义范围。同一 Provider、引擎和设备的目标键一对一更换时，品牌目标保存事务会同步迁移自定义范围。无法唯一配对的旧键保留，日志记录对应平台。
+
+每日时隙和新增提问、平台的立即采集按可用目标建 Run，只为实际检测预留积分。未配置的国内 Provider 会列入剔除说明；其他 Provider 仍可采集。首次建计划保存完整的监控选择，首轮只提交目录中可用的目标。首轮剔除的目标当天不会自动补采。
+
+Worker 每轮最多从最早的 100 个待处理时隙中尝试 20 个。单个时隙反复失败会退避，最长 10 分钟；生成新时隙失败时仍处理已有时隙。按时隙、品牌、计划名和原因码查询日志。异常跳过记 Warning，未到期、当天已采集等正常跳过记 Information。部分完成的时隙在备注中记录剔除的目标数、提问数和检测数。
+
+此次无需新增迁移。停旧 Worker 后同批发布 API 与 Worker，观察一个 09:01 主时隙，再审计存量提问。Worker 审计输出 JSONL，含提问摘要，须在受控位置保存，核对目标库、清单及每轮新增检测数。确认后用同一份文件执行转换。命令、判断依据与操作顺序见[提问管理说明](docx/question-management.md#存量自定义范围审计与修复)。
+
 ## 采集渠道全局开关（060 / 062）
 
 Trellis `12-02-channel-collection-toggle`。后台「模型配置」页顶部新增「采集渠道」卡片，060 提供「国内 API 提问」和「App 采集」，062 增加「Cloro 手机 App（安卓）」，作用于所有团队。
@@ -122,7 +132,7 @@ Trellis `11-30-monitoring-unified-frequency`。「大模型监控配置」页（
 
 ## Cloro 积分池耗尽时只跳过 Cloro 目标（2026-11-30，源码与定向单测；本机 API / Worker 已于 15:25（北京时间）重启为新构建，真实时隙未核对）
 
-此前 Cloro 积分池耗尽时，每日监控时隙整轮跳过（`CLORO_KEY_POOL_EXHAUSTED`），同一轮里的豆包、DeepSeek、PackyAPI 等国内 API 模型也一起停掉。本机优联科技 2026-11-24 至 11-30 的 7 个 09:01 时隙都因此没有数据。现在时隙与立即采集在预留积分前只剔除 Cloro 目标，其余模型照常采集；时隙记为 `completed`，并带说明码 `CLORO_TARGETS_SKIPPED`。只有剔除后没有检测可跑时才按 `CLORO_KEY_POOL_EXHAUSTED` 跳过。API Provider 未配置时仍整轮 `TARGET_UNAVAILABLE` 跳过。无 migration，需同时重启 API 与 Worker（时隙由 Worker 执行，立即采集在 API 内）。规则详见 [Cloro key 池说明](docx/cloro-key-pool.md)。
+此前 Cloro 积分池耗尽时，每日监控时隙整轮跳过（`CLORO_KEY_POOL_EXHAUSTED`），同一轮里的豆包、DeepSeek、PackyAPI 等国内 API 模型也一起停掉。本机优联科技 2026-11-24 至 11-30 的 7 个 09:01 时隙都因此没有数据。现在时隙与立即采集在预留积分前只剔除 Cloro 目标，其余模型照常采集；时隙记为 `completed`，并带说明码 `CLORO_TARGETS_SKIPPED`。只有剔除后没有检测可跑时才按 `CLORO_KEY_POOL_EXHAUSTED` 跳过。国内 API Provider 未配置时只剔除对应目标；有剩余检测就继续预留并采集。无 migration，需同时重启 API 与 Worker（时隙由 Worker 执行，立即采集在 API 内）。规则详见 [Cloro key 池说明](docx/cloro-key-pool.md)。
 
 ## 代理与来源校验（2026-11-27，源码与进程内测试；真实网关未验证）
 
@@ -715,7 +725,7 @@ Perplexity 故障期间，Google AI Overview（`google-ai-overview`）作为替�
 
 2026-10-19 套餐与免费体验版后端已实现并在本机验收（[024 加法迁移](db/migrations/024_subscription_plans.sql) 已于备份后执行到本机 `jogeoai`，5260 API / Worker 已重启为该构建；其他运行库未执行）。每个租户一行订阅，注册默认免费体验版并按目录赠送 500 积分；付费套餐按开通日为锚每月清零可用积分再发放额度；品牌 / 成员 / 提问 / 竞品上限在 Store 事务内强制校验；升级只通过卡密兑换或系统管理员指派，不做平台内支付。API 定向测试、Swagger 中文核对与本机运行态验收（上限 409、指派、卡密、Worker 滚动与降级）见 [套餐说明](docx/subscription-plans.md)；隔离库 SQL 场景仍待授权执行，验收租户等临时对象待确认后清理。前端 `Jogeoai.web` 的升级套餐页、卡密兑换页与兑换码管理页已实现，2026-10-20 完成 fixture 走查和本机 5260 联调（临时会话已删除）；联调暴露并修复了回填租户免费版「已用」口径（消耗基线），本机已重放 024。
 
-2026-10-20 豆包（`doubao_api/doubao`）作为第二个 API 回答 Provider 接入，主通道为火山方舟 Responses API 加 `web_search(sources=["doubao"])`，`captureMode=api`、`evidenceClass=api_response`，固定 CN/zh-CN，与 Cloro 共用 Run、`provider_tasks`、积分（同价 10 积分/问题/目标/采样）、`resultQuality`、分析与监控链路；独立 `DoubaoApiTaskWorker` 同步调用并一次事务入库，不依赖 Cloro key 池。豆包按品牌显式启用，新品牌默认仍仅 ChatGPT；方舟未配置时手动 Run 返回 503 `DOUBAO_NOT_CONFIGURED`，每日时隙以 `TARGET_UNAVAILABLE` 跳过且不预留积分。`resultQuality.answerAbsence` 新增 `empty_answer` 与 `safety_filtered`。方舟凭据由系统管理员经 `/api/v1/providers/doubao/settings` 写入数据库（025），不进 `.env`。豆包助手 API（与豆包 App 同源的 `doubao_app` 工具）beta 申请被拒，设置项保留 `requestMode=doubao_app` 占位，开通后只需扩展适配器。定向测试 600 项通过（含 Cloro 回归），构建通过，5260 API 与 Worker 已于 2026-10-20 重启为新构建；真实实采结果见 [豆包接入说明](docx/doubao-answer-recording.md)（待实测）。2026-10-30 本机设置行已写入方舟凭据、模型改为 `doubao-seed-2-0-lite-260428` 并启用；同日开通联网内容插件与豆包搜索 Custom 版后，直连方舟的 `sources=["doubao"]` 调用已成功；同日经 5260 API 与 Worker 端到端验收：管理员测试接口成功，测试租户单品牌 5 问题手动 Run 5/5 成功（引用 8 条、分析完成，手动 Run 不计费）；同日按用户确认给优联科技启用 `doubao_api/doubao` 并纳入每日 09:00 自动监控（10 提问 × 9 目标，每日约 900 积分），首次时隙 2026-10-31 09:00，结果待核对。
+2026-10-20 豆包（`doubao_api/doubao`）作为第二个 API 回答 Provider 接入，主通道为火山方舟 Responses API 加 `web_search(sources=["doubao"])`，`captureMode=api`、`evidenceClass=api_response`，固定 CN/zh-CN，与 Cloro 共用 Run、`provider_tasks`、积分（同价 10 积分/问题/目标/采样）、`resultQuality`、分析与监控链路；独立 `DoubaoApiTaskWorker` 同步调用并一次事务入库，不依赖 Cloro key 池。豆包按品牌显式启用，新品牌默认仍仅 ChatGPT；方舟未配置时，手动 Run 返回 503 `DOUBAO_NOT_CONFIGURED`。每日时隙当前按 Provider 裁剪，见上文「采集完整性」。`resultQuality.answerAbsence` 新增 `empty_answer` 与 `safety_filtered`。方舟凭据由系统管理员经 `/api/v1/providers/doubao/settings` 写入数据库（025），不进 `.env`。豆包助手 API（与豆包 App 同源的 `doubao_app` 工具）beta 申请被拒，设置项保留 `requestMode=doubao_app` 占位，开通后只需扩展适配器。定向测试 600 项通过（含 Cloro 回归），构建通过，5260 API 与 Worker 已于 2026-10-20 重启为新构建；真实实采结果见 [豆包接入说明](docx/doubao-answer-recording.md)（待实测）。2026-10-30 本机设置行已写入方舟凭据、模型改为 `doubao-seed-2-0-lite-260428` 并启用；同日开通联网内容插件与豆包搜索 Custom 版后，直连方舟的 `sources=["doubao"]` 调用已成功；同日经 5260 API 与 Worker 端到端验收：管理员测试接口成功，测试租户单品牌 5 问题手动 Run 5/5 成功（引用 8 条、分析完成，手动 Run 不计费）；同日按用户确认给优联科技启用 `doubao_api/doubao` 并纳入每日 09:00 自动监控（10 提问 × 9 目标，每日约 900 积分），首次时隙 2026-10-31 09:00，结果待核对。
 
 2026-11-08 豆包方舟 API（`doubao_api`）新增 `options.requestMode=messages`（Trellis `11-08-doubao-api-full-sources`）：改走方舟 Anthropic 兼容 Messages API（`/api/compatible/v1/messages`，`web_search_20250305`），引用记录豆包搜索召回的全部来源（每次搜索 20 条），不再只有 Responses 模式的 1–5 条正文角标引用；`parser_version=doubao-api-messages-v1` 区分新口径，Responses 模式保留为回滚选项，模式与 `apiUrl` 不一致时保存返回 400。实测 Responses/Chat 的任何参数都拿不到全部来源。本机 5260 API 与完整 Worker 已以新构建重启，设置行已切换；优联当日计划 Run 中切换后的 8 条豆包回答每条 20–58 条带标题来源，分析全部完成。定向测试 261/261 通过，构建通过；历史回答不回填。详情见 [豆包接入说明](docx/doubao-answer-recording.md) 第 3、4、7、9 节。
 

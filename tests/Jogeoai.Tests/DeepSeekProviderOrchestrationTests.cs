@@ -58,24 +58,25 @@ public sealed class DeepSeekProviderOrchestrationTests
     }
 
     [Fact]
-    public async Task UnconfiguredDeepSeekSkipsTheSlotWithoutReservationAndDoubaoWordingIsUnchanged()
+    public async Task PreflightListsEveryUnavailableProviderAndPreservesConfiguredOnes()
     {
         CloroVisibilityTarget deepSeek = new("deepseek_api", "deepseek", "zh-CN", "CN", "{}"), doubao = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
-
-        var skip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], new FakeSettings("doubao_api"), default);
-        Assert.Equal(("TARGET_UNAVAILABLE", "DeepSeek服务尚未配置或未启用，本时隙未提交，也未预留积分。"), (skip?.Code, skip?.Message));
-        var doubaoSkip = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], new FakeSettings(), default);
-        Assert.Equal(("TARGET_UNAVAILABLE", "豆包服务尚未配置或未启用，本时隙未提交，也未预留积分。"), (doubaoSkip?.Code, doubaoSkip?.Message));
+        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [doubao, deepSeek]);
+        var partial = await CollectionScheduleStore.PreflightAsync(selection, null, new FakeSettings("doubao_api"), default);
+        Assert.Null(partial.Skip);
+        Assert.Equal([doubao], partial.Selection.Targets);
+        Assert.Contains("DeepSeek", partial.Note?.Message);
+        var unavailable = await CollectionScheduleStore.PreflightAsync(selection, null, new FakeSettings(), default);
+        Assert.Equal("TARGET_UNAVAILABLE", unavailable.Skip?.Code);
+        Assert.Contains("豆包", unavailable.Skip?.Message);
+        Assert.Contains("DeepSeek", unavailable.Skip?.Message);
         var unmigrated = new FakeSettings("deepseek_api") { Failure = new CollectorStoreException("ANSWER_PROVIDER_SCHEMA_NOT_MIGRATED", "025", 503) };
-        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], unmigrated, default))?.Code);
-
-        var both = new FakeSettings("doubao_api", "deepseek_api");
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao, deepSeek], both, default));
-        // A Doubao-only plan never consults the DeepSeek settings.
+        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.PreflightAsync(selection, null, unmigrated, default)).Skip?.Code);
+        Assert.Same(selection, (await CollectionScheduleStore.PreflightAsync(selection, null, new FakeSettings("doubao_api", "deepseek_api"), default)).Selection);
         var doubaoOnly = new FakeSettings("doubao_api");
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([doubao], doubaoOnly, default));
+        Assert.Null((await CollectionScheduleStore.PreflightAsync(selection with { Targets = [doubao] }, null, doubaoOnly, default)).Note);
         Assert.Equal(["doubao_api"], doubaoOnly.Lookups);
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([deepSeek], null, default));
+        Assert.Same(selection, (await CollectionScheduleStore.PreflightAsync(selection, null, null, default)).Selection);
     }
 
     [Theory]
@@ -139,7 +140,7 @@ public sealed class DeepSeekProviderOrchestrationTests
         Assert.All(AnswerProviderDefinition.All, definition => Assert.Contains(definition.Provider, AnalyticsQueryStore.DefaultProviders));
     }
 
-    private sealed class FakeSettings(params string[] configured) : IAnswerProviderSettingsStore
+    internal sealed class FakeSettings(params string[] configured) : IAnswerProviderSettingsStore
     {
         public CollectorStoreException? Failure { get; init; }
         public List<string> Lookups { get; } = [];

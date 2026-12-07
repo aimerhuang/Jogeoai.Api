@@ -145,11 +145,12 @@ public sealed class ModelVisibilityRulesTests
         proxy.Committed = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201-0901", trimmed);
         proxy.RunId = runId;
         var full = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201-0901", selection);
-        Assert.Equal(runId, await CollectionScheduleStore.FindSlotRunAsync(runs, full, tenant, site, schedule,
-            PromptMonitoringIdentity.ScheduleName, "20261201-0901", selection, default, CollectionExclusion.FromEngines(DoubaoDisabled)));
-        // Without the disabled set (visibility changed since), the conflict is reported instead of guessing.
-        await Assert.ThrowsAsync<CollectorStoreException>(() => CollectionScheduleStore.FindSlotRunAsync(runs, full, tenant, site, schedule,
-            PromptMonitoringIdentity.ScheduleName, "20261201-0901", selection, default));
+        var keys = trimmed.Targets.Select(CollectionIdentity.TargetKey).ToHashSet();
+        var recovered = await CollectionScheduleStore.FindSlotRunAsync(runs, full, selection, () => Task.FromResult(keys), default);
+        Assert.Equal(runId, recovered?.RunId);
+        // Missing run-engine evidence cannot validate a different request hash.
+        await Assert.ThrowsAsync<CollectorStoreException>(() => CollectionScheduleStore.FindSlotRunAsync(runs, full, selection,
+            () => Task.FromResult(new HashSet<string>()), default));
     }
 
     [Fact]

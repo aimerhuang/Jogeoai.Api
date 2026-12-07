@@ -102,6 +102,35 @@ internal static class PromptMonitoringScale
         return keys;
     }
 
+    /// <summary>创建弹窗的全选必须包含全部可用键，也可以带上已启用、但入口暂不可用的 App 键。</summary>
+    internal static bool IsFullScope(IReadOnlyCollection<string> selected, IReadOnlySet<string> required, IReadOnlySet<string> optional)
+        => required.Count > 0 && required.IsSubsetOf(selected) && selected.All(key => required.Contains(key) || optional.Contains(key));
+
+    /// <summary>读取批量创建时当前租户可选择的平台；沿用站点目标视图的可见性、App 开放范围及入口可用状态。</summary>
+    internal static async Task<(IReadOnlySet<string> Required, IReadOnlySet<string> Optional)> FullScopeKeysAsync(
+        MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId, bool appOpen, CancellationToken ct)
+    {
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
+        var apiTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
+        var required = apiTargets.Where(t => !exclusion.IsExcluded(t.Engine, t.Provider, t.Device))
+            .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
+        var optional = new HashSet<string>(StringComparer.Ordinal);
+        if (appOpen && await AppChannelSchema.IsMigratedAsync(connection, transaction, ct))
+        {
+            var engines = await ManagementStore.EnabledAppEnginesAsync(connection, transaction, tenantId, siteId, ct);
+            if (engines.Count > 0)
+            {
+                var entries = await ManagementStore.AppEntryStatesAsync(connection, ct, transaction);
+                foreach (var engine in engines.Where(engine => !exclusion.IsExcluded(engine, AppChannelDefinition.Provider)))
+                {
+                    var keys = entries.GetValueOrDefault(engine) is { Enabled: true } ? required : optional;
+                    keys.Add(CollectionIdentity.AppTargetKey(engine));
+                }
+            }
+        }
+        return (required, optional);
+    }
+
     /// <summary><see cref="ValidateTargetKeysAsync"/> 的纯函数部分：按给定的可用目标键集合校验并排序。</summary>
     internal static IReadOnlyList<string> ValidateTargetKeys(IReadOnlyList<string> keys, IReadOnlySet<string> eligible)
     {

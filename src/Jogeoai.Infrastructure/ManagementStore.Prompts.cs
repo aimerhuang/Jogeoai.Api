@@ -611,9 +611,16 @@ public sealed partial class ManagementStore
             await transaction.CommitAsync(cancellationToken);
             return JsonSerializer.Deserialize<PromptImportResult>(existing[1])!;
         }
-        var scope = targetKeys is null ? null
-            : await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, targetKeys, cancellationToken,
-                AppOpen(tenantId));
+        IReadOnlyList<string>? scope = null;
+        if (targetKeys is not null)
+        {
+            var appOpen = AppOpen(tenantId);
+            var validated = await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, targetKeys,
+                cancellationToken, appOpen);
+            var (required, optional) = await PromptMonitoringScale.FullScopeKeysAsync(connection, transaction, tenantId, siteId, appOpen,
+                cancellationToken);
+            if (!PromptMonitoringScale.IsFullScope(validated, required, optional)) scope = validated;
+        }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var duplicateCount = 0;
         // 第一遍只确定本批实际要新建的行（批内去重 + 已有重复）并解析分组，据此一次性校验套餐与监控规模，再写入。

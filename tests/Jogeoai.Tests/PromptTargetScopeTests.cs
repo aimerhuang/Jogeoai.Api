@@ -21,6 +21,36 @@ public sealed class PromptTargetScopeTests
         Assert.NotSame(input, result);
     }
 
+    [Fact]
+    public void FullScopeRequiresEveryAvailableKeyAndAcceptsUnavailableAppKeys()
+    {
+        var unavailableApp = CollectionIdentity.AppTargetKey("doubao");
+        var optional = new HashSet<string>([unavailableApp], StringComparer.Ordinal);
+        Assert.True(PromptMonitoringScale.IsFullScope([ChatGpt, Gemini], Eligible, optional));
+        Assert.True(PromptMonitoringScale.IsFullScope([ChatGpt, Gemini, unavailableApp], Eligible, optional));
+        Assert.False(PromptMonitoringScale.IsFullScope([Gemini, unavailableApp], Eligible, optional));
+        Assert.False(PromptMonitoringScale.IsFullScope([Gemini, ChatGpt, "unavailable-model"], Eligible, optional));
+        Assert.False(PromptMonitoringScale.IsFullScope([unavailableApp], new HashSet<string>(), optional));
+    }
+
+    [Fact]
+    public void ScopeChangesPairOnlyOneReplacementOfTheSameProviderEngineAndDevice()
+    {
+        var old = new ManagementStore.ScopeTarget("old", "cloro", "google-ai-mode", null);
+        var next = old with { Key = "new" };
+        var kept = old with { Key = "kept" };
+        var change = Assert.Single(ManagementStore.ScopeTargetChanges([old, kept], [next, kept]));
+        Assert.Equal(["old"], change.Removed);
+        Assert.Equal(["new"], change.Added);
+
+        Assert.Empty(Assert.Single(ManagementStore.ScopeTargetChanges([old], [])).Added);
+        Assert.Empty(Assert.Single(ManagementStore.ScopeTargetChanges([old], [next with { Device = "android" }])).Added);
+        var ambiguous = Assert.Single(ManagementStore.ScopeTargetChanges([old, old with { Key = "old2" }], [next, next with { Key = "new2" }]));
+        Assert.Equal(2, ambiguous.Removed.Length);
+        Assert.Equal(2, ambiguous.Added.Length);
+        Assert.Empty(ManagementStore.ScopeTargetChanges([kept], [kept, next]));
+    }
+
     public static TheoryData<string[]> InvalidKeySets()
     {
         var data = new TheoryData<string[]>

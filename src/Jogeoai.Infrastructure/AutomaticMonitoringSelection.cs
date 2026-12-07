@@ -98,7 +98,7 @@ internal static class AutomaticMonitoringSelection
     /// <see cref="Selected"/> the frozen slot selection, <see cref="SkipCode"/> non-null when the slot is skipped.
     /// </summary>
     internal sealed record SlotPlan(CollectionScheduleSelection Current, CollectionScheduleSelection Selected, string? SkipCode,
-        string? ChannelMessage = null);
+        string? ChannelMessage = null, CollectionScheduleSelection? BeforeChannelTrim = null);
 
     /// <summary>
     /// Plans a slot of the 09:01 main or the 00:05 night schedule. <paramref name="reference"/> supplies the known (legacy
@@ -121,34 +121,35 @@ internal static class AutomaticMonitoringSelection
             planTargets.Where(t => t.EnabledAt is not null || knownKeys.Contains(CollectionIdentity.TargetKey(t.Value))).ToArray(), reference);
         // Keep the complete brand configuration for reopening. A closed Android cell, including one added by migration 063,
         // cannot consume capacity in this slot or keep desktop cells waiting for its activation.
-        var (selected, skip) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot, androidGate);
+        var (selected, skip, before) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot, androidGate);
         // Open Cloro Android cells (e.g. backfilled by 063, or reopened after prompts were added while the switch was closed) that
         // alone push the plan over the per-round limit leave this slot instead of skipping it; Current keeps them for later slots.
         // Every other oversized plan keeps the original result. A slot left without anything to collect once they are dropped
         // (e.g. only the Android cells are due today) is skipped for that reason, never as MONITORING_TOO_LARGE.
         if (skip == TooLargeCode && OverLimitOnlyByCloroAndroid(CollectionChannelRules.WithoutExcluded(current, androidGate)))
         {
-            var (fitted, fittedSkip) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot,
+            var (fitted, fittedSkip, _) = EvaluateSlot(kind, reference, prompts, planTargets, knownKeys, current, slotLocalDate, nominalSlot,
                 CloroAndroidExcluded);
             var dropped = selected.SkipCode is null && selected.Selection.Targets.Any(IsCloroAndroid);
             if (fittedSkip is null)
-                return new(current, fitted.Selection, null, dropped ? selected.NoteMessage + CloroAndroidOverLimitMessage : selected.NoteMessage);
+                return new(current, fitted.Selection, null, dropped ? selected.NoteMessage + CloroAndroidOverLimitMessage : selected.NoteMessage, before);
             // The gate's own closed-channel skip message is never shown; other skips use the materializer's default text.
             return new(current, fitted.Selection, fittedSkip, fittedSkip == NotDueCode && dropped ? CloroAndroidOverLimitNotDueMessage : null);
         }
-        return new(current, selected.Selection, skip, skip is null ? selected.NoteMessage : skip == selected.SkipCode ? selected.SkipMessage : null);
+        return new(current, selected.Selection, skip, skip is null ? selected.NoteMessage : skip == selected.SkipCode ? selected.SkipMessage : null, before);
     }
 
     // The slot selection and skip under one Android gate: closed (or capacity-dropped) Cloro Android cells neither count for
     // the plan validity nor keep the slot waiting for their activation.
-    private static (ModelSelectionTrim Selected, string? Skip) EvaluateSlot(MonitoringSlotKind kind, CollectionScheduleSelection reference,
+    private static (ModelSelectionTrim Selected, string? Skip, CollectionScheduleSelection BeforeChannelTrim) EvaluateSlot(MonitoringSlotKind kind, CollectionScheduleSelection reference,
         IReadOnlyList<MonitoringPromptScope> prompts, Target[] planTargets, IReadOnlySet<string> knownKeys, CollectionScheduleSelection current,
         DateOnly slotLocalDate, DateTimeOffset nominalSlot, CollectionExclusion? androidGate)
     {
         var pendingActivation = planTargets.Any(t => t.EnabledAt is null && !knownKeys.Contains(CollectionIdentity.TargetKey(t.Value))
             && androidGate?.IsExcluded(t.Value) != true);
         var due = planTargets.Where(t => MonitoringFrequencyRules.IsDue(t.Frequency, t.Anchor, slotLocalDate, kind)).ToArray();
-        var selected = CollectionChannelRules.Trim(Select(prompts, due, reference, nominalSlot), androidGate);
+        var before = Select(prompts, due, reference, nominalSlot);
+        var selected = CollectionChannelRules.Trim(before, androidGate);
         var skip = pendingActivation ? "MONITORING_ACTIVATION_PENDING" : InvalidReason(CollectionChannelRules.WithoutExcluded(current, androidGate));
         if (skip is null)
         {
@@ -157,7 +158,7 @@ internal static class AutomaticMonitoringSelection
                 && InvalidReason(CollectionChannelRules.WithoutExcluded(Select(prompts, planTargets, reference, nominalSlot), androidGate)) is null)
                 skip = NotDueCode;
         }
-        return (selected, skip);
+        return (selected, skip, before);
     }
 
     private const string TooLargeCode = "MONITORING_TOO_LARGE";
@@ -223,6 +224,12 @@ internal static class AutomaticMonitoringSelection
         if (remaining.Length == 0) return new(plan.PromptIds, [], plan.SampleCount);
         return MonitoringMatrix.BuildSelection(
             plan.PromptIds.Select(id => new MonitoringPromptScope(id, scopes?.GetValueOrDefault(id))).ToArray(), remaining, plan.SampleCount);
+    }
+
+    internal static int UnmatchedCustomCount(IReadOnlyList<MonitoringPromptScope> prompts, CollectionScheduleSelection selected)
+    {
+        var included = selected.PromptIds.ToHashSet();
+        return prompts.Count(p => p.TargetKeys is not null && !included.Contains(p.PromptId));
     }
 
     internal static string? InvalidReason(CollectionScheduleSelection selection)

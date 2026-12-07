@@ -11,6 +11,37 @@ namespace Jogeoai.Tests;
 public sealed class CollectionScheduleSqlTests
 {
     [Stage1MySqlFact]
+    public async Task PendingListSkipsUnreadableSnapshotAndReturnsFollowingSlot()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_STAGE1_TEST_CONNECTION")!;
+        Assert.Equal("jogeoai_stage1_20260926", new MySqlConnectionStringBuilder(connectionString).Database);
+        var schedules = new CollectionScheduleStore(new MySqlDatabase(connectionString));
+        var tenant = Guid.NewGuid();
+        var site = Guid.NewGuid();
+        var prompt = Guid.NewGuid();
+        await SeedAsync(connectionString, tenant, site, prompt, Guid.NewGuid());
+        var selection = new CollectionScheduleSelection([prompt], [new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US")]);
+        var plan = await schedules.CreateAsync(new(tenant, site, "snapshot-reader", "daily", null, "09:00", "UTC", selection));
+        var bad = await InsertPendingSlotAsync(connectionString, plan.Id, selection, "20990101T0900");
+        var good = await InsertPendingSlotAsync(connectionString, plan.Id, selection, "20990102T0900");
+        await using var connection = new MySqlConnection(connectionString);
+        await connection.OpenAsync();
+        try
+        {
+            await ExecuteAsync(connection, null, "UPDATE schedule_slots SET selection_snapshot=JSON_ARRAY() WHERE id=UUID_TO_BIN(@id);",
+                ("@id", bad.Id.ToString()));
+            var pending = await schedules.GetPendingSlotsAsync(100);
+            Assert.DoesNotContain(pending, s => s.Id == bad.Id);
+            Assert.Contains(pending, s => s.Id == good.Id);
+        }
+        finally
+        {
+            await ExecuteAsync(connection, null, "UPDATE schedule_slots SET status='skipped' WHERE schedule_id=UUID_TO_BIN(@id);",
+                ("@id", plan.Id.ToString()));
+        }
+    }
+
+    [Stage1MySqlFact]
     public async Task MigratedMySql_ClaimsOnceRecoversAndRejectsStaleVersionAndTenant()
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_STAGE1_TEST_CONNECTION")!;

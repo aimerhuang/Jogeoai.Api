@@ -228,7 +228,10 @@ public sealed partial class AppCycleRunSqlTests
             Assert.Equal(2, pending!.Selection.Targets.Count);
             await EntryAsync("kimi", false);
             Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
-            var run = (await SlotAsync(cs, plan, "20000103T0911")).RunId!.Value;
+            var completed = await SlotAsync(cs, plan, "20000103T0911");
+            Assert.Equal("APP_SELECTION_TRIMMED", completed.SkipCode);
+            Assert.Contains("剔除目标 1 个、提问 0 个、检测 2 次", completed.SkipMessage);
+            var run = completed.RunId!.Value;
             Assert.Equal([Pair(first, "doubao", 1), Pair(second, "doubao", 2)], await PairsAsync(cs, run));
             Assert.Equal("doubao", await RowAsync(cs, "SELECT GROUP_CONCAT(engine) FROM run_engines WHERE run_id = UUID_TO_BIN(@run);", ("@run", run.ToString())));
             Assert.Equal(["kimi"], (await RunAuditAsync(cs, run)).GetProperty("unavailablePlatforms").EnumerateArray().Select(e => e.GetString()!));

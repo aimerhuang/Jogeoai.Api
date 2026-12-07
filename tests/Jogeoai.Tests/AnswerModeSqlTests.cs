@@ -88,6 +88,55 @@ public sealed class AnswerModeSqlTests
         Assert.False((await TargetRowsAsync(cs, site))[DomesticKey].Enabled);
     }
 
+    [AnswerModeMySqlFact]
+    public async Task NextSlotIncludesNewPlatformForFullBatchScopeAndNewModeForCustomScope()
+    {
+        var cs = ConnectionString();
+        var (tenant, site, seedPrompt) = await SeedAsync(cs);
+        var database = new MySqlDatabase(cs);
+        var store = new ManagementStore(database);
+        var targets = await store.GetSiteTargetsAsync(tenant, site);
+        async Task SetTargets(params SiteTargetWrite[] cells)
+            => targets = await store.PutSiteTargetsAsync(tenant, site, new(targets.ConfigVersion, cells, SiteTargetsScope.Monitoring));
+
+        // This prompt already includes the destination key from an earlier configuration.
+        await SetTargets(ChatGpt, DeepSeekFast, DeepSeekDeep);
+        var historical = await store.CreatePromptAsync(tenant, site, new("已有两种回答模式", TargetKeys: [DeepSeekLegacyKey, DeepSeekDeepKey]));
+        await SetTargets(ChatGpt, DeepSeekFast);
+        var chatGptKey = CollectionIdentity.TargetKey(ChatGptTarget);
+        var full = Assert.Single((await store.ImportAsync(tenant, site, [new("全选并跟随后续平台")], "full-scope",
+            targetKeys: [chatGptKey, DeepSeekLegacyKey])).PromptIds);
+        var custom = Assert.Single((await store.ImportAsync(tenant, site, [new("只选 DeepSeek")], "custom-scope",
+            targetKeys: [DeepSeekLegacyKey])).PromptIds);
+        var schedules = new CollectionScheduleStore(database);
+        var main = await schedules.CreateAutomaticPlanAsync(new(tenant, site, PromptMonitoringIdentity.ScheduleName, "daily", null,
+            PromptMonitoringIdentity.MainLocalTime, Zone, new([seedPrompt], [ChatGptTarget]), Enabled: true));
+        try
+        {
+            await SetTargets(ChatGpt, DeepSeekDeep, Doubao);
+            Assert.Equal("all", (await store.GetPromptAsync(tenant, site, full))!.TargetScope);
+            foreach (var promptId in new[] { custom, historical.PromptId })
+            {
+                var prompt = (await store.GetPromptAsync(tenant, site, promptId))!;
+                Assert.Equal("custom", prompt.TargetScope);
+                Assert.Equal([DeepSeekDeepKey], prompt.TargetKeys);
+            }
+            await BackdateAsync(cs, site);
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 01:01:00' WHERE id=UUID_TO_BIN(@id);",
+                ("@id", main.Id.ToString()));
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 1, 2, 0, TimeSpan.Zero), 1));
+            var slot = await SlotAsync(cs, main.Id, "20000104T0901");
+            Assert.Equal("pending", slot.Status);
+            var frozen = slot.Selection;
+            var pairs = MonitoringMatrix.Expand(frozen.PromptIds, frozen.Targets, frozen.PromptTargets);
+            var doubaoKey = CollectionIdentity.TargetKey("doubao_api", "doubao", "api", "CN", "zh-CN");
+            Assert.Equal(new[] { chatGptKey, DeepSeekDeepKey, doubaoKey }.Order(), pairs.Where(p => p.PromptId == full).Select(p => p.TargetKey).Order());
+            Assert.Equal(DeepSeekDeepKey, Assert.Single(pairs, p => p.PromptId == custom).TargetKey);
+            Assert.Equal(DeepSeekDeepKey, Assert.Single(pairs, p => p.PromptId == historical.PromptId).TargetKey);
+        }
+        finally { await ParkAsync(cs, site); }
+    }
+
     // 055: every_three_days is stored on site targets and team default cells and moves the anchor like every_other_day / weekly.
     // Needs 055 on the isolated database.
     [AnswerModeMySqlFact]

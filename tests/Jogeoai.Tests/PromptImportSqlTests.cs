@@ -44,7 +44,7 @@ public sealed class PromptImportSqlTests
             new PromptImportRow("没有分组的问题", "zh-CN", Source: "manual"),
             new PromptImportRow("AI 写作工具哪个好用", "zh-CN", GroupName: "另一个分组", Source: "keyword_expand"), // 批内重复
         };
-        var request = new PromptBatchCreateRequest(rows, [GeminiKey, ChatGptKey]);
+        var request = new PromptBatchCreateRequest(rows, [ChatGptKey]);
         var key = $"batch-{Guid.NewGuid():N}";
         var result = await store.ImportAsync(tenant, site, request.Rows, key, default, request.TargetKeys);
         Assert.Equal((5, 1), (result.CreatedCount, result.DuplicateCount));
@@ -60,7 +60,7 @@ public sealed class PromptImportSqlTests
             .Where(p => result.PromptIds.Contains(p.PromptId)).ToDictionary(p => p.Content);
         Assert.Equal(5, prompts.Count);
         Assert.All(prompts.Values, p => Assert.Equal(("custom", 1, 1u), (p.TargetScope, p.Version, p.ConfigVersion)));
-        Assert.All(prompts.Values, p => Assert.Equal(new[] { ChatGptKey, GeminiKey }.Order(StringComparer.Ordinal), p.TargetKeys));
+        Assert.All(prompts.Values, p => Assert.Equal([ChatGptKey], p.TargetKeys));
         Assert.Equal(created.GroupId, prompts["AI 写作工具推荐"].GroupId);
         Assert.Equal(existingGroup.GroupId, prompts["2026 年跑鞋怎么选"].GroupId);
         Assert.Equal((otherGroup.GroupId, "unbranded", "manual", "ai_recommend"), (prompts["Seed 品牌怎么样"].GroupId!.Value,
@@ -69,7 +69,7 @@ public sealed class PromptImportSqlTests
         Assert.Equal("system", prompts["AI 写作工具推荐"].BrandedSource);
         Assert.Null(prompts["没有分组的问题"].GroupId);
         Assert.Equal("keyword_expand", prompts["AI 写作工具哪个好用"].CreationSource);
-        Assert.Equal(10, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_target_scopes WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
+        Assert.Equal(5, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_target_scopes WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
         // Replay returns the stored result and writes nothing; a different body under the same key conflicts.
         var replay = await store.ImportAsync(tenant, site, request.Rows, key, default, request.TargetKeys);
@@ -77,6 +77,21 @@ public sealed class PromptImportSqlTests
         Assert.Equal(1 + 5, (await store.SummarizePromptsAsync(tenant, site)).TotalCount);
         var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ImportAsync(tenant, site, request.Rows, key, default, [GeminiKey]));
         Assert.Equal(("IMPORT_IDEMPOTENCY_CONFLICT", 409), (conflict.Code, conflict.StatusCode));
+    }
+
+    [PromptScopeMySqlFact]
+    public async Task BatchSelectingAllEnabledMonitoringPlatformsStoresAllWithoutScopeRows()
+    {
+        var cs = ConnectionString();
+        var (tenant, site) = await SeedAsync(cs, plan: "pro");
+        var store = new ManagementStore(new MySqlDatabase(cs));
+        var result = await store.ImportAsync(tenant, site, [new("全选可监控的平台")], $"all-{Guid.NewGuid():N}",
+            targetKeys: [GeminiKey, ChatGptKey]);
+        var prompt = (await store.GetPromptAsync(tenant, site, Assert.Single(result.PromptIds)))!;
+        Assert.Equal("all", prompt.TargetScope);
+        Assert.Null(prompt.TargetKeys);
+        Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_target_scopes WHERE prompt_id=UUID_TO_BIN(@prompt);",
+            ("@prompt", prompt.PromptId.ToString())));
     }
 
     [PromptScopeMySqlFact]

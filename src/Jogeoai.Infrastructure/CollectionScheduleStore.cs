@@ -6,6 +6,7 @@ using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Providers.Abstractions;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
 namespace Jogeoai.Infrastructure;
@@ -13,12 +14,13 @@ namespace Jogeoai.Infrastructure;
 /// <summary>计划、当地时隙和可恢复 Run 关联的 MySQL 实现。</summary>
 /// <param name="database">业务数据库。</param>
 /// <param name="keyPool">可选 Cloro key 池；提供时，含 Cloro 目标且池耗尽的时隙在预留积分前跳过。</param>
-/// <param name="providerSettings">可选 API 回答 Provider 设置店；提供时，含豆包或 DeepSeek API 目标但对应 Provider 未配置的时隙按 TARGET_UNAVAILABLE 跳过。</param>
+/// <param name="providerSettings">可选 API 回答 Provider 设置店；提供时，只剔除未配置的 Provider 目标。</param>
 /// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放，App 计划的时隙按 APP_CHANNEL_NOT_OPEN 跳过。</param>
 /// <param name="scheduleOptions">可选的计划参数（Collection:Schedules）；不提供时每个站点最多 20 个自定义计划。</param>
+/// <param name="logger">记录时隙跳过与目标裁剪的结构化日志。</param>
 public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPool? keyPool = null,
     IAnswerProviderSettingsStore? providerSettings = null, IOptions<AppChannelOptions>? appChannel = null,
-    IOptions<CollectionScheduleOptions>? scheduleOptions = null) : ICollectionScheduleStore
+    IOptions<CollectionScheduleOptions>? scheduleOptions = null, ILogger<CollectionScheduleStore>? logger = null) : ICollectionScheduleStore
 {
     private static readonly JsonSerializerOptions SnapshotJson = new(JsonSerializerDefaults.Web);
 
@@ -292,6 +294,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             var window = CollectionScheduleCalendar.DueWindow(due.Cadence, due.DayOfWeek,
                 CollectionScheduleCalendar.ParseLocalTime(due.LocalTime),
                 CollectionScheduleCalendar.ParseTimeZone(due.TimeZone), due.NextSlotAt, nowUtc);
+            var slotId = Guid.NewGuid();
+            var slotContext = new SlotContext(slotId, due.Id, due.Name, due.TenantId, due.SiteId, window.LocalSlotKey);
+            var unmatchedPrompts = 0;
             var slotSelection = due.SelectionJson;
             var planSelection = due.SelectionJson;
             string? skip = null;
@@ -310,6 +315,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 var exclusion = targets.Any(t => CloroDeviceRules.IsAndroid(t.Value.Device))
                     ? await ModelVisibilityStore.ReadExclusionAsync(connection, tx, cancellationToken) : null;
                 var plan = AutomaticMonitoringSelection.PlanSlot(kind, reference, prompts, targets, slotDate, window.LatestDueAt, exclusion);
+                unmatchedPrompts = AutomaticMonitoringSelection.UnmatchedCustomCount(prompts, plan.Selected);
                 skip = plan.SkipCode;
                 slotMessage = plan.ChannelMessage;
                 planSelection = JsonSerializer.Serialize(plan.Current, SnapshotJson);
@@ -333,13 +339,23 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                         else selected = remaining;
                     }
                 }
-                slotSelection = JsonSerializer.Serialize(selected, SnapshotJson);
+                var before = plan.BeforeChannelTrim ?? plan.Selected;
+                var removed = SlotRemovalCounts.Between(before, selected);
+                if (skip is null && removed != default)
+                {
+                    // Keep diagnostics alongside the frozen request, outside the selection and run hashes. Workers reading
+                    // older snapshots see zero here. A pending skip_message remains reserved for the existing channel note.
+                    var snapshot = JsonSerializer.SerializeToNode(selected, SnapshotJson)!;
+                    snapshot["removedAtMaterialization"] = JsonSerializer.SerializeToNode(removed, SnapshotJson);
+                    slotSelection = snapshot.ToJsonString(SnapshotJson);
+                }
+                else slotSelection = JsonSerializer.Serialize(selected, SnapshotJson);
             }
             // App plan or App evening plan slot (design 4.1): planned by its own rules and never by the main / night branch
             // above. A skipped slot is final; a due slot stays pending for ProcessSlotAsync, which never builds an API run for it.
             if (PromptMonitoringIdentity.AppSlotKind(due.Name) is { } appKind)
             {
-                (slotSelection, skip) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
+                (slotSelection, skip, unmatchedPrompts) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
                     AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken, appKind);
                 slotMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip);
             }
@@ -350,7 +366,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                     IF(@skip IS NULL, 'pending', 'skipped'), @skip, @message);
                 """))
             {
-                insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString());
+                insert.Parameters.AddWithValue("@id", slotId.ToString());
                 insert.Parameters.AddWithValue("@schedule", due.Id.ToString());
                 insert.Parameters.AddWithValue("@key", window.LocalSlotKey);
                 insert.Parameters.AddWithValue("@selection", slotSelection);
@@ -381,6 +397,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 await update.ExecuteNonQueryAsync(cancellationToken);
             }
             await tx.CommitAsync(cancellationToken);
+            if (skip is not null) LogSlot(logger, slotContext, "skipped", skip);
+            if (unmatchedPrompts > 0)
+                LogSlot(logger, slotContext, "materialized", "PROMPT_SCOPE_NO_MATCH", new(0, unmatchedPrompts, 0));
             materialized++;
         }
         return materialized;
@@ -394,7 +413,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         await connection.OpenAsync(cancellationToken);
         await using var sql = Command(connection, null, """
             SELECT BIN_TO_UUID(slot.id), BIN_TO_UUID(slot.schedule_id), BIN_TO_UUID(plan.tenant_id),
-                   BIN_TO_UUID(plan.site_id), slot.local_slot_key, slot.selection_snapshot, slot.missed_slots
+                   BIN_TO_UUID(plan.site_id), slot.local_slot_key, slot.selection_snapshot, slot.missed_slots, plan.name
             FROM schedule_slots slot JOIN collection_schedules plan ON plan.id=slot.schedule_id
             WHERE slot.status='pending' AND slot.run_id IS NULL ORDER BY slot.created_at, slot.id LIMIT @limit;
             """);
@@ -403,9 +422,25 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         await using var reader = await sql.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            result.Add(new PendingCollectionSlot(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)),
-                Guid.Parse(reader.GetString(2)), Guid.Parse(reader.GetString(3)), reader.GetString(4),
-                ReadSelection(reader.GetString(5)), Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture)));
+            var id = Guid.Parse(reader.GetString(0));
+            var scheduleId = Guid.Parse(reader.GetString(1));
+            var tenantId = Guid.Parse(reader.GetString(2));
+            var siteId = Guid.Parse(reader.GetString(3));
+            var localKey = reader.GetString(4);
+            CollectionScheduleSelection selection;
+            var snapshot = reader.GetString(5);
+            try
+            {
+                selection = ReadSelection(snapshot);
+            }
+            catch (Exception ex) when (ex is JsonException or InvalidOperationException)
+            {
+                logger?.LogWarning("Skipping unreadable pending slot {SlotId}, schedule {ScheduleId} {ScheduleName}, tenant {TenantId}, site {SiteId}, local slot {LocalSlotKey}: {ReasonCode}.",
+                    id, scheduleId, reader.GetString(7), tenantId, siteId, localKey, "INVALID_SLOT_SNAPSHOT");
+                continue;
+            }
+            result.Add(new PendingCollectionSlot(id, scheduleId, tenantId, siteId, localKey, selection,
+                Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture)));
         }
         return result;
     }
@@ -430,8 +465,10 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         string keyPart;
         CollectionScheduleSelection selection;
         string? plannedChannelMessage;
+        SlotRemovalCounts materializedRemoval;
         await using (var lockSlot = Command(connection, tx, """
-            SELECT BIN_TO_UUID(schedule_id), local_slot_key, selection_snapshot, skip_message
+            SELECT BIN_TO_UUID(schedule_id), local_slot_key, selection_snapshot, skip_message,
+                   JSON_EXTRACT(selection_snapshot, '$.removedAtMaterialization')
             FROM schedule_slots WHERE id=UUID_TO_BIN(@slot) AND status='pending' AND run_id IS NULL
             FOR UPDATE SKIP LOCKED;
             """))
@@ -444,6 +481,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             selection = ReadSelection(reader.GetString(2));
             // A pending main/night slot can carry the channel note from freezing its Android-free selection.
             plannedChannelMessage = reader.IsDBNull(3) ? null : reader.GetString(3);
+            materializedRemoval = reader.IsDBNull(4) ? default : JsonSerializer.Deserialize<SlotRemovalCounts>(reader.GetString(4), SnapshotJson);
         }
         Guid tenantId;
         Guid siteId;
@@ -464,6 +502,26 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             timeZone = reader.GetString(3);
             enabled = reader.GetBoolean(4);
         }
+        var context = new SlotContext(slot.Id, scheduleId, scheduleName, tenantId, siteId, keyPart);
+        async Task FinishAsync(string status, Guid? runId, string? code, string? message,
+            SlotRemovalCounts removed = default, string? providers = null)
+        {
+            if (status == "completed")
+            {
+                if (materializedRemoval != default)
+                {
+                    removed = new(removed.Targets + materializedRemoval.Targets, removed.Prompts + materializedRemoval.Prompts,
+                        removed.Checks + materializedRemoval.Checks);
+                    code ??= "MONITORING_PAIRS_SKIPPED";
+                    message ??= "冻结时已剔除当天采集过的组合。";
+                }
+                if (code is not null) message = removed.AppendTo(message);
+            }
+            await FinishSlotAsync(connection, tx, slot.Id, status, runId, cancellationToken, code, message);
+            await tx.CommitAsync(cancellationToken);
+            if (code is not null) LogSlot(logger, context, status, code, removed, providers);
+        }
+
         // App plan or App evening plan slot (design 4.1 / 4.2 / 4.4): it never reaches SlotRunCommand, CreateRunAsync or
         // Normalize below — no API run, no provider task, no reservation. The cycle run (checks + consumer_app collector tasks)
         // is created in this transaction, so the run and the completed slot commit together.
@@ -485,9 +543,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx,
                     new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection), AppOpen(tenantId),
                     enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
-                await FinishSlotAsync(connection, tx, slot.Id, cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cancellationToken,
-                    cycle.SkipCode, cycle.SkipMessage);
-                await tx.CommitAsync(cancellationToken);
+                await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
                 created = cycle.RunId is not null;
             }
             finally
@@ -518,22 +574,28 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             // below follows this read.
             var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, cancellationToken);
             // A committed Run is linked even if the plan, site, or tenant was disabled after a crash.
-            var existing = await FindSlotRunAsync(runs, command, tenantId, siteId, scheduleId, scheduleName, keyPart, selection,
-                cancellationToken, exclusion);
-            if (existing is not null)
+            var existing = await FindSlotRunAsync(runs, command, selection,
+                () => ReadRunTargetKeysAsync(connection, tx, tenantId, command.IdempotencyKey, cancellationToken), cancellationToken);
+            if (existing is { } recovered)
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "completed", existing, cancellationToken,
-                    plannedChannelMessage is null ? null : CollectionChannelRules.TargetsSkippedCode, plannedChannelMessage);
-                await tx.CommitAsync(cancellationToken);
+                var removed = SlotRemovalCounts.Between(selection, recovered.Selection);
+                var providers = DroppedProviders(selection, recovered.Selection);
+                var code = plannedChannelMessage is null ? null : CollectionChannelRules.TargetsSkippedCode;
+                var message = plannedChannelMessage;
+                if (removed.Targets > 0)
+                {
+                    code ??= "RECOVERED_TARGETS_SKIPPED";
+                    message += $"按已提交的运行恢复，未采集目标所属 Provider：{providers}。";
+                }
+                await FinishAsync("completed", recovered.RunId, code, message, removed, providers);
                 return true;
             }
             var activeTargets = CollectionChannelRules.WithoutExcluded(selection, exclusion.CloroAndroidOnly).Targets;
             if (!enabled || !await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken)
                 || activeTargets.Count > 0 && !await AreTargetsEnabledAsync(connection, tx, tenantId, siteId, activeTargets, cancellationToken))
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken,
+                await FinishAsync("skipped", null,
                     "SCHEDULE_DISABLED", "监控计划、品牌或目标已停用。");
-                await tx.CommitAsync(cancellationToken);
                 return false;
             }
             // The first prompt-monitoring run is charged for the local day in
@@ -548,9 +610,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 && await HasMonitoringRunForLocalSlotAsync(connection, tx, tenantId, siteId, scheduleId,
                     keyPart, timeZone, cancellationToken))
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken,
+                await FinishAsync("skipped", null,
                     "INITIAL_RUN_ALREADY_EXECUTED", "本地日期已执行首轮监控，本时隙不重复执行。");
-                await tx.CommitAsync(cancellationToken);
                 return false;
             }
             // 057 / 060: targets of models disabled system-wide, then targets of closed channels (including Cloro Android), leave the frozen selection first, before the provider availability
@@ -560,47 +621,36 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             var visibility = CollectionChannelRules.Trim(selection, exclusion);
             if (visibility.SkipCode is { } emptyCode)
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken, emptyCode, visibility.SkipMessage);
-                await tx.CommitAsync(cancellationToken);
+                await FinishAsync("skipped", null, emptyCode, visibility.SkipMessage);
                 return false;
             }
             // Pre-flight before CreateRunAsync so nothing unavailable reserves user credits: an exhausted Cloro pool drops only the
             // Cloro targets (the slot is skipped only when nothing else is left); an unconfigured settings-backed provider
-            // (Doubao, DeepSeek, Packy) still skips the whole slot.
+            // (Doubao, DeepSeek, Packy) likewise drops only its own targets.
             var preflight = await PreflightAsync(visibility.Selection, keyPool, providerSettings, cancellationToken);
             if (preflight.Skip is { } unavailable)
             {
-                await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken, unavailable.Code, unavailable.Message);
-                await tx.CommitAsync(cancellationToken);
+                await FinishAsync("skipped", null, unavailable.Code, unavailable.Message, SlotRemovalCounts.Between(selection, preflight.Selection), preflight.Providers);
                 return false;
             }
             if (!ReferenceEquals(preflight.Selection, selection))
                 command = SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, preflight.Selection);
             // The slot lock serializes workers; Run creation is separately tenant-idempotent.
             // If either transaction is interrupted, the pending slot retries its frozen request (FindSlotRunAsync accepts the
-            // Run under either the full or the Cloro-trimmed request).
+            // Run using its persisted target keys).
             var run = await runs.CreateRunAsync(command, cancellationToken);
             // A completed slot keeps a note code when disabled models, closed channels or Cloro targets were dropped; only 'skipped'
             // slots are read as skips.
             var note = SlotNote(visibility, preflight.Note, plannedChannelMessage);
-            await FinishSlotAsync(connection, tx, slot.Id, "completed", run.RunId, cancellationToken, note?.Code, note?.Message);
-            await tx.CommitAsync(cancellationToken);
+            await FinishAsync("completed", run.RunId, note?.Code, note?.Message,
+                SlotRemovalCounts.Between(selection, preflight.Selection), DroppedProviders(selection, preflight.Selection));
             return true;
         }
-        catch (CollectorStoreException exception) when (exception.StatusCode == 402)
+        catch (CollectorStoreException exception) when (exception.StatusCode is 400 or 402 or 404 or 409)
         {
-            await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken,
-                exception.Code, exception.Message);
-            await tx.CommitAsync(cancellationToken);
+            // The recorded skip is terminal. Returning normally lets the worker clear any earlier retry state.
+            await FinishAsync("skipped", null, exception.Code, exception.Message);
             return false;
-        }
-        catch (CollectorStoreException exception) when (exception.StatusCode is 400 or 404 or 409)
-        {
-            // Invalid or stale selections and idempotency conflicts cannot succeed by retrying.
-            await FinishSlotAsync(connection, tx, slot.Id, "skipped", null, cancellationToken,
-                exception.Code, exception.Message);
-            await tx.CommitAsync(cancellationToken);
-            throw;
         }
         finally
         {
@@ -675,31 +725,43 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             ChargeMonitoringCredits: true, PromptTargetKeys: monitoring && selection.PromptTargets is { Count: > 0 } ? selection.PromptTargets : null);
     }
 
-    /// <summary>Note code left on a completed slot whose Cloro targets were dropped because the key pool was exhausted.</summary>
+    /// <summary>Cloro 积分池耗尽而裁剪部分目标时的完成说明码。</summary>
     internal const string CloroTargetsSkippedCode = "CLORO_TARGETS_SKIPPED";
+    internal const string ProviderTargetsSkippedCode = "PROVIDER_TARGETS_SKIPPED";
 
-    /// <summary>Slot pre-flight result: the selection to run, a whole-slot skip, or a note about dropped Cloro targets.</summary>
     internal sealed record SlotPreflight(CollectionScheduleSelection Selection, (string Code, string Message)? Skip,
-        (string Code, string Message)? Note);
+        (string Code, string Message)? Note, string? Providers = null);
 
-    // Slot pre-flight. An exhausted Cloro pool drops only the Cloro targets so the domestic API providers of the same round still
-    // run (11-30: a Cloro outage had silently stopped every brand's daily collection); the slot is skipped as
-    // CLORO_KEY_POOL_EXHAUSTED only when no check would remain. The settings-backed rule below then runs on what is left.
     internal static async Task<SlotPreflight> PreflightAsync(CollectionScheduleSelection selection, ICloroKeyPool? keyPool,
         IAnswerProviderSettingsStore? providerSettings, CancellationToken ct, string subject = "本时隙")
     {
-        (string Code, string Message)? note = null;
-        if (selection.Targets.Any(IsCloroTarget) && await IsKeyPoolExhaustedAsync(keyPool, ct))
+        var requested = selection;
+        var droppedCloro = selection.Targets.Any(IsCloroTarget) && await IsKeyPoolExhaustedAsync(keyPool, ct);
+        var message = droppedCloro ? "Cloro 积分池已耗尽。" : "";
+        if (droppedCloro) selection = MonitoringMatrix.WithoutTargets(selection, IsCloroTarget);
+        var unavailable = new List<string>();
+        foreach (var provider in AnswerProviderDefinition.All.Where(d => d.NotConfiguredCode is not null))
         {
-            var trimmed = MonitoringMatrix.WithoutTargets(selection, IsCloroTarget);
-            if (trimmed.Targets.Count == 0 || MonitoringMatrix.CountChecks(trimmed) == 0)
-                return new(selection, ("CLORO_KEY_POOL_EXHAUSTED", $"Cloro 积分池已耗尽，{subject}未提交，也未预留积分。"), null);
-            selection = trimmed;
-            note = (CloroTargetsSkippedCode, $"Cloro 积分池已耗尽，{subject}跳过 Cloro 目标（未提交、未预留其积分），其余模型照常采集。");
+            if (!selection.Targets.Any(t => string.Equals(t.Provider, provider.Provider, StringComparison.OrdinalIgnoreCase))
+                || await IsApiProviderConfiguredAsync(providerSettings, provider.Provider, ct)) continue;
+            unavailable.Add(provider.DisplayName);
+            selection = MonitoringMatrix.WithoutProvider(selection, provider.Provider);
         }
-        return await EvaluateProviderAvailabilityAsync(selection.Targets, providerSettings, ct, subject) is { } unavailable
-            ? new(selection, unavailable, null)
-            : new(selection, null, note);
+        if (!droppedCloro && unavailable.Count == 0) return new(selection, null, null);
+        if (unavailable.Count > 0) message += $"{string.Join("、", unavailable)}服务尚未配置或未启用。";
+        var providers = DroppedProviders(requested, selection);
+        if (MonitoringMatrix.CountChecks(selection) == 0)
+            return new(selection, (unavailable.Count > 0 ? "TARGET_UNAVAILABLE" : "CLORO_KEY_POOL_EXHAUSTED",
+                $"{message.TrimEnd('。')}，{subject}未提交，也未预留积分。"), null, providers);
+        return new(selection, null, (droppedCloro ? CloroTargetsSkippedCode : ProviderTargetsSkippedCode,
+            $"{message}{subject}跳过这些目标（未提交、未预留其积分），其余模型照常采集。"), providers);
+    }
+
+    private static string DroppedProviders(CollectionScheduleSelection requested, CollectionScheduleSelection effective)
+    {
+        var kept = effective.Targets.Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
+        return string.Join(",", requested.Targets.Where(t => !kept.Contains(CollectionIdentity.TargetKey(t)))
+            .Select(t => t.Provider).Distinct().Order(StringComparer.Ordinal));
     }
 
     internal static bool IsCloroTarget(CloroVisibilityTarget target)
@@ -717,48 +779,41 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         return code is null ? null : (code, visibility.NoteMessage + plannedChannelMessage + preflightNote?.Message);
     }
 
-    // A committed slot Run was created from the full frozen request or from a trimmed one: without the targets of models disabled
-    // system-wide (057) or of closed channels (060), and/or without the Cloro targets (when the pool was exhausted at the time).
-    // Either may have changed since, so a hash mismatch on the full request retries each trimmed request under the unchanged
-    // idempotency key. A model or channel whose switch changed between the crash and the retry cannot be matched; the slot then
-    // ends as RUN_IDEMPOTENCY_CONFLICT.
-    internal static async Task<Guid?> FindSlotRunAsync(ICloroVisibilityStore runs, CreateCloroVisibilityRunCommand command, Guid tenantId,
-        Guid siteId, Guid scheduleId, string scheduleName, string keyPart, CollectionScheduleSelection selection, CancellationToken ct,
-        CollectionExclusion? exclusion = null)
+    // A retry uses the original run's target keys. Only the full request hash can confirm the recovered candidate.
+    internal static async Task<(Guid RunId, CollectionScheduleSelection Selection)?> FindSlotRunAsync(ICloroVisibilityStore runs,
+        CreateCloroVisibilityRunCommand command, CollectionScheduleSelection selection, Func<Task<HashSet<string>>> readKeys,
+        CancellationToken ct)
     {
-        try { return await runs.GetExistingRunByKeyAsync(command, ct); }
+        try
+        {
+            var id = await runs.GetExistingRunByKeyAsync(command, ct);
+            return id is null ? null : (id.Value, selection);
+        }
         catch (CollectorStoreException exception) when (exception.Code == "RUN_IDEMPOTENCY_CONFLICT")
         {
-            var visible = CollectionChannelRules.WithoutExcluded(selection, exclusion);
-            var seen = new HashSet<string>(StringComparer.Ordinal) { CollectionIdentity.SelectionHash(selection) };
-            var candidates = new[] { visible, MonitoringMatrix.WithoutTargets(selection, IsCloroTarget), MonitoringMatrix.WithoutTargets(visible, IsCloroTarget) }
-                .Where(candidate => seen.Add(CollectionIdentity.SelectionHash(candidate))).ToArray();
-            if (candidates.Length == 0) throw;
-            foreach (var candidate in candidates)
-            {
-                try { return await runs.GetExistingRunByKeyAsync(SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, candidate), ct); }
-                catch (CollectorStoreException retry) when (retry.Code == "RUN_IDEMPOTENCY_CONFLICT") { }
-            }
-            throw;
+            var keys = await readKeys();
+            var trimmed = MonitoringMatrix.WithoutTargets(selection, t => !keys.Contains(CollectionIdentity.TargetKey(t)));
+            if (ReferenceEquals(trimmed, selection) || MonitoringMatrix.CountChecks(trimmed) == 0) throw;
+            var candidate = command with { PromptIds = trimmed.PromptIds, Targets = trimmed.Targets,
+                PromptTargetKeys = command.PromptTargetKeys is null ? null : trimmed.PromptTargets };
+            var id = await runs.GetExistingRunByKeyAsync(candidate, ct);
+            return id is null ? null : (id.Value, trimmed);
         }
     }
 
-    // Advisory only: an unreadable or unmigrated pool must not block schedules; the task path still handles it.
-    // A pool that is only cooling down after 429s does not skip the slot either.
-    // Settings-backed pre-flight: every settings-backed target (NotConfiguredCode set: doubao_api, deepseek_api, packy_*)
-    // requires an enabled settings row with a credential (an unmigrated 025 counts as unconfigured); one missing provider skips
-    // the whole selection. Providers are checked in registry order. The Cloro pool rule lives in PreflightAsync (slots) and in
-    // the instant collection's own pair filter (PromptMonitoringService), which also reuses this check with its own subject.
-    internal static async Task<(string Code, string Message)?> EvaluateProviderAvailabilityAsync(IReadOnlyList<CloroVisibilityTarget> targets,
-        IAnswerProviderSettingsStore? providerSettings, CancellationToken ct, string subject = "本时隙")
+    private static async Task<HashSet<string>> ReadRunTargetKeysAsync(MySqlConnection connection, MySqlTransaction tx,
+        Guid tenantId, string key, CancellationToken ct)
     {
-        foreach (var definition in AnswerProviderDefinition.All.Where(d => d.NotConfiguredCode is not null))
-        {
-            if (targets.Any(t => string.Equals(t.Provider, definition.Provider, StringComparison.OrdinalIgnoreCase))
-                && !await IsApiProviderConfiguredAsync(providerSettings, definition.Provider, ct))
-                return ("TARGET_UNAVAILABLE", $"{definition.DisplayName}服务尚未配置或未启用，{subject}未提交，也未预留积分。");
-        }
-        return null;
+        await using var sql = Command(connection, tx, """
+            SELECT e.target_key FROM visibility_runs r JOIN run_engines e ON e.run_id=r.id
+            WHERE r.tenant_id=UUID_TO_BIN(@tenant) AND r.idempotency_key=@key;
+            """);
+        sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        sql.Parameters.AddWithValue("@key", key);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        await using var reader = await sql.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) keys.Add(reader.GetString(0));
+        return keys;
     }
 
     // A missing settings store is advisory only (like a missing key pool); an unmigrated or unconfigured row is not configured.
@@ -820,6 +875,26 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         await release.ExecuteScalarAsync(CancellationToken.None);
     }
 
+    internal sealed record SlotContext(Guid Id, Guid PlanId, string PlanName, Guid TenantId, Guid SiteId, string LocalKey);
+
+    internal static void LogSlot(ILogger? log, SlotContext slot, string status, string code, SlotRemovalCounts removed = default,
+        string? providers = null)
+    {
+        var level = status != "skipped" || code is AutomaticMonitoringSelection.NotDueCode
+            or AutomaticMonitoringSelection.AlreadyCollectedCode or "MONITORING_ACTIVATION_PENDING"
+            or "INITIAL_RUN_ALREADY_EXECUTED" or "SCHEDULE_DISABLED" ? LogLevel.Information : LogLevel.Warning;
+        log?.Log(level, "采集时隙 {SlotId} {LocalSlotKey}，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleId} {ScheduleName}，状态 {Status} 原因 {ReasonCode}，剔除目标 {RemovedTargets} 提问 {RemovedPrompts} 检测 {RemovedChecks}，Provider {Providers}",
+            slot.Id, slot.LocalKey, slot.TenantId, slot.SiteId, slot.PlanId, slot.PlanName, status, code,
+            removed.Targets, removed.Prompts, removed.Checks, providers);
+    }
+
+    internal const int MaxSlotMessageLength = 1000;
+    internal static string BoundedMessage(string message, int limit = MaxSlotMessageLength)
+    {
+        if (message.Length <= limit) return message;
+        return message[..(char.IsHighSurrogate(message[limit - 1]) ? limit - 1 : limit)];
+    }
+
     private static async Task FinishSlotAsync(MySqlConnection connection, MySqlTransaction tx, Guid slotId,
         string status, Guid? runId, CancellationToken ct, string? skipCode = null, string? skipMessage = null)
     {
@@ -832,7 +907,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         finish.Parameters.AddWithValue("@status", status);
         finish.Parameters.AddWithValue("@run", runId is null ? DBNull.Value : runId.Value.ToString());
         finish.Parameters.AddWithValue("@skip_code", skipCode ?? (object)DBNull.Value);
-        finish.Parameters.AddWithValue("@skip_message", skipMessage ?? (object)DBNull.Value);
+        finish.Parameters.AddWithValue("@skip_message", skipMessage is null ? DBNull.Value : BoundedMessage(skipMessage));
         finish.Parameters.AddWithValue("@slot", slotId.ToString());
         if (await finish.ExecuteNonQueryAsync(ct) != 1)
             throw new CollectorStoreException("SCHEDULE_SLOT_CONFLICT", "时隙已由其他 Worker 处理。", 409);
@@ -1159,4 +1234,17 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
     private sealed record DueSchedule(Guid Id, Guid TenantId, Guid SiteId, string Cadence, int? DayOfWeek,
         string LocalTime, string TimeZone, string SelectionJson, DateTimeOffset NextSlotAt, string Name);
     private sealed record ScheduleCursor(DateTimeOffset CreatedAt, Guid Id, Guid TenantId, Guid SiteId);
+}
+
+internal readonly record struct SlotRemovalCounts(int Targets, int Prompts, long Checks)
+{
+    internal static SlotRemovalCounts Between(CollectionScheduleSelection frozen, CollectionScheduleSelection effective)
+        => new(frozen.Targets.Count - effective.Targets.Count, frozen.PromptIds.Count - effective.PromptIds.Count,
+            MonitoringMatrix.CountChecks(frozen) - MonitoringMatrix.CountChecks(effective));
+
+    internal string AppendTo(string? message)
+    {
+        var counts = $"剔除目标 {Targets} 个、提问 {Prompts} 个、检测 {Checks} 次。";
+        return CollectionScheduleStore.BoundedMessage(message ?? "", CollectionScheduleStore.MaxSlotMessageLength - counts.Length) + counts;
+    }
 }

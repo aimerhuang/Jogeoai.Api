@@ -108,10 +108,10 @@ public sealed class CollectionScheduleTests
     [Fact]
     public async Task ClosedApiChannelIsTrimmedBeforeTheProviderCheckSoAnUnconfiguredDomesticProviderNeverSkipsTheSlot()
     {
-        // 060 (AC2): Doubao's connection is off. Without the channel trim the whole slot would skip as TARGET_UNAVAILABLE.
+        // 060 (AC2): Doubao's connection is off. While the channel is open only its own targets are dropped.
         var unconfigured = new FakeProviderSettings(Configured: false);
         var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi], 1);
-        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.PreflightAsync(selection, null, unconfigured, default)).Skip?.Code);
+        Assert.Equal(CollectionScheduleStore.ProviderTargetsSkippedCode, (await CollectionScheduleStore.PreflightAsync(selection, null, unconfigured, default)).Note?.Code);
 
         // The slot trims with the exclusion first (ProcessSlotAsync order) and pre-flights only what is left: Cloro keeps running.
         var trim = CollectionChannelRules.Trim(selection, CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]));
@@ -121,11 +121,11 @@ public sealed class CollectionScheduleTests
         Assert.Equal([CloroChatGpt], preflight.Selection.Targets);
         Assert.Equal(CollectionChannelRules.TargetsSkippedCode, CollectionScheduleStore.SlotNote(trim, preflight.Note)?.Code);
 
-        // The App switch never touches API targets: the unconfigured provider still skips the slot as before.
+        // The App switch never touches API targets: the provider preflight still trims Doubao.
         var appClosed = CollectionChannelRules.Trim(selection, CollectionExclusion.Create(null, [CollectionChannelSwitch.App]));
         Assert.Same(selection, appClosed.Selection);
-        Assert.Equal("TARGET_UNAVAILABLE",
-            (await CollectionScheduleStore.PreflightAsync(appClosed.Selection, null, unconfigured, default)).Skip?.Code);
+        Assert.Equal(CollectionScheduleStore.ProviderTargetsSkippedCode,
+            (await CollectionScheduleStore.PreflightAsync(appClosed.Selection, null, unconfigured, default)).Note?.Code);
     }
 
     [Fact]
@@ -176,36 +176,51 @@ public sealed class CollectionScheduleTests
             PromptMonitoringIdentity.ScheduleName, "20261201T0901", trimmed));
         var full = CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", selection);
 
-        Assert.Equal(created.RunId, await CollectionScheduleStore.FindSlotRunAsync(runs, full, tenant, site, schedule,
-            PromptMonitoringIdentity.ScheduleName, "20261201T0901", selection, default));
+        var keys = trimmed.Targets.Select(CollectionIdentity.TargetKey).ToHashSet();
+        var recovered = await CollectionScheduleStore.FindSlotRunAsync(runs, full, selection, () => Task.FromResult(keys), default);
+        Assert.Equal(created.RunId, recovered?.RunId);
 
         // A genuinely different request under the key is still a conflict.
         var other = new CollectionScheduleSelection([Guid.NewGuid()], [DoubaoApi]);
         await Assert.ThrowsAsync<CollectorStoreException>(() => CollectionScheduleStore.FindSlotRunAsync(runs,
             CollectionScheduleStore.SlotRunCommand(tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", other),
-            tenant, site, schedule, PromptMonitoringIdentity.ScheduleName, "20261201T0901", other, default));
+            other, () => Task.FromResult(keys), default));
     }
 
     [Fact]
-    public async Task UnconfiguredDoubaoSkipsTheSlotAsTargetUnavailableBeforeAnyReservation()
+    public async Task UnconfiguredDoubaoDropsOnlyItsTargetsPromptsAndChecks()
     {
-        var unconfigured = await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([CloroChatGpt, DoubaoApi], new FakeProviderSettings(Configured: false), default);
-        Assert.Equal("TARGET_UNAVAILABLE", unconfigured?.Code);
-        Assert.Contains("豆包", unconfigured?.Message);
-        var unmigrated = new FakeProviderSettings(Configured: true)
-        {
-            Failure = new CollectorStoreException("ANSWER_PROVIDER_SCHEMA_NOT_MIGRATED", "025", 503),
-        };
-        Assert.Equal("TARGET_UNAVAILABLE", (await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([DoubaoApi], unmigrated, default))?.Code);
-        // Cloro-only plans never consult the Doubao settings, and a missing settings store is advisory only.
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([CloroChatGpt], new FakeProviderSettings(Configured: false), default));
-        Assert.Null(await CollectionScheduleStore.EvaluateProviderAvailabilityAsync([DoubaoApi], null, default));
+        var selection = MonitoringMatrix.BuildSelection([new(Guid.NewGuid()), new(Guid.NewGuid(), [CollectionIdentity.TargetKey(DoubaoApi)])],
+            [CloroChatGpt, DoubaoApi], 2);
+        var missing = new FakeProviderSettings(Configured: false);
+        var preflight = await CollectionScheduleStore.PreflightAsync(selection, null, missing, default);
+        Assert.Null(preflight.Skip);
+        Assert.Equal(CollectionScheduleStore.ProviderTargetsSkippedCode, preflight.Note?.Code);
+        Assert.Contains("豆包", preflight.Note?.Message);
+        Assert.Equal("doubao_api", preflight.Providers);
+        Assert.Equal([CloroChatGpt], preflight.Selection.Targets);
+        Assert.Single(preflight.Selection.PromptIds);
+        Assert.Equal(2, MonitoringMatrix.CountChecks(preflight.Selection));
+        var removed = SlotRemovalCounts.Between(selection, preflight.Selection);
+        Assert.Equal(new SlotRemovalCounts(1, 1, 4), removed);
+        Assert.Contains("剔除目标 1 个、提问 1 个、检测 4 次", removed.AppendTo(preflight.Note?.Message));
+        var none = await CollectionScheduleStore.PreflightAsync(selection, ExhaustedPool(), missing, default);
+        Assert.Equal("TARGET_UNAVAILABLE", none.Skip?.Code);
+        Assert.Contains("Cloro", none.Skip?.Message);
+        Assert.Contains("豆包", none.Skip?.Message);
+        Assert.Null(none.Note);
+    }
 
-        // With an exhausted pool the remaining Doubao target is still checked: the whole slot is skipped as TARGET_UNAVAILABLE.
-        var selection = new CollectionScheduleSelection([Guid.NewGuid()], [CloroChatGpt, DoubaoApi]);
-        var preflight = await CollectionScheduleStore.PreflightAsync(selection, ExhaustedPool(), new FakeProviderSettings(Configured: false), default);
-        Assert.Equal("TARGET_UNAVAILABLE", preflight.Skip?.Code);
-        Assert.Null(preflight.Note);
+    [Fact]
+    public void LongCompletedNoteRetainsTheCountsAndNeverSplitsASurrogatePair()
+    {
+        var removed = new SlotRemovalCounts(2, 1, 4);
+        var suffix = removed.AppendTo(null);
+        var prefix = new string('字', 1000 - suffix.Length - 1);
+        var bounded = removed.AppendTo(prefix + "😀" + new string('字', 50));
+        Assert.Equal(prefix + suffix, bounded);
+        Assert.True(bounded.Length <= 1000);
+        Assert.Equal(new string('字', 999), CollectionScheduleStore.BoundedMessage(new string('字', 999) + "😀"));
     }
 
     [Fact]
@@ -260,7 +275,7 @@ public sealed class CollectionScheduleTests
         var runs = new FakeRuns();
         var worker = new CollectionScheduleWorker(NullLogger<CollectionScheduleWorker>.Instance, schedule, runs);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
+        Assert.Equal(0, await worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
         Assert.Single(runs.Created);
         Assert.False(schedule.Completed);
 
@@ -268,6 +283,32 @@ public sealed class CollectionScheduleTests
         Assert.Single(runs.Created);
         Assert.True(schedule.Completed);
         Assert.Equal(1, runs.Attempts);
+    }
+
+    [Theory]
+    [InlineData(1, 10)]
+    [InlineData(21, 10)]
+    [InlineData(80, 10)]
+    [InlineData(80, 660)] // Every backoff has expired by the next poll.
+    public async Task PersistentFailureDoesNotStarveAnotherSite(int failingCount, int secondsPerRound)
+    {
+        var schedules = new FaultySchedules(failingCount);
+        var worker = new CollectionScheduleWorker(NullLogger<CollectionScheduleWorker>.Instance, schedules, new FakeRuns());
+        var now = DateTimeOffset.UtcNow;
+        for (var round = 0; round < 20 && !schedules.Completed; round++)
+            await worker.ProcessOnceAsync(now.AddSeconds(round * secondsPerRound));
+
+        Assert.True(schedules.Completed);
+        if (failingCount == 1) Assert.Equal(1, schedules.FailuresObserved);
+    }
+
+    [Fact]
+    public async Task MaterializationFailureStillProcessesPreviouslyPendingSlots()
+    {
+        var schedules = new FaultySchedules(0) { FailMaterialization = true };
+        var worker = new CollectionScheduleWorker(NullLogger<CollectionScheduleWorker>.Instance, schedules, new FakeRuns());
+        Assert.Equal(1, await worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
+        Assert.True(schedules.Completed);
     }
 
     [Fact]
@@ -316,7 +357,7 @@ public sealed class CollectionScheduleTests
         var runs = new FakeRuns();
         var worker = new CollectionScheduleWorker(NullLogger<CollectionScheduleWorker>.Instance, schedule, runs);
 
-        await Assert.ThrowsAsync<InvalidOperationException>(() => worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
+        Assert.Equal(0, await worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
         schedule.Enabled = false;
         Assert.Equal(1, await worker.ProcessOnceAsync(DateTimeOffset.UtcNow));
         Assert.True(schedule.Completed);
@@ -496,7 +537,7 @@ public sealed class CollectionScheduleTests
         Assert.Null(JsonSerializer.Deserialize<CollectionScheduleSelection>(JsonSerializer.Serialize(legacy, web), web)!.PromptTargets);
     }
 
-    private sealed class FakeSchedules : ICollectionScheduleStore
+    private class FakeSchedules : ICollectionScheduleStore
     {
         public PendingCollectionSlot Slot { get; } = new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             "20260926T0900", new CollectionScheduleSelection([Guid.NewGuid()], [new CloroVisibilityTarget("cloro", "chatgpt")], 2), 0);
@@ -506,10 +547,10 @@ public sealed class CollectionScheduleTests
         public bool Completed { get; private set; }
         public bool Skipped { get; private set; }
         private readonly SemaphoreSlim gate = new(1, 1);
-        public Task<int> MaterializeDueSlotsAsync(DateTimeOffset nowUtc, int limit, CancellationToken ct = default) => Task.FromResult(Enabled && SiteActive ? 1 : 0);
-        public Task<IReadOnlyList<PendingCollectionSlot>> GetPendingSlotsAsync(int limit, CancellationToken ct = default) =>
+        public virtual Task<int> MaterializeDueSlotsAsync(DateTimeOffset nowUtc, int limit, CancellationToken ct = default) => Task.FromResult(Enabled && SiteActive ? 1 : 0);
+        public virtual Task<IReadOnlyList<PendingCollectionSlot>> GetPendingSlotsAsync(int limit, CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<PendingCollectionSlot>>(!Completed && !Skipped ? [Slot] : []);
-        public async Task<bool> ProcessSlotAsync(PendingCollectionSlot slot, ICloroVisibilityStore runs, CancellationToken ct = default)
+        public virtual async Task<bool> ProcessSlotAsync(PendingCollectionSlot slot, ICloroVisibilityStore runs, CancellationToken ct = default)
         {
             await gate.WaitAsync(ct);
             try
@@ -544,6 +585,28 @@ public sealed class CollectionScheduleTests
         public Task<CollectionScheduleView> CreateAutomaticPlanAsync(CreateCollectionScheduleCommand command, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CursorPage<CollectionScheduleView>> ListAsync(Guid tenantId, Guid siteId, string? cursor, int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CollectionScheduleView?> UpdateAsync(UpdateCollectionScheduleCommand command, CancellationToken ct = default) => throw new NotSupportedException();
+    }
+
+    private sealed class FaultySchedules(int failingCount) : FakeSchedules
+    {
+        private readonly PendingCollectionSlot[] failing = Enumerable.Range(0, failingCount).Select(_ =>
+            new PendingCollectionSlot(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+                "20261207T0901", new([Guid.NewGuid()], [CloroChatGpt]), 0)).ToArray();
+        public bool FailMaterialization { get; init; }
+        public int FailuresObserved { get; private set; }
+
+        public override Task<int> MaterializeDueSlotsAsync(DateTimeOffset nowUtc, int limit, CancellationToken ct = default)
+            => FailMaterialization ? throw new InvalidOperationException() : Task.FromResult(0);
+
+        public override Task<IReadOnlyList<PendingCollectionSlot>> GetPendingSlotsAsync(int limit, CancellationToken ct = default)
+            => Task.FromResult<IReadOnlyList<PendingCollectionSlot>>(failing.Append(Slot).Take(limit).ToArray());
+
+        public override Task<bool> ProcessSlotAsync(PendingCollectionSlot slot, ICloroVisibilityStore runs, CancellationToken ct = default)
+        {
+            if (slot.Id == Slot.Id) return base.ProcessSlotAsync(slot, runs, ct);
+            FailuresObserved++;
+            throw new InvalidOperationException();
+        }
     }
 
     private sealed record FakeProviderSettings(bool Configured) : IAnswerProviderSettingsStore

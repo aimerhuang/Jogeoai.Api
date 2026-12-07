@@ -99,16 +99,16 @@ internal static class AppMonitoringPlan
     /// locked). Plain reads only. A tenant that is not open is skipped without reading anything; its slot freezes the stored
     /// plan snapshot.
     /// </summary>
-    internal static async Task<(string SelectionJson, string? SkipCode)> PlanSlotAsync(MySqlConnection connection, MySqlTransaction tx,
+    internal static async Task<(string SelectionJson, string? SkipCode, int UnmatchedPrompts)> PlanSlotAsync(MySqlConnection connection, MySqlTransaction tx,
         Guid tenant, Guid site, bool open, string planSelectionJson, string localSlotKey, CancellationToken ct,
         MonitoringSlotKind kind = MonitoringSlotKind.App)
     {
-        if (!open) return (planSelectionJson, NotOpenCode);
+        if (!open) return (planSelectionJson, NotOpenCode, 0);
         var main = await MainPlanAsync(connection, tx, tenant, site, ct);
         var targets = await TargetsAsync(connection, tx, tenant, site, ct);
         var prompts = await AutomaticMonitoringSelection.Prompts(connection, tx, tenant, site, ct);
         var plan = PlanSlot(true, main?.Enabled, prompts, targets, AutomaticMonitoringSelection.SlotLocalDate(localSlotKey), kind);
-        return (JsonSerializer.Serialize(plan.Selected, Json), plan.SkipCode);
+        return (JsonSerializer.Serialize(plan.Selected, Json), plan.SkipCode, AutomaticMonitoringSelection.UnmatchedCustomCount(prompts, plan.Selected));
     }
 
     /// <summary>

@@ -458,7 +458,7 @@ public sealed partial class ManagementStore
     }
 
     // Materializes the cells for one locked brand and writes them through the single site-target write path (scope = monitoring).
-    private static async Task ApplyTeamCellsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
+    private async Task ApplyTeamCellsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
         string[] site, IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog, bool migrated, bool appOpen,
         CollectionExclusion exclusion, CancellationToken cancellationToken)
     {

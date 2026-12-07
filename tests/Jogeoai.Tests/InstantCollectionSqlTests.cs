@@ -5,6 +5,7 @@ using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
 using MySqlConnector;
+using Microsoft.Extensions.Logging;
 
 namespace Jogeoai.Tests;
 
@@ -251,7 +252,13 @@ public sealed class InstantCollectionSqlTests
             var planSelection = await PlanAsync(cs, plan.Id);
             Assert.Null(planSelection.PromptTargets);
             Assert.Equal((2, 2), (planSelection.PromptIds.Count, planSelection.Targets.Count));
-            await ParkSlotsAsync(cs, plan.Id);
+            var pending = Assert.Single(await schedules.GetPendingSlotsAsync(100), row => row.ScheduleId == plan.Id);
+            Assert.True(await schedules.ProcessSlotAsync(pending, new CloroVisibilityStore(database)));
+            var completed = await SlotAsync(cs, plan.Id, "19900103T0901");
+            Assert.Equal(("completed", "MONITORING_PAIRS_SKIPPED"), (completed.Status, completed.SkipCode));
+            Assert.Contains("剔除目标 0 个、提问 0 个、检测 1 次", completed.SkipMessage);
+            // Its checks belong to this historical slot, so today's new prompt still follows the instant path below.
+            await ExecAsync(cs, "UPDATE visibility_runs SET created_at='1990-01-03 02:00:00' WHERE id=UUID_TO_BIN(@run);", ("@run", completed.RunId));
 
             // (c) Every prompt × cell instantly collected on 1990-01-04 → skipped, no run and no reservation.
             await ExecAsync(cs, "UPDATE visibility_checks SET status='pending' WHERE run_id=UUID_TO_BIN(@run);", ("@run", addedRun));
@@ -266,7 +273,7 @@ public sealed class InstantCollectionSqlTests
             Assert.Equal(("skipped", AutomaticMonitoringSelection.AlreadyCollectedCode, (string?)null), (day3.Status, day3.SkipCode, day3.RunId));
             Assert.Equal("本时隙的提问与模型当天已立即采集，未重复提交，也未预留积分。", day3.SkipMessage);
             Assert.DoesNotContain(await schedules.GetPendingSlotsAsync(100), s => s.ScheduleId == plan.Id);
-            Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{plan.Id:N}"));
+            Assert.Equal(1, await CountRunsAsync(cs, site, $"schedule:{plan.Id:N}"));
             Assert.Equal(reservations, await CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE site_id=UUID_TO_BIN(@site);",
                 ("@site", site.ToString())));
         }
@@ -310,6 +317,187 @@ public sealed class InstantCollectionSqlTests
         finally { await ParkAsync(cs, site); }
     }
 
+    [AnswerModeMySqlFact]
+    public async Task SkippedSlotsPersistAndLogOneReasonWithTheBrandAndSchedule()
+    {
+        var cs = ConnectionString();
+        var (tenant, site, prompt) = await SeedAsync(cs, credits: 0m);
+        var database = new MySqlDatabase(cs);
+        var log = new SlotLog();
+        var exhausted = new InMemoryCloroKeyPool();
+        exhausted.Add("fixture", "fixture", status: "exhausted");
+        var plan = await CreatePlanAsync(database, tenant, site, prompt);
+        var runs = new CloroVisibilityStore(database);
+        var normal = new CollectionScheduleStore(database, logger: log);
+        var pool = new CollectionScheduleStore(database, keyPool: exhausted, logger: log);
+        var provider = new CollectionScheduleStore(database, providerSettings: new DeepSeekProviderOrchestrationTests.FakeSettings(), logger: log);
+        var doubao = new CloroVisibilityTarget("doubao_api", "doubao", "zh-CN", "CN", "{}");
+        try
+        {
+            await ExecAsync(cs, """
+                INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,created_at,updated_at)
+                VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", CollectionIdentity.TargetKey(doubao)));
+            await Process(normal, ChatGpt, "20990101T0901", "CREDIT_INSUFFICIENT", LogLevel.Warning);
+            await Process(pool, ChatGpt, "20990102T0901", "CLORO_KEY_POOL_EXHAUSTED", LogLevel.Warning);
+            await Process(provider, doubao, "20990103T0901", "TARGET_UNAVAILABLE", LogLevel.Warning);
+            await Process(normal, ChatGpt with { Engine = "invalid" }, "20990105T0901", "UNSUPPORTED_ENGINE", LogLevel.Warning);
+
+            // An orphaned custom key yields a skipped slot at materialization, before ProcessSlotAsync can be called.
+            await ExecAsync(cs, """
+                UPDATE prompts SET target_scope='custom' WHERE id=UUID_TO_BIN(@prompt);
+                INSERT INTO prompt_target_scopes(tenant_id,site_id,prompt_id,target_key,created_at)
+                VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@prompt),REPEAT('F',64),UTC_TIMESTAMP(6));
+                UPDATE site_targets SET monitoring_enabled_at='1980-01-01' WHERE site_id=UUID_TO_BIN(@site);
+                UPDATE collection_schedules SET next_slot_at='1990-01-02 01:01:00' WHERE id=UUID_TO_BIN(@id);
+                """, ("@prompt", prompt.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@id", plan.Id.ToString()));
+            Assert.Equal(1, await normal.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 2, 1, 2, 0, TimeSpan.Zero), 1));
+            var empty = await SlotAsync(cs, plan.Id, "19900102T0901");
+            Assert.Equal(("skipped", "MONITORING_SELECTION_EMPTY"), (empty.Status, empty.SkipCode));
+            var emptyLog = VerifyLog("MONITORING_SELECTION_EMPTY", LogLevel.Warning);
+            var unmatched = VerifyLog("PROMPT_SCOPE_NO_MATCH", LogLevel.Information);
+            Assert.Equal(1, unmatched["RemovedPrompts"]);
+            Assert.Equal(emptyLog["SlotId"], unmatched["SlotId"]);
+
+            await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE,next_slot_at=NULL WHERE id=UUID_TO_BIN(@id);", ("@id", plan.Id.ToString()));
+            await Process(normal, ChatGpt, "20990104T0901", "SCHEDULE_DISABLED", LogLevel.Information);
+        }
+        finally { await ParkAsync(cs, site); }
+
+        async Task Process(CollectionScheduleStore schedules, CloroVisibilityTarget target, string key, string code, LogLevel level)
+        {
+            var id = Guid.NewGuid();
+            var frozen = new CollectionScheduleSelection([prompt], [target]);
+            var slot = new PendingCollectionSlot(id, plan.Id, tenant, site, key, frozen, 0);
+            await ExecAsync(cs, """
+                INSERT INTO schedule_slots(id,schedule_id,local_slot_key,selection_snapshot,status,missed_slots,created_at)
+                VALUES(UUID_TO_BIN(@id),UUID_TO_BIN(@plan),@key,@selection,'pending',0,UTC_TIMESTAMP(6));
+                """, ("@id", id.ToString()), ("@plan", plan.Id.ToString()), ("@key", key), ("@selection", JsonSerializer.Serialize(frozen, Web)));
+            Assert.False(await schedules.ProcessSlotAsync(slot, runs));
+            var row = await SlotAsync(cs, plan.Id, key);
+            Assert.Equal(("skipped", code), (row.Status, row.SkipCode));
+            var fields = VerifyLog(code, level);
+            Assert.Equal(id, fields["SlotId"]);
+            Assert.Equal(key, fields["LocalSlotKey"]);
+        }
+
+        Dictionary<string, object?> VerifyLog(string code, LogLevel level)
+        {
+            var (actualLevel, fields) = Assert.Single(log.Events, e => Equals(e.Fields["ReasonCode"], code));
+            Assert.Equal(level, actualLevel);
+            Assert.Equal(plan.Id, fields["ScheduleId"]);
+            Assert.Equal(plan.Name, fields["ScheduleName"]);
+            Assert.Equal(tenant, fields["TenantId"]);
+            Assert.Equal(site, fields["SiteId"]);
+            Assert.DoesNotContain(SeedContent, string.Join(" ", fields.Values));
+            return fields;
+        }
+    }
+
+    private sealed class SlotLog : ILogger<CollectionScheduleStore>
+    {
+        public List<(LogLevel Level, Dictionary<string, object?> Fields)> Events { get; } = [];
+        public bool IsEnabled(LogLevel level) => true;
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Assert.Null(exception);
+            Events.Add((level, ((IEnumerable<KeyValuePair<string, object?>>)(object)state!).ToDictionary()));
+        }
+    }
+
+    [AnswerModeMySqlFact]
+    public async Task MissingDomesticProviderKeepsFullPlanAndOnlyReservesAvailableChecksAcrossAllThreePaths()
+    {
+        var cs = ConnectionString();
+        var (tenant, site, seeded) = await SeedAsync(cs);
+        var database = new MySqlDatabase(cs);
+        var settings = new DeepSeekProviderOrchestrationTests.FakeSettings();
+        var store = new ManagementStore(database);
+        var management = DispatchProxy.Create<IManagementStore, AvailableCatalogProxy>();
+        ((AvailableCatalogProxy)(object)management).Inner = store;
+        var log = new SlotLog();
+        var schedules = new CollectionScheduleStore(database, providerSettings: settings, logger: log);
+        var runs = new CloroVisibilityStore(database);
+        var service = new PromptMonitoringService(database, management, schedules, runs, settings);
+        var doubao = new CloroVisibilityTarget("doubao_api", "doubao", "zh-CN", "CN", "{}");
+        await ExecAsync(cs, """
+            INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,created_at,updated_at)
+            VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+            """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", CollectionIdentity.TargetKey(doubao)));
+        try
+        {
+            // The brand has healthy Cloro targets, but they cannot rescue a selection covering only an unavailable provider.
+            var scoped = await store.GetPromptAsync(tenant, site, seeded);
+            await store.UpdatePromptAsync(tenant, site, seeded, new PromptPatch(ExpectedVersion: (int)scoped!.ConfigVersion,
+                TargetKeys: [CollectionIdentity.TargetKey(doubao)]));
+            var rejected = await Assert.ThrowsAsync<CollectorStoreException>(() => service.EnsureAsync(tenant, site));
+            Assert.Equal("MONITORING_PROVIDER_UNAVAILABLE", rejected.Code);
+            Assert.Empty((await schedules.ListAsync(tenant, site, null, 10)).Items);
+            await PatchAsync(store, tenant, site, seeded, new PromptPatch(ResetTargetScope: true));
+            var initial = await service.EnsureAsync(tenant, site);
+            var plan = Assert.IsType<CollectionScheduleView>(initial.Schedule);
+            Assert.Equal(3, plan.Selection.Targets.Count);
+            Assert.Contains(plan.Selection.Targets, t => t.Provider == "doubao_api");
+            await AssertCloroOnly(initial.Run!.RunId);
+
+            var added = await store.CreatePromptAsync(tenant, site, new PromptWrite("测试部分采集", "zh-CN"));
+            var instant = await service.CollectNewPromptsAsync(tenant, site, [added.PromptId]);
+            Assert.Equal((InstantCollectionStatus.Started, 2, 20m), (instant!.Status, instant.CheckCount, instant.EstimatedCredits));
+            Assert.Contains("豆包", instant.Message);
+            await AssertCloroOnly(instant.RunId!.Value);
+
+            var slotId = Guid.NewGuid();
+            const string localKey = "20990101T0901";
+            var frozen = plan.Selection;
+            var pending = new PendingCollectionSlot(slotId, plan.Id, tenant, site, localKey, frozen, 0);
+            await ExecAsync(cs, """
+                INSERT INTO schedule_slots (id, schedule_id, local_slot_key, selection_snapshot, status, missed_slots, created_at)
+                VALUES (UUID_TO_BIN(@id),UUID_TO_BIN(@plan),@key,@selection,'pending',0,UTC_TIMESTAMP(6));
+                """, ("@id", slotId.ToString()), ("@plan", plan.Id.ToString()), ("@key", localKey), ("@selection", JsonSerializer.Serialize(frozen, Web)));
+            Assert.True(await schedules.ProcessSlotAsync(pending, runs));
+            var result = await SlotAsync(cs, plan.Id, localKey);
+            Assert.Equal(("completed", CollectionScheduleStore.ProviderTargetsSkippedCode), (result.Status, result.SkipCode));
+            Assert.Contains("豆包", result.SkipMessage);
+            var completed = Assert.Single(log.Events);
+            Assert.Equal(LogLevel.Information, completed.Level);
+            Assert.Equal(CollectionScheduleStore.ProviderTargetsSkippedCode, completed.Fields["ReasonCode"]);
+            Assert.Equal("doubao_api", completed.Fields["Providers"]);
+            Assert.Contains("剔除目标 1 个、提问 0 个、检测 1 次", result.SkipMessage);
+            await AssertCloroOnly(Guid.Parse(result.RunId!));
+
+            // Model a crash immediately after the run committed, then retry with all providers available.
+            await ExecAsync(cs, "UPDATE schedule_slots SET status='pending',run_id=NULL,skip_code=NULL,skip_message=NULL WHERE id=UUID_TO_BIN(@id);",
+                ("@id", slotId.ToString()));
+            Assert.True(await new CollectionScheduleStore(database).ProcessSlotAsync(pending, runs));
+            var recovered = await SlotAsync(cs, plan.Id, localKey);
+            Assert.Equal(result.RunId, recovered.RunId);
+            Assert.Contains("doubao_api", recovered.SkipMessage);
+            Assert.Equal(1, await CountRunsAsync(cs, site, $"schedule:{plan.Id:N}"));
+            Assert.Equal(940, await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
+                ("@tenant", tenant.ToString())));
+
+            // An instant request covering only the unconfigured provider is skipped, reports its size and reserves nothing.
+            var only = await store.CreatePromptAsync(tenant, site, new PromptWrite("只选未配置的平台", "zh-CN"));
+            await store.UpdatePromptAsync(tenant, site, only.PromptId, new PromptPatch(ExpectedVersion: (int)only.ConfigVersion,
+                TargetKeys: [CollectionIdentity.TargetKey(doubao)]));
+            var stopped = await service.CollectNewPromptsAsync(tenant, site, [only.PromptId]);
+            Assert.Equal((InstantCollectionStatus.Skipped, "TARGET_UNAVAILABLE", (Guid?)null, 1, 10m),
+                (stopped!.Status, stopped.ReasonCode, stopped.RunId, stopped.CheckCount, stopped.EstimatedCredits));
+            Assert.Equal(940, await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
+                ("@tenant", tenant.ToString())));
+        }
+        finally { await ParkAsync(cs, site); }
+
+        async Task AssertCloroOnly(Guid id)
+        {
+            var checks = await RowsAsync(cs, "SELECT provider FROM visibility_checks WHERE run_id=UUID_TO_BIN(@run);", ("@run", id.ToString()));
+            Assert.Equal(new[] { "cloro", "cloro" }, checks.Select(c => c[0]));
+            Assert.Equal(20, await CountAsync(cs,
+                "SELECT CAST(held_credits AS SIGNED) FROM monitoring_credit_reservations WHERE run_id=UUID_TO_BIN(@run);", ("@run", id.ToString())));
+        }
+    }
+
     public class AvailableCatalogProxy : DispatchProxy
     {
         internal IManagementStore Inner { get; set; } = null!;
@@ -327,7 +515,7 @@ public sealed class InstantCollectionSqlTests
         }
 
         private async Task<IReadOnlyList<CollectionTargetView>> AvailableCatalogAsync(CancellationToken ct)
-            => (await Inner.GetTargetCatalogAsync(ct)).Select(t => t with { Availability = "available" }).ToArray();
+            => (await Inner.GetTargetCatalogAsync(ct)).Select(t => t.Provider == "cloro" ? t with { Availability = "available" } : t).ToArray();
     }
 
     private static async Task<(PromptView Before, PromptView After)> PatchAsync(ManagementStore store, Guid tenant, Guid site, Guid prompt,

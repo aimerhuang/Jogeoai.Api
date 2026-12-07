@@ -234,10 +234,10 @@ public sealed partial class ManagementStore
     /// 读取每个平台的 consumer_app 入口状态（049 已执行时调用）。有任一启用的入口即可用；全部停用时取版本最高那条的原因码。
     /// 不读 collector_platforms.enabled：那是网页渠道的开关。
     /// </summary>
-    private static async Task<IReadOnlyDictionary<string, AppEntryState>> AppEntryStatesAsync(MySqlConnection connection,
-        CancellationToken cancellationToken)
+    internal static async Task<IReadOnlyDictionary<string, AppEntryState>> AppEntryStatesAsync(MySqlConnection connection,
+        CancellationToken cancellationToken, MySqlTransaction? transaction = null)
     {
-        var rows = await Rows(connection, null, """
+        var rows = await Rows(connection, transaction, """
             SELECT e.platform_code, e.enabled, e.unavailable_reason FROM collector_platform_entries e
             WHERE e.channel = 'consumer_app' ORDER BY e.platform_code, e.enabled DESC, e.version DESC;
             """, cancellationToken);
@@ -510,7 +510,7 @@ public sealed partial class ManagementStore
     /// 原本就启用的行被旧页面重放不算错误，并且保留的隐藏启用行计入 20 个目标的上限
     /// （<see cref="BrandHiddenLimitError"/>）；团队下发与恢复跟随为 false，静默略过，也不做品牌级的隐藏行上限检查（团队上限在团队保存时检查）。
     /// </summary>
-    private static async Task ApplySiteTargetsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
+    private async Task ApplySiteTargetsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId,
         NormalizedSiteTarget[] normalized, SiteTargetsScope scope, DateOnly today, bool migrated, bool appOpen,
         CollectionExclusion exclusion, bool rejectNewlyEnabledHidden, CancellationToken cancellationToken)
     {
@@ -591,10 +591,51 @@ public sealed partial class ManagementStore
                     enabled = VALUES(enabled), updated_at = UTC_TIMESTAMP(6);
                 """, cancellationToken, migrated ? parameters : parameters[..10]);
         }
+        var previousTargets = existing
+            .Where(row => Bool(row[3]) && AnswerProviderDefinition.IsRegistered(row[1]) && !exclusion.IsExcluded(row[2], row[1], row[4]))
+            .Select(row => new ScopeTarget(row[0], row[1], row[2], CloroDeviceRules.Normalize(row[4])));
+        var nextTargets = normalized.Where(t => t.Eligible && t.Write.Enabled)
+            .Select(t => new ScopeTarget(t.Key, t.Write.Provider, t.Write.Engine, t.Write.Device));
+        var changes = ScopeTargetChanges(previousTargets, nextTargets);
+        if (changes.Count > 0 && await PromptTargetScopeSchema.IsMigratedAsync(connection, transaction, cancellationToken))
+        {
+            foreach (var change in changes)
+            {
+                if (change.Removed.Length != 1 || change.Added.Length != 1)
+                {
+                    logger?.LogInformation("提问平台范围未迁移。租户 {TenantId} 品牌 {SiteId} Provider {Provider} 引擎 {Engine} 设备 {Device} 旧键数 {Removed} 新键数 {Added}",
+                        tenantId, siteId, change.Provider, change.Engine, change.Device, change.Removed.Length, change.Added.Length);
+                    continue;
+                }
+                // A re-enabled target may already have a scope row. Keep one row and preserve its creation time.
+                await Exec(connection, transaction, """
+                    INSERT IGNORE INTO prompt_target_scopes (tenant_id, site_id, prompt_id, target_key, created_at)
+                    SELECT tenant_id, site_id, prompt_id, @new, created_at FROM prompt_target_scopes
+                    WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND target_key=@old;
+                    DELETE FROM prompt_target_scopes
+                    WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND target_key=@old;
+                    """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
+                    ("@old", change.Removed[0]), ("@new", change.Added[0]));
+            }
+        }
         // Every PUT (enable/disable, mode or frequency change) bumps the target config version; the daily plan is
         // reconciled lazily before each slot and on GET/POST prompt-monitoring, exactly as before.
         await Exec(connection, transaction, "UPDATE site_brand_settings SET target_config_version = target_config_version + 1, updated_at = UTC_TIMESTAMP(6) WHERE site_id = UUID_TO_BIN(@site);",
             cancellationToken, ("@site", siteId.ToString()));
+    }
+
+    internal sealed record ScopeTarget(string Key, string Provider, string Engine, string? Device);
+    internal sealed record ScopeTargetChange(string Provider, string Engine, string? Device, string[] Removed, string[] Added);
+
+    /// <summary>按同一平台和设备比较保存前后启用的可见 API 键，仅返回有旧键退出的组；组内一进一出才有明确的替换关系。</summary>
+    internal static IReadOnlyList<ScopeTargetChange> ScopeTargetChanges(IEnumerable<ScopeTarget> previous, IEnumerable<ScopeTarget> next)
+    {
+        var before = previous.ToHashSet();
+        var after = next.ToHashSet();
+        var added = after.Except(before).ToLookup(t => (t.Provider, t.Engine, t.Device), t => t.Key);
+        return before.Except(after).GroupBy(t => (t.Provider, t.Engine, t.Device), t => t.Key)
+            .Select(group => new ScopeTargetChange(group.Key.Provider, group.Key.Engine, group.Key.Device,
+                group.ToArray(), added[group.Key].ToArray())).ToArray();
     }
 
     /// <summary>

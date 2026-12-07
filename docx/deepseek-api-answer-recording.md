@@ -25,7 +25,7 @@ Trellis 任务：`10-23-deepseek-api-provider`。网页采集通道见 [DeepSeek
 - `options`：`{"requestMode":"web_search","sources":[],"maxToolCalls":1–10,"thinking":"disabled"|"enabled"}`。如果要换成 `deepseek-v4-pro` 或开启思考，只改设置即可。
 - `POST /api/v1/providers/deepseek/test`（系统管理员）：用已保存的设置提一个问题，返回回答、搜索词、来源、质量和用量，不返回 Key。
 - 品牌需要单独启用目标 `deepseek_api/deepseek/api/CN/zh-CN`。启用后，自动监控计划（每日 09:01 本地时间，2026-11-09 起由 09:00 改为 09:01；「2次/天」的单元格另在 00:05 采一轮，见 [品牌监控模型配置说明](brand-monitoring-config.md)）的目标列表会自动带上 DeepSeek。同一轮里 Cloro 与 DeepSeek 的任务同时创建、并行执行，不保证先后。
-- 如果目标已启用，但 Key 未配置或被禁用：手动 Run 返回 503 `DEEPSEEK_NOT_CONFIGURED`，每日时隙**整轮**以 `TARGET_UNAVAILABLE` 跳过（同轮的 Cloro 也跳过），不预留积分。这条规则与豆包相同。
+- 如果目标已启用，但 Key 未配置或被禁用：手动 Run 返回 503 `DEEPSEEK_NOT_CONFIGURED`，每日时隙剔除 DeepSeek 目标，对同轮其余可用目标预留积分；全部不可用时才以 `TARGET_UNAVAILABLE` 跳过。这条规则与豆包相同。
 - 回滚 Worker：设 `DeepSeek:Worker:Enabled=false`，或在品牌上停用目标。
 
 ## 3. 回答与引用口径
