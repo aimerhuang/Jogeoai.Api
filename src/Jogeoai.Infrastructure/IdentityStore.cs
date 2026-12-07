@@ -11,8 +11,23 @@ namespace Jogeoai.Infrastructure;
 /// <summary>使用 MySQL 持久化用户、成员关系和服务端会话。</summary>
 public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationEmailSender emailSender) : IIdentityStore
 {
-    /// <summary>浏览器会话默认有效期。</summary>
+    /// <summary>浏览器会话有效期：自最近一次续期起算，持续使用的会话会滑动顺延（见 <see cref="SessionRenewalInterval"/>）。</summary>
     public static readonly TimeSpan DefaultSessionLifetime = TimeSpan.FromDays(30);
+
+    /// <summary>滑动续期的最小间隔：距上次续期满一天才再次顺延，避免每个请求都改写过期时间和 Cookie。</summary>
+    public static readonly TimeSpan SessionRenewalInterval = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// 计算本次验证应顺延到的过期时间：剩余有效期已少于 <see cref="DefaultSessionLifetime"/> 减
+    /// <see cref="SessionRenewalInterval"/> 时返回 <paramref name="now"/> 加完整有效期，否则返回空（不续期）。
+    /// </summary>
+    /// <param name="expiresAt">会话当前过期时间。</param>
+    /// <param name="now">当前时间。</param>
+    internal static DateTimeOffset? RenewedExpiry(DateTimeOffset expiresAt, DateTimeOffset now)
+    {
+        var renewed = now.Add(DefaultSessionLifetime);
+        return renewed - expiresAt >= SessionRenewalInterval ? renewed : null;
+    }
 
     private const int PasswordIterations = 210_000;
     private const int PasswordSaltBytes = 16;
@@ -172,20 +187,29 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
             if (row is null || row.ExpiresAt <= DateTimeOffset.UtcNow || row.RevokedAt is not null
                 || row.UserStatus != "active") return null;
 
-            await using (var update = new MySqlCommand("""
-                UPDATE auth_sessions
-                SET last_seen_at = UTC_TIMESTAMP(6)
-                WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
-                """, connection))
+            // 滑动续期与 last_seen_at 在同一条语句中更新；GREATEST 保证并发请求不会把过期时间改短。
+            var renewedExpiresAt = RenewedExpiry(row.ExpiresAt, DateTimeOffset.UtcNow);
+            await using (var update = new MySqlCommand(renewedExpiresAt is null
+                ? """
+                  UPDATE auth_sessions
+                  SET last_seen_at = UTC_TIMESTAMP(6)
+                  WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
+                  """
+                : """
+                  UPDATE auth_sessions
+                  SET last_seen_at = UTC_TIMESTAMP(6), expires_at = GREATEST(expires_at, @expires_at)
+                  WHERE id = UUID_TO_BIN(@id) AND revoked_at IS NULL;
+                  """, connection))
             {
                 update.Parameters.AddWithValue("@id", row.SessionId.ToString());
+                if (renewedExpiresAt is { } renewed) update.Parameters.AddWithValue("@expires_at", renewed.UtcDateTime);
                 await update.ExecuteNonQueryAsync(cancellationToken);
             }
 
             var memberships = await LoadMembershipsAsync(connection, null, row.UserId, cancellationToken);
             if (memberships.Count == 0) return null;
             var user = new AuthUserView(row.UserId, row.Email, row.DisplayName, row.UserStatus, memberships, row.IsSystemAdmin);
-            return new AuthenticatedRequestContext(user, row.SessionId, sessionToken);
+            return new AuthenticatedRequestContext(user, row.SessionId, sessionToken, renewedExpiresAt);
         }
         catch (MySqlException exception) when (IsMissingAuthSchema(exception))
         {

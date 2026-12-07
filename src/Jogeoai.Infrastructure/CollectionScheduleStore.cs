@@ -466,9 +466,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         CollectionScheduleSelection selection;
         string? plannedChannelMessage;
         SlotRemovalCounts materializedRemoval;
+        bool requeueCancelled;
         await using (var lockSlot = Command(connection, tx, """
             SELECT BIN_TO_UUID(schedule_id), local_slot_key, selection_snapshot, skip_message,
-                   JSON_EXTRACT(selection_snapshot, '$.removedAtMaterialization')
+                   JSON_EXTRACT(selection_snapshot, '$.removedAtMaterialization'),
+                   JSON_EXTRACT(selection_snapshot, '$.backfill.requeueCancelled')
             FROM schedule_slots WHERE id=UUID_TO_BIN(@slot) AND status='pending' AND run_id IS NULL
             FOR UPDATE SKIP LOCKED;
             """))
@@ -482,6 +484,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             // A pending main/night slot can carry the channel note from freezing its Android-free selection.
             plannedChannelMessage = reader.IsDBNull(3) ? null : reader.GetString(3);
             materializedRemoval = reader.IsDBNull(4) ? default : JsonSerializer.Deserialize<SlotRemovalCounts>(reader.GetString(4), SnapshotJson);
+            // App backfill slot marker (AppMonitoringPlan.InsertBackfillSlotAsync); only the JSON literal true turns it on.
+            requeueCancelled = !reader.IsDBNull(5) && string.Equals(reader.GetString(5), "true", StringComparison.Ordinal);
         }
         Guid tenantId;
         Guid siteId;
@@ -541,7 +545,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             try
             {
                 var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx,
-                    new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection), AppOpen(tenantId),
+                    new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
+                        requeueCancelled && PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCycleRules.IsInstantSlotKey(keyPart)),
+                    AppOpen(tenantId),
                     enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
                 await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
                 created = cycle.RunId is not null;

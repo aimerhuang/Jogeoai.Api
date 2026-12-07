@@ -13,6 +13,33 @@
 
 ## 0. 当前部署与历史记录
 
+**2026-12-07，App 补采时隙（Trellis `12-07-collection-completeness-coverage`，无迁移；隔离库 SQL 测试通过，本机 API / Worker 未重启，真实时隙与真实设备未验证）**。
+
+- **入口**：`POST /api/v1/sites/{siteId}/collection-runs` 由 API 进程在 App 计划下插入一个待处理的即时时隙（键为当地秒）。快照只保留要补的提问与平台，并附 `"backfill": {"keyHash": "<幂等键摘要>", "requeueCancelled": true}`。锁顺序与对账相同：站点 `FOR UPDATE` → App 计划行 `FOR UPDATE`。
+- **补哪些组合**：
+  - 本周期没有任务的组合，以及任务的检测已记为未采集（`cancelled`，积分已释放）的组合。
+  - 仍在排队的组合不动，包括普通失败后等待重新领取的（检测仍为 `pending`）。所以同一组合不会有两条检测同时排队，也不会重复扣费。
+  - 平台暂停（`collector_app_platform_states.paused_at` 非空）时不排队，响应里给出 `APP_PLATFORM_PAUSED`。
+  - 周期还没开始的平台不补。
+- **何时不插入**（不绕开即时时隙原有的条件）：
+  - 租户未开放；
+  - 没有 App 计划（`MONITORING_NOT_STARTED`）；
+  - 计划暂停（`MONITORING_PAUSED`）；
+  - 最近一个时隙为 `APP_CHANNEL_NOT_OPEN`；
+  - App 计划或 App 晚间计划（21:11）的常规时隙已到期、两者任一有未处理的时隙，或同一秒已有时隙（`SCHEDULED_SLOT_PENDING`）；
+  - 可用积分不足 10（`CREDIT_INSUFFICIENT`）。
+
+  同一个幂等键已插入过时，直接返回原时隙。
+- **Worker 展开**：`CollectionScheduleStore.ProcessSlotAsync` 用 `JSON_EXTRACT(selection_snapshot, '$.backfill.requeueCancelled')` 读标记。只有值为 JSON `true`、时隙属于 App 计划且键是即时键时，才在覆盖判断里加 `chk.status <> 'cancelled'`。截止上限、创建下限、晚展开丢弃已过截止的组合、`fair_rank` 的规则不变。补采 Run 的审计快照 `$.app` 带 `backfill: true`；时隙与 Run 的幂等键仍为 `schedule:{计划}:{时隙键}`。常规时隙、普通即时时隙和免费体检的行为不变。
+- **发布**：API 与 Worker 同版本发布，先停旧 Worker。旧 Worker 忽略标记，把补采时隙当普通即时时隙：已记为未采集的组合仍算覆盖，最坏结果是以 `MONITORING_ALREADY_COLLECTED` 跳过，不建 Run、不扣费（隔离库已模拟验证）。回滚只需回退 API 与 Worker 构建。
+- **已知取舍**：
+  - 补采任务的截止是本周期结束：该平台按当前频率与锚点、严格晚于补采时刻的下一个到期 App 时隙（`AppCycleRules.NextDueUtc`，`DeadlineFunc(..., backfill: true)`）。不套用普通即时时隙「同一天的到期时隙再往后推一个」的规则，所以 1天2次白天补采截止当晚 21:11，晚间时隙仍采这些组合；1天1次 09:11 前补采截止当天 09:11，当天 09:11 仍采。覆盖判断的上限与创建下限仍按即时时隙规则计算，同一周期里普通即时时隙排入的组合不会被再排一次。离周期结束很近时补采可能来不及采，到截止以未采集结束（通常为 `APP_NOT_COLLECTED_CAPACITY`），积分释放，不扣费；Worker 展开时截止已过的组合直接丢弃（由随后的常规时隙采集）。
+  - `fair_rank` 从 1 开始，会排在其他品牌第 2 条及之后的提问前面。
+  - 规划不看设备容量和绑定，没有可用绑定的平台会排队后以 `APP_NOT_COLLECTED_BINDING` 结束。
+  - 不套用每轮 1000 次检测上限，沿用 200 个提问上限。
+
+  复核口径见 [品牌监控配置 §10](brand-monitoring-config.md#10-复核与一键补采)。
+
 **2026-12-02，发题前失败不占设备机会、旧周期任务不算覆盖（Trellis `12-02-app-not-sent-retry-and-coverage`，无迁移）**。
 
 - **起因**：12-02 本机 App 渠道全天零采集。11-26 按每周建的 Run 还剩 46 条任务，12-01 在两台模拟器上各试过一次，全部是发题前失败（`not_sent`，主要是 `device_offline`），按原规则「每台设备对同一任务只试一次」再也没有设备能领；同一批任务的截止时间（12-03 09:11）又恰好等于 12-02 每日时隙的覆盖上限，于是 12-02 09:11 的 App 时隙以 `MONITORING_ALREADY_COLLECTED` 跳过。

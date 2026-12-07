@@ -239,7 +239,12 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
         result.SessionToken ?? throw new InvalidOperationException("Identity store returned a session without a token."),
         CookieOptions(result.ExpiresAt));
 
-    private CookieOptions CookieOptions(DateTimeOffset? expiresAt = null) => new()
+    private CookieOptions CookieOptions(DateTimeOffset? expiresAt = null) => SessionCookieOptions(environment, expiresAt);
+
+    /// <summary>会话 Cookie 的统一选项：登录写入、滑动续期刷新与退出删除共用，保证属性一致。</summary>
+    /// <param name="environment">宿主环境；非 Development 时仅通过 HTTPS 发送。</param>
+    /// <param name="expiresAt">Cookie 过期时间；删除时为空。</param>
+    internal static CookieOptions SessionCookieOptions(IHostEnvironment environment, DateTimeOffset? expiresAt = null) => new()
     {
         HttpOnly = true,
         Secure = !environment.IsDevelopment(),

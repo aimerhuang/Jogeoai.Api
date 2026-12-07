@@ -26,7 +26,7 @@ public sealed class SessionAuthenticationMiddleware(RequestDelegate next)
             || path.Equals("/llms.txt", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>执行当前请求的会话验证。</summary>
-    public async Task InvokeAsync(HttpContext context, IIdentityStore identityStore)
+    public async Task InvokeAsync(HttpContext context, IIdentityStore identityStore, IHostEnvironment environment)
     {
         // 这些路径不使用用户会话：不读取令牌，也不查库。要求会话的 Controller 不能放在这些前缀下（否则一律 401）。
         if (SkipsSession(context.Request.Path))
@@ -54,6 +54,13 @@ public sealed class SessionAuthenticationMiddleware(RequestDelegate next)
                     claims.Add(new Claim("tenant_role", membership.Role));
                 }
                 context.User = new ClaimsPrincipal(new ClaimsIdentity(claims, "Jogeoai.Session"));
+
+                // 会话已滑动续期且令牌来自 Cookie：同步刷新浏览器 Cookie 的过期时间，否则浏览器会在登录时写入的期限丢弃 Cookie。
+                // Bearer 令牌由调用方自行保存，不写 Cookie。
+                if (identity.RenewedExpiresAt is { } renewed
+                    && context.Request.Cookies.TryGetValue(AuthController.CookieName, out var cookie) && cookie == token)
+                    context.Response.Cookies.Append(AuthController.CookieName, token,
+                        AuthController.SessionCookieOptions(environment, renewed));
             }
         }
 

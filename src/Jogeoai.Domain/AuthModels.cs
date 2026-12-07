@@ -61,4 +61,6 @@ public sealed record AuthSessionView(
 /// <param name="User">已登录用户摘要。</param>
 /// <param name="SessionId">服务端会话标识。</param>
 /// <param name="SessionToken">本次请求使用的原始令牌，响应中不得回显。</param>
-public sealed record AuthenticatedRequestContext(AuthUserView User, Guid SessionId, string SessionToken);
+/// <param name="RenewedExpiresAt">本次验证顺延后的新过期时间；未顺延时为空。Cookie 会话据此刷新浏览器 Cookie 的过期时间。</param>
+public sealed record AuthenticatedRequestContext(AuthUserView User, Guid SessionId, string SessionToken,
+    DateTimeOffset? RenewedExpiresAt = null);

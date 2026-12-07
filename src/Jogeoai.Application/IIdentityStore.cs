@@ -20,7 +20,10 @@ public interface IIdentityStore
     /// <summary>撤销当前会话；不存在或已撤销的令牌保持幂等。</summary>
     Task RevokeSessionAsync(string sessionToken, CancellationToken cancellationToken = default);
 
-    /// <summary>验证会话令牌并读取有效租户成员关系。</summary>
+    /// <summary>
+    /// 验证会话令牌并读取有效租户成员关系。会话按使用滑动续期：剩余有效期不足一个完整周期减一天时，
+    /// 过期时间顺延到当前时间加一个完整周期，并在结果的 <c>RenewedExpiresAt</c> 中返回新的过期时间。
+    /// </summary>
     Task<AuthenticatedRequestContext?> ValidateSessionAsync(string sessionToken,
         CancellationToken cancellationToken = default);
 }

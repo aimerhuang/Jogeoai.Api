@@ -394,6 +394,201 @@ internal static class AppMonitoringPlan
         await insert.ExecuteNonQueryAsync(ct);
     }
 
+    /// <summary>
+    /// Inserts the App part of a one-click backfill (task 12-07-collection-completeness-coverage, design「补采 / App 渠道」): one
+    /// pending instant slot of the App plan whose snapshot keeps only the pairs to queue again and carries
+    /// <c>"backfill": {"keyHash": …, "requeueCancelled": true}</c>. The Worker expands it like any instant slot, except that a pair
+    /// whose check of this cycle is cancelled (written off, credit released) is no longer covered
+    /// (<see cref="AppCollectionStore.CoveredPairsAsync"/> with requeueCancelled). Pairs still queued, including an ordinary failure
+    /// waiting to be leased again, stay covered and are never queued twice.
+    /// <para>One READ COMMITTED transaction, the reconcile lock order: site <c>FOR UPDATE</c> → App plan row <c>FOR UPDATE</c>. In order:
+    /// a slot of this plan with the same key hash → returned as it is (replay); no visible enabled App target → null (channel not
+    /// applicable); no App plan → MONITORING_NOT_STARTED; plan paused → MONITORING_PAUSED; latest slot APP_CHANNEL_NOT_OPEN → same
+    /// code; regular slot due (the App plan's or the App evening plan's), a pending slot of either plan or a slot with this second's
+    /// key → SCHEDULED_SLOT_PENDING; then planning (pairs not
+    /// covered or cancelled, platforms with an entry, platforms whose current cycle has started), paused platforms dropped
+    /// (APP_PLATFORM_PAUSED), nothing left → NOTHING_TO_BACKFILL; balance below one check → CREDIT_INSUFFICIENT.</para>
+    /// No run, task or reservation is written here. Returns null for a tenant the channel is not open for or before 049.
+    /// </summary>
+    internal static async Task<CollectionBackfillAppResult?> InsertBackfillSlotAsync(MySqlDatabase database, Guid tenant, Guid site, bool open,
+        string keyDigest, CancellationToken ct, DateTimeOffset? nowUtc = null)
+    {
+        if (!open) return null;
+        var now = nowUtc ?? DateTimeOffset.UtcNow;
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        if (!await AppChannelSchema.IsMigratedAsync(connection, null, ct)) return null;
+        await using var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        await using (var siteLock = Scoped(connection, tx, """
+            SELECT s.id FROM sites s WHERE s.tenant_id=UUID_TO_BIN(@tenant) AND s.id=UUID_TO_BIN(@site) AND s.status='active' FOR UPDATE OF s;
+            """, tenant, site))
+            if (await siteLock.ExecuteScalarAsync(ct) is null)
+                throw new CollectorStoreException("RESOURCE_NOT_FOUND", "品牌不存在或已归档。", 404);
+        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, ct);
+        var targets = (await TargetsAsync(connection, tx, tenant, site, ct)).Where(target => !exclusion.IsExcluded(target.Value)).ToArray();
+        (Guid Id, bool Enabled, string Zone, DateTimeOffset? Next)? plan = null;
+        await using (var query = Scoped(connection, tx, """
+            SELECT BIN_TO_UUID(id), enabled, time_zone, next_slot_at FROM collection_schedules
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+            """, tenant, site))
+        {
+            query.Parameters.AddWithValue("@name", PromptMonitoringIdentity.AppScheduleName);
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            if (await reader.ReadAsync(ct))
+                plan = (Guid.Parse(reader.GetString(0)), reader.GetBoolean(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(3), DateTimeKind.Utc)));
+        }
+        if (plan is { } existingPlan && await BackfillSlotAsync(connection, tx, tenant, site, existingPlan.Id, existingPlan.Zone, keyDigest, ct) is { } replay)
+            return replay;
+        if (targets.Length == 0) return null;
+        if (plan is not { } app) return Skipped(CollectionCoverageCodes.MonitoringNotStarted, "品牌还没有开启 App 监控，未补采。");
+        if (!app.Enabled) return Skipped("MONITORING_PAUSED", "品牌监控已暂停，未补采。");
+
+        var zone = CollectionScheduleCalendar.ParseTimeZone(app.Zone);
+        var key = AppCycleRules.InstantSlotKey(TimeZoneInfo.ConvertTime(now, zone).DateTime);
+        // The App evening plan's 21:11 slot is a regular slot too: while it is due or pending, a backfill would queue that whole
+        // evening cycle ahead of it (plain read of the evening row; the lock order site → App plan is unchanged).
+        await using (var state = new MySqlCommand("""
+            SELECT plan.next_slot_at IS NULL OR plan.next_slot_at <= @now
+                   OR EXISTS (SELECT 1 FROM collection_schedules evening WHERE evening.tenant_id = plan.tenant_id
+                              AND evening.site_id = plan.site_id AND evening.name = @evening AND evening.enabled = TRUE
+                              AND evening.next_slot_at <= @now),
+                   EXISTS (SELECT 1 FROM schedule_slots slot WHERE slot.schedule_id = plan.id
+                           AND (slot.status = 'pending' OR slot.local_slot_key = @key))
+                   OR EXISTS (SELECT 1 FROM schedule_slots slot JOIN collection_schedules evening ON evening.id = slot.schedule_id
+                              WHERE evening.tenant_id = plan.tenant_id AND evening.site_id = plan.site_id AND evening.name = @evening
+                              AND slot.status = 'pending'),
+                   COALESCE((SELECT last.skip_code = @closed FROM schedule_slots last WHERE last.schedule_id = plan.id
+                             ORDER BY last.created_at DESC, last.id DESC LIMIT 1), FALSE)
+            FROM collection_schedules plan WHERE plan.id = UUID_TO_BIN(@plan);
+            """, connection, tx))
+        {
+            state.Parameters.AddWithValue("@now", now.UtcDateTime);
+            state.Parameters.AddWithValue("@key", key);
+            state.Parameters.AddWithValue("@closed", NotOpenCode);
+            state.Parameters.AddWithValue("@plan", app.Id.ToString());
+            state.Parameters.AddWithValue("@evening", PromptMonitoringIdentity.AppEveningScheduleName);
+            await using var reader = await state.ExecuteReaderAsync(ct);
+            await reader.ReadAsync(ct);
+            // The Worker answered the last slot with "not open": its Collector:AppTenantIds differs from this process's.
+            if (reader.GetBoolean(2)) return Skipped(NotOpenCode, "App 渠道的采集服务尚未对该团队开放，未补采。");
+            if (reader.GetBoolean(0) || reader.GetBoolean(1))
+                return Skipped(CollectionCoverageCodes.ScheduledSlotPending, "App 定时采集进行中，稍后再试。");
+        }
+
+        // The pairs not covered, or covered only by a check written off in this cycle; same rules as the slot's expansion.
+        var prompts = await AutomaticMonitoringSelection.Prompts(connection, tx, tenant, site, ct);
+        var selection = Snapshot(prompts, targets);
+        var cadences = await AppCollectionStore.CadencesAsync(connection, tx, tenant, site, ct);
+        var coverBound = AppCollectionStore.CoverBoundFunc(key, zone, cadences);
+        var nominal = AppCycleRules.NominalUtc(key, zone);
+        var planned = await AppCollectionStore.PlanPairsAsync(connection, tx, tenant, site, selection, nominal, ct, coverBound, requeueCancelled: true);
+        if (planned.Skip is { } stopped)
+            return stopped.SkipCode is AutomaticMonitoringSelection.AlreadyCollectedCode or SelectionEmptyCode
+                ? Nothing("当前周期没有缺失的 App 组合，没有可补的组合。", [])
+                : Skipped(stopped.SkipCode!, stopped.SkipMessage ?? "未补采。");
+        var skipped = planned.Unavailable.Select(engine => new CollectionBackfillPlatformSkip(engine, PlatformUnavailableCode)).ToList();
+        // Pairs not due yet are never collected ahead of the schedule: a platform whose current cycle has not started (no due slot
+        // yet and no task of the cycle) is left out.
+        var tasks = (await AppCollectionStore.CycleTasksAsync(connection, tx, tenant, site, nominal, ct, coverBound))
+            .Select(task => task.Platform).ToHashSet(StringComparer.Ordinal);
+        var startedEngines = targets.Where(target => tasks.Contains(target.Value.Engine)
+                || AppCycleCalendar.CurrentCycleStart(target.Frequency, target.Anchor, now, zone) is not null)
+            .Select(target => target.Value.Engine).ToHashSet(StringComparer.Ordinal);
+        var pairs = planned.Pairs.Where(pair => startedEngines.Contains(planned.Targets[pair.TargetIndex].Engine)).ToArray();
+        var paused = await PausedPlatformsAsync(connection, tx, ct);
+        foreach (var engine in pairs.Select(pair => planned.Targets[pair.TargetIndex].Engine).Distinct(StringComparer.Ordinal).Where(paused.Contains))
+            skipped.Add(new(engine, CollectionCoverageCodes.AppPlatformPaused));
+        pairs = pairs.Where(pair => !paused.Contains(planned.Targets[pair.TargetIndex].Engine)).ToArray();
+        if (pairs.Length == 0)
+            return Nothing(skipped.Any(s => s.ReasonCode == CollectionCoverageCodes.AppPlatformPaused)
+                ? "缺失的 App 组合所在平台已暂停，没有可补的组合。" : "当前周期没有缺失的 App 组合，没有可补的组合。", skipped);
+
+        // Credits are reserved per check when leased; refuse only when not even one check can be paid for.
+        await using (var balance = Scoped(connection, tx, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant, site))
+        {
+            var value = await balance.ExecuteScalarAsync(ct);
+            var available = value is null or DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+            if (available < PromptMonitoringPricing.UnitPrice)
+                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, PromptMonitoringPricing.Estimate((long)pairs.Length), null, skipped,
+                    "CREDIT_INSUFFICIENT", $"余额不足，未补采：当前可用 {available:0.###} 积分，不足一次检测（{PromptMonitoringPricing.UnitPrice:0} 积分）。", false);
+        }
+
+        var frozen = InstantCollectionPlanner.BuildRun(pairs.Select(pair => new PromptTargetPair(pair.PromptId, pair.TargetKey)).ToArray(),
+            planned.Targets, 1);
+        var snapshot = JsonSerializer.SerializeToNode(frozen, Json)!.AsObject();
+        snapshot["backfill"] = new System.Text.Json.Nodes.JsonObject { ["keyHash"] = keyDigest, ["requeueCancelled"] = true };
+        var slotId = Guid.NewGuid();
+        await using (var insert = new MySqlCommand("""
+            INSERT INTO schedule_slots
+                (id, schedule_id, local_slot_key, selection_snapshot, run_id, missed_slots, created_at, status, skip_code, skip_message)
+            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@plan), @key, @selection, NULL, 0, @now, 'pending', NULL, NULL);
+            """, connection, tx))
+        {
+            insert.Parameters.AddWithValue("@id", slotId.ToString());
+            insert.Parameters.AddWithValue("@plan", app.Id.ToString());
+            insert.Parameters.AddWithValue("@key", key);
+            insert.Parameters.AddWithValue("@selection", snapshot.ToJsonString(Json));
+            insert.Parameters.AddWithValue("@now", now.UtcDateTime);
+            await insert.ExecuteNonQueryAsync(ct);
+        }
+        await tx.CommitAsync(ct);
+        // The deadline the Worker gives these tasks (CreateCycleRunAsync with the backfill marker): the end of the current cycle.
+        var deadlineOf = AppCollectionStore.DeadlineFunc(key, zone, cadences, backfill: true);
+        var deadline = pairs.Select(pair => deadlineOf(planned.Targets[pair.TargetIndex].Engine)).Max();
+        var credits = PromptMonitoringPricing.Estimate((long)pairs.Length);
+        return new(CollectionBackfillAppStatus.Queued, slotId, pairs.Length, credits, deadline, skipped, null,
+            $"已排入 App 补采：{pairs.Length} 个组合，约 {credits:0.###} 积分（领取时逐条预留），截止 {deadline:yyyy-MM-dd HH:mm} UTC。", false);
+
+        static CollectionBackfillAppResult Skipped(string code, string message)
+            => new(CollectionBackfillAppStatus.Skipped, null, 0, 0m, null, [], code, message, false);
+        static CollectionBackfillAppResult Nothing(string message, IReadOnlyList<CollectionBackfillPlatformSkip> platforms)
+            => new(CollectionBackfillAppStatus.NothingToBackfill, null, 0, 0m, null, platforms, CollectionCoverageCodes.NothingToBackfill, message, false);
+    }
+
+    // A backfill slot of the plan with the same key hash, reported as it stands (its pairs, its current status).
+    private static async Task<CollectionBackfillAppResult?> BackfillSlotAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant,
+        Guid site, Guid planId, string zoneId, string keyDigest, CancellationToken ct)
+    {
+        string id, status, slotKey, json;
+        string? skipCode, skipMessage;
+        await using (var query = new MySqlCommand("""
+            SELECT BIN_TO_UUID(id), status, skip_code, skip_message, local_slot_key, CAST(selection_snapshot AS CHAR) FROM schedule_slots
+            WHERE schedule_id = UUID_TO_BIN(@plan) AND JSON_UNQUOTE(JSON_EXTRACT(selection_snapshot, '$.backfill.keyHash')) = @hash
+            ORDER BY created_at, id LIMIT 1;
+            """, connection, tx))
+        {
+            query.Parameters.AddWithValue("@plan", planId.ToString());
+            query.Parameters.AddWithValue("@hash", keyDigest);
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) return null;
+            (id, status, skipCode, skipMessage, slotKey, json) = (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetString(4), reader.GetString(5));
+        }
+        var selection = JsonSerializer.Deserialize<CollectionScheduleSelection>(json, Json) ?? Empty;
+        var pairs = (int)MonitoringMatrix.CountChecks(selection);
+        var credits = PromptMonitoringPricing.Estimate((long)pairs);
+        if (status == "skipped")
+            return new(CollectionBackfillAppStatus.Skipped, Guid.Parse(id), pairs, credits, null, [], skipCode,
+                skipMessage ?? "同一幂等键的 App 补采时隙已被跳过。", true);
+        var zone = CollectionScheduleCalendar.ParseTimeZone(zoneId);
+        var deadlineOf = AppCollectionStore.DeadlineFunc(slotKey, zone, await AppCollectionStore.CadencesAsync(connection, tx, tenant, site, ct),
+            backfill: true);
+        DateTimeOffset? deadline = selection.Targets.Count == 0 ? null : selection.Targets.Select(target => deadlineOf(target.Engine)).Max();
+        return new(CollectionBackfillAppStatus.Queued, Guid.Parse(id), pairs, credits, deadline, [], null,
+            $"同一幂等键的 App 补采已排队：{pairs} 个组合，约 {credits:0.###} 积分。", true);
+    }
+
+    private static async Task<HashSet<string>> PausedPlatformsAsync(MySqlConnection connection, MySqlTransaction tx, CancellationToken ct)
+    {
+        var paused = new HashSet<string>(StringComparer.Ordinal);
+        await using var query = new MySqlCommand(
+            "SELECT platform_code FROM collector_app_platform_states WHERE paused_at IS NOT NULL;", connection, tx);
+        await using var reader = await query.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) paused.Add(reader.GetString(0));
+        return paused;
+    }
+
     private sealed record MainPlan(bool Enabled, string TimeZone);
 
     // Plain read: every caller either holds the site lock (which serializes schedule updates) or only needs the latest

@@ -223,3 +223,88 @@ Trellis `11-27-sec-manual-run-charging`。没有数据库迁移。状态（2026-
 - API 与 Worker 需要一起发布：计划时隙由 Worker 生成和处理。
 - 回滚：还原代码后重启 API 与 Worker。已经预占或扣除的积分不随代码回滚，需要时用积分发放接口人工调整。
 - 前端 `Jogeoai.web` 的类型尚未按新契约重新生成（`requestedBy` 的说明、`estimatedAmount` 有值、新的状态码）。
+
+## 10. 复核与一键补采
+
+> Trellis `12-07-collection-completeness-coverage`，2026-12-07。无迁移，状态：
+> - 源码、不连库的单测和隔离库 SQL 测试已完成（记录见任务的 `verification.md`）。
+> - 本机 5260 API 与 Worker 没有用这个构建重启。
+> - 真实 09:01 时隙、真实 App 设备和共享库都没有验证。
+
+### 复核：`GET /api/v1/sites/{siteId}/collection-coverage`
+
+所有成员可读（含查看者）。查看者响应里的 `estimatedBackfillCredits` 为 null，不是 0。只读，不加锁，不建计划。
+
+**API 渠道（`api`）**
+
+- 当天按主计划时区的品牌本地今天计算。没有主计划时 `state = not_started`，计数全为 0；计划暂停时照常计算，`state = paused`。品牌没有启用的 API 目标时，`api` 为 null。
+- 应采 = 启用提问 × 当天按频率到期的启用目标。规则与 09:01 主时隙相同：
+  - 套用提问平台范围；
+  - 去掉模型显示开关与渠道开关排除的目标；
+  - 目标的监控启用时刻须不晚于当天 09:01。
+  - 2次/天 一天按 1 次计。
+- 已生成 = 当天首轮、立即采集（含补采）、主计划和凌晨计划所建运行的检测。手动 `POST /visibility-runs` 和自定义计划不计入。
+- 每个组合只取一个状态，优先级从高到低：任一成功 → 已采；任一排队或进行中 → 进行中；检测全部失败 → `failed`，带最后一条检测的错误码；没有检测时分两种：
+  - 当天的采集还没开始（当天 09:01 主时隙未生成，也没有首轮运行）→ `not_yet_scheduled`，不算缺失；
+  - 否则 → `not_generated`。原因码取当天主时隙：跳过时为跳过码，已建运行但带说明码时为说明码，等待处理时为 `SLOT_PENDING`，其余为 `NOT_IN_SLOT`。
+
+**App 渠道（`app`）**
+
+- 按平台计算，周期起止与 App 采集状态接口相同。没有到期常规时隙、只有即时时隙任务时，取这些任务的最早创建时间与最晚截止。
+- 应采 = App 规划会产生的组合：去掉不通过 App 提问规则或被运营排除的提问（这些按原因计入 `excludedPrompts`），去掉没有启用入口的平台。
+- 本周期任务与覆盖判断用同一组条件。每个组合的状态：
+  - `succeeded` → 已采；
+  - `pending` → 进行中（含普通失败后等待重新领取）；
+  - `cancelled` → `failed`，带 `APP_NOT_COLLECTED_*`；
+  - 没有任务 → 平台周期还没开始时为 `not_yet_scheduled`，否则为 `not_generated`，原因码取最近一个 App 时隙的跳过码，没有时为 `NOT_IN_CYCLE`。
+- 上一周期记为未采集的检测数只放在 `lastCycleNotCollected` 里作参考，不进缺失清单。
+- 租户未开放 App 渠道、或品牌没有可见的 App 目标时，`app` 为 null。
+
+### 补采：`POST /api/v1/sites/{siteId}/collection-runs`
+
+- owner、admin、member 可调用；查看者返回 403 `CONTENT_FORBIDDEN`，在任何服务调用之前判定。
+- 必须带 `Idempotency-Key`：缺失返回 400 `IDEMPOTENCY_KEY_REQUIRED`，不足 8 个或超过 191 个字符返回 400 `INVALID_IDEMPOTENCY_KEY`。
+- 业务结果一律 200。渠道不适用时该渠道为 null。
+
+**幂等**
+
+- 服务端只保存 SHA-256(租户 + 键) 的前 32 位：API 运行的幂等键为 `prompt-backfill:{siteId}:{摘要}`，App 补采时隙快照里为 `backfill.keyHash`。
+- 同一个键对每个渠道最多建一轮运行或一个时隙，重放直接返回它（`replayed = true`）。上次因余额不足等原因没建成的渠道，重放时会重新判断。
+
+**API 渠道**，按以下顺序判断：
+
+1. 主计划不存在 → `MONITORING_NOT_STARTED`。补采不会自动开启监控。
+2. 主计划暂停 → `MONITORING_PAUSED`。
+3. 持品牌监控锁之后：
+   - 主计划或凌晨计划有未处理的时隙 → `SCHEDULED_SLOT_PENDING`（定时采集进行中）；
+   - 当天采集还没开始，或没有缺失 → `nothing_to_backfill`。
+4. 其余沿用立即采集的同日去重、Provider 预检（未配置的 Provider 或耗尽的 Cloro Key 池只剔除对应目标，什么都不剩时返回 `TARGET_UNAVAILABLE` / `CLORO_KEY_POOL_EXHAUSTED`）、每轮 1000 次上限和余额检查（`CREDIT_INSUFFICIENT` 带缺口）。
+
+建出的运行发起人与立即采集相同，之后的立即采集与补采按同日去重认它，不会再采一次。补采只在当天主时隙已生成（或当天已有首轮）且没有未处理的主 / 凌晨时隙时提交，所以不会与当天的主时隙重复；凌晨时隙本身不做逐组合去重（2次/天 本来每天采两次）。
+
+**App 渠道**，按以下顺序判断：
+
+1. 租户未开放 → 渠道为 null。
+2. 无 App 计划 → `MONITORING_NOT_STARTED`；计划暂停 → `MONITORING_PAUSED`。
+3. 最近一个时隙被 Worker 以 `APP_CHANNEL_NOT_OPEN` 跳过 → 同码。
+4. App 计划或 App 晚间计划（21:11）的常规时隙已到期、两者任一有未处理的时隙，或同一秒已有时隙 → `SCHEDULED_SLOT_PENDING`。
+5. 然后规划要补的组合：
+   - 只排本周期没有任务、或任务的检测已记为未采集（积分已释放）的组合；仍在排队的组合（含普通失败待重领）不动；
+   - 周期还没开始的平台不补；
+   - 暂停的平台不排队，列入 `skippedPlatforms`（`APP_PLATFORM_PAUSED`）；
+   - 没有组合 → `nothing_to_backfill`。
+6. 可用积分不足一次检测（10 积分）→ `CREDIT_INSUFFICIENT`。积分够一部分时照常排队：App 在领取时逐条预留，余额用完后剩余组合以 `APP_NOT_COLLECTED_CREDIT` 结束，不扣费。
+7. 通过后插入一个 App 即时时隙。补采任务的截止 = 本周期结束：该平台按当前频率与锚点、严格晚于补采时刻的下一个到期 App 时隙（09:11 / 21:11）。它不套用普通即时时隙「同一天的到期时隙再往后推一个」的规则，所以补采不会覆盖当天随后的常规时隙：
+   - 1天2次白天补采截止当晚 21:11，晚间时隙照常采这些组合；
+   - 1天1次在 09:11 前补采截止当天 09:11，当天 09:11 照常采。
+
+   离周期结束很近时补采可能来不及采，到截止以未采集结束（通常为 `APP_NOT_COLLECTED_CAPACITY`），预留的积分释放，不扣费。响应里的 `deadlineAt`（含重放）与复核的 `cycleEndsAt` 用同一规则。补采任务的 `fair_rank` 从 1 开始，与其他即时时隙相同。
+
+**日志**：每个渠道一条，Information（已提交、没有可补、暂停、未开始、定时采集进行中）或 Warning（其他原因跳过）。字段为租户、品牌、渠道、原因码、组合数、检测数、是否重放、键摘要前 8 位；不记提问正文和键原文。
+
+### 发布与回滚
+
+- **API 与 Worker 同版本发布，先停旧 Worker。**
+- 旧 Worker 处理补采时隙时会忽略 `backfill` 标记，按普通即时时隙处理：已记为未采集的组合仍算覆盖，最坏结果是以 `MONITORING_ALREADY_COLLECTED` 跳过，不建运行、不扣费（已用隔离库模拟验证）。
+- 回滚 = 回退 API 与 Worker 构建。已建的补采运行照常完成；已插入的补采时隙由旧 Worker 当作即时时隙处理。
+- 前端只重新生成了类型，页面没有改。

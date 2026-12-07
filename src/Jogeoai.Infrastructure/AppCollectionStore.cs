@@ -22,9 +22,13 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     /// <summary>Audit reason of a frozen prompt that is no longer enabled (or was archived) when its cycle run is created.</summary>
     internal const string PromptUnavailableReason = "PROMPT_UNAVAILABLE";
 
-    /// <summary>The due App slot being processed: its plan, its local slot key and the selection frozen at materialization.</summary>
+    /// <summary>
+    /// The due App slot being processed: its plan, its local slot key and the selection frozen at materialization.
+    /// <see cref="RequeueCancelled"/> is the backfill marker of the slot snapshot (<c>$.backfill.requeueCancelled</c>, written by
+    /// <see cref="AppMonitoringPlan.InsertBackfillSlotAsync"/>); false for every other slot.
+    /// </summary>
     internal sealed record CycleSlot(Guid TenantId, Guid SiteId, Guid ScheduleId, string LocalSlotKey, string TimeZone,
-        CollectionScheduleSelection Selection);
+        CollectionScheduleSelection Selection, bool RequeueCancelled = false);
 
     /// <summary>How the slot ends: completed with <see cref="RunId"/>, or skipped with a code and a message.</summary>
     internal sealed record CycleOutcome(Guid? RunId, string? SkipCode, string? SkipMessage, SlotRemovalCounts Removed = default);
@@ -71,10 +75,13 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
         // enabled reads as weekly without an anchor (slot + 7 days).
         var instant = AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
         var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct);
-        var deadlineOf = DeadlineFunc(slot.LocalSlotKey, zone, cadences);
+        // A backfill slot's tasks end with the current cycle (the platform's next due slot), never past a regular slot later the
+        // same day; its coverage bound stays the instant slot's, so a pair still queued by an earlier instant slot is not queued twice.
+        var deadlineOf = DeadlineFunc(slot.LocalSlotKey, zone, cadences, slot.RequeueCancelled);
         DateTimeOffset DeadlineOf(string engine) => deadlineOf(engine);
+        // A backfill slot also queues pairs whose check in this cycle was written off as not collected (its credit is released).
         var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct,
-            CoverBoundFunc(slot.LocalSlotKey, zone, cadences));
+            CoverBoundFunc(slot.LocalSlotKey, zone, cadences), slot.RequeueCancelled);
         if (plan.Skip is { } skipped) return skipped;
         var (targets, pairs, creationOrder, excluded, unavailable, brand) =
             (plan.Targets, plan.Pairs, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Brand!);
@@ -110,6 +117,13 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
                 UnavailablePlatforms = unavailable,
             },
         }, Web);
+        // Backfill runs carry $.app.backfill = true; every other run's audit stays byte-identical.
+        if (slot.RequeueCancelled)
+        {
+            var node = System.Text.Json.Nodes.JsonNode.Parse(audit)!;
+            node["app"]!["backfill"] = true;
+            audit = node.ToJsonString(Web);
+        }
         var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
         var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, ct);
         var removed = new SlotRemovalCounts(selection.Targets.Count - pairs.Select(p => p.TargetKey).Distinct().Count(),
@@ -231,7 +245,7 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
 
     // The enabled consumer_app entry of each platform (highest enabled version). collector_platforms.enabled is the web
     // channel's switch and is not read.
-    private static async Task<Dictionary<string, Guid>> EnabledEntriesAsync(MySqlConnection c, MySqlTransaction t, CancellationToken ct)
+    internal static async Task<Dictionary<string, Guid>> EnabledEntriesAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
     {
         var entries = new Dictionary<string, Guid>(StringComparer.Ordinal);
         foreach (var row in await QueryRowsAsync(c, t, """

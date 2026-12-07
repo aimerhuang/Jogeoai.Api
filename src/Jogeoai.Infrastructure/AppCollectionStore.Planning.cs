@@ -26,15 +26,59 @@ public sealed partial class AppCollectionStore
     /// operator exclusion produce no pair; nothing left → MONITORING_SELECTION_EMPTY;</item>
     /// <item>platforms without an enabled consumer_app entry produce no pair; nothing left → APP_PLATFORM_UNAVAILABLE;</item>
     /// <item>pairs already covered at <paramref name="coveredAtUtc"/> (<see cref="CoveredPairsAsync"/>, bounded per platform by
-    /// <paramref name="coverBound"/>) produce no pair; nothing left → MONITORING_ALREADY_COLLECTED.</item>
+    /// <paramref name="coverBound"/>) produce no pair; nothing left → MONITORING_ALREADY_COLLECTED. With
+    /// <paramref name="requeueCancelled"/> (backfill slots only) a task whose check is already cancelled (not collected) does not
+    /// cover its pair, so the pair is queued again under a new check.</item>
     /// </list>
     /// </summary>
     internal static async Task<PairPlan> PlanPairsAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid siteId,
         CollectionScheduleSelection selection, DateTimeOffset coveredAtUtc, CancellationToken ct,
-        Func<string, CoverWindow?>? coverBound = null)
+        Func<string, CoverWindow?>? coverBound = null, bool requeueCancelled = false)
+    {
+        PairPlan Stop(CycleOutcome outcome) => new([], [], [], [], [], [], [], null, outcome);
+        var inputs = await ReadPlanInputsAsync(c, t, tenantId, siteId, selection, ct);
+        if (inputs.Skip is { } stopped) return Stop(stopped);
+        var (targets, prompts, creationOrder, excluded, brand) = (inputs.Targets, inputs.Prompts, inputs.CreationOrder, inputs.Excluded, inputs.Brand);
+        var pairs = ExpandEligible(selection, inputs);
+        if (pairs.Length == 0)
+            return Stop(new(null, AppMonitoringPlan.SelectionEmptyCode, AppMonitoringPlan.SkipMessage(AppMonitoringPlan.SelectionEmptyCode)
+                + (excluded.Count == 0 ? "" : $"其中 {excluded.Count} 条提问不进入 App 渠道（{ReasonSummary(excluded)}）。")));
+
+        var entries = await EnabledEntriesAsync(c, t, ct);
+        var unavailable = pairs.Select(pair => targets[pair.TargetIndex].Engine).Distinct(StringComparer.Ordinal)
+            .Where(engine => !entries.ContainsKey(engine)).ToArray();
+        pairs = pairs.Where(pair => entries.ContainsKey(targets[pair.TargetIndex].Engine)).ToArray();
+        if (pairs.Length == 0) return Stop(Skip(AppMonitoringPlan.PlatformUnavailableCode));
+
+        var covered = await CoveredPairsAsync(c, t, tenantId, siteId, coveredAtUtc, ct, coverBound, requeueCancelled);
+        if (covered.Count > 0)
+        {
+            pairs = pairs.Where(pair => !covered.Contains((pair.PromptId, targets[pair.TargetIndex].Engine))).ToArray();
+            if (pairs.Length == 0) return Stop(Skip(AutomaticMonitoringSelection.AlreadyCollectedCode));
+        }
+        return new(targets, pairs, prompts, creationOrder, excluded, unavailable, entries, brand, null);
+    }
+
+    /// <summary>
+    /// The inputs <see cref="PlanPairsAsync"/> reads before expanding pairs: the frozen selection's known App platforms minus the
+    /// 057 / 060 exclusion, the brand settings row, the current rows of the frozen prompts (creation order) and the prompts that
+    /// do not enter the App channel with their reason. <see cref="Skip"/> is set for the early stops (more than 200 prompts,
+    /// nothing left to plan, no brand settings); the other members are then empty.
+    /// </summary>
+    internal sealed record PlanInputs(CloroVisibilityTarget[] Targets, Dictionary<Guid, string[]> Prompts, Guid[] CreationOrder,
+        List<(Guid PromptId, string Reason)> Excluded, string[]? Brand, CycleOutcome? Skip);
+
+    /// <summary>
+    /// Reads <see cref="PlanInputs"/> exactly as <see cref="PlanPairsAsync"/> does. With <paramref name="lockRows"/> (the planning
+    /// paths) the brand settings row and the prompt rows are read <c>FOR SHARE</c>; the read-only coverage passes false and reads
+    /// the same rows from its snapshot without a lock.
+    /// </summary>
+    internal static async Task<PlanInputs> ReadPlanInputsAsync(MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId,
+        CollectionScheduleSelection selection, CancellationToken ct, bool lockRows = true)
     {
         var (tenant, site) = (tenantId.ToString(), siteId.ToString());
-        PairPlan Stop(CycleOutcome outcome) => new([], [], [], [], [], [], [], null, outcome);
+        PlanInputs Stop(CycleOutcome outcome) => new([], [], [], [], null, outcome);
+        var share = lockRows ? " FOR SHARE" : "";
         if (selection.PromptIds.Count > MonitoringMatrix.MaxPrompts) return Stop(Skip(AppMonitoringPlan.TooLargeCode));
         // Only App targets of known platforms; anything else in a frozen App snapshot is ignored, never sent to an API run.
         var targets = selection.Targets
@@ -51,9 +95,9 @@ public sealed partial class AppCollectionStore
         if (!exclusion.IsEmpty) targets = targets.Where(target => !exclusion.IsExcluded(target)).ToArray();
         if (selection.PromptIds.Count == 0 || targets.Length == 0) return Stop(Skip(AppMonitoringPlan.SelectionEmptyCode));
 
-        var brand = await QuerySingleAsync(c, t, """
+        var brand = await QuerySingleAsync(c, t, $"""
             SELECT subject_config_version, target_config_version FROM site_brand_settings
-            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) FOR SHARE;
+            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site){share};
             """, ct, ("@tenant", tenant), ("@site", site));
         if (brand is null) return Stop(new(null, "RESOURCE_NOT_FOUND", "品牌配置不存在，App 时隙未提交。"));
 
@@ -70,8 +114,7 @@ public sealed partial class AppCollectionStore
             WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.id = UUID_TO_BIN(@site)
               AND p.archived_at IS NULL AND p.enabled = TRUE
               AND p.id IN ({string.Join(',', selection.PromptIds.Select((_, i) => $"UUID_TO_BIN(@p{i})"))})
-            ORDER BY p.created_at, p.id
-            FOR SHARE;
+            ORDER BY p.created_at, p.id{share};
             """, ct, parameters.ToArray());
         var prompts = rows.ToDictionary(row => Guid.Parse(row[0]));
         var creationOrder = rows.Select(row => Guid.Parse(row[0])).ToArray();
@@ -85,26 +128,18 @@ public sealed partial class AppCollectionStore
             var eligibility = AppPromptRules.Eligibility(row[1], operatorExcluded.Contains(id));
             if (!eligibility.Eligible) excluded.Add((id, eligibility.ReasonCode!));
         }
-        var rejected = excluded.Select(item => item.PromptId).ToHashSet();
-        var pairs = MonitoringMatrix.Expand(selection.PromptIds, targets, selection.PromptTargets)
+        return new(targets, prompts, creationOrder, excluded, brand, null);
+    }
+
+    /// <summary>
+    /// The frozen selection's prompt × platform pairs over <see cref="PlanInputs.Targets"/> (custom scopes never widened), without
+    /// the prompts in <see cref="PlanInputs.Excluded"/>; order: prompt input order × platform order.
+    /// </summary>
+    internal static MonitoringCheckPair[] ExpandEligible(CollectionScheduleSelection selection, PlanInputs inputs)
+    {
+        var rejected = inputs.Excluded.Select(item => item.PromptId).ToHashSet();
+        return MonitoringMatrix.Expand(selection.PromptIds, inputs.Targets, selection.PromptTargets)
             .Where(pair => !rejected.Contains(pair.PromptId)).ToArray();
-        if (pairs.Length == 0)
-            return Stop(new(null, AppMonitoringPlan.SelectionEmptyCode, AppMonitoringPlan.SkipMessage(AppMonitoringPlan.SelectionEmptyCode)
-                + (excluded.Count == 0 ? "" : $"其中 {excluded.Count} 条提问不进入 App 渠道（{ReasonSummary(excluded)}）。")));
-
-        var entries = await EnabledEntriesAsync(c, t, ct);
-        var unavailable = pairs.Select(pair => targets[pair.TargetIndex].Engine).Distinct(StringComparer.Ordinal)
-            .Where(engine => !entries.ContainsKey(engine)).ToArray();
-        pairs = pairs.Where(pair => entries.ContainsKey(targets[pair.TargetIndex].Engine)).ToArray();
-        if (pairs.Length == 0) return Stop(Skip(AppMonitoringPlan.PlatformUnavailableCode));
-
-        var covered = await CoveredPairsAsync(c, t, tenantId, siteId, coveredAtUtc, ct, coverBound);
-        if (covered.Count > 0)
-        {
-            pairs = pairs.Where(pair => !covered.Contains((pair.PromptId, targets[pair.TargetIndex].Engine))).ToArray();
-            if (pairs.Length == 0) return Stop(Skip(AutomaticMonitoringSelection.AlreadyCollectedCode));
-        }
-        return new(targets, pairs, prompts, creationOrder, excluded, unavailable, entries, brand, null);
     }
 
     /// <summary>
@@ -121,9 +156,59 @@ public sealed partial class AppCollectionStore
     /// (<see cref="AppCycleRules.CoverCreatedFromUtc"/>): a task left by an earlier cycle under the old frequency does not count
     /// even when its deadline happens to equal the bound (12-02: a weekly task queued 11-26 ending 12-03 09:11, the bound of a
     /// daily slot on 12-02, skipped that whole day as MONITORING_ALREADY_COLLECTED).
+    /// Only a backfill slot passes <paramref name="requeueCancelled"/> = true: a task whose check is cancelled (written off as not
+    /// collected, its credit item released) then no longer covers the pair. Every other caller leaves it false and gets exactly
+    /// the query above, status-blind.
     /// </summary>
     internal static async Task<HashSet<(Guid PromptId, string Platform)>> CoveredPairsAsync(MySqlConnection c, MySqlTransaction? t,
+        Guid tenantId, Guid siteId, DateTimeOffset atUtc, CancellationToken ct, Func<string, CoverWindow?>? coverBound = null,
+        bool requeueCancelled = false)
+    {
+        var (bound, parameters) = CycleTaskFilter(tenantId, siteId, atUtc, coverBound);
+        var open = requeueCancelled ? " AND chk.status <> 'cancelled'" : "";
+        return (await QueryRowsAsync(c, t, $"""
+                SELECT DISTINCT BIN_TO_UUID(chk.prompt_id), task.platform_code
+                FROM collector_tasks task JOIN visibility_checks chk ON chk.id = task.check_id
+                WHERE task.tenant_id = UUID_TO_BIN(@tenant) AND task.channel = @channel AND task.deadline_at > @at {bound}
+                  AND chk.tenant_id = UUID_TO_BIN(@tenant) AND chk.site_id = UUID_TO_BIN(@site) AND chk.prompt_id IS NOT NULL{open};
+                """, ct, parameters))
+            .Select(row => (Guid.Parse(row[0]), row[1])).ToHashSet();
+    }
+
+    /// <summary>One task of the current App cycle (<see cref="CycleTasksAsync"/>) with its check's state.</summary>
+    internal sealed record CycleTask(Guid PromptId, string Platform, string CheckStatus, string? ErrorCode, int FailureCount,
+        DateTimeOffset CreatedAt, DateTimeOffset DeadlineAt);
+
+    /// <summary>
+    /// The tasks <see cref="CoveredPairsAsync"/> counts as covering at <paramref name="atUtc"/> (same filter, same bound), one row per
+    /// task with its check status and error code, the task's failure count, creation time and deadline. Plain read, no lock.
+    /// </summary>
+    internal static async Task<IReadOnlyList<CycleTask>> CycleTasksAsync(MySqlConnection c, MySqlTransaction? t,
         Guid tenantId, Guid siteId, DateTimeOffset atUtc, CancellationToken ct, Func<string, CoverWindow?>? coverBound = null)
+    {
+        var (bound, parameters) = CycleTaskFilter(tenantId, siteId, atUtc, coverBound);
+        await using var command = new MySqlCommand($"""
+            SELECT BIN_TO_UUID(chk.prompt_id), task.platform_code, chk.status, chk.error_code, task.failure_count, task.created_at, task.deadline_at
+            FROM collector_tasks task JOIN visibility_checks chk ON chk.id = task.check_id
+            WHERE task.tenant_id = UUID_TO_BIN(@tenant) AND task.channel = @channel AND task.deadline_at > @at {bound}
+              AND chk.tenant_id = UUID_TO_BIN(@tenant) AND chk.site_id = UUID_TO_BIN(@site) AND chk.prompt_id IS NOT NULL;
+            """, c, t);
+        foreach (System.Runtime.CompilerServices.ITuple parameter in parameters)
+            command.Parameters.AddWithValue((string)parameter[0]!, parameter[1] ?? DBNull.Value);
+        var tasks = new List<CycleTask>();
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            tasks.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
+                Convert.ToInt32(reader.GetValue(4), CultureInfo.InvariantCulture),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(5), DateTimeKind.Utc)),
+                new DateTimeOffset(DateTime.SpecifyKind(reader.GetDateTime(6), DateTimeKind.Utc))));
+        return tasks;
+    }
+
+    // The task filter shared by CoveredPairsAsync and CycleTasksAsync: the parameters @tenant, @site, @channel, @at and, for each
+    // bounded platform, @p{i} / @d{i} / @c{i}, plus the bound clause appended after "task.deadline_at > @at".
+    private static (string Bound, object[] Parameters) CycleTaskFilter(Guid tenantId, Guid siteId, DateTimeOffset atUtc,
+        Func<string, CoverWindow?>? coverBound)
     {
         List<object> parameters = [("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
             ("@channel", AppChannelDefinition.CollectorChannel), ("@at", atUtc.UtcDateTime)];
@@ -143,13 +228,7 @@ public sealed partial class AppCollectionStore
                 parameters.Add(($"@c{i}", bounds[i].Window!.CreatedFrom.UtcDateTime));
             }
         }
-        return (await QueryRowsAsync(c, t, $"""
-                SELECT DISTINCT BIN_TO_UUID(chk.prompt_id), task.platform_code
-                FROM collector_tasks task JOIN visibility_checks chk ON chk.id = task.check_id
-                WHERE task.tenant_id = UUID_TO_BIN(@tenant) AND task.channel = @channel AND task.deadline_at > @at {bound}
-                  AND chk.tenant_id = UUID_TO_BIN(@tenant) AND chk.site_id = UUID_TO_BIN(@site) AND chk.prompt_id IS NOT NULL;
-                """, ct, parameters.ToArray()))
-            .Select(row => (Guid.Parse(row[0]), row[1])).ToHashSet();
+        return (bound, parameters.ToArray());
     }
 
     /// <summary>The frequency and anchor of one platform's App target.</summary>
@@ -171,11 +250,22 @@ public sealed partial class AppCollectionStore
     /// The deadline each platform's tasks get in the slot <paramref name="localSlotKey"/> (<see cref="AppCycleRules.SlotDeadlineUtc"/>):
     /// by the platform target's frequency and anchor; a platform without an enabled target reads as weekly without an anchor
     /// (slot + 7 days, the deadline every App task had before 11-30-monitoring-unified-frequency).
+    /// With <paramref name="backfill"/> (a backfill slot, task 12-07-collection-completeness-coverage) the deadline is the end of the
+    /// current cycle: the platform's next due App slot strictly after the slot's moment (<see cref="AppCycleRules.NextDueUtc"/>),
+    /// never the instant rule that also absorbs a due slot later the same day. The backfill's tasks therefore never cover that
+    /// regular slot (twice_daily: the 21:11 evening slot; daily before 09:11: today's 09:11 slot), which still collects its pairs.
+    /// Every other slot keeps <see cref="AppCycleRules.SlotDeadlineUtc"/>.
     /// </summary>
-    internal static Func<string, DateTimeOffset> DeadlineFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences)
-        => engine => cadences.TryGetValue(engine, out var cadence)
-            ? AppCycleRules.SlotDeadlineUtc(localSlotKey, cadence.Frequency, cadence.Anchor, zone)
-            : AppCycleRules.SlotDeadlineUtc(localSlotKey, AppChannelDefinition.DefaultFrequency, null, zone);
+    internal static Func<string, DateTimeOffset> DeadlineFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences,
+        bool backfill = false)
+        => engine =>
+        {
+            var (frequency, anchor) = cadences.TryGetValue(engine, out var cadence)
+                ? (cadence.Frequency, cadence.Anchor) : (AppChannelDefinition.DefaultFrequency, (DateOnly?)null);
+            return backfill
+                ? AppCycleRules.NextDueUtc(frequency, anchor, AppCycleRules.SlotLocal(localSlotKey), zone)
+                : AppCycleRules.SlotDeadlineUtc(localSlotKey, frequency, anchor, zone);
+        };
 
     /// <summary>
     /// The coverage bound of each platform in the slot <paramref name="localSlotKey"/> (<see cref="CoveredPairsAsync"/>): the

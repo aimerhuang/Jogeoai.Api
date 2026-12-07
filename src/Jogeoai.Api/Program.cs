@@ -77,6 +77,13 @@ builder.Services.AddSingleton<IAppAlertQuery, AppAlertQuery>();
 builder.Services.AddSingleton<IDailyReportSender, NotConfiguredDailyReportSender>();
 builder.Services.AddSingleton<IAppDailyReportStore, AppDailyReportStore>();
 builder.Services.AddSingleton<IPromptMonitoringService, PromptMonitoringService>();
+// 采集完成度复核与一键补采（GET collection-coverage / POST collection-runs）。显式传入每日监控服务：没有它补采的 API 部分为空。
+// 补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
+builder.Services.AddSingleton<ICollectionCoverageService>(services => new CollectionCoverageService(
+    services.GetRequiredService<MySqlDatabase>(),
+    services.GetRequiredService<Microsoft.Extensions.Options.IOptions<AppChannelOptions>>(),
+    services.GetRequiredService<IPromptMonitoringService>(),
+    services.GetService<ILogger<CollectionCoverageService>>()));
 builder.Services.AddSingleton<IAnalysisStore, AnalysisStore>();
 builder.Services.AddSingleton<IAnalyticsQueryStore, AnalyticsQueryStore>();
 // 口碑补录任务与情感事实（迁移 038）；缺表时口碑接口返回 503 REPUTATION_SCHEMA_NOT_MIGRATED，其余接口不受影响。

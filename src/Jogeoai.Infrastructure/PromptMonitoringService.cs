@@ -438,8 +438,148 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         catch (CollectorStoreException exception) { return InstantSkipped(exception.Code, exception.Message); }
     }
 
-    private async Task<InstantCollectionView?> CollectLockedAsync(Guid tenantId, Guid siteId, IReadOnlyList<InstantCollectionRequest> requests,
+    /// <inheritdoc />
+    public async Task<CollectionBackfillApiResult?> BackfillAsync(Guid tenantId, Guid siteId, string keyDigest,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(keyDigest);
+        await RequireBrand(tenantId, siteId, cancellationToken);
+        var runKey = CollectionCoverageRules.BackfillRunKey(siteId, keyDigest);
+        var pairs = 0;
+        CollectionBackfillApiResult? result;
+        try
+        {
+            result = await BackfillCoreAsync(tenantId, siteId, runKey, count => pairs = count, cancellationToken);
+        }
+        catch (CollectorStoreException exception) when (exception.StatusCode != 404)
+        {
+            result = BackfillSkipped(exception.Code, exception.Message);
+        }
+        if (result is null) return null;
+        var level = result.Status == CollectionBackfillApiStatus.Skipped && result.ReasonCode is not (CollectionCoverageCodes.MonitoringNotStarted
+            or "MONITORING_PAUSED" or CollectionCoverageCodes.ScheduledSlotPending) ? LogLevel.Warning : LogLevel.Information;
+        logger?.Log(level, "补采 渠道 {Channel} 租户 {TenantId} 品牌 {SiteId} 状态 {Status} 原因 {ReasonCode} 组合 {PairCount} 检测 {CheckCount} 重放 {Replayed} 键摘要 {KeyDigest}",
+            "api", tenantId, siteId, result.Status, result.ReasonCode, pairs, result.CheckCount, result.Replayed, keyDigest[..Math.Min(8, keyDigest.Length)]);
+        return result;
+    }
+
+    // The API backfill (design「补采 / API 渠道」). Null when the brand has no enabled API monitoring target.
+    private async Task<CollectionBackfillApiResult?> BackfillCoreAsync(Guid tenantId, Guid siteId, string runKey, Action<int> pairCount,
         CancellationToken ct)
+    {
+        // Replay first: a run under this key is returned as it is, without recomputing anything.
+        await using (var connection = database.CreateConnection())
+        {
+            await connection.OpenAsync(ct);
+            if (await BackfillRunAsync(connection, tenantId, runKey, ct) is { } existing) return BackfillReplayed(existing.RunId, existing.Checks);
+            if ((await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, ct)).Count == 0) return null;
+        }
+        // Never starts monitoring (no EnsureAsync): a brand without the main plan is reported, not set up.
+        var schedule = await FindSchedule(tenantId, siteId, ct);
+        if (schedule is null) return BackfillSkipped(CollectionCoverageCodes.MonitoringNotStarted, "品牌还没有开启每日监控，未补采。");
+        if (!schedule.Enabled) return BackfillSkipped("MONITORING_PAUSED", "品牌监控已暂停，未补采。");
+        var replayed = false;
+        var view = await CollectLockedAsync(tenantId, siteId, async (connection, _, token) =>
+        {
+            // Under the brand lock: a concurrent call with the same key has committed its run by now.
+            if (await BackfillRunAsync(connection, tenantId, runKey, token) is { } existing)
+            {
+                replayed = true;
+                return new([], InstantStarted(existing.RunId, existing.Checks));
+            }
+            // A materialized main / night slot that the Worker has not processed yet would collect the same pairs again.
+            if (await HasPendingMonitoringSlotAsync(connection, tenantId, siteId, token))
+                return new([], InstantSkipped(CollectionCoverageCodes.ScheduledSlotPending, "定时采集进行中，稍后再试。"));
+            var coverage = await CollectionCoverageService.ApiAsync(connection, null, tenantId, siteId, DateTimeOffset.UtcNow, token);
+            // Pairs not due yet today are never collected ahead of the schedule (user decision 2026-12-07).
+            if (coverage is not { Started: true })
+                return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "还没到今天的定时采集时间，没有可补的组合；到期的组合会由定时采集采集。"));
+            var missing = coverage.Classification.Missing;
+            if (missing.Count == 0)
+                return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "今天没有缺失的组合，没有可补的组合。"));
+            pairCount(missing.Count);
+            return new(missing.GroupBy(item => item.Pair.PromptId)
+                .Select(group => new InstantCollectionRequest(group.Key, group.Select(item => item.Pair.TargetKey).ToArray())).ToArray());
+        }, runKey, ct, "本次补采");
+        if (view is null) return BackfillSkipped(CollectionCoverageCodes.MonitoringNotStarted, "品牌还没有开启每日监控，未补采。");
+        if (replayed) return BackfillReplayed(view.RunId!.Value, view.CheckCount);
+        return view.Status switch
+        {
+            InstantCollectionStatus.Started => new(CollectionBackfillApiStatus.Started, view.RunId, view.CheckCount, view.EstimatedCredits, null,
+                (view.Message ?? "").Replace("已开始采集：", "已提交补采：", StringComparison.Ordinal), false),
+            InstantCollectionStatus.AlreadyCollected => new(CollectionBackfillApiStatus.NothingToBackfill, null, 0, 0m,
+                CollectionCoverageCodes.NothingToBackfill, "缺失的组合今天已有排队、进行中或成功的检测，没有可补的组合。", false),
+            _ when view.ReasonCode == CollectionCoverageCodes.NothingToBackfill => new(CollectionBackfillApiStatus.NothingToBackfill, null, 0, 0m,
+                view.ReasonCode, view.Message ?? "", false),
+            _ => new(CollectionBackfillApiStatus.Skipped, null, view.CheckCount, view.EstimatedCredits, view.ReasonCode,
+                BackfillMessage(view), false, view.Shortfall),
+        };
+    }
+
+    private static CollectionBackfillApiResult BackfillReplayed(Guid runId, int checks)
+    {
+        var credits = PromptMonitoringPricing.Estimate((long)checks);
+        return new(CollectionBackfillApiStatus.Started, runId, checks, credits, null,
+            $"同一幂等键的补采已提交：{checks} 次检测，约 {credits:0.###} 积分。", true);
+    }
+
+    private static CollectionBackfillApiResult BackfillSkipped(string code, string message)
+        => new(CollectionBackfillApiStatus.Skipped, null, 0, 0m, code, message, false);
+
+    // The instant texts speak of 立即采集 and the next slot; the backfill reports its own wording for the codes it can meet.
+    private static string BackfillMessage(InstantCollectionView view) => view.ReasonCode switch
+    {
+        "CREDIT_INSUFFICIENT" => $"余额不足，未补采：本次需要 {view.EstimatedCredits:0.###} 积分，还差 {view.Shortfall ?? 0m:0.###} 积分。",
+        "MONITORING_TOO_LARGE" => "本次补采超过每轮 1000 次检测的上限，未补采。",
+        "MONITORING_BUSY" => "品牌监控正在初始化或提交采集，本次未补采，请稍后再试。",
+        "MONITORING_PAUSED" => "品牌监控已暂停，未补采。",
+        "MONITORING_TARGETS_REQUIRED" => "缺失的组合当前没有可采集的提问或模型（已停用或已移出平台范围），未补采。",
+        _ => view.Message ?? "未补采。",
+    };
+
+    private static async Task<(Guid RunId, int Checks)?> BackfillRunAsync(MySqlConnection connection, Guid tenantId, string runKey, CancellationToken ct)
+    {
+        await using var query = new MySqlCommand("""
+            SELECT BIN_TO_UUID(id), total_checks FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key = @key;
+            """, connection);
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        query.Parameters.AddWithValue("@key", runKey);
+        await using var reader = await query.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        return (Guid.Parse(reader.GetString(0)), Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture));
+    }
+
+    private static async Task<bool> HasPendingMonitoringSlotAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
+    {
+        await using var query = new MySqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM schedule_slots s JOIN collection_schedules p ON p.id = s.schedule_id
+              WHERE p.tenant_id = UUID_TO_BIN(@tenant) AND p.site_id = UUID_TO_BIN(@site) AND p.name IN (@main, @night) AND s.status = 'pending');
+            """, connection);
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        query.Parameters.AddWithValue("@site", siteId.ToString());
+        query.Parameters.AddWithValue("@main", PromptMonitoringIdentity.ScheduleName);
+        query.Parameters.AddWithValue("@night", PromptMonitoringIdentity.NightScheduleName);
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) == 1;
+    }
+
+    // Instant collection: the given requests, the numbered InstantRunKey. Behaviour, key and dedup are those of the shared core below.
+    private Task<InstantCollectionView?> CollectLockedAsync(Guid tenantId, Guid siteId, IReadOnlyList<InstantCollectionRequest> requests,
+        CancellationToken ct)
+        => CollectLockedAsync(tenantId, siteId, (_, _, _) => Task.FromResult(new LockedRequests(requests)), null, ct);
+
+    /// <summary>
+    /// What a caller of the shared core decides once the brand lock is held and the plan is known to be enabled: the requests to
+    /// plan, or a <see cref="Result"/> returned as it is (nothing is planned or created).
+    /// </summary>
+    private sealed record LockedRequests(IReadOnlyList<InstantCollectionRequest> Requests, InstantCollectionView? Result = null);
+
+    // Shared core of the instant collection and the API backfill. Under the brand lock: re-read the plan, ask underLock for the
+    // requests, then plan them (enabled prompts × enabled, non-excluded cells), drop pairs already live or succeeded today, pre-flight
+    // the providers, check the 1000-check limit and create one charged run with requested_by InstantRequestedBy. runKey null: the
+    // instant InstantRunKey with its numbered retries; otherwise that exact key (the backfill's).
+    private async Task<InstantCollectionView?> CollectLockedAsync(Guid tenantId, Guid siteId,
+        Func<MySqlConnection, CollectionScheduleView, CancellationToken, Task<LockedRequests>> underLock, string? runKey,
+        CancellationToken ct, string subject = "本次立即采集")
     {
         // Same named lock as EnsureAsync and the slot worker: plan creation, slot runs and instant runs of one brand are serialized.
         await using var connection = database.CreateConnection();
@@ -458,6 +598,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             var schedule = await FindSchedule(tenantId, siteId, ct);
             if (schedule is null) return null;
             if (!schedule.Enabled) return InstantPaused();
+            var locked = await underLock(connection, schedule, ct);
+            if (locked.Result is not null) return locked.Result;
+            var requests = locked.Requests;
             // Enabled prompts with their scope and every enabled monitoring cell; no frequency filter (instant ignores due dates).
             var prompts = await AutomaticMonitoringSelection.Prompts(connection, null, tenantId, siteId, ct);
             // 057 / 060: models disabled system-wide and closed channels are never collected instantly (uncached read, like the slot).
@@ -486,7 +629,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // Filter before deriving the run key, check count and reservation. The plan keeps its full membership.
             var sampleCount = Math.Clamp(schedule.Selection.SampleCount, 1, 10);
             var selection = InstantCollectionPlanner.BuildRun(remaining, targets, sampleCount);
-            var preflight = await CollectionScheduleStore.PreflightAsync(selection, keyPool, providerSettings, ct, "本次立即采集");
+            var preflight = await CollectionScheduleStore.PreflightAsync(selection, keyPool, providerSettings, ct, subject);
             if (preflight.Skip is { } unavailable)
             {
                 if (unavailable.Code != "TARGET_UNAVAILABLE") return InstantSkipped(unavailable.Code, unavailable.Message);
@@ -509,8 +652,13 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (checks > MonitoringMatrix.MaxChecks)
                 return InstantSkipped("MONITORING_TOO_LARGE", "本次立即采集超过每轮 1000 次检测的上限，未立即采集。", checks, estimated);
 
-            var baseKey = PromptMonitoringIdentity.InstantRunKey(siteId, localDate, remaining, sampleCount);
             CreateCloroVisibilityRunCommand? command = null;
+            // The backfill's own key: one run per idempotency key. Its caller looked the key up under this lock already.
+            if (runKey is not null)
+                command = new CreateCloroVisibilityRunCommand(tenantId, siteId, selection.PromptIds, selection.Targets, runKey,
+                    PromptMonitoringIdentity.InstantRequestedBy(siteId), sampleCount, RequireEnabledTargets: true, ChargeMonitoringCredits: true,
+                    PromptTargetKeys: selection.PromptTargets);
+            var baseKey = PromptMonitoringIdentity.InstantRunKey(siteId, localDate, remaining, sampleCount);
             for (var attempt = 1; attempt <= MaxInstantKeyAttempts && command is null; attempt++)
             {
                 // Dedup already removed live and succeeded pairs, so an existing run under this key only holds failed checks:

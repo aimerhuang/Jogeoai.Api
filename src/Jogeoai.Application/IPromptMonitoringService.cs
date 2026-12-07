@@ -59,4 +59,19 @@ public interface IPromptMonitoringService
     /// <param name="siteId">品牌标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task SyncAppPlanAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => Task.CompletedTask;
+
+    /// <summary>
+    /// API 渠道的一键补采：对品牌今天失败（检测都已失败）与未生成（采集已开始但没有检测）的「提问 × 模型」建立一轮按每日监控计费的运行，
+    /// 发起人与立即采集相同，之后的定时采集、立即采集都按同日去重认它，不会再采一次。还没到采集时间的组合不补。
+    /// 同一个幂等键摘要最多建立一轮运行，再次调用直接返回它（不重新计算）。不会自动开启监控（没有主计划时返回 MONITORING_NOT_STARTED），
+    /// 主计划或凌晨计划有未处理的时隙时返回 SCHEDULED_SLOT_PENDING；其余沿用立即采集的同日去重、Provider 预检、每轮 1000 次上限与余额检查。
+    /// 业务原因不抛异常，而是返回 skipped 结果；品牌没有启用的 API 监控目标时返回 null（渠道不适用）。
+    /// </summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="siteId">品牌标识。</param>
+    /// <param name="keyDigest">幂等键摘要（<see cref="CollectionCoverageRules.BackfillKeyDigest"/>）；不传幂等键原文。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <exception cref="CollectorStoreException">品牌不存在或已归档时为 404 RESOURCE_NOT_FOUND。</exception>
+    Task<CollectionBackfillApiResult?> BackfillAsync(Guid tenantId, Guid siteId, string keyDigest, CancellationToken cancellationToken = default)
+        => Task.FromResult<CollectionBackfillApiResult?>(null);
 }
