@@ -38,26 +38,39 @@ export const deviceSchema = z
     index: z.int().nonnegative(),
     instanceUuid: z.string().regex(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/iu),
     browserPackage: z.literal("com.android.browser"),
-    bindings: z.array(bindingSchema).min(1),
+    // Left out: the node takes this device's bindings from the control plane.
+    bindings: z.array(bindingSchema).min(1).optional(),
   })
   .strict();
+// A control plane a node may talk to: HTTPS, or HTTP on this computer.
+export const apiOrigin = z.url().refine((s) => {
+  // The refinement also runs on a value that is not a URL at all.
+  if (!URL.canParse(s)) return false;
+  const u = new URL(s);
+  return (
+    (u.protocol === "https:" ||
+      (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) &&
+    !controlPlaneUrlProblem(s) &&
+    u.pathname === "/"
+  );
+});
 export const configSchema = z
   .object({
-    api: z.url().refine((s) => {
-      const u = new URL(s);
-      return (
-        (u.protocol === "https:" ||
-          (u.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(u.hostname))) &&
-        !controlPlaneUrlProblem(s) &&
-        u.pathname === "/"
-      );
-    }),
-    nodeId: id,
+    // Both left out: the identity stored by `collector:android-web:activate` is used.
+    api: apiOrigin.optional(),
+    nodeId: id.optional(),
+    // Reviewed contracts as <platformCode>.json, for devices that declare no bindings.
+    contractDir: z.string().min(1).optional(),
     adb: z.string().min(1),
     ldconsole: z.string().min(1),
     vmRoot: z.string().min(1),
     spool: z.string().min(1),
     diagnosticScreenshots: z.boolean().optional(),
+    // How page reads are sent over the forwarded DevTools link. Default "auto": timed once per
+    // device, then together or one by one, whichever that link answers sooner.
+    pageReads: z.enum(["auto", "sequential", "together"]).optional(),
+    // Pause after each binding before the next one of the same device is looked at.
+    bindingIntervalMs: z.int().min(500).max(60_000).optional(),
     devices: z.array(deviceSchema).min(1),
   })
   .strict()
@@ -67,13 +80,55 @@ export const configSchema = z
         c.devices.map((d) => d.deviceId),
         c.devices.map((d) => d.index),
         c.devices.map((d) => d.instanceUuid.toLowerCase()),
-        c.devices.flatMap((d) => d.bindings.map((b) => b.bindingId.toLowerCase())),
+        c.devices.flatMap((d) => (d.bindings ?? []).map((b) => b.bindingId.toLowerCase())),
       ].every((keys) => new Set<string | number>(keys).size === keys.length),
     "duplicate device or binding",
+  )
+  .refine(
+    (c) => c.contractDir !== undefined || c.devices.every((d) => d.bindings),
+    "contractDir is required by a device without bindings",
   );
-export type Config = z.infer<typeof configSchema>;
-export type Device = z.infer<typeof deviceSchema>;
-export type Binding = z.infer<typeof bindingSchema>;
+export type ConfigFile = z.infer<typeof configSchema>;
+// `enabled` is known only for a binding read from the control plane.
+export type Binding = z.infer<typeof bindingSchema> & { enabled?: boolean };
+// `synced`: no bindings were declared, the node keeps them in step with the control plane.
+export type Device = Omit<z.infer<typeof deviceSchema>, "bindings"> & {
+  bindings: Binding[];
+  synced?: boolean;
+};
+// The configuration a node runs with: the file plus the identity it was started under.
+export type Config = Omit<ConfigFile, "api" | "nodeId" | "devices"> & {
+  api: string;
+  nodeId: string;
+  devices: Device[];
+};
+export const resolveConfig = (
+  file: ConfigFile,
+  identity: Pick<Config, "api" | "nodeId">,
+): Config => ({
+  ...file,
+  api: identity.api,
+  nodeId: identity.nodeId,
+  devices: file.devices.map((d) => ({
+    ...d,
+    bindings: d.bindings ?? [],
+    synced: d.bindings === undefined,
+  })),
+});
+// Every web binding the control plane holds for this node, paused ones included.
+export const nodeBindingsSchema = z.object({
+  bindings: z.array(
+    z.object({
+      bindingId: z.uuid(),
+      tenantId: z.uuid(),
+      siteId: z.uuid(),
+      deviceId: z.string(),
+      platformCode: z.string(),
+      enabled: z.boolean(),
+    }),
+  ),
+});
+export type NodeBinding = z.infer<typeof nodeBindingsSchema>["bindings"][number];
 const selector = z.string().min(1).max(500);
 export const contractSchema = z
   .object({

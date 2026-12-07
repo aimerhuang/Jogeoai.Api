@@ -5,7 +5,7 @@ import {
   type CompletedSources,
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
   publicCitations,
 } from "./consumer-web.ts";
 import { CollectorError } from "../platform-adapter.ts";
@@ -19,10 +19,7 @@ export const pageContractSchema = sharedSchema.extend({
   samplingMode: z.literal("default_conversation"),
 });
 export type DoubaoPageContract = z.infer<typeof pageContractSchema>;
-export async function loadPageContract(path: string | undefined) {
-  const contract = await loadContract(path, pageContractSchema);
-  return contract ? pageContractSchema.parse(contract) : undefined;
-}
+export const loadPageContract = contractLoader(pageContractSchema);
 export class DoubaoAdapter extends ConsumerWebAdapter {
   constructor(
     page: Page,

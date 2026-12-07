@@ -392,31 +392,27 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var result = await SubmitWebResultAsync(connection, transaction, command, false, cancellationToken);
+        var result = await SubmitWebResultAsync(connection, transaction, command, null, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
     /// <summary>在调用方事务内按执行方式核对租约、幂等写入回答，并登记分析到达。</summary>
     internal static async Task<CollectorResultResponse> SubmitWebResultAsync(MySqlConnection connection, MySqlTransaction transaction,
-        CollectorResultCommand command, bool androidBrowser, CancellationToken cancellationToken)
+        CollectorResultCommand command, bool? androidAttemptCurrent, CancellationToken cancellationToken)
     {
-        command = ValidateResultCommand(command);
+        bool androidBrowser = androidAttemptCurrent.HasValue;
+        command = ValidateResultCommand(command, androidBrowser);
         if (androidBrowser && command.SourceStatus is not ("complete" or "empty" or "not_exposed" or "partial" or "unreadable"))
             throw new CollectorStoreException("INVALID_RESULT", "安卓网页结果必须标明来源读取状态。", 400);
         if (androidBrowser)
             command = command with { Citations = command.Citations.Select((citation, index) =>
                 citation.Position > 0 ? citation : citation with { Position = index + 1 }).ToArray() };
         // 安卓结果按尝试归属判定，不看短租约：已登记意图的尝试在执行截止前不会被其他设备领取，
-        // 短租约到期只说明心跳中断。持有者、租约版本和任务状态在下方另行核对。
-        var liveAndroidAttempt = androidBrowser ? """
-            EXISTS (SELECT 1 FROM collector_android_web_attempts a
-                WHERE a.task_id=collector_tasks.id AND a.lease_version=collector_tasks.lease_version
-                  AND a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6) AND a.intent_at IS NOT NULL)
-            """ : "1";
+        // 短租约到期只说明心跳中断。尝试归属由调用方在同一事务内核对后传入，持有者、租约版本和任务状态在下方另行核对。
         var task = await QuerySingleAsync(connection, transaction, $"""
             SELECT BIN_TO_UUID(id), BIN_TO_UUID(check_id), status, lease_owner, lease_version, lease_until, region,
-                   BIN_TO_UUID(lease_session_profile_id), {liveAndroidAttempt}
+                   BIN_TO_UUID(lease_session_profile_id)
             FROM collector_tasks WHERE id = UUID_TO_BIN(@id) AND tenant_id = UUID_TO_BIN(@tenant_id)
                 AND channel = 'consumer_web' AND {(androidBrowser ? "" : "NOT ")}{AndroidRunTask} FOR UPDATE;
             """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()));
@@ -443,7 +439,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         var stale = !string.Equals(task[3], command.NodeId, StringComparison.Ordinal)
             || int.Parse(task[4]) != command.LeaseVersion
             // MySQL 返回的 lease_until 是不带时区的 UTC 字符串；不能用 ToUniversalTime()（会按本机时区再减 8 小时，把有效租约误判为过期）。
-            || (androidBrowser ? !CollectorSessionDispatch.ParseBool(task[8])
+            || (androidAttemptCurrent is bool current ? !current
                 : DateTime.SpecifyKind(DateTime.Parse(task[5], System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc) <= DateTime.UtcNow)
             || !string.Equals(task[2], "leased", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(task[2], "collecting", StringComparison.OrdinalIgnoreCase);
@@ -701,7 +697,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
     }
 
     /// <summary>校验结果提交并返回规范化后的命令：标题去除首尾空白、空白标题视为 null，关键词去除首尾空白。</summary>
-    internal static CollectorResultCommand ValidateResultCommand(CollectorResultCommand command)
+    internal static CollectorResultCommand ValidateResultCommand(CollectorResultCommand command, bool androidBrowser = false)
     {
         if (command.TaskId == Guid.Empty || string.IsNullOrWhiteSpace(command.NodeId) || string.IsNullOrWhiteSpace(command.AnswerText)
             || command.Citations is null)
@@ -737,9 +733,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             || (status == "available") != (queries is { Length: > 0 }) || (status == "empty" && queries is null)))
             throw new CollectorStoreException("INVALID_RESULT", "Query availability must match the reported search queries.", 400);
         // 页面显示的来源数只需覆盖最终会入库的链接：无效、内网或超长链接在写入时被丢弃，不计入下限，避免整条样本被拒。
-        // 安卓网页已标明 partial 或 unreadable 时，声明数与读到的链接数都只是观测值，两者按原样保存，不再要求前者覆盖后者。
-        var observedOnly = command.SourceStatus is "partial" or "unreadable";
-        if (command.ReportedCitationCount is { } count && (count < 0 || !observedOnly && count < citations
+        // 安卓页面只读到部分来源时，声明数和可保存的链接数分别保留。
+        var partialSources = androidBrowser && command.SourceStatus is ("partial" or "unreadable");
+        if (command.ReportedCitationCount is { } count && (count < 0 || !partialSources && count < citations
                 .Select(c => NormalizeUrl(c.Url)?.Url).OfType<string>().Distinct(StringComparer.Ordinal).Count()))
             throw new CollectorStoreException("INVALID_RESULT", "The reported citation count must cover the submitted sources.", 400);
         return command with { Citations = citations, SearchQueries = queries };

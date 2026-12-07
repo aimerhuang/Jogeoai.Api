@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as wait } from "node:timers/promises";
 import { z } from "zod";
@@ -23,13 +24,16 @@ import {
   ownedTarget,
   sitePages,
   assertForeground,
+  foregroundPages,
+  amStart,
   type Identity,
 } from "./device.ts";
 import { waitForReadyPage, prepare, assertPrepared, readAnswer } from "./page.ts";
 import { WebApi, WebApiError } from "./api.ts";
 import { Journal, type State } from "./journal.ts";
-import { upload } from "./receipt.ts";
+import { endedReceipt, upload } from "./receipt.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
+import { choosePageReads } from "../concurrent-reads.ts";
 
 const expectedCodes = [
   "login_required",
@@ -57,7 +61,16 @@ function code(e: unknown, fallback: string) {
     return "browser_unavailable";
   return e instanceof Error && expectedCodes.includes(e.message) ? e.message : fallback;
 }
-const disposition = (v: unknown) => z.object({ disposition: z.string() }).parse(v).disposition;
+const receipt = z.object({ disposition: z.string() });
+const heartbeatReceipt = z.object({
+  disposition: z.literal("accepted"),
+  leaseUntil: z.iso.datetime({ offset: true }),
+});
+const failureReceipt = z.object({
+  disposition: z.enum(["accepted", "duplicate"]),
+  attemptEnded: z.boolean().nullish(),
+});
+const disposition = (v: unknown) => receipt.parse(v).disposition;
 type Services = { api: WebApi; journal: Journal; config: Config; diagnostics?: LocalDiagnostics };
 type Session = Awaited<ReturnType<typeof connectDevice>>;
 // Only a new conversation-specific path can identify the same conversation after a WebView restart.
@@ -75,9 +88,7 @@ export function conversationHash(url: string, entry: string, initialHash?: strin
 }
 async function visiblePage(session: Session, entry: string) {
   for (let i = 0; i < 15; i++) {
-    const found: Page[] = [];
-    for (const page of sitePages(session.context.pages(), entry))
-      if (await page.evaluate("document.visibilityState === 'visible'")) found.push(page);
+    const found = await foregroundPages(sitePages(session.context.pages(), entry));
     if (found.length === 1) return found[0]!;
     await wait(200);
   }
@@ -85,17 +96,7 @@ async function visiblePage(session: Session, entry: string) {
 }
 async function startPage(id: Identity, device: Device, b: Binding, session: Session) {
   const entry = sites[b.platformCode];
-  await id.adb(
-    "shell",
-    "am",
-    "start",
-    "-a",
-    "android.intent.action.VIEW",
-    "-d",
-    entry,
-    "-p",
-    device.browserPackage,
-  );
+  await amStart(id, device.browserPackage, "-a", "android.intent.action.VIEW", "-d", entry);
   const page = await visiblePage(session, entry);
   await page.waitForLoadState("domcontentloaded", { timeout: 8000 });
   await assertForeground(id, device, page, entry);
@@ -110,12 +111,7 @@ async function finishBeforeClick(api: WebApi, journal: Journal, task: Lease) {
       sendState: "not_sent",
       clickObserved: false,
     });
-    if (
-      !z
-        .object({ disposition: z.enum(["accepted", "duplicate"]), attemptEnded: z.literal(true) })
-        .safeParse(ack).success
-    )
-      throw new Error("receipt_unverified");
+    if (!endedReceipt.safeParse(ack).success) throw new Error("receipt_unverified");
   } catch (error) {
     const expiredLease =
       error instanceof WebApiError &&
@@ -164,9 +160,7 @@ export async function runLease(
   const reportSent = () => {
     if (sentAcknowledged || sentRequest || Date.now() < nextSentAttempt) return;
     sentRequest = (async () => {
-      const ack = z
-        .object({ disposition: z.string() })
-        .safeParse(await api.task(task, "sent", {}, sentSignal));
+      const ack = receipt.safeParse(await api.task(task, "sent", {}, sentSignal));
       if (!ack.success) throw new WebApiError();
       if (!["accepted", "duplicate"].includes(ack.data.disposition)) throw new Error("stale_lease");
       sentAcknowledged = true;
@@ -193,15 +187,10 @@ export async function runLease(
         { leaseSeconds: 180, clickObserved: state?.clicked === true },
         signal,
       );
-      const disposition = z.object({ disposition: z.string() }).safeParse(raw);
-      if (disposition.success && disposition.data.disposition !== "accepted")
+      const answered = receipt.safeParse(raw);
+      if (answered.success && answered.data.disposition !== "accepted")
         throw new Error("stale_lease");
-      const ack = z
-        .object({
-          disposition: z.literal("accepted"),
-          leaseUntil: z.iso.datetime({ offset: true }),
-        })
-        .safeParse(raw);
+      const ack = heartbeatReceipt.safeParse(raw);
       if (!ack.success) throw new WebApiError();
       leaseUntil = Date.parse(ack.data.leaseUntil);
     })()
@@ -356,18 +345,18 @@ export async function runLease(
                 : "contract_invalid",
           );
     const reason = failure === "browser_unavailable" && state?.intent ? "send_unknown" : failure;
-    const failureReceipt = await api.task(task, "fail", {
-      code: reason,
-      phase,
-      clickObserved: state?.clicked === true,
-      sendState: state?.sent ? "sent" : state?.intent || task.recoveryOnly ? "unknown" : "not_sent",
-    });
-    const failureAck = z
-      .object({
-        disposition: z.enum(["accepted", "duplicate"]),
-        attemptEnded: z.boolean().nullish(),
-      })
-      .parse(failureReceipt);
+    const failureAck = failureReceipt.parse(
+      await api.task(task, "fail", {
+        code: reason,
+        phase,
+        clickObserved: state?.clicked === true,
+        sendState: state?.sent
+          ? "sent"
+          : state?.intent || task.recoveryOnly
+            ? "unknown"
+            : "not_sent",
+      }),
+    );
     if (state && failureAck.attemptEnded === true) await journal.clear(task);
     if (sv.diagnostics?.enabled && page && !page.isClosed()) {
       const failedPage = page;
@@ -455,6 +444,7 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     }
     await startBrowserIfStopped(id, d);
     session = await connectDevice(id, d);
+    await choosePageReads(session.context, id.serial, config.pageReads);
     if (!saved?.intent) {
       const pages = sitePages(session.context.pages(), sites[b.platformCode]);
       if (!pages.length) {
@@ -462,10 +452,7 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
         await wait(800);
       }
       // A healthy background tab cannot clear a blocker on the foreground site.
-      const front: Page[] = [];
-      for (const candidate of pages)
-        if (await candidate.evaluate("document.visibilityState === 'visible'"))
-          front.push(candidate);
+      const front = await foregroundPages(pages);
       const candidates = front.length ? front : pages;
       for (const p of candidates) await waitForReadyPage(p, c);
     }
@@ -518,6 +505,104 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     }
   }
 }
+// Between two bindings of one device. Each binding costs a probe and a lease request, and the
+// device's foreground lock is free only during this pause: the native App node retries that
+// lock once a second, so the pause stays at least that long by default.
+const BINDING_INTERVAL_MS = 1000;
+// How often a device that declares no bindings re-reads them, and how soon after a failed read.
+const BINDING_SYNC_MS = 60_000;
+const BINDING_SYNC_RETRY_MS = 15_000;
+// A device with nothing to visit looks again after this long.
+const IDLE_MS = 15_000;
+// Devices that declare no bindings take them from the control plane, so a binding an
+// administrator registers, pauses or resumes reaches the host without editing its configuration.
+// A failed read keeps the bindings of the last successful one.
+export function bindingSync(config: Config, api: Pick<WebApi, "bindings">) {
+  const devices = config.devices.filter((d) => d.synced);
+  const reported = new Map<string, string>();
+  const report = (key: string, value: string, line: Record<string, unknown>) => {
+    if (reported.get(key) === value) return;
+    reported.set(key, value);
+    console.log(JSON.stringify(line));
+  };
+  let next = 0,
+    running: Promise<void> | undefined;
+  return (signal?: AbortSignal): Promise<void> => {
+    if (running) return running;
+    if (!devices.length || Date.now() < next) return Promise.resolve();
+    return (running = (async () => {
+      try {
+        const all = await api.bindings(signal);
+        const declared = new Set(config.devices.map((d) => d.deviceId));
+        for (const b of all)
+          if (!declared.has(b.deviceId))
+            report("device/" + b.deviceId, "", {
+              device: b.deviceId,
+              event: "android_web_device_undeclared",
+            });
+        for (const d of devices) {
+          const bindings: Binding[] = [];
+          for (const b of all) {
+            if (b.deviceId !== d.deviceId) continue;
+            if (!Object.hasOwn(sites, b.platformCode)) {
+              report("platform/" + b.platformCode, "", {
+                platform: b.platformCode,
+                event: "android_web_platform_unsupported",
+              });
+              continue;
+            }
+            const platformCode = b.platformCode as Binding["platformCode"];
+            bindings.push({
+              bindingId: b.bindingId,
+              tenantId: b.tenantId,
+              siteId: b.siteId,
+              platformCode,
+              contract: join(config.contractDir ?? "", platformCode + ".json"),
+              enabled: b.enabled,
+            });
+          }
+          d.bindings = bindings;
+          report(
+            "bindings/" + d.deviceId,
+            bindings.map((b) => b.bindingId + (b.enabled ? "+" : "-")).join(),
+            {
+              device: d.deviceId,
+              event: "android_web_bindings",
+              enabled: bindings.filter((b) => b.enabled).length,
+              paused: bindings.filter((b) => !b.enabled).length,
+            },
+          );
+        }
+        next = Date.now() + BINDING_SYNC_MS;
+      } catch (e) {
+        next = Date.now() + BINDING_SYNC_RETRY_MS;
+        if (signal?.aborted) return;
+        console.warn(
+          JSON.stringify({
+            event: "android_web_bindings_unavailable",
+            status: e instanceof WebApiError ? e.status : undefined,
+          }),
+        );
+      } finally {
+        running = undefined;
+      }
+    })());
+  };
+}
+// A paused binding is visited only while it still holds a task from before the pause.
+export async function dueBindings(device: Device, journal: Pick<Journal, "read">) {
+  const due: Binding[] = [];
+  for (const b of device.bindings)
+    if (
+      b.enabled !== false ||
+      (await journal.read(b.bindingId).then(
+        (saved) => saved !== undefined,
+        () => true,
+      ))
+    )
+      due.push(b);
+  return due;
+}
 export async function serve(config: Config, token: string, key: Buffer, signal: AbortSignal) {
   const diagnostics = new LocalDiagnostics(
     config.spool,
@@ -543,11 +628,15 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
     journal: new Journal(config.spool, key, config.nodeId),
     diagnostics,
   };
+  const sync = bindingSync(config, sv.api);
   try {
     await Promise.all(
       config.devices.map(async (device) => {
-        while (!signal.aborted)
-          for (const binding of device.bindings) {
+        while (!signal.aborted) {
+          await sync(signal);
+          const bindings = await dueBindings(device, sv.journal);
+          if (!bindings.length) await wait(IDLE_MS, undefined, { signal }).catch(() => {});
+          for (const binding of bindings) {
             if (signal.aborted) break;
             try {
               await step(sv, device, binding, signal);
@@ -560,8 +649,11 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
                 }),
               );
             }
-            await wait(3000, undefined, { signal }).catch(() => {});
+            await wait(config.bindingIntervalMs ?? BINDING_INTERVAL_MS, undefined, {
+              signal,
+            }).catch(() => {});
           }
+        }
       }),
     );
   } finally {

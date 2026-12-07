@@ -8,7 +8,9 @@
     "node": ">=24 <25"
   },
   "scripts": {
+    "collector:android-web:activate": "tsx apps/collector/src/android-web-activate.ts",
     "collector:android-web:serve": "tsx apps/collector/src/android-web-serve.ts",
+    "collector:android-web:serve:built": "pnpm --filter @aivc/collector build && node apps/collector/dist/android-web-serve.js",
     "collector:android-web:survey": "tsx apps/collector/src/android-web-survey.ts",
     "collector:app:activate": "tsx apps/collector/src/app-collect.ts activate",
     "collector:app:check": "tsx apps/collector/src/app-collect.ts check",
@@ -20,6 +22,7 @@
     "collector:probe": "tsx apps/collector/src/login.ts probe",
     "collector:pool": "tsx apps/collector/src/pool.ts",
     "collector:run": "tsx apps/collector/src/main.ts",
+    "collector:run:built": "node apps/collector/dist/main.js",
     "build": "turbo run build",
     "clean": "turbo run clean && rm -rf coverage",
     "compose:config": "docker compose --env-file .env.example config --quiet",

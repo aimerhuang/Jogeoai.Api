@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
   publicCitations,
 } from "./consumer-web.ts";
 import { CollectorError } from "../platform-adapter.ts";
@@ -28,10 +28,7 @@ export const qingyanPageContractSchema = sharedSchema.extend({
     ),
 });
 export type QingyanPageContract = z.infer<typeof qingyanPageContractSchema>;
-export async function loadQingyanPageContract(path: string | undefined) {
-  const contract = await loadContract(path, qingyanPageContractSchema);
-  return contract ? qingyanPageContractSchema.parse(contract) : undefined;
-}
+export const loadQingyanPageContract = contractLoader(qingyanPageContractSchema);
 export class QingyanAdapter extends ConsumerWebAdapter {
   constructor(
     page: Page,

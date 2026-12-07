@@ -3,6 +3,13 @@ import { hash } from "./contracts.ts";
 import type { Journal, State } from "./journal.ts";
 import { WebApiError, type WebApi } from "./api.ts";
 type Answer = NonNullable<State["answer"]>;
+const acknowledged = z.enum(["accepted", "duplicate"]);
+// The API accepted the failure report and ended the attempt.
+export const endedReceipt = z.object({ disposition: acknowledged, attemptEnded: z.literal(true) });
+const reviewReceipt = z.object({
+  disposition: acknowledged,
+  resultDisposition: z.literal("review_required"),
+});
 export function deliveryBody(answer: Answer) {
   const searchQueries =
     answer.searchQueries === undefined
@@ -62,6 +69,13 @@ export function verifyReceipt(raw: unknown, state: State, expectedHash: string) 
 }
 async function submit(api: WebApi, state: State, answer: Answer) {
   const body = deliveryBody(answer);
+  const failUpload = (code: string) =>
+    api.task(state.task, "fail", {
+      code,
+      phase: "upload",
+      sendState: "sent",
+      clickObserved: state.clicked === true,
+    });
   let raw: unknown;
   try {
     raw = await api.task(state.task, "results", {
@@ -83,37 +97,14 @@ async function submit(api: WebApi, state: State, answer: Answer) {
         apiCode: error.apiCode ?? `HTTP_${error.status}`,
       }),
     );
-    const ack = await api.task(state.task, "fail", {
-      code: "result_rejected",
-      phase: "upload",
-      sendState: "sent",
-      clickObserved: state.clicked === true,
-    });
-    if (
-      !z
-        .object({ disposition: z.enum(["accepted", "duplicate"]), attemptEnded: z.literal(true) })
-        .safeParse(ack).success
-    )
+    if (!endedReceipt.safeParse(await failUpload("result_rejected")).success)
       throw new Error("receipt_unverified");
     return "result_rejected";
   }
   try {
     return verifyReceipt(raw, state, resultHash(body));
   } catch {
-    const ack = await api.task(state.task, "fail", {
-      code: "receipt_unverified",
-      phase: "upload",
-      sendState: "sent",
-      clickObserved: state.clicked === true,
-    });
-    if (
-      !z
-        .object({
-          disposition: z.enum(["accepted", "duplicate"]),
-          resultDisposition: z.literal("review_required"),
-        })
-        .safeParse(ack).success
-    )
+    if (!reviewReceipt.safeParse(await failUpload("receipt_unverified")).success)
       throw new Error("receipt_unverified");
     return "receipt_unverified";
   }

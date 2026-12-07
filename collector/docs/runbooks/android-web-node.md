@@ -1,6 +1,6 @@
 # 雷电 9 安卓网页节点
 
-在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。节点主动向 Jogeoai .NET API 的 `/internal/collector/android-web` 领题。目标库需要迁移 066、067，API 和 Worker 均使用配套版本。管理员先登记账号、节点及品牌平台绑定，再将返回的 `bindingId` 填入配置。新绑定须由节点探测通过才能开启单机验收路由。
+在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。节点主动向 Jogeoai .NET API 的 `/internal/collector/android-web` 领题。目标库需要迁移 066、067，API 和 Worker 均使用配套版本。管理员登记账号，为宿主机生成终端授权码，再登记品牌平台绑定。宿主机用授权码激活一次，之后节点自己从 API 读取名下的绑定，不用把 `bindingId` 抄进配置。新绑定须由节点探测通过才能开启单机验收路由。
 
 ## Windows 配置
 
@@ -8,39 +8,100 @@
 
 ```json
 {
-  "api": "https://collector.example.org",
-  "nodeId": "ld9-windows",
   "adb": "C:/Android/platform-tools/adb.exe",
   "ldconsole": "E:/leidian/LDPlayer9/ldconsole.exe",
   "vmRoot": "E:/leidian/LDPlayer9/vms",
   "spool": "D:/collector-private/android-web/spool",
+  "contractDir": "D:/collector-private/contracts",
   "devices": [
     {
       "deviceId": "ai03",
       "index": 2,
       "instanceUuid": "10000000-0000-4000-8000-000000000001",
-      "browserPackage": "com.android.browser",
-      "bindings": [
-        {
-          "bindingId": "10000000-0000-4000-8000-000000000002",
-          "tenantId": "10000000-0000-4000-8000-000000000003",
-          "siteId": "10000000-0000-4000-8000-000000000004",
-          "platformCode": "deepseek",
-          "contract": "D:/collector-private/contracts/deepseek.json"
-        }
-      ]
+      "browserPackage": "com.android.browser"
     }
   ]
 }
 ```
 
-将该终端在目标 API 登记或激活时取得的节点令牌注入 `ANDROID_WEB_NODE_TOKEN`，配置中的 `nodeId` 使用同一终端 ID。`COLLECTOR_SPOOL_KEY` 为该节点专用的 32 字节随机密钥，接受 64 位十六进制或 Base64 编码。同一加密目录须沿用同一节点 ID 和密钥。将目录 NTFS 权限限制到服务账号和运维人员。开发验收可使用回环 HTTP，其他主机使用 HTTPS。使用部署示例的网关时，需要允许雷电宿主机的出口 IP 访问网页采集路径。节点配置会拒绝 4311 和 4312 端口。
+配置只写这台宿主机自己的事实：工具路径、spool、每台虚机的 `deviceId`、实例序号和实例 UUID。`contractDir` 里每个平台放一份已审核的契约，文件名是平台代码，例如 `deepseek.json`。API 地址、终端 ID、令牌和各个绑定的标识都不写在配置里，前三项来自授权码激活，绑定由节点从 API 读取。
+
+`COLLECTOR_SPOOL_KEY` 为该节点专用的 32 字节随机密钥，接受 64 位十六进制或 Base64 编码，激活和启动都要提供。同一加密目录须沿用同一节点 ID 和密钥。将目录 NTFS 权限限制到服务账号和运维人员。开发验收可使用回环 HTTP，其他主机使用 HTTPS。使用部署示例的网关时，需要允许雷电宿主机的出口 IP 访问网页采集路径；激活走的 `/internal/collector/app/activate` 不限来源 IP。节点配置会拒绝 4311 和 4312 端口。
+
+## 用授权码接入
+
+2026-12-07 实现。同日在 Linux 沙箱里对一个本机模拟的 API 跑通了激活、启动和读取绑定；还没有在 Windows 宿主机和真实 API 上执行过，首次使用时按下面的输出逐步核对。API 需要先升级到带 `GET /internal/collector/android-web/bindings` 的版本，再更新采集端。
+
+1. 系统管理员在设备管理里为这台宿主机生成终端授权码（`POST /api/v1/admin/collector-app/enrollment-codes`）。它和原生 App 终端用的是同一种授权码，形如 `XXXXX-XXXXX-XXXXX`，有效期 10 分钟到 24 小时。
+2. 在宿主机的 collector 目录激活。`--silent` 让 pnpm 不回显命令，授权码不会进入输出。
+
+   ```powershell
+   $env:COLLECTOR_SPOOL_KEY = '<本节点密钥>'
+   pnpm --silent collector:android-web:activate D:/collector-private/config.json --api https://collector.example.org <授权码>
+   ```
+
+   成功时输出一行 `android_web_node_activated`，带 API 地址、`nodeId`、终端名称和设备配额。终端 ID 和令牌用 `COLLECTOR_SPOOL_KEY` 加密后写在 spool 的 `node-credential.enc` 里，不需要 `ANDROID_WEB_NODE_TOKEN`。本机时钟与服务器相差超过 30 秒时另有一行 `android_web_clock_skew`，只是提示。
+
+3. 管理员用上一步输出的 `nodeId` 和配置里的 `deviceId`，通过 `PUT /api/v1/sites/{siteId}/web-collection/bindings/{platform}` 登记绑定。账号、浏览器包、契约版本和审核时间仍在这一步填写。
+4. 启动节点，命令见下一节。启动时输出一行 `android_web_node_started`，带 `api`、`nodeId` 和 `credentialSource`。需要和 API 一侧核对这台宿主机连的是哪个控制面、哪个终端时，发这一行即可，里面没有令牌和密钥。
+
+节点每分钟读取一次登记在本终端名下的绑定，按 `deviceId` 分给配置里的虚机，契约取 `contractDir` 下同名文件。新登记、暂停或恢复的绑定在一分钟内生效，不用改配置，也不用重启。已暂停的绑定只在它还有未收尾的任务时才被访问。读取失败时沿用上一次的结果，15 秒后再试。
+
+| 日志事件                           | 含义和处理                                                                                                                                           |
+| ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `android_web_bindings`             | 某台虚机的绑定有变化，带启用数和暂停数。                                                                                                             |
+| `android_web_device_undeclared`    | API 里有绑定的 `deviceId` 不在本机配置里。核对登记时的设备 ID，或把这台虚机加进配置。                                                                |
+| `android_web_platform_unsupported` | 绑定的平台这个版本的采集端不认识，已跳过。                                                                                                           |
+| `android_web_bindings_unavailable` | 读不到绑定，带 HTTP 状态。401 表示令牌已失效，按下文重新授权；404 表示 API 还没有这个接口，先升级 API 或暂时沿用旧配置；没有状态表示网络不通或超时。 |
+
+激活失败时输出一行 `android_web_activate_failed`，`reason` 的含义如下。
+
+| `reason`                         | 原因和处理                                                                                                                |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `activation_code_invalid`        | API 拒绝了授权码：输错、已用过或已过期。请管理员重新生成，不会自动重试。                                                  |
+| `activation_unavailable`         | API 不可用、版本不匹配或被网关拒绝。网络错误、超时、5xx 和 429 最多尝试三次。核对地址后重新执行。                         |
+| `activation_terminal_mismatch`   | 授权码属于另一个终端。什么都不会写入，处理办法见下文。                                                                    |
+| `api_invalid`                    | `--api` 不是 HTTPS 根地址（本机回环可用 HTTP），或指向 4311、4312。授权码没有发出。                                       |
+| `spool_key_invalid`              | 没有设置 `COLLECTOR_SPOOL_KEY`，或它不是 32 字节。                                                                        |
+| `credential_unreadable`          | spool 里已有的激活记录用当前密钥解不开。恢复原密钥；确认不再需要原记录时，删除 `node-credential.enc` 后用重新授权码激活。 |
+| `credential_storage_unavailable` | spool 目录不可写。                                                                                                        |
+| `config_invalid`                 | 配置文件不存在或不合法。                                                                                                  |
+| `invalid_command`                | 参数不对。`hint` 里是用法；配置里没有 `api` 时必须带 `--api`。                                                            |
+
+重新授权和更换终端有三点要注意：
+
+- 节点日志出现 `node_forbidden`，或 `android_web_bindings_unavailable` 带 401 时，请管理员为**这个终端**生成重新授权码（`POST /api/v1/admin/collector-app/nodes/{nodeId}/enrollment-codes`），重新执行激活命令，再重启节点。未收尾的任务记录和待上传的回答留在 spool 里，重启后继续。
+- 每次激活都会换发令牌，旧令牌立即失效。一个终端只在一处激活；同一个终端不要同时给另一台宿主机或原生 App 节点使用。
+- spool 里的任务记录按终端 ID 加密。授权码属于另一个终端时，激活会以 `activation_terminal_mismatch` 拒绝。确实要换终端时，在授权码有效期内加 `--switch-terminal` 重新执行，旧终端名下尚未上传的记录此后不再提交。
+
+## 沿用旧配置
+
+原来的写法仍然有效，不必立刻迁移：配置里写 `api`、`nodeId`，每台虚机列出 `bindings`（`bindingId`、`tenantId`、`siteId`、`platformCode`、`contract`），令牌放在 `ANDROID_WEB_NODE_TOKEN`。只要设置了这个环境变量，节点就使用它和配置里的 `api`、`nodeId`，此时已保存的激活不起作用，启动时会输出 `android_web_environment_override` 提醒。两种写法可以按虚机混用：写了 `bindings` 的虚机用配置里的，没写的从 API 读取。
+
+把已在运行的宿主机改成授权码方式时，用该终端的**重新授权码**激活，不要新建终端，否则原 spool 里的记录读不出来。激活成功后删掉 `ANDROID_WEB_NODE_TOKEN`，并从配置里去掉 `nodeId`。`api` 可以留着，它只覆盖激活时记下的地址。契约文件按平台代码命名并填好 `contractDir` 后，再去掉各虚机的 `bindings`。
+
+## 启动
+
+```powershell
+pnpm collector:android-web:serve:built D:/collector-private/config.json
+```
+
+常驻运行使用上面的命令。它每次启动先构建再运行产物，所以更新代码后直接重启即可，不会跑到旧产物。2026-12-07 在 Linux 沙箱中实测，启动完成时进程内存约 138 MB、启动约 0.25 秒（不含约 0.5 秒构建）。这种方式还没有在 Windows 宿主机上启动过，首次启用时先确认探测和一条任务正常。如果它在宿主机上无法启动，改用从源码运行的命令，配置、环境变量和行为相同，内存约 197 MB：
 
 ```powershell
 pnpm collector:android-web:serve D:/collector-private/config.json
 ```
 
-节点并行处理不同虚机，同一台虚机依序运行绑定。原生 App 节点与网页节点按当前 ADB serial 争用同一前台锁。在调查登录、验证码或设备验证前先暂停相应绑定，由操作人员处理。节点只连接指定包当前进程已有的调试套接字。浏览器无进程时，使用其正常启动入口恢复标签页。
+配置里有两个可选项，不写时取默认值：
+
+| 配置项              | 默认     | 说明                                                                                                                                                      |
+| ------------------- | -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bindingIntervalMs` | `1000`   | 同一台虚机上两个绑定之间的等待，500–60000 毫秒。调小能更快发现新任务，同时每个绑定的探测和领取请求更频繁，原生 App 节点抢到前台锁的机会更少               |
+| `pageReads`         | `"auto"` | 页面读取的发送方式。`auto` 在每台虚机首次连接时对转发链路计时一次，同时发送明显更快就同时发送，否则逐个发送。可写 `"sequential"` 或 `"together"` 强制指定 |
+
+`auto` 的计时结果在节点日志里每台虚机输出一行，例如 `{"event":"android_web_page_reads","link":"emulator-5556","mode":"together","sequentialMs":21.4,"togetherMs":6.2}`。`mode` 是之后采用的方式，重启节点会重新计时。
+
+节点并行处理不同虚机，同一台虚机依序运行绑定，每个绑定之后等待 `bindingIntervalMs`。按每个空闲绑定探测约 1.5 秒估算，七个绑定轮一圈约 18 秒（等待 3 秒时约 32 秒），每台虚机每分钟约 48 次 API 请求。API 默认按来源 IP 限流每分钟 600 次，同一出口 IP 后面的虚机和其他采集进程合计不要接近这个数。原生 App 节点与网页节点按当前 ADB serial 争用同一前台锁。在调查登录、验证码或设备验证前先暂停相应绑定，由操作人员处理。节点只连接指定包当前进程已有的调试套接字。浏览器无进程时，使用其正常启动入口恢复标签页。
 
 ## 从 API 派单并确认发送
 

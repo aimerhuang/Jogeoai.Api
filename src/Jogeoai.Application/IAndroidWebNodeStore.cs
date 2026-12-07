@@ -5,6 +5,8 @@ namespace Jogeoai.Application;
 /// <summary>以已认证节点及管理员批准的设备站点绑定为边界的安卓网页控制面。</summary>
 public interface IAndroidWebNodeStore
 {
+    /// <summary>列出管理员为该节点登记的全部网页绑定，含已暂停的绑定。</summary>
+    Task<IReadOnlyList<AndroidWebNodeBinding>> BindingsAsync(string node, CancellationToken ct);
     /// <summary>记录绑定的实时探测。</summary>
     Task<string> ProbeAsync(string node, AndroidWebProbe probe, CancellationToken ct);
     /// <summary>领取一个新任务，或仅恢复原设备的发送意图。</summary>
@@ -17,6 +19,17 @@ public interface IAndroidWebNodeStore
     Task<int> ExpireAsync(CancellationToken ct);
 }
 
+/// <summary>节点名下的一条网页绑定。宿主机据此同步各设备要探测和领题的站点，无需手工抄录标识。</summary>
+/// <param name="BindingId">管理员批准的网页绑定标识。</param>
+/// <param name="TenantId">租户标识。</param>
+/// <param name="SiteId">品牌标识。</param>
+/// <param name="DeviceId">节点内稳定的服务端设备标识。</param>
+/// <param name="PlatformCode">国内网页平台代码。</param>
+/// <param name="BrowserPackage">登记时审核的浏览器包名。</param>
+/// <param name="ContractVersion">登记时审核的移动页面契约版本。</param>
+/// <param name="Enabled">是否允许探测和派单。暂停的绑定仍会列出，便于节点收尾在途任务。</param>
+public sealed record AndroidWebNodeBinding(Guid BindingId, Guid TenantId, Guid SiteId, string DeviceId, string PlatformCode,
+    string BrowserPackage, string ContractVersion, bool Enabled);
 /// <summary>设备对授权站点的会话、浏览器和页面规则观测。</summary>
 /// <param name="BindingId">管理员批准的网页绑定标识。</param>
 /// <param name="DeviceId">节点内稳定的服务端设备标识。</param>

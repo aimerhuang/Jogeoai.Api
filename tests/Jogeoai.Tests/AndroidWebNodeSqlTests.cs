@@ -52,6 +52,10 @@ public class AndroidWebNodeSqlTests
             var probe = new AndroidWebProbe(binding, device, "com.android.browser", "9", "qwen", "2026-01", DateTimeOffset.UtcNow, "ready");
             Assert.Equal("accepted", await web.ProbeAsync(node, probe, ct));
             Assert.Equal("stale", await web.ProbeAsync(node, probe with { ObservedAt = probe.ObservedAt.AddSeconds(-1) }, ct));
+            // The node reads its own bindings instead of copying their identifiers into the host configuration.
+            Assert.Equal(new AndroidWebNodeBinding(binding, tenant, site, device, "qwen", "com.android.browser", "2026-01", true),
+                Assert.Single(await web.BindingsAsync(node, ct)));
+            Assert.Empty(await web.BindingsAsync(node + "-other", ct));
             var source = new DomesticCollectorStore(db);
             var run = await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
             Assert.Equal(1, run.TotalChecks);
@@ -74,6 +78,8 @@ public class AndroidWebNodeSqlTests
             await Assert.ThrowsAsync<CollectorStoreException>(() => web.AdvanceAsync(node, task.TaskId, action with { SendState = "not_sent", Code = "device_offline", Phase = "open" }, "fail", ct));
             var recoveryAck = await web.AdvanceAsync(node, task.TaskId, action with { SendState = "unknown", Code = "send_unknown", Phase = "send" }, "fail", ct);
             Assert.False(recoveryAck.AttemptEnded);
+            var transportFailure = action with { SendState = "sent", Code = "node_request_failed", Phase = "read" };
+            Assert.False((await web.AdvanceAsync(node, task.TaskId, transportFailure, "fail", ct)).AttemptEnded);
             var recovery = request with { RecoveryTaskId = task.TaskId, RecoveryLeaseVersion = task.LeaseVersion };
             Assert.Null(await web.LeaseAsync(node, recovery with { RecoveryTaskId = Guid.NewGuid() }, ct));
             Assert.Null(await web.LeaseAsync(node, recovery with { RecoveryLeaseVersion = task.LeaseVersion + 1 }, ct));
@@ -82,13 +88,24 @@ public class AndroidWebNodeSqlTests
             Assert.True(restored.RecoveryOnly);
             Assert.Equal(task.LeaseVersion, restored.LeaseVersion);
             await web.AdvanceAsync(node, task.TaskId, action, "sent", ct);
-            var result = new AndroidWebResult(binding, device, task.LeaseVersion, "fixture-" + task.TaskId, "42", [], "empty");
+            const string expireLease = "UPDATE collector_tasks SET lease_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=UUID_TO_BIN(@id);";
+            await pool.ExecAsync(expireLease, ("@id", task.TaskId.ToString()));
+            var expiredHeartbeat = await Assert.ThrowsAsync<CollectorStoreException>(() => web.AdvanceAsync(node, task.TaskId, action, "heartbeat", ct));
+            Assert.Equal(409, expiredHeartbeat.StatusCode);
+            var result = new AndroidWebResult(binding, device, task.LeaseVersion, "fixture-" + task.TaskId, "42",
+                [new("https://example.org/one"), new("https://example.org/two")], "partial", ReportedCitationCount: 1);
+            var invalidSources = await Assert.ThrowsAsync<CollectorStoreException>(() => web.ResultAsync(node, task.TaskId, result with { SourceStatus = "complete" }, ct));
+            Assert.Equal(400, invalidSources.StatusCode);
             var first = await web.ResultAsync(node, task.TaskId, result, ct);
             Assert.Equal(CollectorResultDisposition.Accepted, first.Disposition);
             var replay = await web.ResultAsync(node, task.TaskId, result, ct);
             Assert.Equal(CollectorResultDisposition.Duplicate, replay.Disposition);
             Assert.Equal(CollectorResultDisposition.Accepted, replay.OriginalDisposition);
             Assert.Equal(first.ResultHash, replay.ResultHash);
+            Assert.Equal("partial|1|2", await pool.RowAsync("""
+                SELECT JSON_VALUE(c.result_metadata,'$.webEvidence.sourceStatus'),JSON_VALUE(c.result_metadata,'$.webEvidence.reportedCitationCount'),
+                  (SELECT COUNT(*) FROM citations WHERE check_id=c.id) FROM visibility_checks c WHERE c.id=UUID_TO_BIN(@id);
+                """, ("@id", task.CheckId.ToString())));
             var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => web.ResultAsync(node, task.TaskId, result with { AnswerText = "43" }, ct));
             Assert.Equal(409, conflict.StatusCode);
             var markReview = action with { SendState = "sent", Code = "receipt_unverified", Phase = "upload" };
@@ -101,11 +118,23 @@ public class AndroidWebNodeSqlTests
             Assert.Equal(403, foreign.StatusCode);
 
             // Advance the device and quota clocks between synthetic runs instead of sleeping.
-            await pool.ExecAsync("""
+            const string resetClocks = """
                 UPDATE collector_android_web_attempts SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 2 MINUTE WHERE binding_id=UUID_TO_BIN(@b);
                 UPDATE collector_session_profiles SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
                 UPDATE collector_platform_dispatch_states SET last_dispatched_at=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
-                """, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
+                """;
+            await pool.ExecAsync(resetClocks, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
+            await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
+            var rejected = await web.LeaseAsync(node, request, ct);
+            Assert.NotNull(rejected);
+            var rejection = new AndroidWebAction(binding, device, rejected.LeaseVersion, Code: "result_rejected", Phase: "upload", SendState: "sent");
+            await web.AdvanceAsync(node, rejected.TaskId, new(binding, device, rejected.LeaseVersion), "intent", ct);
+            await pool.ExecAsync(expireLease, ("@id", rejected.TaskId.ToString()));
+            Assert.True((await web.AdvanceAsync(node, rejected.TaskId, rejection, "fail", ct)).AttemptEnded);
+            Assert.Equal("terminal_failed|WEB_ANDROID_FAILED", await pool.RowAsync("SELECT status,last_error_code FROM collector_tasks WHERE id=UUID_TO_BIN(@id);", ("@id", rejected.TaskId.ToString())));
+            Assert.Equal("duplicate", (await web.AdvanceAsync(node, rejected.TaskId, rejection, "fail", ct)).Disposition);
+
+            await pool.ExecAsync(resetClocks, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
             var pending = await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
             Assert.Null(await web.LeaseAsync(node, recovery, ct));
             var unknown = await web.LeaseAsync(node, request, ct);

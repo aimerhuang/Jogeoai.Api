@@ -166,12 +166,12 @@ public sealed class CollectorResultIntakeTests
         foreach (var status in new[] { "partial", "unreadable" })
         {
             var observed = DomesticCollectorStore.ValidateResultCommand(
-                With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = status });
+                With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = status }, androidBrowser: true);
             Assert.Equal((1, 2), (observed.ReportedCitationCount, observed.Citations.Count));
-            AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(-1) with { SourceStatus = status }));
+            AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(With(-1) with { SourceStatus = status }, androidBrowser: true));
         }
         AssertInvalid(() => DomesticCollectorStore.ValidateResultCommand(
-            With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = "complete" }));
+            With(1, "https://news.example.com/a", "https://example.org/b") with { SourceStatus = "complete" }, androidBrowser: true));
     }
 
     [Fact]

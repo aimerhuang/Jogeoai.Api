@@ -2,6 +2,7 @@ import { setTimeout as wait } from "node:timers/promises";
 import type { Locator, Page } from "playwright";
 import { isStorableCitationUrl } from "../app-channel/citation-completeness.ts";
 import { sites, type Contract, type Lease } from "./contracts.ts";
+import { inOrder, sentTogether, together } from "../concurrent-reads.ts";
 export type ReadStatus = "complete" | "empty" | "not_exposed" | "partial" | "unreadable";
 type Sources = {
   sourceStatus: ReadStatus;
@@ -11,19 +12,23 @@ type Sources = {
 };
 const shown = async (l: Locator) => await l.first().isVisible();
 const text = (l: Locator) => l.innerText({ timeout: 3000 });
+// Three blockers, then the two markers of a signed-in page in the reviewed mode. They are
+// judged in this order whether the link sends them one by one or together (`choosePageReads`).
+const BLOCKERS = ["challenge_required", "login_required", "rate_limited"];
 export async function checkPage(page: Page, c: Contract) {
   if (new URL(page.url()).origin !== new URL(sites[c.platformCode]).origin)
     throw new Error("identity_mismatch");
-  for (const [code, selector] of [
-    ["challenge_required", c.selectors.challenge],
-    ["login_required", c.selectors.login],
-    ["rate_limited", c.selectors.rateLimited],
-  ] as const)
-    if (await shown(page.locator(selector).filter({ visible: true }))) throw new Error(code);
-  if (!(await shown(page.locator(c.selectors.signedIn).filter({ visible: true }))))
-    throw new Error("contract_invalid");
-  if (!(await shown(page.locator(c.selectors.mode).filter({ visible: true }))))
-    throw new Error("contract_invalid");
+  const s = c.selectors;
+  const reads = inOrder(
+    sentTogether(page),
+    [s.challenge, s.login, s.rateLimited, s.signedIn, s.mode].map(
+      (selector) => () => shown(page.locator(selector).filter({ visible: true })),
+    ),
+  );
+  for (const [index, read] of reads.entries()) {
+    const blocker = BLOCKERS[index];
+    if ((await read()) === (blocker !== undefined)) throw new Error(blocker ?? "contract_invalid");
+  }
 }
 export async function waitForReadyPage(page: Page, c: Contract, timeout = 8000) {
   const deadline = Date.now() + timeout;
@@ -244,10 +249,15 @@ export async function readAnswer(
   const assistant = page.locator(s.assistant).filter({ visible: true });
   const originalTurn = async () =>
     (await user.count()) === 1 && (await text(user)) === task.promptText;
-  const completeAnswer = async () =>
-    (await assistant.count()) === 1 &&
-    (await shown(assistant.locator(s.complete))) &&
-    !(await shown(page.locator(s.generating).filter({ visible: true })));
+  const answers = () => assistant.count();
+  const complete = () => shown(assistant.locator(s.complete));
+  const generating = () => shown(page.locator(s.generating).filter({ visible: true }));
+  const completeAnswer = async () => {
+    if (!sentTogether(page))
+      return (await answers()) === 1 && (await complete()) && !(await generating());
+    const [count, done, busy] = together(answers(), complete(), generating());
+    return (await count) === 1 && (await done) && !(await busy);
+  };
   while (Date.now() < end) {
     signal.throwIfAborted();
     await onLocation?.(false);

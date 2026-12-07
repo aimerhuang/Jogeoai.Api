@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
   publicCitations,
   type CompletedSources,
 } from "./consumer-web.ts";
@@ -92,10 +92,7 @@ export const deepseekPageContractSchema = sharedSchema.extend({
 });
 export type DeepSeekPageContract = z.infer<typeof deepseekPageContractSchema>;
 
-export async function loadDeepSeekPageContract(path: string | undefined) {
-  const contract = await loadContract(path, deepseekPageContractSchema);
-  return contract ? deepseekPageContractSchema.parse(contract) : undefined;
-}
+export const loadDeepSeekPageContract = contractLoader(deepseekPageContractSchema);
 
 export class DeepSeekAdapter extends ConsumerWebAdapter {
   constructor(

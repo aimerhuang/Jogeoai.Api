@@ -82,6 +82,18 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
     }
 
     /// <inheritdoc/>
+    public Task<IReadOnlyList<AndroidWebNodeBinding>> BindingsAsync(string node, CancellationToken ct) => Transaction<IReadOnlyList<AndroidWebNodeBinding>>(async (c, t, token) =>
+    {
+        // Paused bindings stay listed: the node still has to finish or hand back a task it already holds.
+        var rows = await QueryRowsAsync(c, t, """
+            SELECT BIN_TO_UUID(id),BIN_TO_UUID(tenant_id),BIN_TO_UUID(site_id),device_id,platform_code,browser_package,contract_version,enabled
+            FROM collector_android_web_bindings WHERE node_id=@n ORDER BY device_id,platform_code,id;
+            """, token, ("@n", node));
+        return rows.Select(r => new AndroidWebNodeBinding(Uuid(r[0]), Uuid(r[1]), Uuid(r[2]), r[3], r[4], r[5], r[6],
+            CollectorSessionDispatch.ParseBool(r[7]))).ToArray();
+    }, ct);
+
+    /// <inheritdoc/>
     public Task<string> ProbeAsync(string node, AndroidWebProbe probe, CancellationToken ct) => Transaction(async (c, t, token) =>
     {
         if (!Health.Contains(probe.State) || string.IsNullOrWhiteSpace(probe.BrowserVersion) || probe.BrowserVersion.Length > 128)

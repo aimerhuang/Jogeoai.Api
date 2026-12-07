@@ -1,7 +1,7 @@
 import { access, lstat, mkdir, open, realpath, unlink } from "node:fs/promises";
 import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import { homedir } from "node:os";
-import { chromium, type BrowserContext } from "playwright";
+import type { BrowserContext } from "playwright";
 import { CollectorError } from "./platform-adapter.ts";
 
 // Only dedicated aivc directories; never point Chromium at a personal browser profile.
@@ -80,6 +80,9 @@ export async function openSession(
   context: BrowserContext;
   close(): Promise<void>;
 }> {
+  // Loaded here, not at the top: the App channel, the pool supervisor and the notifier use the
+  // directory and environment helpers above and never open a browser.
+  const { chromium } = await import("playwright");
   if (cdpUrl) {
     // Real-mode approval ledgers still live in the dedicated directory even
     // though Chrome itself is user-owned. Create and validate it before a

@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
 } from "./consumer-web.ts";
 
 export const KIMI_URL = "https://www.kimi.com/";
@@ -14,10 +14,7 @@ export const kimiPageContractSchema = sharedSchema.extend({
 });
 export type KimiPageContract = z.infer<typeof kimiPageContractSchema>;
 
-export async function loadKimiPageContract(path: string | undefined) {
-  const contract = await loadContract(path, kimiPageContractSchema);
-  return contract ? kimiPageContractSchema.parse(contract) : undefined;
-}
+export const loadKimiPageContract = contractLoader(kimiPageContractSchema);
 
 export class KimiAdapter extends ConsumerWebAdapter {
   constructor(

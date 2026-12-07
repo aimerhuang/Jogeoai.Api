@@ -37,6 +37,7 @@ const ENTITIES: Record<string, string> = {
 };
 
 function decode(value: string): string {
+  if (!value.includes("&")) return value;
   return value.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/giu, (whole, name: string) => {
     if (name.startsWith("#x") || name.startsWith("#X"))
       return String.fromCodePoint(Number.parseInt(name.slice(2), 16));
@@ -103,9 +104,12 @@ export function parseHierarchy(xml: string): UiNode {
 
 // Every view below `root` in document order (top to bottom as the screen lists them).
 export function* descendants(root: UiNode): Generator<UiNode> {
-  for (const child of root.children) {
-    yield child;
-    yield* descendants(child);
+  // One generator with its own stack: nested generators hand every view up through each level.
+  const pending = root.children.toReversed();
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+    yield node;
+    for (let index = node.children.length - 1; index >= 0; index -= 1)
+      pending.push(node.children[index]!);
   }
 }
 
@@ -156,12 +160,15 @@ export function mergeOverlap<T>(
   later: readonly T[],
   same: (a: T, b: T) => boolean = Object.is,
 ): T[] {
+  return [...earlier, ...later.slice(overlap(earlier, later, same))];
+}
+// How many items at the end of `earlier` repeat the start of `later`; the longest such run.
+function overlap<T>(earlier: readonly T[], later: readonly T[], same: (a: T, b: T) => boolean) {
   for (let size = Math.min(earlier.length, later.length); size > 0; size -= 1) {
     const tail = earlier.slice(earlier.length - size);
-    if (tail.every((item, index) => same(item, later[index]!)))
-      return [...earlier, ...later.slice(size)];
+    if (tail.every((item, index) => same(item, later[index]!))) return size;
   }
-  return [...earlier, ...later];
+  return 0;
 }
 // What the screen shows and where: identifier, text, description and bounds of every view. Two
 // reads with the same signature mean nothing moved and nothing changed. Positions are part of
@@ -188,11 +195,8 @@ export function mergeWindows<T>(
   later: readonly T[],
   same: (a: T, b: T) => boolean = Object.is,
 ): T[] {
-  for (let size = Math.min(earlier.length, later.length); size > 0; size -= 1) {
-    const tail = earlier.slice(earlier.length - size);
-    if (tail.every((item, index) => same(item, later[index]!)))
-      return [...earlier, ...later.slice(size)];
-  }
+  const exact = overlap(earlier, later, same);
+  if (exact > 0) return [...earlier, ...later.slice(exact)];
   for (let index = earlier.length - 1; index >= 0; index -= 1)
     for (let at = later.length - 1; at >= 0; at -= 1) {
       if (!same(earlier[index]!, later[at]!)) continue;

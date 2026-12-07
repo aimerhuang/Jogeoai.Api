@@ -1,5 +1,12 @@
 import { z } from "zod";
-import { leaseSchema, type Config, type Binding, type Device, type Lease } from "./contracts.ts";
+import {
+  leaseSchema,
+  nodeBindingsSchema,
+  type Config,
+  type Binding,
+  type Device,
+  type Lease,
+} from "./contracts.ts";
 
 export class WebApiError extends Error {
   readonly retryable: boolean;
@@ -54,6 +61,24 @@ export class WebApi {
         if (path.endsWith("/results") && error instanceof SyntaxError) return null;
         throw error;
       }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (error instanceof WebApiError) throw error;
+      throw new WebApiError();
+    }
+  }
+  // The node's own bindings as registered by an administrator. An API older than this route
+  // answers 404.
+  async bindings(signal?: AbortSignal) {
+    const timeout = AbortSignal.timeout(12000);
+    try {
+      const r = await fetch(new URL("/internal/collector/android-web/bindings", this.config.api), {
+        redirect: "error",
+        headers: { Authorization: "Bearer " + this.token },
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      if (!r.ok) throw new WebApiError(r.status);
+      return nodeBindingsSchema.parse(await r.json()).bindings;
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof WebApiError) throw error;

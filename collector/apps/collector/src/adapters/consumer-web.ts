@@ -4,6 +4,7 @@ import type { LeasedTask } from "@aivc/contracts";
 import type { Locator, Page } from "playwright";
 import { z } from "zod";
 import { buildWebQuestion, isWebQuestionEcho } from "../web-question.ts";
+import { together } from "../concurrent-reads.ts";
 import {
   CollectorError,
   type CollectContext,
@@ -87,6 +88,13 @@ export async function loadPageContract(
     throw new CollectorError("page_contract_unverified");
   }
 }
+// The loader of one platform: the shared checks, with the result narrowed to its own schema.
+export const contractLoader =
+  <T extends ConsumerWebPageContract>(schema: z.ZodType<T>) =>
+  async (path: string | undefined): Promise<T | undefined> => {
+    const contract = await loadPageContract(path, schema);
+    return contract ? schema.parse(contract) : undefined;
+  };
 export function classifyLandingPage(text: string, url: string): FailureCode | undefined {
   if (
     /region.?ban|unsupported.?region|restricted.?region/i.test(url) ||
@@ -139,6 +147,15 @@ export function publicCitations(
 async function visible(locator: Locator): Promise<boolean> {
   return (await locator.count()) === 1 && locator.isVisible();
 }
+// The visible elements of `locator` in document order; their visibility is read together.
+async function visibleElements(locator: Locator): Promise<Locator[]> {
+  const elements = await locator.all();
+  const shown = await Promise.all(elements.map((element) => element.isVisible()));
+  return elements.filter((_, index) => shown[index]);
+}
+const visibleTexts = async (locator: Locator) =>
+  Promise.all((await visibleElements(locator)).map((element) => element.innerText()));
+const citationData = z.object({ link: z.url() });
 async function readFilledComposer(composer: Locator): Promise<string> {
   return composer.inputValue().catch(() =>
     composer.evaluate((element) => {
@@ -320,14 +337,18 @@ export class ConsumerWebAdapter implements PlatformAdapter {
   private async blockers(): Promise<FailureCode | undefined> {
     if (await this.challengeVisible()) return "challenge_required";
     if (!this.contract) return "page_contract_unverified";
-    for (const [key, code] of [
-      ["regionRestricted", "region_restricted"],
-      ["challengeRequired", "challenge_required"],
-      ["rateLimited", "rate_limited"],
-      ["loginRequired", "login_required"],
-    ] as const) {
-      if (await this.page.locator(this.contract.selectors[key]).isVisible()) return code;
-    }
+    const shown = (selector: string) => this.page.locator(selector).isVisible();
+    const selectors = this.contract.selectors;
+    const [region, challenge, rate, login] = together(
+      shown(selectors.regionRestricted),
+      shown(selectors.challengeRequired),
+      shown(selectors.rateLimited),
+      shown(selectors.loginRequired),
+    );
+    if (await region) return "region_restricted";
+    if (await challenge) return "challenge_required";
+    if (await rate) return "rate_limited";
+    if (await login) return "login_required";
     return undefined;
   }
   private async readiness(): Promise<"ready" | FailureCode> {
@@ -335,14 +356,12 @@ export class ConsumerWebAdapter implements PlatformAdapter {
     if (blocker) return blocker;
     if (!this.contract) return "page_contract_unverified";
     const selectors = this.contract.selectors;
-    for (const key of [
-      "authenticated",
-      "newConversation",
-      "composer",
-      "conversationActive",
-    ] as const) {
-      if (!(await visible(this.page.locator(selectors[key])))) return "page_contract_changed";
-    }
+    const markers = together(
+      ...(["authenticated", "newConversation", "composer", "conversationActive"] as const).map(
+        (key) => visible(this.page.locator(selectors[key])),
+      ),
+    );
+    for (const marker of markers) if (!(await marker)) return "page_contract_changed";
     return "ready";
   }
   // A visible challenge either fails immediately (no waiter) or waits for the operator. Only
@@ -469,21 +488,13 @@ export class ConsumerWebAdapter implements PlatformAdapter {
           const body = message.locator(selectors.answerBody);
           const chunks: string[] = [];
           if (this.multipleAnswerBodies) {
-            for (const chunk of await body.all()) {
-              if (await chunk.isVisible()) chunks.push(await chunk.innerText());
-            }
+            chunks.push(...(await visibleTexts(body)));
             if (!chunks.length) {
               if (await visible(message.locator(selectors.completed))) {
                 // Completion may render after the earlier body query. Recheck
                 // before classifying this non-atomic DOM snapshot as missing body.
-                let bodyNowVisible = false;
-                for (const chunk of await body.all()) {
-                  if (await chunk.isVisible()) {
-                    bodyNowVisible = true;
-                    break;
-                  }
-                }
-                if (!bodyNowVisible) throw new CollectorError("page_contract_changed");
+                if (!(await visibleElements(body)).length)
+                  throw new CollectorError("page_contract_changed");
               }
               await delay(this.timing.pollMs, undefined, { signal });
               continue;
@@ -494,20 +505,19 @@ export class ConsumerWebAdapter implements PlatformAdapter {
           }
           const answerText = chunks.join("\n").replace(/\r\n/g, "\n").trim();
           const citations: string[] = [];
-          for (const link of await message.locator(selectors.citations).all()) {
-            if (await link.isVisible()) {
-              if (this.citationAttribute) {
-                const data = await link.getAttribute(this.citationAttribute);
-                try {
-                  const citation = z.object({ link: z.url() }).parse(JSON.parse(data ?? ""));
-                  citations.push(citation.link);
-                } catch {
-                  throw new CollectorError("page_contract_changed");
-                }
-              } else {
-                const href = await link.getAttribute("href");
-                if (href) citations.push(href);
-              }
+          const attribute = this.citationAttribute;
+          const links = await visibleElements(message.locator(selectors.citations));
+          for (const value of await Promise.all(
+            links.map((link) => link.getAttribute(attribute ?? "href")),
+          )) {
+            if (!attribute) {
+              if (value) citations.push(value);
+              continue;
+            }
+            try {
+              citations.push(citationData.parse(JSON.parse(value ?? "")).link);
+            } catch {
+              throw new CollectorError("page_contract_changed");
             }
           }
           const urls = publicCitations(citations, this.internalHosts);
@@ -545,9 +555,7 @@ export class ConsumerWebAdapter implements PlatformAdapter {
                 signal,
                 deadline,
               );
-              const finalChunks: string[] = [];
-              for (const chunk of await message.locator(selectors.answerBody).all())
-                if (await chunk.isVisible()) finalChunks.push(await chunk.innerText());
+              const finalChunks = await visibleTexts(message.locator(selectors.answerBody));
               if (
                 new URL(this.page.url()).origin !== this.contract.origin ||
                 !(await visible(message)) ||

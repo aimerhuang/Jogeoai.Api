@@ -61,9 +61,17 @@ const LABEL_CONDITIONS = [
 // The flags a `textMatches` pattern is compiled with wherever it is used: Unicode, and "." also
 // matching a line break, as on the device.
 const TEXT_PATTERN_FLAGS = "su";
+// Compiled once per pattern: a selector is compared with every view of every exported screen,
+// and the patterns are the few a contract declares.
+const compiledPatterns = new Map<string, RegExp>();
 // Whether the whole of `text` matches a `textMatches` pattern.
 export function matchesTextPattern(text: string, pattern: string): boolean {
-  return new RegExp(`^(?:${pattern})$`, TEXT_PATTERN_FLAGS).test(text);
+  let expression = compiledPatterns.get(pattern);
+  if (!expression) {
+    expression = new RegExp(`^(?:${pattern})$`, TEXT_PATTERN_FLAGS);
+    compiledPatterns.set(pattern, expression);
+  }
+  return expression.test(text);
 }
 const textPattern = condition.refine((pattern) => {
   // The expression sent to the device ends the pattern with a quote, and a backslash before

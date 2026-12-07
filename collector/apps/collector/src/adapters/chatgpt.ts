@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
 } from "./consumer-web.ts";
 
 export const CHATGPT_URL = "https://chatgpt.com/";
@@ -16,10 +16,7 @@ export const chatgptPageContractSchema = sharedSchema.extend({
 });
 export type ChatGptPageContract = z.infer<typeof chatgptPageContractSchema>;
 
-export async function loadChatGptPageContract(path: string | undefined) {
-  const contract = await loadContract(path, chatgptPageContractSchema);
-  return contract ? chatgptPageContractSchema.parse(contract) : undefined;
-}
+export const loadChatGptPageContract = contractLoader(chatgptPageContractSchema);
 
 export class ChatGptAdapter extends ConsumerWebAdapter {
   constructor(

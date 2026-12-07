@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
 } from "./consumer-web.ts";
 
 export const GEMINI_URL = "https://gemini.google.com/app";
@@ -16,10 +16,7 @@ export const geminiPageContractSchema = sharedSchema.extend({
 });
 export type GeminiPageContract = z.infer<typeof geminiPageContractSchema>;
 
-export async function loadGeminiPageContract(path: string | undefined) {
-  const contract = await loadContract(path, geminiPageContractSchema);
-  return contract ? geminiPageContractSchema.parse(contract) : undefined;
-}
+export const loadGeminiPageContract = contractLoader(geminiPageContractSchema);
 
 export class GeminiAdapter extends ConsumerWebAdapter {
   constructor(

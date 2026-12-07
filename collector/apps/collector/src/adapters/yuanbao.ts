@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
   publicCitations,
   type CompletedSources,
 } from "./consumer-web.ts";
@@ -235,10 +235,7 @@ export const yuanbaoPageContractSchema = sharedSchema.extend({
 });
 export type YuanbaoPageContract = z.infer<typeof yuanbaoPageContractSchema>;
 
-export async function loadYuanbaoPageContract(path: string | undefined) {
-  const contract = await loadContract(path, yuanbaoPageContractSchema);
-  return contract ? yuanbaoPageContractSchema.parse(contract) : undefined;
-}
+export const loadYuanbaoPageContract = contractLoader(yuanbaoPageContractSchema);
 
 export class YuanbaoAdapter extends ConsumerWebAdapter {
   constructor(

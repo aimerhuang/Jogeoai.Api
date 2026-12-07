@@ -4,7 +4,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
   publicCitations,
   type CompletedSources,
 } from "./consumer-web.ts";
@@ -22,10 +22,7 @@ export const qwenPageContractSchema = sharedSchema.extend({
   }),
 });
 export type QwenPageContract = z.infer<typeof qwenPageContractSchema>;
-export async function loadQwenPageContract(path: string | undefined) {
-  const contract = await loadContract(path, qwenPageContractSchema);
-  return contract ? qwenPageContractSchema.parse(contract) : undefined;
-}
+export const loadQwenPageContract = contractLoader(qwenPageContractSchema);
 export class QwenAdapter extends ConsumerWebAdapter {
   constructor(
     page: Page,

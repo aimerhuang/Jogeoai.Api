@@ -3,7 +3,7 @@ import { z } from "zod";
 import {
   ConsumerWebAdapter,
   pageContractSchema as sharedSchema,
-  loadPageContract as loadContract,
+  contractLoader,
 } from "./consumer-web.ts";
 import { readAnswerMarkdown } from "./answer-markdown.ts";
 
@@ -14,10 +14,7 @@ export const erniePageContractSchema = sharedSchema.extend({
   samplingMode: z.literal("quick_conversation"),
 });
 export type ErniePageContract = z.infer<typeof erniePageContractSchema>;
-export async function loadErniePageContract(path: string | undefined) {
-  const contract = await loadContract(path, erniePageContractSchema);
-  return contract ? erniePageContractSchema.parse(contract) : undefined;
-}
+export const loadErniePageContract = contractLoader(erniePageContractSchema);
 export class ErnieAdapter extends ConsumerWebAdapter {
   constructor(
     page: Page,

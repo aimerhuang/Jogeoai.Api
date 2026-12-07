@@ -109,18 +109,13 @@ export async function loadPoolFile(path: string): Promise<PoolEntry[]> {
     throw new PoolConfigError("COLLECTOR_POOL_FILE is not valid JSON");
   }
   const parsed = poolFileSchema.safeParse(json);
-  if (!parsed.success) {
-    // Paths and validator messages only; never echo the file's values.
-    throw new PoolConfigError(
-      "COLLECTOR_POOL_FILE is invalid",
-      parsed.error.issues.map((issue) => ({
-        path: issue.path.map(String).join("."),
-        message: issue.message,
-      })),
-    );
-  }
+  if (!parsed.success)
+    throw new PoolConfigError("COLLECTOR_POOL_FILE is invalid", issuesOf(parsed.error));
   return parsed.data;
 }
+// Paths and validator messages only; never echo the file's values.
+const issuesOf = (error: z.ZodError) =>
+  error.issues.map((issue) => ({ path: issue.path.map(String).join("."), message: issue.message }));
 
 export const poolConfigSchema = z.object({
   COLLECTOR_POOL_FILE: absolutePath,
@@ -136,15 +131,8 @@ export type PoolConfig = z.infer<typeof poolConfigSchema>;
 
 export function loadPoolConfig(env: NodeJS.ProcessEnv = process.env): PoolConfig {
   const parsed = poolConfigSchema.safeParse(env);
-  if (!parsed.success) {
-    throw new PoolConfigError(
-      "Pool environment is invalid",
-      parsed.error.issues.map((issue) => ({
-        path: issue.path.map(String).join("."),
-        message: issue.message,
-      })),
-    );
-  }
+  if (!parsed.success)
+    throw new PoolConfigError("Pool environment is invalid", issuesOf(parsed.error));
   return parsed.data;
 }
 

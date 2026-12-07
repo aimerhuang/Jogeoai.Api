@@ -73,6 +73,8 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AndroidWebNodeController", "Heartbeat"), ("AndroidWebNodeController", "Intent"),
         ("AndroidWebNodeController", "Sent"), ("AndroidWebNodeController", "Failure"),
         ("AndroidWebNodeController", "Results"),
+        // 只读：仅返回令牌所属节点自己的网页绑定。
+        ("AndroidWebNodeController", "Bindings"),
         ("AppCollectorController", "ReportBindings"),
         ("AppCollectorController", "Lease"),
         ("AppCollectorController", "Sent"),
