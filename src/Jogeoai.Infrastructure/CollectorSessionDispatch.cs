@@ -114,7 +114,7 @@ internal static class CollectorSessionDispatch
     /// eligibility 模式只刷新 last_seen_at。选取任务（第 6 步）由调用方完成。
     /// </summary>
     internal static async Task<Evaluation> EvaluateAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, string nodeId,
-        string region, Guid profileId, IReadOnlyCollection<string> platformCodes, bool leaseMode, CancellationToken ct)
+        string region, Guid profileId, IReadOnlyCollection<string> platformCodes, bool leaseMode, CancellationToken ct, bool applyFairness = true)
     {
         var profile = await LockProfileAsync(c, t, tenantId, profileId, region, ct);
         if (!platformCodes.Contains(profile.PlatformCode, StringComparer.Ordinal)) throw Forbidden();
@@ -176,7 +176,7 @@ internal static class CollectorSessionDispatch
             => left.LastLeased != right.LastLeased
                 ? left.LastLeased < right.LastLeased
                 : string.CompareOrdinal(left.Id.ToString(), right.Id.ToString()) < 0;
-        if (candidates.Any(row => row.Id != self.Id && row.Eligible && row.Online && Older(row, self)))
+        if (applyFairness && candidates.Any(row => row.Id != self.Id && row.Eligible && row.Online && Older(row, self)))
             return new Evaluation(profile, new Blocker(BlockerKind.Fairness));
 
         if (platform.Paused) return new Evaluation(profile, new Blocker(BlockerKind.PlatformPaused));
@@ -198,13 +198,21 @@ internal static class CollectorSessionDispatch
         if (intervalRemaining > 0 || capReached)
             return new Evaluation(profile, new Blocker(BlockerKind.PlatformGate, null, intervalRemaining,
                 capReached ? ParseDouble(gate[2]) : null));
+        // Desktop eligibility and lease hold the same profile row lock as Android dispatch.
+        if (await AndroidWebNodeStore.Installed(c, t, ct) &&
+            await QuerySingleAsync(c, t, """
+                SELECT 1 FROM collector_android_web_attempts
+                WHERE account_id=UUID_TO_BIN(@id) AND ended_at IS NULL AND execution_deadline_at>UTC_TIMESTAMP(6)
+                LIMIT 1 FOR SHARE;
+                """, ct, ("@id", profile.Id.ToString())) is not null)
+            return new Evaluation(profile, new Blocker(BlockerKind.Profile));
         return new Evaluation(profile, null);
     }
 
     /// <summary>某账号此刻可领取的任务条件；租约选取与预检共用。</summary>
-    internal const string LeasableTaskPredicate = """
+    internal static readonly string LeasableTaskPredicate = $"""
         tenant_id = UUID_TO_BIN(@tenant_id) AND region = @region AND platform_code = @platform
-          AND channel = 'consumer_web'
+          AND channel = 'consumer_web' AND NOT {AndroidRunTask}
           AND next_attempt_at <= UTC_TIMESTAMP(6)
           AND (status IN ('pending', 'retryable_failed') OR (status IN ('leased', 'collecting') AND lease_until <= UTC_TIMESTAMP(6)))
         """;

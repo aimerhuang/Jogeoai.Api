@@ -23,7 +23,9 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         await connection.OpenAsync(cancellationToken);
         await using var command = new MySqlCommand("""
             SELECT BIN_TO_UUID(id), BIN_TO_UUID(site_id), status, total_checks, created_at,
-                   succeeded_checks, failed_checks, http_request_hash, BIN_TO_UUID(collection_preview_id), requested_by
+                   succeeded_checks, failed_checks, http_request_hash, BIN_TO_UUID(collection_preview_id), requested_by,
+                   (SELECT JSON_UNQUOTE(JSON_EXTRACT(re.request_options,'$.requiredWebExecutor')) FROM run_engines re
+                    WHERE re.run_id=visibility_runs.id AND re.provider='domestic_collector' LIMIT 1)
             FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key = @key;
             """, connection);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -31,7 +33,7 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var run = new VisibilityRunCreated(Guid.Parse(reader.GetString(0)), reader.GetString(2), reader.GetInt32(3),
-            Utc(reader.GetDateTime(4)), reader.GetInt32(5), reader.GetInt32(6));
+            Utc(reader.GetDateTime(4)), reader.GetInt32(5), reader.GetInt32(6), reader.IsDBNull(10) ? null : reader.GetString(10));
         return new VisibilityRunReplay(run, Guid.Parse(reader.GetString(1)),
             reader.IsDBNull(7) ? null : reader.GetString(7),
             reader.IsDBNull(8) ? null : Guid.Parse(reader.GetString(8)),
@@ -79,7 +81,9 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         var sql = new StringBuilder("""
             SELECT BIN_TO_UUID(r.id), r.status, r.total_checks, r.succeeded_checks, r.failed_checks,
                    r.created_at, r.started_at, r.completed_at, r.error_code, r.error_message,
-                   (SELECT e.provider FROM run_engines e WHERE e.run_id = r.id ORDER BY e.sort_order LIMIT 1)
+                   (SELECT e.provider FROM run_engines e WHERE e.run_id = r.id ORDER BY e.sort_order LIMIT 1),
+                   (SELECT JSON_UNQUOTE(JSON_EXTRACT(re.request_options,'$.requiredWebExecutor')) FROM run_engines re
+                    WHERE re.run_id=r.id AND re.provider='domestic_collector' LIMIT 1)
             FROM visibility_runs r
             WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND r.site_id = UUID_TO_BIN(@site)
               AND r.created_at <= @snapshot
@@ -116,7 +120,8 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
                     reader.IsDBNull(7) ? null : Utc(reader.GetDateTime(7)),
                     reader.IsDBNull(8) ? null : reader.GetString(8),
                     reader.IsDBNull(9) ? null : reader.GetString(9),
-                    reader.IsDBNull(10) ? null : reader.GetString(10));
+                    reader.IsDBNull(10) ? null : reader.GetString(10),
+                    RequiredWebExecutor: reader.IsDBNull(11) ? null : reader.GetString(11));
                 rows.Add((summary, createdAt));
             }
         }
@@ -129,11 +134,39 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
                 if (notCollected.TryGetValue(rows[i].Summary.RunId, out var cancelled))
                     rows[i] = (rows[i].Summary with { CancelledChecks = cancelled }, rows[i].CreatedAt);
         }
+        var androidRuns = rows.Where(row => row.Summary.RequiredWebExecutor == "android_browser").Select(row => row.Summary.RunId).ToArray();
+        if (androidRuns.Length > 0)
+        {
+            var analyzed = await CountAndroidAnalyzedAsync(connection, tenantId, androidRuns, cancellationToken);
+            for (var i = 0; i < rows.Count; i++)
+                if (analyzed.TryGetValue(rows[i].Summary.RunId, out var work))
+                    rows[i] = (ApplyAndroidAnalysis(rows[i].Summary, work), rows[i].CreatedAt);
+        }
         var next = rows.Count > limit
             ? Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new RunCursor(snapshotAt,
                 rows[limit - 1].CreatedAt, rows[limit - 1].Summary.RunId, scope)))
             : null;
         return new CursorPage<VisibilityRunSummary>(rows.Take(limit).Select(row => row.Summary).ToArray(), next);
+    }
+
+    internal static VisibilityRunSummary ApplyAndroidAnalysis(VisibilityRunSummary run, (int Completed, int Failed) work)
+        => run with { AnalyzedChecks = work.Completed, AnalysisStatus = work.Failed > 0 ? "failed"
+            : work.Completed == run.SucceededChecks && run.CompletedAt is not null ? "completed" : "in_progress" };
+
+    internal static async Task<Dictionary<Guid, (int Completed, int Failed)>> CountAndroidAnalyzedAsync(MySqlConnection connection, Guid tenantId,
+        IReadOnlyList<Guid> runIds, CancellationToken ct)
+    {
+        var args = runIds.Select((id, i) => (object)($"@run{i}", id.ToString())).ToList();
+        args.Add(("@tenant", tenantId.ToString()));
+        var rows = await DomesticCollectorStore.QueryRowsAsync(connection, null, $"""
+            SELECT BIN_TO_UUID(c.run_id), SUM(w.status='completed'), SUM(w.status='failed') FROM visibility_checks c
+            JOIN site_analysis_state st ON st.site_id=c.site_id
+            JOIN analysis_check_work w ON w.release_id=st.published_release_id AND w.check_id=c.id
+            WHERE c.tenant_id=UUID_TO_BIN(@tenant) AND c.status='succeeded'
+              AND c.run_id IN ({string.Join(",", runIds.Select((_, i) => $"UUID_TO_BIN(@run{i})"))})
+            GROUP BY c.run_id;
+            """, ct, args.ToArray());
+        return rows.ToDictionary(r => Guid.Parse(r[0]), r => (int.Parse(r[1]), int.Parse(r[2])));
     }
 
     private static DateTimeOffset Utc(DateTime value) => new(DateTime.SpecifyKind(value, DateTimeKind.Utc));

@@ -143,6 +143,7 @@ public sealed partial class AnalyticsQueryStore
             analysis?.Mentions.Any(m => m.SubjectType == "brand") ?? false);
         // app 块与没有 URL 的引用来自同一份回答元数据；与正文、引用一样，未到达的记录不返回。
         var (app, sourcesWithoutUrl) = arrived ? AppAnswerMetadataCodec.Decode(row.ResultMetadata) : (null, null);
+        var web = arrived && fact.Provider == "domestic_collector" ? AppAnswerMetadataCodec.ReadWebEvidence(row.ResultMetadata) : default;
         return new MonitoringAnswerDetailView(row.SiteId, fact.CheckId, fact.RunId, fact.PromptId,
             fact.PromptSnapshot ?? "", fact.Provider, fact.Engine, fact.ModelVersion,
             row.Country, row.Locale, fact.Status, arrived && fact.AnswerPresent,
@@ -156,8 +157,8 @@ public sealed partial class AnalyticsQueryStore
             BrandMetrics: brandMetrics, AnswerMode: AnswerModeSchema.ParseStored(row.AnswerMode),
             CaptureMode: fact.CaptureMode, App: app, SourcesWithoutUrl: sourcesWithoutUrl,
             Device: CloroDeviceRules.ViewDevice(fact.Provider, fact.Device),
-            WebCitationsTotal: arrived && filter.CollectionScope is not null && fact.Provider == "domestic_collector"
-                ? AppAnswerMetadataCodec.WebCitationTotal(row.ResultMetadata) : null);
+            WebCitationsTotal: filter.CollectionScope is not null ? web.Total : null,
+            RequiredWebExecutor: web.Executor, WebSourceStatus: web.SourceStatus);
     }
 
     /// <inheritdoc />

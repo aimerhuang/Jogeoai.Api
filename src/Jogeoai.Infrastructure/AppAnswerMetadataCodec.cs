@@ -19,18 +19,23 @@ internal static class AppAnswerMetadataCodec
              THEN 'unknown' ELSE c.query_availability END
         """;
 
-    internal static int? WebCitationTotal(string? json)
+    internal static (int? Total, string? Executor, string? SourceStatus) ReadWebEvidence(string? json)
     {
-        if (string.IsNullOrWhiteSpace(json)) return null;
+        if (string.IsNullOrWhiteSpace(json)) return default;
         try
         {
             using var data = JsonDocument.Parse(json);
-            return data.RootElement.ValueKind == JsonValueKind.Object && data.RootElement.TryGetProperty("webEvidence", out var web)
-                && web.ValueKind == JsonValueKind.Object && web.TryGetProperty("reportedCitationCount", out var count)
-                && count.ValueKind == JsonValueKind.Number && count.TryGetInt32(out var total) && total >= 0 ? total : null;
+            if (data.RootElement.ValueKind != JsonValueKind.Object || !data.RootElement.TryGetProperty("webEvidence", out var web)
+                || web.ValueKind != JsonValueKind.Object) return default;
+            int? total = web.TryGetProperty("reportedCitationCount", out var count) && count.ValueKind == JsonValueKind.Number
+                && count.TryGetInt32(out var value) && value >= 0 ? value : null;
+            var android = Text(web, "requiredWebExecutor") == "android_browser";
+            return (total, android ? "android_browser" : null, android ? Text(web, "sourceStatus") : null);
         }
-        catch (JsonException) { return null; }
+        catch (JsonException) { return default; }
     }
+
+    internal static int? WebCitationTotal(string? json) => ReadWebEvidence(json).Total;
 
     /// <summary>app 块里表示“没有 URL 的引用来源被截断”的成员名。</summary>
     internal const string TruncatedMember = "sourcesWithoutUrlTruncated";

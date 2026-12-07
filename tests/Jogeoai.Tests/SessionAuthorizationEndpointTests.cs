@@ -68,6 +68,11 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         // 首次激活没有节点令牌，由一次性授权码认证并单独限流。
         ("AppCollectorActivationController", "Activate"),
         // App 采集节点的内部接口：由每个节点自己的令牌认证（collector_app_nodes），不走用户会话。
+        // 网页节点在模型绑定前验证节点令牌，业务写入按节点、设备、绑定、租约再授权。
+        ("AndroidWebNodeController", "Probe"), ("AndroidWebNodeController", "Lease"),
+        ("AndroidWebNodeController", "Heartbeat"), ("AndroidWebNodeController", "Intent"),
+        ("AndroidWebNodeController", "Sent"), ("AndroidWebNodeController", "Failure"),
+        ("AndroidWebNodeController", "Results"),
         ("AppCollectorController", "ReportBindings"),
         ("AppCollectorController", "Lease"),
         ("AppCollectorController", "Sent"),

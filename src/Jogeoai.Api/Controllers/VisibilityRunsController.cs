@@ -67,9 +67,16 @@ public sealed class VisibilityRunsController(
         if (!TryTenant(out var tenantId, out var tenantFailure, forWrite: true)) return tenantFailure!;
         // The legacy web-collector shape spends shared collector accounts and is not charged: outside Development only a
         // system administrator may use it. Checked before the replay lookup and before either run store is called.
-        if (IsPlatformsShape(request) && !environment.IsDevelopment()
+        if (request.RequiredWebExecutor is not null && (request.RequiredWebExecutor != "android_browser"
+            || !IsPlatformsShape(request) || request.Platforms is not { Count: > 0 }))
+            return BadRequest(new { error = new { code = "INVALID_WEB_EXECUTOR", message = "requiredWebExecutor 只接受 android_browser，且仅适用于国内网页 platforms 建单。" } });
+        if (IsPlatformsShape(request) && (!environment.IsDevelopment() || request.RequiredWebExecutor is not null)
             && await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } adminFailure)
             return adminFailure;
+        if (request.Platforms?.Any(platform => platform is null) == true)
+            return BadRequest(new { error = new { code = "INVALID_PLATFORM_SELECTION", message = "平台入口不能为空。" } });
+        if (request.RequiredWebExecutor == "android_browser" && request.SampleCount is not (null or 1))
+            return BadRequest(new { error = new { code = "INVALID_RUN", message = "安卓网页每个提问和平台生成一条检查，sampleCount 只能为 1。" } });
         var key = Request.Headers["Idempotency-Key"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(key))
             return BadRequest(new { error = new { code = "IDEMPOTENCY_KEY_REQUIRED", message = "Idempotency-Key is required." } });
@@ -133,7 +140,7 @@ public sealed class VisibilityRunsController(
             var result = await store.CreateRunAsync(new CreateVisibilityRunCommand(
                 tenantId, request.SiteId, request.PromptIds ?? [], (request.Platforms ?? [])
                     .Select(p => new CollectorPlatformSelection(p.PlatformCode, p.EntryCode, p.Language, p.Channel)).ToArray(),
-                key, requestedBy, httpRequestHash), cancellationToken);
+                key, requestedBy, httpRequestHash, request.RequiredWebExecutor), cancellationToken);
             return AcceptedAtAction(nameof(Get), new { runId = result.RunId }, result);
         }
         catch (CollectorStoreException exception)
@@ -198,7 +205,7 @@ public sealed class VisibilityRunsController(
             {
                 var command = new CreateVisibilityRunCommand(tenantId, request.SiteId, request.PromptIds ?? [],
                     (request.Platforms ?? []).Select(p => new CollectorPlatformSelection(p.PlatformCode, p.EntryCode,
-                        p.Language, p.Channel)).ToArray(), key, requestedBy);
+                        p.Language, p.Channel)).ToArray(), key, requestedBy, RequiredWebExecutor: request.RequiredWebExecutor);
                 if (await store.GetExistingRunByKeyAsync(command, cancellationToken) == existing.Run.RunId)
                     return existing.Run;
             }
@@ -291,6 +298,7 @@ public sealed class VisibilityRunsController(
             // Hashed only: the value is never stored or passed to a store (see ServerRequestedBy).
             request.RequestedBy,
         });
+        if (request.RequiredWebExecutor is not null) payload += "\nrequiredWebExecutor=" + request.RequiredWebExecutor;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 
@@ -356,7 +364,7 @@ public sealed class VisibilityRunsController(
     /// <param name="engine">可选的引擎（Cloro 引擎、doubao、deepseek、qwen、zhipu_qingyan、kimi 或 tencent_yuanbao）；App 周期运行按平台代码筛选。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}/checks")]
-    [ProducesResponseType(StatusCodes.Status200OK)]
+    [ProducesResponseType<CursorPage<VisibilityCheckView>>(StatusCodes.Status200OK)]
     public async Task<ActionResult> Checks(
         Guid runId, [FromQuery] string? cursor, [FromQuery] int limit = 50, [FromQuery] string? provider = null, [FromQuery] string? status = null, [FromQuery] string? engine = null,
         CancellationToken cancellationToken = default)
@@ -490,6 +498,7 @@ public sealed class VisibilityRunsController(
 /// <param name="TargetIds">站点已启用 Target 标识。</param>
 /// <param name="SampleCount">每个 Prompt 和 Target 的回答样本数，范围 1–10。</param>
 /// <param name="PreviewId">可选的固定采集预览标识。</param>
+/// <param name="RequiredWebExecutor">显式要求用 android_browser 执行；省略时国内网页运行沿用桌面采集。</param>
 public sealed record CreateVisibilityRunRequest(
     Guid SiteId,
     IReadOnlyList<Guid>? PromptIds,
@@ -499,7 +508,8 @@ public sealed record CreateVisibilityRunRequest(
     IReadOnlyList<Guid>? TagIds = null,
     IReadOnlyList<Guid>? TargetIds = null,
     int? SampleCount = null,
-    Guid? PreviewId = null);
+    Guid? PreviewId = null,
+    string? RequiredWebExecutor = null);
 
 /// <summary>平台入口请求。</summary>
 /// <param name="PlatformCode">国内平台代码。</param>

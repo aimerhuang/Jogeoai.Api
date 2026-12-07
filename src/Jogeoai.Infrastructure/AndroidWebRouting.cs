@@ -1,0 +1,161 @@
+using System.Globalization;
+using System.Text.Json;
+using Jogeoai.Application;
+using Jogeoai.Domain;
+using MySqlConnector;
+using static Jogeoai.Infrastructure.DomesticCollectorStore;
+
+namespace Jogeoai.Infrastructure;
+
+internal static class AndroidWebRouting
+{
+    internal static readonly string[] Codes = ["doubao", "ernie", "deepseek", "qwen", "zhipu_qingyan", "kimi", "tencent_yuanbao"];
+    internal static readonly AndroidWebPilot Off = new("off", null, null);
+    internal static IReadOnlySet<string>? Devices(string json) => string.IsNullOrEmpty(json) ? null :
+        JsonSerializer.Deserialize<string[]>(json)!.ToHashSet(StringComparer.Ordinal);
+    internal static DateTime? Utc(string value) => value.Length == 0 ? null :
+        DateTime.Parse(value, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal);
+    internal static bool Flag(string value) => CollectorSessionDispatch.ParseBool(value);
+
+    internal static async Task<IReadOnlyDictionary<string, IReadOnlyList<AndroidWebRoutePlan>>> PlanAsync(
+        MySqlConnection c, MySqlTransaction tx, Guid tenantId, Guid siteId, IReadOnlyList<CollectorPlatformSelection> platforms,
+        int promptCount, CancellationToken ct, AndroidWebQueueOptions? options = null)
+    {
+        options ??= new();
+        // 同一品牌的并发建单依次读取最新队列，已有幂等运行的重放在调用方先处理。
+        await RequireSite(c, tx, tenantId, siteId, true, ct);
+        try
+        {
+            var snapshot = await Load(c, tx, tenantId, ct, options);
+            return Plan(snapshot, siteId, platforms.Select(p => p.PlatformCode).ToArray(), promptCount, options);
+        }
+        catch (MySqlException e) when (e.Number is 1146 or 1054)
+        { throw new CollectorStoreException("WEB_ANDROID_SCHEMA_REQUIRED", "安卓网页采集需要迁移 066、067。", 503); }
+    }
+
+    internal static Dictionary<string, IReadOnlyList<AndroidWebRoutePlan>> Plan(AndroidWebForecast f, Guid site,
+        string[] platforms, int count, AndroidWebQueueOptions options)
+    {
+        var missing = platforms.Where(p => !Codes.Contains(p) || f.Routes.GetValueOrDefault((site, p), Off).Mode == "off").ToArray();
+        if (missing.Length > 0) throw new CollectorStoreException("WEB_ANDROID_ROUTE_UNAVAILABLE",
+            $"所选平台未开通安卓网页路由：{string.Join("、", missing)}。", 409);
+        if (count < 1 || (long)count * platforms.Length > options.MaxChecks)
+            throw new CollectorStoreException("WEB_ANDROID_RUN_LIMIT", $"每单最多 {options.MaxChecks} 条检查，请拆分提交。", 400);
+        // Current capacity is also used by the management view. Reserve queue slots only for this forecast.
+        foreach (var queued in f.Queue)
+            if (f.Routes.TryGetValue((queued.Site, queued.Platform), out var queuedRoute) && queuedRoute.Mode != "off")
+                f.Allocate(queued.Site, queued.Platform, queuedRoute, queued.Candidates, queued.Deadline);
+        var rows = platforms.ToDictionary(p => p, _ => new List<AndroidWebRoutePlan>());
+        for (var i = 0; i < count; i++)
+            foreach (var p in platforms)
+            {
+                var route = f.Routes[(site, p)];
+                var row = f.Allocate(site, p, route, route.Candidates);
+                if (row.EstimatedFinishUtc > f.Now.AddHours(options.MaxForecastHours))
+                    throw new CollectorStoreException("WEB_ANDROID_FORECAST_LIMIT", $"预计耗时超过 {options.MaxForecastHours} 小时，请拆分或稍后提交。", 409);
+                rows[p].Add(row);
+            }
+        return rows.ToDictionary(x => x.Key, x => (IReadOnlyList<AndroidWebRoutePlan>)x.Value);
+    }
+
+    internal static async Task RequireSite(MySqlConnection c, MySqlTransaction tx, Guid tenant, Guid site, bool write, CancellationToken ct)
+    {
+        if (await QuerySingleAsync(c, tx, "SELECT 1 FROM sites WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@site)" +
+            (write ? " FOR UPDATE" : ""), ct, ("@tenant", tenant.ToString()), ("@site", site.ToString())) is null)
+            throw new CollectorStoreException("SITE_NOT_FOUND", "找不到该租户下的品牌。", 404);
+    }
+
+    internal static async Task<AndroidWebForecast> Load(MySqlConnection c, MySqlTransaction tx, Guid tenant, CancellationToken ct,
+        AndroidWebQueueOptions? options = null, bool includeQueuedForecast = true)
+    {
+        object[] args = [("@tenant", tenant.ToString())];
+        var clock = (await QuerySingleAsync(c, tx, "SELECT UTC_TIMESTAMP(6)", ct))!;
+        var f = new AndroidWebForecast(Utc(clock[0])!.Value, options ?? new());
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT BIN_TO_UUID(site_id),platform_code,mode,candidate_devices FROM collector_android_web_routes
+            WHERE tenant_id=UUID_TO_BIN(@tenant)
+            """, ct, args))
+            f.Routes[(Guid.Parse(r[0]), r[1])] = new(r[2], r[3].Length == 0 ? null : r[3], Devices(r[3]));
+
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT b.platform_code, BIN_TO_UUID(b.site_id), b.node_id,b.device_id,BIN_TO_UUID(p.id),
+              b.qualified_at IS NOT NULL,
+              CASE WHEN NOT b.enabled OR node.status<>'active' THEN 'paused'
+                   WHEN NOT d.online OR d.last_reported_at IS NULL OR d.last_reported_at < UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE THEN 'device_offline'
+                   WHEN d.detail_state IS NOT NULL AND d.detail_state<>'ready' THEN 'device_unavailable'
+                   WHEN b.contract_reviewed_at IS NULL OR b.contract_reviewed_at <= UTC_TIMESTAMP(6)-INTERVAL 7 DAY THEN 'contract_invalid'
+                   WHEN b.session_state <> 'ready' THEN b.session_state
+                   WHEN b.observed_at IS NULL OR b.observed_at < UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE THEN 'probe_expired'
+                   WHEN p.status NOT IN ('active','cooling') THEN p.status ELSE 'ready' END,
+              p.min_interval_seconds,p.hourly_quota,p.daily_quota,p.last_leased_at,p.cooldown_until,b.cooldown_until,
+              (SELECT MAX(CASE WHEN a.ended_at IS NULL THEN a.execution_deadline_at
+                  WHEN a.intent_at IS NOT NULL THEN a.ended_at+INTERVAL 100 SECOND END) FROM collector_android_web_attempts a
+               WHERE a.node_id=b.node_id AND a.device_id=b.device_id AND (a.ended_at IS NULL OR a.ended_at>=UTC_TIMESTAMP(6)-INTERVAL 100 SECOND)),
+              (SELECT MAX(CASE WHEN a.sent_at IS NOT NULL THEN a.sent_at WHEN a.send_state='unknown' THEN a.failed_at
+                  WHEN a.send_state IS NULL THEN a.lease_until END)+INTERVAL 100 SECOND FROM collector_app_device_attempts a
+               WHERE a.node_id=b.node_id AND a.device_id=b.device_id AND a.lease_until>=UTC_TIMESTAMP(6)-INTERVAL 100 SECOND),
+              (SELECT MAX(a.execution_deadline_at) FROM collector_android_web_attempts a WHERE a.account_id=p.id AND a.ended_at IS NULL),
+              (SELECT MAX(t.lease_until) FROM collector_tasks t JOIN collector_app_bindings ab ON ab.id=t.lease_app_binding_id
+               WHERE ab.node_id=b.node_id AND ab.device_id=b.device_id AND t.status IN ('leased','collecting')),
+              (SELECT MAX(t.lease_until) FROM collector_tasks t WHERE t.lease_session_profile_id=p.id
+               AND t.channel='consumer_web' AND t.status IN ('leased','collecting'))
+            FROM collector_android_web_bindings b JOIN collector_app_devices d ON d.node_id=b.node_id AND d.device_id=b.device_id
+            JOIN collector_app_nodes node ON node.node_id=b.node_id
+            JOIN collector_session_profiles p ON p.id=b.account_id AND p.tenant_id=b.tenant_id AND p.platform_code=b.platform_code AND p.region='cn'
+            WHERE b.tenant_id=UUID_TO_BIN(@tenant)
+            """, ct, args))
+        {
+            var account = Guid.Parse(r[4]);
+            if (!f.Accounts.TryGetValue(account, out var quota))
+                f.Accounts[account] = quota = new(int.Parse(r[7]), int.Parse(r[8]), int.Parse(r[9]), false);
+            quota.FreeAt = new DateTime?[] { quota.FreeAt, Utc(r[10])?.AddSeconds(int.Parse(r[7])), Utc(r[11]), Utc(r[12]), Utc(r[15]), Utc(r[17]) }.Max()!.Value;
+            f.Devices[(r[2], r[3])] = new DateTime?[] { DateTime.MinValue, Utc(r[13]), Utc(r[14]), Utc(r[16]) }.Max()!.Value;
+            f.Slots.Add(new(Guid.Parse(r[1]), r[0], r[2], r[3], account, Flag(r[5]), r[6] == "ready", r[6]));
+        }
+        foreach (var code in Codes) f.Gates[code] = new(120, int.MaxValue, 120, true);
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT platform_code,min_interval_seconds,daily_cap,last_dispatched_at,paused_at FROM collector_platform_dispatch_states
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND region='cn'
+            """, ct, args))
+        {
+            f.Gates[r[0]] = new(int.Parse(r[1]), int.MaxValue, int.Parse(r[2]), true)
+            { FreeAt = Utc(r[3])?.AddSeconds(int.Parse(r[1])) ?? DateTime.MinValue };
+            if (r[4].Length > 0) f.Paused.Add(r[0]);
+        }
+        foreach (var r in await QueryRowsAsync(c, tx, "SELECT platform_code FROM collector_android_web_circuits WHERE paused_at IS NOT NULL", ct))
+            f.Paused.Add(r[0]);
+
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT BIN_TO_UUID(a.session_profile_id), t.platform_code, a.created_at FROM collector_attempts a
+            JOIN collector_tasks t ON t.id=a.collector_task_id WHERE a.tenant_id=UUID_TO_BIN(@tenant) AND a.event_kind='leased'
+              AND t.channel='consumer_web' AND a.region='cn' AND a.created_at > UTC_TIMESTAMP(6)-INTERVAL 24 HOUR
+            """, ct, args))
+        {
+            var at = Utc(r[2])!.Value;
+            if (Guid.TryParse(r[0], out var id)) f.Accounts.GetValueOrDefault(id)?.AddHistory(at);
+            f.Gates.GetValueOrDefault(r[1])?.AddHistory(at);
+        }
+        if (!includeQueuedForecast) return f;
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT platform_code,AVG(seconds_elapsed) FROM (
+              SELECT t.platform_code,TIMESTAMPDIFF(MICROSECOND,a.lease_started_at,a.ended_at)/1000000 AS seconds_elapsed,
+                ROW_NUMBER() OVER(PARTITION BY t.platform_code ORDER BY TIMESTAMPDIFF(MICROSECOND,a.lease_started_at,a.ended_at)) AS pos,
+                COUNT(*) OVER(PARTITION BY t.platform_code) AS total
+              FROM collector_android_web_attempts a JOIN collector_tasks t ON t.id=a.task_id WHERE t.tenant_id=UUID_TO_BIN(@tenant)
+                AND a.result_disposition IN ('accepted','review_required') AND a.ended_at>=UTC_TIMESTAMP(6)-INTERVAL 7 DAY
+            ) history WHERE pos IN (FLOOR((total+1)/2),FLOOR((total+2)/2)) GROUP BY platform_code
+            """, ct, args)) f.DurationSeconds[r[0]] = Math.Max(1, double.Parse(r[1], CultureInfo.InvariantCulture));
+
+        foreach (var r in await QueryRowsAsync(c, tx, """
+            SELECT BIN_TO_UUID(v.site_id),t.platform_code,t.web_candidate_devices,t.web_queue_deadline_at
+            FROM collector_tasks t JOIN visibility_runs v ON v.id=t.run_id WHERE t.tenant_id=UUID_TO_BIN(@tenant)
+              AND t.required_web_executor='android_browser' AND t.status IN ('pending','retryable_failed')
+              AND t.web_queue_deadline_at>UTC_TIMESTAMP(6) ORDER BY t.next_attempt_at,t.created_at,t.id
+            """, ct, args))
+        {
+            var queued = new AndroidWebQueued(Guid.Parse(r[0]), r[1], Devices(r[2]), Utc(r[3])!.Value);
+            f.Queue.Add(queued);
+        }
+        return f;
+    }
+}

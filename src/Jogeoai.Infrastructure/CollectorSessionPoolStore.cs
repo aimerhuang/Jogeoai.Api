@@ -66,12 +66,12 @@ public sealed class CollectorSessionPoolStore(MySqlDatabase database) : ICollect
                 var available = await QuerySingleAsync(c, t, $"SELECT 1 FROM collector_tasks WHERE {LeasableTaskPredicate} LIMIT 1;", ct, taskParameters);
                 if (available is not null) return new CollectorEligibilityResult(true, RetryMinSeconds);
                 // 最早可领取时刻：退避截止或未过期租约的到期；队列为空时为 null（按上限 120 秒）。
-                var next = await QuerySingleAsync(c, t, """
+                var next = await QuerySingleAsync(c, t, $"""
                     SELECT TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), MIN(GREATEST(next_attempt_at,
                                CASE WHEN status IN ('leased', 'collecting') THEN lease_until ELSE next_attempt_at END))) / 1000000
                     FROM collector_tasks
                     WHERE tenant_id = UUID_TO_BIN(@tenant_id) AND region = @region AND platform_code = @platform
-                      AND channel = 'consumer_web'
+                      AND channel = 'consumer_web' AND NOT {AndroidRunTask}
                       AND status IN ('pending', 'retryable_failed', 'leased', 'collecting');
                     """, ct, taskParameters);
                 return new CollectorEligibilityResult(false, ClampRetry(next is null || next[0] == "" ? null : ParseDouble(next[0])));
@@ -243,9 +243,10 @@ public sealed class CollectorSessionPoolStore(MySqlDatabase database) : ICollect
     private static async Task<ReportedTaskRow> LockReportedTaskAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid taskId,
         ProfileRow profile, CancellationToken ct)
     {
-        var row = await QuerySingleAsync(c, t, """
+        var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(id), status, region, platform_code, lease_version, lease_owner, BIN_TO_UUID(lease_session_profile_id), failure_count
-            FROM collector_tasks WHERE tenant_id = UUID_TO_BIN(@tenant_id) AND id = UUID_TO_BIN(@id) FOR UPDATE;
+            FROM collector_tasks WHERE tenant_id = UUID_TO_BIN(@tenant_id) AND id = UUID_TO_BIN(@id)
+              AND channel = 'consumer_web' AND NOT {AndroidRunTask} FOR UPDATE;
             """, ct, ("@tenant_id", tenantId.ToString()), ("@id", taskId.ToString()))
             ?? throw new CollectorStoreException("TASK_NOT_FOUND", "Collector task was not found.", 404);
         if (row[2] != profile.Region || row[3] != profile.PlatformCode) throw Forbidden();
@@ -254,7 +255,7 @@ public sealed class CollectorSessionPoolStore(MySqlDatabase database) : ICollect
     }
 
     /// <summary>自账号上次证明健康（accepted 提交或 verified）以来的限流次数。</summary>
-    private static async Task<int> RateLimitStreakAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid profileId, CancellationToken ct)
+    internal static async Task<int> RateLimitStreakAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid profileId, CancellationToken ct)
     {
         var row = await QuerySingleAsync(c, t, """
             SELECT COUNT(*) FROM collector_session_health_events e
