@@ -281,8 +281,9 @@ export class ScreenRecorder {
 // adb command is issued, nothing can stop a send, and the record has no video.
 export function disabledScreenRecorder(
   now: () => Date = () => new Date(),
-): Pick<ScreenRecorder, "start"> {
+): Pick<ScreenRecorder, "start"> & { readonly disabled: true } {
   return {
+    disabled: true,
     start: async ({ answerId }) => ({
       answerId,
       startedAt: now().toISOString(),

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { APP_COLLECT_EXIT_CODES, runAppCollect } from "./app-collect.ts";
 import { APPROVED_QUESTIONS } from "./approval-guard.ts";
-import { loadAppChannelEnv } from "./app-channel/env.ts";
+import { appReadOptions, loadAppChannelEnv } from "./app-channel/env.ts";
 import { EvidenceStore, appRecordSchema, type AppRecord } from "./app-channel/evidence.ts";
 import { MockChatApp, MockDrivers, type MockChatOptions } from "./app-channel/mock-driver.ts";
 import {
@@ -23,6 +23,7 @@ import {
   recordFixture,
   referenceContract,
   steppingClock,
+  testAppReadEnv,
   type FakeEmulator,
 } from "./app-channel/test-fixtures.ts";
 
@@ -221,6 +222,18 @@ describe("app-collect check", () => {
 });
 
 describe("App-channel environment", () => {
+  it.each([
+    ["APP_COLLECTOR_TARGETED_READS", "targetedReads"],
+    ["APP_COLLECTOR_REUSE_SESSION", "reuseSession"],
+    ["APP_COLLECTOR_EARLY_BACK_RETURN", "earlyBackReturn"],
+    ["APP_COLLECTOR_SINGLE_ACTIVATION", "singleActivation"],
+  ])("opts in to %s independently", (key, feature) => {
+    const enabled = appReadOptions(loadAppChannelEnv({ [key]: "on" }));
+    expect(Object.keys(enabled).filter((k) => enabled[k as keyof typeof enabled])).toEqual([
+      feature,
+    ]);
+    expect(() => loadAppChannelEnv({ [key]: "yes" })).toThrow("environment_invalid");
+  });
   it("applies defaults and treats empty values as unset", () => {
     expect(loadAppChannelEnv({ APP_COLLECTOR_EVIDENCE_DIR: "", UNRELATED: "x" })).toEqual({
       APP_COLLECTOR_COLLECTION_TIMEOUT_SECONDS: 300,
@@ -228,6 +241,10 @@ describe("App-channel environment", () => {
       APP_COLLECTOR_MIN_FREE_GB: 10,
       // AC-A17: recording is off unless it is switched on.
       APP_COLLECTOR_RECORD_SCREEN: "off",
+      APP_COLLECTOR_TARGETED_READS: "off",
+      APP_COLLECTOR_REUSE_SESSION: "off",
+      APP_COLLECTOR_EARLY_BACK_RETURN: "off",
+      APP_COLLECTOR_SINGLE_ACTIVATION: "off",
       APP_COLLECTOR_RECORD_SIZE: "720x1600",
       APP_COLLECTOR_RECORD_BIT_RATE: 2_000_000,
       // Control-plane mode (`serve`) only.
@@ -385,6 +402,7 @@ describe("app-collect run, report and prune", () => {
       recorders,
     );
     const env = {
+      ...testAppReadEnv(),
       APP_COLLECTOR_BINDINGS_FILE: await bindingsFile(bindingsFixture()),
       APP_COLLECTOR_EVIDENCE_DIR: evidence,
       APP_COLLECTOR_CONTRACT_DIR: await contractDirectory(

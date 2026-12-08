@@ -121,7 +121,14 @@ export class AppiumServer {
   }
 
   // SIGTERM lets Appium end its sessions; a server that ignores it is killed.
-  async stop(): Promise<void> {
+  async stop(options: { force?: boolean } = {}): Promise<void> {
+    // On shutdown a different collector can still hold a device's foreground lock. SIGTERM
+    // asks Appium to tear down sessions on that device. Kill only our server process instead.
+    if (options.force) {
+      this.child.kill("SIGKILL");
+      await this.child.exited;
+      return;
+    }
     this.child.kill("SIGTERM");
     const stopped = await Promise.race([
       this.child.exited.then(() => true),

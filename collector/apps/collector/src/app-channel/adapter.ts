@@ -25,6 +25,7 @@ import {
   type DeviceDriver,
   type DriverProvider,
   type Selector,
+  type UiControl,
   type UiElement,
 } from "./driver.ts";
 import {
@@ -59,6 +60,7 @@ import { decodeFootnoteScreen, footnoteCenters } from "./footnotes.ts";
 import type { RateGate } from "./rate-gate.ts";
 import type { ActiveRecording, RecordingOutcome, ScreenRecorder } from "./recorder.ts";
 import { realSleep, timestampPair, type Sleep } from "./time.ts";
+import type { AppReadOptions } from "./env.ts";
 
 // One collection attempt on one binding, driven by the operator-reviewed contract (design §6):
 //
@@ -81,6 +83,8 @@ export interface AttemptRequest {
   batchId: string;
   // Time the node received its lease, or the trial scheduler dispatched this question.
   assignedAt: Date;
+  // The resident node holds this transport's foreground lock throughout the attempt.
+  lockedSerial?: string;
   binding: ResolvedBinding;
   questionText: string;
   // Aborts when the run has been asked to stop and the grace period is over: the attempt then
@@ -139,7 +143,8 @@ export interface AppAdapterOptions {
     | "markPlatformUnavailable"
   >;
   gate?: RateGate;
-  recorder: Pick<ScreenRecorder, "start">;
+  recorder: Pick<ScreenRecorder, "start"> & { readonly disabled?: true };
+  features?: Readonly<AppReadOptions>;
   inspector: Pick<DeviceInspector, "inspectAll" | "installedAppVersion">;
   contracts: Pick<ContractSource, "verified">;
   drivers: Pick<DriverProvider, "open">;
@@ -457,6 +462,8 @@ function unionBounds(nodes: readonly UiNode[]): Bounds | undefined {
 
 // The contract applied to one driver session.
 class Screen {
+  private observedBlocker?: AppChannelError;
+  private lastBackAt = -Infinity;
   // The screen between source entry and source list showed a row that leads to sources.
   private sourceRowSeen = false;
   // Independent evidence from the current path, retained if its source list later fails.
@@ -483,6 +490,8 @@ class Screen {
   // What the clipboard held after the last link was copied, where links were read: a copy of the
   // answer that gives this text did nothing.
   lastLink: string | undefined;
+  // A delayed clipboard write may outlive its source panel, including into the next source list.
+  private sourceCopyUnconfirmed = false;
   // The attempt's record directory, once it exists: where the screen at a stop of the link read
   // is kept (design of task 11-24, §12.2). Set by the attempt, not by the contract.
   recordDirectory: string | undefined;
@@ -490,7 +499,7 @@ class Screen {
   linkStop: AppRecord["linkStop"];
 
   constructor(
-    readonly driver: DeviceDriver,
+    public driver: DeviceDriver,
     readonly contract: AppContract,
     private readonly timings: AdapterTimings,
     private readonly now: () => Date,
@@ -498,20 +507,24 @@ class Screen {
     private readonly signal?: AbortSignal,
     // A stop was requested; the grace period still runs (`AttemptRequest.stopping`).
     private readonly stopping?: AbortSignal,
+    private readonly features: Readonly<AppReadOptions> = {},
   ) {}
 
   // A wait between two looks at the screen. An aborted run ends the attempt as a failure.
   async pause(ms: number): Promise<void> {
     if (this.signal?.aborted) throw new AppChannelError("collection_timeout");
+    if (this.driver.sessionInvalid)
+      throw new DriverError("command_failed", undefined, "invalid session id");
     await this.sleep(ms, this.signal);
     if (this.signal?.aborted) throw new AppChannelError("collection_timeout");
   }
   async visible(selector: Selector): Promise<boolean> {
+    if (this.features.targetedReads && this.driver.exists) return this.driver.exists(selector);
     return (await this.driver.find(selector)).length > 0;
   }
   // Which of several visible matches a step acts on. Without an explicit `pick` more than one
   // match is a contract change.
-  private pick(elements: UiElement[], selector: Selector): UiElement {
+  private pick<T>(elements: T[], selector: Selector): T {
     if (selector.pick === "first") return elements[0]!;
     if (selector.pick === "last") return elements.at(-1)!;
     if (elements.length > 1) throw changed("selector_ambiguous");
@@ -522,16 +535,40 @@ class Screen {
   // a moment (real device, design §16.8: the hint above a composer was still there when the
   // send icon had come). Only matches that stay are a contract change. Nothing is picked from
   // them meanwhile.
-  async waitFor(selector: Selector, timeoutMs: number): Promise<UiElement | undefined> {
+  private async pollMatches<T>(
+    selector: Selector,
+    timeoutMs: number,
+    read: () => Promise<T[]>,
+  ): Promise<T | undefined> {
     const deadline = this.now().getTime() + timeoutMs;
     for (;;) {
-      const elements = await this.driver.find(selector);
+      const elements = await read();
       const expired = this.now().getTime() >= deadline;
       const several = elements.length > 1 && (selector.pick ?? "only") === "only";
       if (elements.length > 0 && (!several || expired)) return this.pick(elements, selector);
       if (expired) return undefined;
       await this.pause(this.timings.lookupPollMs);
     }
+  }
+  async waitFor(selector: Selector, timeoutMs: number): Promise<UiElement | undefined> {
+    return this.pollMatches(selector, timeoutMs, () => this.driver.find(selector));
+  }
+  private async waitForControl(
+    selector: Selector,
+    timeoutMs: number,
+    observed?: UiNode,
+  ): Promise<UiControl | undefined> {
+    return this.pollMatches(selector, timeoutMs, async () => {
+      if (!this.features.targetedReads) return this.driver.find(selector);
+      if (observed && this.driver.inSnapshot && !selector.textMatches && !selector.descMatches) {
+        const elements = this.driver.inSnapshot(observed, selector);
+        observed = undefined;
+        return elements;
+      }
+      return this.driver.findControls
+        ? this.driver.findControls(selector)
+        : this.driver.find(selector);
+    });
   }
   async waitGone(selector: Selector, timeoutMs: number): Promise<boolean> {
     const deadline = this.now().getTime() + timeoutMs;
@@ -544,10 +581,19 @@ class Screen {
   // A view the contract says must be there. Before calling its absence a contract change, the
   // screen is checked for a state with its own class (crash, blocker) and for a declared popup.
   async require(selector: Selector, timeoutMs = this.timings.stepTimeoutMs): Promise<UiElement> {
-    let element = await this.waitFor(selector, timeoutMs);
+    return this.requireMatch(() => this.waitFor(selector, timeoutMs));
+  }
+  async requireControl(
+    selector: Selector,
+    timeoutMs = this.timings.stepTimeoutMs,
+  ): Promise<UiControl> {
+    return this.requireMatch(() => this.waitForControl(selector, timeoutMs));
+  }
+  private async requireMatch<T>(lookup: () => Promise<T | undefined>): Promise<T> {
+    let element = await lookup();
     if (!element) {
       await this.assertHealthy();
-      if (await this.dismissPopups()) element = await this.waitFor(selector, timeoutMs);
+      if (await this.dismissPopups()) element = await lookup();
     }
     if (!element) throw changed("required_view_missing");
     return element;
@@ -558,12 +604,19 @@ class Screen {
       if ("tap" in step) {
         if (step.unless && (await this.visible(step.unless))) continue;
         if (step.optional) {
-          const element = await this.waitFor(step.tap, step.timeoutMs ?? 0);
+          const element = await this.waitForControl(step.tap, step.timeoutMs ?? 0);
           if (element) await this.driver.tap(element);
-        } else await this.driver.tap(await this.require(step.tap, step.timeoutMs));
-      } else if ("waitFor" in step) await this.require(step.waitFor, step.timeoutMs);
+        } else await this.driver.tap(await this.requireControl(step.tap, step.timeoutMs));
+      } else if ("waitFor" in step) await this.requireControl(step.waitFor, step.timeoutMs);
       else if ("swipe" in step) await this.driver.swipe(step.swipe, step.count);
-      else await this.driver.back();
+      else {
+        if (this.features.earlyBackReturn) {
+          await this.waitForBackInterval();
+          await this.assertHealthy();
+        }
+        await this.driver.back();
+        if (this.features.earlyBackReturn) this.lastBackAt = this.now().getTime();
+      }
     }
   }
 
@@ -603,23 +656,43 @@ class Screen {
   }
 
   // The system "isn't responding" / "has stopped" dialog; `close` is its close button if shown.
-  async systemDialog(): Promise<{ close?: UiElement; wait?: UiElement } | undefined> {
-    const close = (await this.driver.find(SYSTEM_DIALOG_CLOSE))[0];
-    const wait = (await this.driver.find(SYSTEM_DIALOG_WAIT))[0];
+  async systemDialog(): Promise<{ close?: UiControl; wait?: UiControl } | undefined> {
+    const controls = (selector: Selector) =>
+      this.features.targetedReads && this.driver.findControls
+        ? this.driver.findControls(selector)
+        : this.driver.find(selector);
+    const close = (await controls(SYSTEM_DIALOG_CLOSE))[0];
+    const wait = (await controls(SYSTEM_DIALOG_WAIT))[0];
     return close || wait ? { close, wait } : undefined;
+  }
+  private async guardPresence(): Promise<boolean | undefined> {
+    if (!this.features.targetedReads || !this.driver.anyPresent) return;
+    return this.driver.anyPresent([
+      SYSTEM_DIALOG_CLOSE,
+      SYSTEM_DIALOG_WAIT,
+      ...BLOCKER_ORDER.flatMap((code) => this.contract.blockers[code]),
+    ]);
+  }
+  private async assertNoBlocker(groupHit: boolean | undefined): Promise<void> {
+    for (const code of BLOCKER_ORDER)
+      for (const marker of this.contract.blockers[code])
+        if (await this.visible(marker)) {
+          this.observedBlocker = new AppChannelError(code, undefined, "blocker_marker");
+          throw this.observedBlocker;
+        }
+    // The union saw a blocker or system dialog, but it changed during classification.
+    if (groupHit) throw changed("guard_changed");
   }
   // Throws the class of whatever stops the attempt: a crashed or unresponsive App, another
   // package in front, or a declared blocker. Visibility only.
   async assertHealthy(): Promise<void> {
-    if (await this.systemDialog())
+    const guard = await this.guardPresence();
+    if (guard !== false && (await this.systemDialog()))
       throw new AppChannelError("app_crashed", undefined, "system_dialog");
     const foreground = await this.driver.foregroundPackage();
     if (foreground !== null && foreground !== this.contract.package)
       throw new AppChannelError("app_crashed", undefined, "foreground_other");
-    for (const code of BLOCKER_ORDER)
-      for (const marker of this.contract.blockers[code])
-        if (await this.visible(marker))
-          throw new AppChannelError(code, undefined, "blocker_marker");
+    if (guard !== false) await this.assertNoBlocker(guard);
   }
   // Closes the popups the contract declares. Returns whether one was closed.
   async dismissPopups(): Promise<boolean> {
@@ -628,6 +701,7 @@ class Screen {
       if (!(await this.visible(popup.marker))) continue;
       const dismiss = await this.waitFor(popup.dismiss, 0);
       if (!dismiss) throw changed("popup_dismiss_missing");
+      await this.assertHealthy();
       await this.driver.tap(dismiss);
       if (!(await this.waitGone(popup.marker, this.timings.stepTimeoutMs)))
         throw changed("popup_not_dismissed");
@@ -668,10 +742,9 @@ class Screen {
     await this.waitReadable();
   }
 
-  async open(): Promise<void> {
-    await this.driver.activateApp(this.contract.package);
-    await this.waitForeground();
-    await this.waitReadable();
+  async open(alreadyWarm = false): Promise<void> {
+    if (!alreadyWarm) await this.warmUp();
+    else if (this.contract.popups.length) await this.assertHealthy();
     await this.dismissPopups();
     await this.assertHealthy();
   }
@@ -689,7 +762,6 @@ class Screen {
     let settled: string | undefined;
     for (;;) {
       await this.assertHealthy();
-      await this.runSteps(reveal);
       // A notice in place of the answer ends the wait at once instead of at the deadline. Only
       // here, after the question was sent: the same words in an older conversation say nothing
       // about this one. A declined question is an ordinary timeout for the control plane, so
@@ -699,6 +771,7 @@ class Screen {
           throw notice.as === "rate_limited"
             ? new AppChannelError("rate_limited", undefined, "notice_rate_limited")
             : new AppChannelError("collection_timeout", undefined, "platform_declined");
+      await this.runSteps(reveal);
       const stillGenerating = generating !== undefined && (await this.visible(generating));
       if (!stillGenerating && (await this.visible(marker))) {
         const layout = layoutSignature(await this.snapshot());
@@ -764,7 +837,8 @@ class Screen {
         // Doubao exposes the complete text of a long answer in one clipped TextView.
         // Swiping through its middle need not change any text or bounds. Keep seeking
         // the actual question bubble up to the contract's swipe limit in this case.
-        const singleDoubaoText = this.contract.platformCode === "doubao" && earlier.texts.length === 1;
+        const singleDoubaoText =
+          this.contract.platformCode === "doubao" && earlier.texts.length === 1;
         if (!earlier.sawQuestion && !singleDoubaoText && earlier.signature === window.signature) {
           unmoved += 1;
           if (unmoved >= ANSWER_UNMOVED_SWIPES) throw changed("answer_list_not_moving");
@@ -813,7 +887,11 @@ class Screen {
   // Reads one source path of the contract, from looking for its entry to leaving its screens.
   // Throws when there is a source entry but its list cannot be read whole; the caller decides
   // what that means for the attempt.
-  async readCitations(contract: SourcePath, sentText: string, sheetRows: Citation[] = []): Promise<Sources> {
+  async readCitations(
+    contract: SourcePath,
+    sentText: string,
+    sheetRows: Citation[] = [],
+  ): Promise<Sources> {
     this.observedQueries = null;
     this.queryStates = [];
     const none = { citations: [], searchQueries: null };
@@ -843,14 +921,18 @@ class Screen {
       return this.readInlineFootnotes(contract, contract.inlineFootnotes, sheetRows);
     await this.driver.tap(entry);
     if (contract.via) return this.readThrough(contract, contract.via, entryText);
-    if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
+    if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_opened");
-    const reopen = contract.links && "reopenFromAnswer" in contract.links
-      ? contract.links.reopenFromAnswer
-      : undefined;
+    const reopen =
+      contract.links && "reopenFromAnswer" in contract.links
+        ? contract.links.reopenFromAnswer
+        : undefined;
     const read = await this.readPanelSources(
-      contract, entryText,
-      reopen ? () => this.reopenCitationPanel(contract, sentText, entryText, reopen.backIf) : undefined,
+      contract,
+      entryText,
+      reopen
+        ? () => this.reopenCitationPanel(contract, sentText, entryText, reopen.backIf)
+        : undefined,
     );
     // Not on the panel: the back key is not pressed for it here, where nothing says what it
     // would land on. The caller's clean-up looks first.
@@ -860,14 +942,17 @@ class Screen {
     // and the back key is not pressed on one. Without links the panel was just read; as before.
     if (read.links) await this.assertHealthy();
     if ("back" in contract.close) await this.backOutOf(contract.panel, read.links !== undefined);
-    else await this.driver.tap(await this.require(contract.close));
+    else await this.driver.tap(await this.requireControl(contract.close));
     if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_closed");
     return read;
   }
 
   private async reopenCitationPanel(
-    contract: SourcePath, sentText: string, entryText: string, backIf?: Selector,
+    contract: SourcePath,
+    sentText: string,
+    entryText: string,
+    backIf?: Selector,
   ): Promise<boolean> {
     const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
     let backed = false;
@@ -876,14 +961,15 @@ class Screen {
       if (await this.visible(contract.panel)) return true;
       if (contract.links && (await this.visible(contract.links.page))) return false;
       if (backIf && !backed && (await this.visible(backIf))) {
-        await this.driver.back();
+        await this.backFromView(backIf, [contract.panel, this.contract.completion.marker]);
         backed = true;
-        await this.pause(PANEL_BACK_WAIT_MS);
       } else if (await this.visible(this.contract.completion.marker)) {
         const entry = await this.citationEntry(contract, sentText);
         if (entry && shown(entry) === entryText) {
           await this.driver.tap(entry);
-          return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
+          return (
+            (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined
+          );
         }
       }
       if (this.stopping?.aborted || this.now().getTime() >= deadline) return false;
@@ -898,9 +984,10 @@ class Screen {
   ): Promise<Sources> {
     const { items } = await this.readOpenList(contract, entryText);
     // Only open rows after the source list has passed its count check.
-    const linked = contract.links && items.length
-      ? await this.readLinks(contract, contract.links, items, restorePanel)
-      : undefined;
+    const linked =
+      contract.links && items.length
+        ? await this.readLinks(contract, contract.links, items, restorePanel)
+        : undefined;
     return {
       citations: linked?.items ?? items,
       searchQueries: this.observedQueries,
@@ -915,7 +1002,8 @@ class Screen {
     rule: NonNullable<SourcePath["inlineFootnotes"]>,
     citations: Citation[],
   ): Promise<Sources> {
-    if (!this.driver.screenshotBytes || !this.driver.tapPoint) throw changed("footnote_driver_missing");
+    if (!this.driver.screenshotBytes || !this.driver.tapPoint)
+      throw changed("footnote_driver_missing");
     const badges = async () => {
       const root = await this.snapshotAtRest();
       const header = findNodes(root, rule.header)[0]?.bounds;
@@ -923,15 +1011,19 @@ class Screen {
       if (!header || !composer) return undefined;
       const image = decodeFootnoteScreen(await this.driver.screenshotBytes!());
       return findNodes(root, rule.textView).flatMap((node) => {
-        if (!node.hasClickableSpan || !node.bounds || node.packageName !== this.contract.package) return [];
+        if (!node.hasClickableSpan || !node.bounds || node.packageName !== this.contract.package)
+          return [];
         const { left, top, right, bottom } = node.bounds;
         const region = {
-          left, right,
+          left,
+          right,
           top: Math.max(top, header.bottom + Math.round(rule.diameterPx / 2)),
           bottom: Math.min(bottom, composer.top - rule.diameterPx * 4),
         };
         return footnoteCenters(image, region, rule.diameterPx, rule.fill).map(({ x, y }) => ({
-          x, y, key: JSON.stringify([node.text, x, y - top]),
+          x,
+          y,
+          key: JSON.stringify([node.text, x, y - top]),
         }));
       });
     };
@@ -949,20 +1041,27 @@ class Screen {
         if (!point) break;
         opened.add(point.key);
         await this.driver.tapPoint(point.x, point.y);
-        if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs))) throw changed("source_panel_not_opened");
+        if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
+          throw changed("source_panel_not_opened");
         const restorePanel = async () => {
           // On Qwen 7.7.6 closing an article returns directly to this answer. Reopen only
           // the badge on the same text span, after checking the conversation and its pixels.
           await this.assertHealthy();
-          if ((await this.visible(contract.panel)) || (contract.links && (await this.visible(contract.links.page)))) return false;
+          if (
+            (await this.visible(contract.panel)) ||
+            (contract.links && (await this.visible(contract.links.page)))
+          )
+            return false;
           const matches = (await badges())?.filter((badge) => badge.key === point.key);
           if (matches?.length !== 1) return false;
           await this.driver.tapPoint!(matches[0]!.x, matches[0]!.y);
-          return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
+          return (
+            (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined
+          );
         };
         const sheetSources = await this.readPanelSources(contract, "", restorePanel);
         for (const item of sheetSources.citations)
-          if (!citations.some(kept => sameCitation(kept, item))) citations.push(item);
+          if (!citations.some((kept) => sameCitation(kept, item))) citations.push(item);
         if (sheetSources.links) {
           elapsedMs += sheetSources.links.elapsedMs;
           linkRead = { ...sheetSources.links, elapsedMs };
@@ -974,7 +1073,8 @@ class Screen {
         await this.assertHealthy();
         if ("back" in contract.close) await this.backOutOf(contract.panel, true);
         else await this.driver.tap(await this.require(contract.close));
-        if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs))) throw changed("source_panel_not_closed");
+        if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs)))
+          throw changed("source_panel_not_closed");
         await this.pause(450);
       }
       if (await this.visible(this.contract.completion.marker)) {
@@ -1049,7 +1149,7 @@ class Screen {
     const finish = async () => {
       // Whatever ended the read, it leaves the panel on screen; where it does not, the caller's
       // clean-up decides what to press.
-      if (!leftOpen && !(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
+      if (!leftOpen && !(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
         leftOpen = true;
       outcome.forEach((link, index) => {
         if (link !== undefined) result[index] = { ...result[index]!, link };
@@ -1212,7 +1312,8 @@ class Screen {
               outcome[index] = undefined;
             }
           };
-          const openRow = async (clipboard: string, verifyCopy = false) => {
+          let copyUnconfirmed = false;
+          const openRow = async (clipboard: string, verifyCopy: boolean, onObserved = observe) => {
             const got = await this.readLink(
               contract,
               links,
@@ -1220,11 +1321,14 @@ class Screen {
               view.all.map(({ node }) => node),
               clipboard,
               verifyCopy,
-              requireUrls ? observe : undefined,
+              requireUrls ? onObserved : undefined,
             );
-            if (!got.closed && restorePanel && !halt() && await restorePanel()) {
-              if (!("reopenFromAnswer" in links && links.reopenFromAnswer)) return { ...got, closed: true };
-              const acquired = got.issue === undefined &&
+            if (got.issue === "clipboard_unchanged" || got.copyUnconfirmed) copyUnconfirmed = true;
+            if (!got.closed && restorePanel && !halt() && (await restorePanel())) {
+              if (!("reopenFromAnswer" in links && links.reopenFromAnswer))
+                return { ...got, closed: true };
+              const acquired =
+                got.issue === undefined &&
                 (!requireUrls || isStorableCitationUrl(result[index]!.url));
               const resumeAt = acquired && index + 1 < items.length ? index + 1 : index;
               const closed = await this.findReopenedRow(contract, items, resumeAt);
@@ -1233,13 +1337,34 @@ class Screen {
             }
             return got;
           };
-          let got = await openRow(previous);
+          const readRow = async (clipboard: string, verifyCopy = false) => {
+            if (!this.sourceCopyUnconfirmed) return openRow(clipboard, verifyCopy);
+            // An earlier row's unconfirmed copy can arrive after this row's own baseline.
+            // A browser address is bound to the page; a clipboard change needs confirmation
+            // on an independent visit to this row before the URL can enter its evidence.
+            const first = await openRow(clipboard, verifyCopy, (url, copied) => {
+              if (!copied) observe(url, false);
+            });
+            if (first.issue || first.address || !isWebLink(first.clipboard)) return first;
+            if (!first.closed || halt()) return { ...first, issue: "clipboard_unchanged" as const };
+            const again = await openRow(first.clipboard, true, (url, copied) => {
+              if (!copied || url === first.clipboard) observe(url, copied);
+            });
+            if (!again.issue && !again.address && again.clipboard !== first.clipboard)
+              return { ...again, issue: "clipboard_unchanged" as const };
+            return again;
+          };
+          let got = await readRow(previous);
           if (requireUrls && got.closed && !isStorableCitationUrl(result[index]!.url) && !halt()) {
             // The source list is back in the foreground. Rebind the row and try once more on
             // its own page, using the latest clipboard so stale text cannot become its URL.
-            got = await openRow(got.clipboard, got.issue === "clipboard_unchanged");
+            got = await readRow(got.clipboard, got.issue === "clipboard_unchanged");
           }
           previous = got.clipboard;
+          if (!got.issue && !got.address && isWebLink(got.clipboard))
+            this.sourceCopyUnconfirmed = false;
+          else if (copyUnconfirmed || got.issue === "clipboard_unchanged")
+            this.sourceCopyUnconfirmed = true;
           if (!("browserAddress" in links)) this.lastLink = previous;
           next = index + 1;
           if (got.address !== undefined) result[index] = { ...result[index]!, url: got.address };
@@ -1289,7 +1414,11 @@ class Screen {
   }
   // A reopened citation panel can reset to the first screen. Restore the row's position
   // against the original ordered list before any later row is tapped.
-  private async findReopenedRow(contract: SourcePath, items: readonly Citation[], index: number): Promise<boolean> {
+  private async findReopenedRow(
+    contract: SourcePath,
+    items: readonly Citation[],
+    index: number,
+  ): Promise<boolean> {
     for (let swipe = 0; swipe <= (contract.maxSwipes ?? 10); swipe++) {
       await this.assertHealthy();
       const view = await this.linkTitles(contract, true);
@@ -1344,20 +1473,35 @@ class Screen {
     previous: string,
     verifyCopy: boolean,
     observe?: (url: string, copied: boolean) => void,
-  ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean; address?: string }> {
+  ): Promise<{
+    issue?: LinkIssue;
+    clipboard: string;
+    closed: boolean;
+    address?: string;
+    copyUnconfirmed?: boolean;
+  }> {
     // A repeated URL can be a real second citation or a missed copy. Confirm a fresh
     // clipboard transition in the reviewed share sheet; titles and sites cannot distinguish them.
     const copyBaseline = async (allowed?: string): Promise<string | undefined> => {
       if (!(await this.linkHealth(allowed))) return undefined;
       const baseline = (await this.driver.readClipboard()).trim();
-      if (!verifyCopy || !isWebLink(baseline) || baseline !== previous || !this.driver.writeClipboardMarker)
+      if (
+        !verifyCopy ||
+        !isWebLink(baseline) ||
+        baseline !== previous ||
+        !this.driver.writeClipboardMarker
+      )
         return baseline;
       const sheetPackage = allowed ?? this.contract.package;
       if ((await this.driver.foregroundPackage()) !== sheetPackage) return undefined;
       const marker = `citation-copy-${randomUUID()}`;
       await this.driver.writeClipboardMarker(marker);
-      if ((await this.driver.readClipboard()) !== marker || !(await this.linkHealth(allowed)) ||
-          (await this.driver.foregroundPackage()) !== sheetPackage) return undefined;
+      if (
+        (await this.driver.readClipboard()) !== marker ||
+        !(await this.linkHealth(allowed)) ||
+        (await this.driver.foregroundPackage()) !== sheetPackage
+      )
+        return undefined;
       return marker;
     };
     const leave = async (
@@ -1376,7 +1520,7 @@ class Screen {
     ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean }> => {
       await this.backToApp();
       if (await this.visible(links.page)) return leave(issue, clipboard);
-      const panel = await this.waitFor(contract.panel, this.timings.stepTimeoutMs);
+      const panel = await this.waitForControl(contract.panel, this.timings.stepTimeoutMs);
       return { ...(issue ? { issue } : {}), clipboard, closed: panel !== undefined };
     };
     // A row tapped right after a page was left, or under the preview of a copy, can miss (real
@@ -1385,15 +1529,17 @@ class Screen {
     const chooser = "openWith" in links ? links.openWith : undefined;
     const chooserBrowser = chooser && "browser" in chooser ? chooser.browser : undefined;
     const rule = "browserAddress" in links ? links.browserAddress : chooserBrowser;
-    const browser = rule ? {
-      driver: this.driver,
-      app: this.contract.package,
-      rule,
-      find: (selector: Selector) => this.waitFor(selector, 0),
-      healthy: (allowed: string) => this.linkHealth(allowed),
-    } : undefined;
+    const browser = rule
+      ? {
+          driver: this.driver,
+          app: this.contract.package,
+          rule,
+          find: (selector: Selector) => this.waitFor(selector, 0),
+          healthy: (allowed: string) => this.linkHealth(allowed),
+        }
+      : undefined;
     let resolverOpened = false;
-    let page: UiElement | undefined;
+    let page: UiControl | undefined;
     for (let tap = 1; tap <= 2 && !page; tap += 1) {
       if (tap > 1) {
         // The first tap may have opened another App instead of a page (design §11.1).
@@ -1410,19 +1556,25 @@ class Screen {
       }
       await this.driver.tap(row);
       const marker = chooser && ("marker" in chooser ? chooser.marker : chooser);
-      if (marker && (await this.waitFor(marker, PANEL_BACK_WAIT_MS)) &&
-          (await this.driver.foregroundPackage()) === "android" && (await this.linkHealth("android"))) {
+      if (
+        marker &&
+        (await this.waitForControl(marker, PANEL_BACK_WAIT_MS)) &&
+        (await this.driver.foregroundPackage()) === "android" &&
+        (await this.linkHealth("android"))
+      ) {
         if (chooserBrowser) {
           resolverOpened = true;
           break;
         }
-        await this.driver.back();
-        await this.pause(PANEL_BACK_WAIT_MS);
+        await this.backFromPackage("android");
       }
-      page = await this.waitFor(links.page, PAGE_OPEN_MS);
+      page = await this.waitForControl(links.page, PAGE_OPEN_MS);
       if ("browserAddress" in links && !links.browserAddress.open) {
         const pkg = await this.driver.foregroundPackage();
-        if ((pkg === "android" || pkg === links.browserAddress.package) && (await this.linkHealth(pkg))) {
+        if (
+          (pkg === "android" || pkg === links.browserAddress.package) &&
+          (await this.linkHealth(pkg))
+        ) {
           resolverOpened = true;
           break;
         }
@@ -1440,13 +1592,13 @@ class Screen {
       }
       if (!page && browser && "browserAddress" in links) {
         await dismissExternalPrompt(browser);
-        page = await this.waitFor(links.page, PAGE_OPEN_MS);
+        page = await this.waitForControl(links.page, PAGE_OPEN_MS);
       }
     }
     if (!resolverOpened && !page && !(await this.visible(links.page))) {
       if (!(await this.linkHealth())) return leaveForeign("left_app");
       // Nothing opened: the panel must still be there for the next source.
-      const panel = await this.waitFor(contract.panel, this.timings.stepTimeoutMs);
+      const panel = await this.waitForControl(contract.panel, this.timings.stepTimeoutMs);
       return { issue: "page_not_opened", clipboard: previous, closed: panel !== undefined };
     }
     if (!resolverOpened && !(await this.linkHealth())) return leaveForeign("left_app");
@@ -1464,8 +1616,7 @@ class Screen {
         const pkg = await this.driver.foregroundPackage();
         if (pkg !== browser.rule.package && pkg !== "android") break;
         if (!(await this.linkHealth(pkg))) break;
-        await this.driver.back();
-        await this.pause(PANEL_BACK_WAIT_MS);
+        await this.backFromPackage(pkg, pkg === "android" ? browser.rule.package : "android");
       }
       if ((await this.driver.foregroundPackage()) !== this.contract.package) {
         await this.linkHealth();
@@ -1476,7 +1627,7 @@ class Screen {
       return { ...returned, ...(address ? { address } : {}) };
     }
     if (!("share" in links)) throw changed("source_link_mode");
-    const share = await this.waitFor(links.share, this.timings.stepTimeoutMs);
+    const share = await this.waitForControl(links.share, this.timings.stepTimeoutMs);
     if (!share) {
       if (!(await this.linkHealth())) return leaveForeign("left_app");
       return leave("share_missing");
@@ -1492,21 +1643,29 @@ class Screen {
     if (sheet === "none") return leave("copy_missing");
     if (sheet === "system") {
       // As the App's sheet: tapped once at rest, and the clipboard must have changed.
-      await this.snapshotAtRest();
-      const copy = await this.waitFor(system!.copy, this.timings.stepTimeoutMs);
+      const sheet = await this.snapshotAtRest();
+      const copy = await this.waitForControl(system!.copy, this.timings.stepTimeoutMs, sheet);
       if (!copy || !(await this.linkHealth(system!.package))) return leaveForeign("share_external");
       const baseline = await copyBaseline(system!.package);
       if (baseline === undefined) return leaveForeign("share_external");
       await this.driver.tap(copy);
       let text = await this.clipboardAfterCopy(baseline);
       if (text === baseline) {
-        const again = await this.waitFor(system!.copy, 0);
+        const again = await this.waitForControl(system!.copy, 0);
         if (again) {
           await this.driver.tap(again);
           text = await this.clipboardAfterCopy(baseline);
         }
       }
-      if (text === baseline) return leaveForeign(isWebLink(text) ? "clipboard_unchanged" : "share_external", text);
+      if (text === baseline) {
+        // The same failure class is used for an undeclared chooser where no copy was
+        // attempted. Only this path actually pressed Android's reviewed copy control.
+        const returned = await leaveForeign(
+          isWebLink(text) ? "clipboard_unchanged" : "share_external",
+          text,
+        );
+        return { ...returned, copyUnconfirmed: true };
+      }
       if (isWebLink(text)) observe?.(text, true);
       // The sheet usually closes itself after the copy; one that stays takes one back press,
       // after a look for a crash or blocker.
@@ -1514,8 +1673,7 @@ class Screen {
         (await this.driver.foregroundPackage()) === system!.package &&
         (await this.linkHealth(system!.package))
       ) {
-        await this.driver.back();
-        await this.pause(PANEL_BACK_WAIT_MS);
+        await this.backFromPackage(system!.package);
       }
       return leaveForeign(isWebLink(text) ? undefined : "not_a_link", text);
     }
@@ -1535,8 +1693,8 @@ class Screen {
     };
     // A tap while the share sheet still slides in lands nowhere (real device, Doubao 15.7.0):
     // "copy link" is tapped once the sheet is at rest.
-    await this.snapshotAtRest();
-    const copy = await this.waitFor(links.copy, this.timings.stepTimeoutMs);
+    const settled = await this.snapshotAtRest();
+    const copy = await this.waitForControl(links.copy, this.timings.stepTimeoutMs, settled);
     if (!copy) return leaveSheet("copy_missing");
     const baseline = await copyBaseline();
     if (baseline === undefined) return leaveSheet("clipboard_unchanged");
@@ -1544,7 +1702,7 @@ class Screen {
     let text = await this.clipboardAfterCopy(baseline);
     if (text === baseline) {
       // The sheet still showing means the tap missed it.
-      const again = await this.waitFor(links.copy, 0);
+      const again = await this.waitForControl(links.copy, 0);
       if (again) {
         await this.driver.tap(again);
         text = await this.clipboardAfterCopy(baseline);
@@ -1576,12 +1734,12 @@ class Screen {
   // crash here but returns false, for the caller to leave with the back key. `allow`: a package
   // that may be in front as well (Android's share sheet, while its copy is used).
   private async linkHealth(allow?: string): Promise<boolean> {
-    if (await this.systemDialog())
-      throw new AppChannelError("app_crashed", undefined, "system_dialog");
-    for (const code of BLOCKER_ORDER)
-      for (const marker of this.contract.blockers[code])
-        if (await this.visible(marker))
-          throw new AppChannelError(code, undefined, "blocker_marker");
+    const guard = await this.guardPresence();
+    if (guard !== false) {
+      if (await this.systemDialog())
+        throw new AppChannelError("app_crashed", undefined, "system_dialog");
+      await this.assertNoBlocker(guard);
+    }
     const foreground = await this.driver.foregroundPackage();
     return foreground === null || foreground === this.contract.package || foreground === allow;
   }
@@ -1589,10 +1747,11 @@ class Screen {
   // preceded by `linkHealth`: nothing is pressed on a blocker or a system dialog. An App that
   // stays in front is a crash, as it is outside the link read.
   private async backToApp(): Promise<void> {
+    let origin: string | null = null;
     for (let press = 1; press <= FOREIGN_BACK_PRESSES; press += 1) {
       if (await this.linkHealth()) return;
-      await this.driver.back();
-      await this.pause(PANEL_BACK_WAIT_MS);
+      if (this.features.earlyBackReturn) origin ??= await this.driver.foregroundPackage();
+      await this.backFromPackage(origin);
     }
     if (!(await this.linkHealth()))
       throw new AppChannelError("app_crashed", undefined, "foreground_other");
@@ -1621,7 +1780,8 @@ class Screen {
     if (contract.cards) {
       // Returning from a page can shift the sheet. Bind the current clickable view to
       // the same fitted card, including its site. An ambiguous match is never opened.
-      const matches = titleItems(await this.snapshot(), contract).filter(({ item }) =>
+      const panel = await this.snapshot();
+      const matches = titleItems(panel, contract).filter(({ item }) =>
         sameCitation(item, title.item),
       );
       const atBounds = matches.filter(
@@ -1632,7 +1792,11 @@ class Screen {
         atBounds.length === 1 ? atBounds[0] : matches.length === 1 ? matches[0] : undefined;
       if (!match?.node.bounds) return undefined;
       const node = match.node;
-      const candidates = await this.driver.find({ className: node.className, clickable: true });
+      const selector = { className: node.className, clickable: true };
+      const candidates =
+        this.features.targetedReads && this.driver.inSnapshot
+          ? this.driver.inSnapshot(panel, selector, true)
+          : await this.driver.find(selector, this.features.targetedReads);
       const rows = candidates.filter(
         (row) =>
           JSON.stringify(row.bounds) === JSON.stringify(node.bounds) &&
@@ -1643,12 +1807,26 @@ class Screen {
       return rows.length === 1 ? rows[0] : undefined;
     }
     const text = shown(title.node).trim();
+    // When the target still occupies its previous bounds, a narrow native selector is
+    // sufficient. A changed or duplicated row takes the full current-screen matching path.
+    if (this.features.targetedReads && this.driver.findAt) {
+      const row = await this.driver.findAt(contract.itemTitle!, title.node);
+      if (row) return row;
+    }
     const nth = titles.filter((node) => shown(node).trim() === text).indexOf(title.node);
     const deadline = this.now().getTime() + COPY_SETTLE_MS;
     for (;;) {
-      const found = (await this.driver.find(contract.itemTitle!)).filter(
-        (element) => shown(element).trim() === text,
-      );
+      const found = (
+        await this.driver.find(contract.itemTitle!, this.features.targetedReads)
+      ).filter((element) => shown(element).trim() === text);
+      if (this.features.targetedReads && found.length > 1) {
+        const atBounds = found.filter(
+          (element) =>
+            title.node.bounds &&
+            JSON.stringify(element.bounds) === JSON.stringify(title.node.bounds),
+        );
+        return atBounds.length === 1 ? atBounds[0] : undefined;
+      }
       const row =
         found.find(
           (element) => JSON.stringify(element.bounds) === JSON.stringify(title.node.bounds),
@@ -1671,7 +1849,7 @@ class Screen {
   private async leaveLinkPage(contract: SourcePath, links: SourceLinks): Promise<boolean> {
     let gone = false;
     if (!("back" in links.close)) {
-      const close = await this.waitFor(links.close, 0);
+      const close = await this.waitForControl(links.close, 0);
       if (close) {
         // As every press of the back key below: nothing is tapped on a crash or blocker.
         await this.assertHealthy();
@@ -1679,10 +1857,11 @@ class Screen {
         gone = await this.waitGone(links.page, this.timings.stepTimeoutMs);
       }
     }
-    if (!gone) await this.backOutOf(links.page, true);
+    if (!gone)
+      await this.backOutOf(links.page, true, [contract.panel, this.contract.completion.marker]);
     if (await this.visible(links.page)) return false;
     if ("reopenFromAnswer" in links && links.reopenFromAnswer) return this.visible(contract.panel);
-    return (await this.waitFor(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
+    return (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
   }
   // The open source list, read to its end, and the keyword line of its panel.
   private async readOpenList(
@@ -1778,7 +1957,8 @@ class Screen {
       // Leaving a list must bring the screen in between back.
       back?: Selector,
     ) => {
-      if ("back" in screen.close) await this.backOutOf(screen.panel, true);
+      if ("back" in screen.close)
+        await this.backOutOf(screen.panel, true, [back ?? this.contract.completion.marker]);
       else await this.driver.tap(await this.require(screen.close));
       if (
         !(await this.waitGone(screen.panel, this.timings.stepTimeoutMs)) ||
@@ -1786,7 +1966,7 @@ class Screen {
       )
         throw changed("source_panel_not_closed");
     };
-    if (!(await this.waitFor(via.panel, this.timings.stepTimeoutMs)))
+    if (!(await this.waitForControl(via.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_opened");
     // From here on a back key or a close control is used on the way back to the conversation.
     this.sourceStepsOpened = true;
@@ -1826,7 +2006,7 @@ class Screen {
       // (a notice can answer just that): a row is not tapped on or under one.
       await this.assertHealthy();
       await this.driver.tap(await this.sourceRow(via.item, row));
-      if (!(await this.waitFor(contract.panel, this.timings.stepTimeoutMs)))
+      if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
         throw changed("source_panel_not_opened");
       const list = await this.readOpenList(contract, "");
       // A source that several lists show is kept once.
@@ -1913,18 +2093,84 @@ class Screen {
     if (!row) throw changed("required_view_missing");
     return row;
   }
-  // Presses back until `panel` is gone, a bounded number of times. A panel that was dragged open
-  // to full height takes one back press to return to its first height and another to close (real
-  // device, Yuanbao 2.92.0). The screen is looked at only after the press had its time: a look
-  // that began while the panel was still closing would call for another press, and that one
-  // would land on the conversation and leave it. With `lookFirst` every press is preceded by a
-  // look for a crash or blocker, which throws its class instead of pressing: the key is never
-  // pressed on a login, verification, rate-limit or emulator notice.
-  private async backOutOf(panel: Selector, lookFirst = false): Promise<void> {
-    for (let press = 1; press <= PANEL_BACK_PRESSES; press += 1) {
-      if (lookFirst) await this.assertHealthy();
+  private async waitForBackInterval(): Promise<void> {
+    const remaining = this.lastBackAt + PANEL_BACK_WAIT_MS - this.now().getTime();
+    if (remaining > 0) await this.pause(remaining);
+  }
+
+  // A later return, even from a different page, must recheck what is still in front after
+  // the interval. A slow or unsuccessful observation can never authorize a second keypress.
+  private async backAndWait(
+    canPress: () => Promise<boolean>,
+    arrived: () => Promise<boolean>,
+    healthyAfter: () => Promise<unknown>,
+  ): Promise<void> {
+    if (!this.features.earlyBackReturn) {
       await this.driver.back();
       await this.pause(PANEL_BACK_WAIT_MS);
+      return;
+    }
+    await this.waitForBackInterval();
+    if (!(await canPress())) return;
+    await this.driver.back();
+    this.lastBackAt = this.now().getTime();
+    for (;;) {
+      if (await arrived()) break;
+      const remaining = this.lastBackAt + PANEL_BACK_WAIT_MS - this.now().getTime();
+      if (remaining <= 0) break;
+      await this.pause(Math.min(this.timings.lookupPollMs, remaining));
+    }
+    await healthyAfter();
+  }
+
+  private async backFromView(view: Selector, expected: readonly Selector[]): Promise<void> {
+    await this.backAndWait(
+      async () => {
+        await this.assertHealthy();
+        return this.visible(view);
+      },
+      async () => {
+        if (await this.visible(view)) return false;
+        for (const marker of expected) if (await this.visible(marker)) return true;
+        return false;
+      },
+      () => this.assertHealthy(),
+    );
+  }
+
+  private async backFromPackage(origin: string | null, intermediate?: string): Promise<void> {
+    const check = async () => {
+      await this.linkHealth(); // Crash and blocker classification also applies in the resolver.
+      const foreground = await this.driver.foregroundPackage();
+      if (
+        foreground !== null &&
+        foreground !== this.contract.package &&
+        foreground !== origin &&
+        foreground !== intermediate
+      )
+        throw new AppChannelError("app_crashed", undefined, "foreground_other");
+      return foreground;
+    };
+    await this.backAndWait(
+      async () => origin !== null && origin !== this.contract.package && (await check()) === origin,
+      async () => {
+        const foreground = await this.driver.foregroundPackage();
+        return foreground === this.contract.package || foreground === intermediate;
+      },
+      check,
+    );
+  }
+
+  // Some panels need one press to collapse and a second to close. Early return requires the
+  // covering view to disappear and a reviewed marker of the destination to come back.
+  private async backOutOf(
+    panel: Selector,
+    lookFirst = false,
+    expected: readonly Selector[] = [this.contract.completion.marker],
+  ): Promise<void> {
+    for (let press = 1; press <= PANEL_BACK_PRESSES; press += 1) {
+      if (!this.features.earlyBackReturn && lookFirst) await this.assertHealthy();
+      await this.backFromView(panel, expected);
       if (!(await this.visible(panel))) return;
     }
   }
@@ -1942,11 +2188,12 @@ class Screen {
     let found = false;
     try {
       // A source's page, where links are read, is over the panel and is left first.
-      for (const screen of [
+      const screens = [
         ...(contract.links ? [{ panel: contract.links.page, close: contract.links.close }] : []),
         contract,
         ...(contract.via ? [contract.via] : []),
-      ]) {
+      ];
+      for (const [index, screen] of screens.entries()) {
         // The screen in between needs a moment to show again after the panel over it was left.
         const shown = found
           ? await this.waitFor({ ...screen.panel, pick: "first" }, this.timings.stepTimeoutMs)
@@ -1954,13 +2201,16 @@ class Screen {
         if (!shown) continue;
         found = true;
         if (!("back" in screen.close)) {
-          const close = await this.waitFor(screen.close, 0);
+          const close = await this.waitForControl(screen.close, 0);
           if (close) {
+            if (this.features.earlyBackReturn) await this.assertHealthy();
             await this.driver.tap(close);
             if (await this.waitGone(screen.panel, this.timings.stepTimeoutMs)) continue;
           }
         }
-        await this.backOutOf(screen.panel, true);
+        await this.backOutOf(screen.panel, true, [
+          screens[index + 1]?.panel ?? this.contract.completion.marker,
+        ]);
         // A source panel that stays is on top of whatever else is open: nothing more is pressed.
         if (await this.visible(screen.panel)) break;
       }
@@ -2021,11 +2271,23 @@ class Screen {
       return "device_offline";
     }
   }
+  // Pre-recording checks and the login probe have no attempt record. Still classify a missing
+  // view against the visible gate before deciding how to leave the session.
+  async preflightFailure(error: unknown): Promise<AppFailureCode | undefined> {
+    const code =
+      error instanceof AppChannelError
+        ? error.code
+        : error instanceof DriverError
+          ? await this.classifyDriverFailure()
+          : undefined;
+    return code === "app_contract_changed" ? ((await this.blockingState())?.code ?? code) : code;
+  }
   // The crash or blocker the screen shows right now, if any. Asked before a failure is recorded
   // as a contract change: a view goes missing just the same when a rate-limit notice, a
   // verification screen or the launcher has taken the place of the conversation. A screen that
   // cannot be looked at keeps the class it had. Visibility only.
   async blockingState(): Promise<AppChannelError | undefined> {
+    if (this.observedBlocker) return this.observedBlocker;
     try {
       await this.assertHealthy();
       return undefined;
@@ -2036,6 +2298,7 @@ class Screen {
   // After `app_crashed`: close the App through the system dialog when it shows one, otherwise
   // stop it, so the next attempt starts it fresh.
   async closeCrashedApp(): Promise<void> {
+    if (this.observedBlocker) return;
     try {
       const dialog = await this.systemDialog();
       if (dialog?.close) await this.driver.tap(dialog.close);
@@ -2091,8 +2354,11 @@ class Screen {
     }
     return { screenshot, hierarchy };
   }
-  async leave(): Promise<void> {
-    await this.driver.home().catch(() => undefined);
+  async leave(failure?: AppFailureCode | null): Promise<void> {
+    // HOME is an input too. Keep a known gate on screen for the operator, even when a later
+    // failure writing evidence obscures its original classification.
+    if (!this.observedBlocker && !BLOCKER_ORDER.some((code) => code === failure))
+      await this.driver.home().catch(() => undefined);
     await this.driver.close().catch(() => undefined);
   }
 }
@@ -2105,6 +2371,7 @@ interface Prepared {
   driver: DeviceDriver;
 }
 interface Progress {
+  sendIntentStarted: boolean;
   attemptedTap: boolean;
   sentAt: Date | null;
   completedAt: Date | null;
@@ -2153,7 +2420,11 @@ export class AppAdapter {
 
   // Device online and as declared, installed version reviewed, contract usable, session open.
   // A failure here means no attempt: nothing is recorded and nothing is sent.
-  private async prepare(binding: ResolvedBinding, leased: boolean): Promise<Prepared> {
+  private async prepare(
+    binding: ResolvedBinding,
+    leased: boolean,
+    lockedSerial?: string,
+  ): Promise<Prepared> {
     const { inspector } = this.options;
     let serial: string;
     let installedAppVersion: string;
@@ -2166,6 +2437,8 @@ export class AppAdapter {
         throw new AppChannelError("device_offline", "pre_send");
       actual = device.actual;
       serial = device.serial;
+      if (lockedSerial !== undefined && serial !== lockedSerial)
+        throw new AppChannelError("device_offline", "pre_send");
       const installed = await inspector.installedAppVersion(
         binding.device.id,
         binding.package,
@@ -2190,6 +2463,7 @@ export class AppAdapter {
       const driver = await this.options.drivers.open({
         deviceId: binding.device.id,
         serial,
+        ...(lockedSerial !== undefined ? { lockedSerial } : {}),
       });
       return {
         serial,
@@ -2217,7 +2491,7 @@ export class AppAdapter {
 
     let prepared: Prepared;
     try {
-      prepared = await this.prepare(binding, request.task !== undefined);
+      prepared = await this.prepare(binding, request.task !== undefined, request.lockedSerial);
     } catch (error) {
       if (request.task && error instanceof AppSetupError && error.code === "adb_unavailable") {
         this.log({ event: "app_attempt_skipped", ...identity, failureCode: "device_offline" });
@@ -2241,21 +2515,40 @@ export class AppAdapter {
       this.sleep,
       request.signal,
       request.stopping,
+      this.options.features,
     );
+    let restarted = false;
+    const retryBeforeSend = async (work: () => Promise<void>, progress?: Progress) => {
+      try {
+        await work();
+      } catch (error) {
+        if (
+          restarted ||
+          progress?.sendIntentStarted ||
+          request.signal.aborted ||
+          request.stopping?.aborted ||
+          !screen.driver.sessionInvalid ||
+          !screen.driver.restartSession
+        )
+          throw error;
+        restarted = true;
+        // The same question retains its last Back time and recording directory. AppiumDriver
+        // supplies a fresh handle, so even pre-send elements and window bounds are gone.
+        screen.driver = await screen.driver.restartSession();
+        // ask() normally runs after a warm-up, including when the recorder is disabled.
+        if (progress) await screen.warmUp();
+        await work();
+      }
+    };
 
     // An App that does not come up is like a failed pre-check: nothing was recorded or sent, so
     // there is no record and no answer ID.
     try {
-      await screen.warmUp();
+      await retryBeforeSend(() => screen.warmUp());
     } catch (error) {
-      const failureCode =
-        error instanceof AppChannelError
-          ? error.code
-          : error instanceof DriverError
-            ? await screen.classifyDriverFailure()
-            : undefined;
+      const failureCode = await screen.preflightFailure(error);
       if (failureCode === "app_crashed") await screen.closeCrashedApp();
-      await screen.leave();
+      await screen.leave(failureCode);
       if (failureCode === undefined) throw error;
       this.log({
         event: "app_attempt_skipped",
@@ -2274,6 +2567,7 @@ export class AppAdapter {
     // The approved question as it is: nothing is put before or after it.
     const sentText = questionText;
     const progress: Progress = {
+      sendIntentStarted: false,
       attemptedTap: false,
       sentAt: null,
       completedAt: null,
@@ -2348,7 +2642,7 @@ export class AppAdapter {
       screen.recordDirectory = directory;
       recording = await this.options.recorder.start({ serial, answerId, directory });
     } catch (error) {
-      await driver.close().catch(() => undefined);
+      await screen.driver.close().catch(() => undefined);
       if (!(error instanceof AppChannelError)) throw error;
       // No confirmed recording: nothing is sent and no ledger line is written.
       return finish({
@@ -2367,19 +2661,21 @@ export class AppAdapter {
       });
     }
 
-    // Whatever happens from here on, the session is closed and the App left on the home screen.
+    // Always release the session, including when writing evidence fails.
+    let failure: AppFailureCode | null = null;
     try {
-      let failure: AppFailureCode | null = null;
       let citationFailureCause: string | undefined;
       let fatal: { error: unknown } | undefined;
       try {
-        await this.ask(screen, request, { answerId, sentText }, progress, recording);
+        await retryBeforeSend(
+          () => this.ask(screen, request, { answerId, sentText }, progress, recording),
+          progress,
+        );
       } catch (error) {
         if (error instanceof AppChannelError) {
           failure = error.code;
           if (failure === "citation_incomplete") citationFailureCause = error.cause;
-        }
-        else if (error instanceof DriverError) failure = await screen.classifyDriverFailure();
+        } else if (error instanceof DriverError) failure = await screen.classifyDriverFailure();
         else fatal = { error };
         // A contract change is what is left when the screen shows no state with its own class.
         const seen = failure === "app_contract_changed" ? await screen.blockingState() : undefined;
@@ -2433,18 +2729,17 @@ export class AppAdapter {
         completedAt: progress.completedAt ? timestampPair(progress.completedAt) : null,
         status,
         failureCode: failure,
-        ...(citationFailureCause ? {citationFailureCause} : {}),
+        ...(citationFailureCause ? { citationFailureCause } : {}),
         phase: status === "valid" ? null : progress.attemptedTap ? "post_send" : "pre_send",
         answerText: progress.answerText,
         citations: progress.citations,
-        searchState:
-          !keepSourceEvidence
-            ? null
-            : screen.searchState(
-                captured.root ? [...progress.snapshots, captured.root] : progress.snapshots,
-                progress.searchQueries,
-                progress.queryAvailability,
-              ),
+        searchState: !keepSourceEvidence
+          ? null
+          : screen.searchState(
+              captured.root ? [...progress.snapshots, captured.root] : progress.snapshots,
+              progress.searchQueries,
+              progress.queryAvailability,
+            ),
         // A source failure retains the observed lists and query evidence for the same answer.
         ...(keepSourceEvidence && progress.sources
           ? {
@@ -2478,7 +2773,7 @@ export class AppAdapter {
         });
       return result;
     } finally {
-      await screen.leave();
+      await screen.leave(failure);
     }
   };
 
@@ -2493,12 +2788,12 @@ export class AppAdapter {
   ): Promise<void> {
     const { contract, driver } = screen;
     const { binding, batchId, questionText } = request;
-    await screen.open();
+    await screen.open(this.options.features?.singleActivation && this.options.recorder.disabled);
 
     // A new conversation without history.
     await screen.runSteps(contract.newConversation.steps);
     const { emptyMarker, emptyWhenAbsent } = contract.newConversation;
-    if (emptyMarker) await screen.require(emptyMarker);
+    if (emptyMarker) await screen.requireControl(emptyMarker);
     // A view every conversation with a message shows is still there: this is not a new one.
     for (const selector of emptyWhenAbsent ?? [])
       if (!(await screen.waitGone(selector, this.timings.stepTimeoutMs)))
@@ -2509,7 +2804,7 @@ export class AppAdapter {
     await driver.setText(await screen.require(contract.composer.input), attempt.sentText);
     const filled = await driver.readText(await screen.require(contract.composer.input));
     if (filled !== attempt.sentText) throw changed("composer_readback_differs");
-    const send = await screen.require(contract.composer.send);
+    const send = await screen.requireControl(contract.composer.send);
 
     // A question is never sent without a running recording (with recording switched off there
     // is nothing that could have stopped), and never after a stop request.
@@ -2521,6 +2816,7 @@ export class AppAdapter {
       // Appium can take time to revalidate the target. Check the lease after that
       // lookup, at the last boundary before issuing the irreversible click.
       await driver.tap(send, async () => {
+        progress.sendIntentStarted = true;
         await onSendIntent();
         if (request.signal.aborted) throw new AppChannelError("collection_timeout");
         if (!recording.isRecording()) throw new AppChannelError("recording_failed");
@@ -2542,6 +2838,7 @@ export class AppAdapter {
     } else {
       // The attended local trial conservatively counts the send before tapping.
       if (!this.options.gate) throw new Error("trial_rate_gate_required");
+      progress.sendIntentStarted = true;
       await this.options.store.appendLedger(entry);
       this.options.gate.noteSent(entry);
       progress.sentAt = sentAt;
@@ -2616,7 +2913,8 @@ export class AppAdapter {
           ...(sheetRows.length ? { partial: true } : {}),
           searchQueries: screen.observedQueries,
           queryAvailability:
-            screen.observedAvailability === "unknown" && (path.searchQueries || path.via?.queryPrefix)
+            screen.observedAvailability === "unknown" &&
+            (path.searchQueries || path.via?.queryPrefix)
               ? "unreadable"
               : screen.observedAvailability,
           status: "unreadable",
@@ -2732,7 +3030,9 @@ export class AppAdapter {
       const queries = observed.flat();
       progress.searchQueries =
         observed.length === 0 ? null : several ? [...new Set(queries)] : queries;
-      progress.queryAvailability = combinedAvailability(lists.map((list) => list.queryAvailability));
+      progress.queryAvailability = combinedAvailability(
+        lists.map((list) => list.queryAvailability),
+      );
       const citationLists = lists.filter((_, index) => !paths[index]!.searchResultsOnly);
       progress.citationsPartial =
         citationLists.some((list) => list.partial) ||
@@ -2858,23 +3158,20 @@ export function createLoginProbe(options: LoginProbeOptions): LoginProbe {
       options.sleep ?? realSleep,
       options.signal,
     );
+    let failureCode: AppFailureCode | undefined;
     try {
       await screen.open();
       await screen.runSteps(contract.loggedIn.open);
       if (!(await screen.waitFor(contract.loggedIn.marker, timings.stepTimeoutMs))) {
         // A blocker or crash has its own class; otherwise the account is not logged in.
         await screen.assertHealthy();
-        return "login_required";
+        failureCode = "login_required";
+        return failureCode;
       }
       await screen.runSteps(contract.loggedIn.close);
       return "logged_in";
     } catch (error) {
-      const failureCode =
-        error instanceof AppChannelError
-          ? error.code
-          : error instanceof DriverError
-            ? await screen.classifyDriverFailure()
-            : undefined;
+      failureCode = await screen.preflightFailure(error);
       if (failureCode === undefined) throw error;
       options.log?.({
         event: "app_login_probe_failed",
@@ -2889,7 +3186,7 @@ export function createLoginProbe(options: LoginProbeOptions): LoginProbe {
       });
       return failureCode;
     } finally {
-      await screen.leave();
+      await screen.leave(failureCode);
     }
   };
 }

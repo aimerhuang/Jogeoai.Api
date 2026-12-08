@@ -1,7 +1,9 @@
+import { randomUUID } from "node:crypto";
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { lockDevice } from "../device-foreground.ts";
 import {
   AppiumDriver,
   AppiumDrivers,
@@ -18,6 +20,7 @@ import {
 } from "./appium-server.ts";
 import type { CommandRunner } from "./command.ts";
 import { MAX_SWIPES_PER_CALL } from "./driver.ts";
+import { parseHierarchy } from "./hierarchy.ts";
 
 const created: string[] = [];
 afterEach(async () => {
@@ -335,7 +338,11 @@ describe("Appium driver", () => {
       ["executeScript", "mobile: pressKey", { keycode: 4 }],
       ["executeScript", "mobile: pressKey", { keycode: 3 }],
       ["executeScript", "mobile: getClipboard", {}],
-      ["executeScript", "mobile: setClipboard", { content: Buffer.from("citation-copy-test").toString("base64"), contentType: "plaintext" }],
+      [
+        "executeScript",
+        "mobile: setClipboard",
+        { content: Buffer.from("citation-copy-test").toString("base64"), contentType: "plaintext" },
+      ],
     ]);
     expect(JSON.stringify(calls)).not.toMatch(/Activity|startActivity/u);
   });
@@ -530,6 +537,202 @@ describe("Appium server lifecycle", () => {
     return { runner, started, kills };
   }
   const env = { ANDROID_HOME: "/sdk", JAVA_HOME: "/jdk", SECRET_TOKEN: "do-not-pass" };
+
+  it("reuses one protocol session across three locked attempts but never their references or screen size", async () => {
+    const serial = randomUUID();
+    const connected: ReturnType<typeof fakeClient>[] = [];
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      reuseSession: true,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => {
+        const c = fakeClient();
+        connected.push(c);
+        return c.client;
+      },
+      sleep: async () => {},
+    });
+    const open = (id = "vm-a", transport: string = serial) =>
+      drivers.open({ deviceId: id, serial: transport });
+    const first = await open();
+    const [element] = await first.find({ id: "com.example:id/test" });
+    await first.swipe("up", 1);
+    await first.close();
+    await expect(first.home()).rejects.toMatchObject({ name: "DriverError" });
+    const otherOwner = await lockDevice(serial);
+    expect(otherOwner).toBeDefined();
+    try {
+      await expect(open()).rejects.toMatchObject({ kind: "unreachable" });
+    } finally {
+      await otherOwner?.();
+    }
+    const second = await open();
+    await expect(second.tap(element!)).rejects.toMatchObject({ kind: "stale_element" });
+    await second.swipe("up", 1);
+    await second.close();
+    await (await open()).close();
+    expect(connected).toHaveLength(1);
+    expect(connected[0]!.calls.filter(([command]) => command === "getWindowRect")).toHaveLength(2);
+
+    await (await open("vm-a", serial + "-new")).close();
+    expect(connected).toHaveLength(2);
+    expect(connected[0]!.calls.at(-1)).toEqual(["deleteSession"]);
+    await (await open("vm-b", serial + "-new")).close();
+    expect(connected).toHaveLength(3);
+    expect(connected[1]!.calls.at(-1)).toEqual(["deleteSession"]);
+    await drivers.close();
+    expect(connected[2]!.calls.at(-1)).toEqual(["deleteSession"]);
+  });
+
+  it("replaces a reported invalid session under its existing foreground lock", async () => {
+    const serial = randomUUID();
+    const expired = fakeClient({
+      executeScript: async () => {
+        throw Object.assign(new Error(), { name: "invalid session id" });
+      },
+    });
+    const next = fakeClient();
+    const clients = [expired.client, next.client];
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      reuseSession: true,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => clients.shift()!,
+    });
+    const held = await lockDevice(serial);
+    expect(held).toBeDefined();
+    try {
+      const old = await drivers.open({ deviceId: "vm-a", serial, lockedSerial: serial });
+      await expect(old.foregroundPackage()).rejects.toMatchObject({
+        errorName: "invalid session id",
+      });
+      expect(old.sessionInvalid).toBe(true);
+      const fresh = await old.restartSession!();
+      expect(await fresh.foregroundPackage()).toBe("com.example.chat");
+      await expect(old.home()).rejects.toMatchObject({ name: "DriverError" });
+      await fresh.close();
+      expect(await lockDevice(serial)).toBeUndefined();
+      expect(expired.calls).toEqual([["deleteSession"]]);
+    } finally {
+      await held?.();
+    }
+    await drivers.close();
+    expect(next.calls.at(-1)).toEqual(["deleteSession"]);
+  });
+
+  it("defers old transport teardown across a serial change until its foreground lock is free", async () => {
+    const oldSerial = randomUUID();
+    const clients = new Map<string, ReturnType<typeof fakeClient>>();
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      reuseSession: true,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async (_port, serial) => {
+        const connected = fakeClient();
+        clients.set(serial, connected);
+        return connected.client;
+      },
+    });
+    await (await drivers.open({ deviceId: "vm", serial: oldSerial })).close();
+    const otherOwner = await lockDevice(oldSerial);
+    expect(otherOwner).toBeDefined();
+    let stopping: Promise<void>;
+    try {
+      await (await drivers.open({ deviceId: "vm", serial: oldSerial + "-new" })).close();
+      stopping = drivers.close();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(clients.get(oldSerial)!.calls).toEqual([]);
+    } finally {
+      await otherOwner?.();
+    }
+    await stopping;
+    expect(clients.get(oldSerial)!.calls).toEqual([["deleteSession"]]);
+    expect(clients.get(oldSerial + "-new")!.calls).toEqual([["deleteSession"]]);
+  });
+
+  it("drains an outstanding command before closing a task's own lock at shutdown", async () => {
+    const serial = randomUUID();
+    let finish!: () => void;
+    const client = fakeClient({
+      executeScript: async () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    });
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      reuseSession: true,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => client.client,
+    });
+    const active = await drivers.open({ serial, deviceId: "vm" });
+    const running = active.home();
+    const closing = drivers.close();
+    expect(await lockDevice(serial)).toBeUndefined();
+    expect(client.calls).toEqual([]);
+    finish();
+    await Promise.all([running, closing]);
+    expect(client.calls).toEqual([["deleteSession"]]);
+    await expect(active.home()).rejects.toMatchObject({ name: "DriverError" });
+  });
+
+  it("accepts this task's targeted native and snapshot controls and rejects both on the next task", async () => {
+    const client = fakeClient({ findElements: async () => [{ ELEMENT: "current-view" }] });
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      reuseSession: true,
+      targetedReads: true,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => client.client,
+    });
+    const target = { deviceId: "vm", serial: randomUUID() };
+    const first = await drivers.open(target);
+    const selector = { id: "a:id/b" };
+    const root = parseHierarchy(await first.hierarchy());
+    const [snapshot] = first.inSnapshot!(root, selector);
+    const [control] = await first.findControls!(selector);
+    expect(await first.exists!(selector)).toBe(true);
+    await first.tap(control!);
+    await first.tap(snapshot!);
+    await first.setText(snapshot!, "合成");
+    await first.readText(snapshot!);
+    expect(client.calls.filter(([name]) => name === "elementClick")).toEqual([
+      ["elementClick", "current-view"],
+      ["elementClick", "current-view"],
+    ]);
+    await first.close();
+    const next = await drivers.open(target);
+    await expect(next.tap(snapshot!)).rejects.toMatchObject({ kind: "stale_element" });
+    await expect(next.tap(control!)).rejects.toMatchObject({ kind: "stale_element" });
+    expect(() => first.inSnapshot!(root, selector)).toThrow("stale_element");
+    await next.close();
+    await drivers.close();
+  });
+
+  it("stops its server within the lock budget without touching a busy transport", async () => {
+    const serial = randomUUID();
+    const { runner, kills } = fakeRunner();
+    const client = fakeClient();
+    const drivers = new AppiumDrivers({
+      runner,
+      env,
+      port: 1234,
+      probe: async () => true,
+      reuseSession: true,
+      stopTimeoutMs: 20,
+      connect: async () => client.client,
+    });
+    await (await drivers.open({ deviceId: "vm", serial })).close();
+    const otherOwner = await lockDevice(serial);
+    expect(otherOwner).toBeDefined();
+    try {
+      await drivers.close();
+      expect(client.calls).toEqual([]);
+      expect(kills).toEqual(["SIGKILL"]);
+    } finally {
+      await otherOwner?.();
+    }
+  });
 
   it("starts its own server on the loopback address and waits for /status", async () => {
     const { runner, started, kills } = fakeRunner();

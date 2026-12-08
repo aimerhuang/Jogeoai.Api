@@ -1,0 +1,4 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "需求全集：FR-A1 到 FR-A6、INV-1 到 INV-7、第 6 节目标"}
+{"file": "docs/runbooks/app-channel-local.md", "reason": "App 来源读取与失败分类"}
+{"file": "docs/runbooks/app-channel-node.md", "reason": "device-v1 派发、发送意图和恢复"}
+{"file": "docs/12-08-collector-throughput-w1-app-reads/design.md", "reason": "开关、会话生命周期、元素复核和返回约束"}

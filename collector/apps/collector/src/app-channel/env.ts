@@ -9,6 +9,14 @@ const absolutePath = z
   .max(1024)
   .refine(isAbsolute, "must be an absolute path")
   .transform((value) => resolve(value));
+const optIn = z.enum(["on", "off"]).default("off");
+
+export interface AppReadOptions {
+  targetedReads?: boolean;
+  reuseSession?: boolean;
+  earlyBackReturn?: boolean;
+  singleActivation?: boolean;
+}
 
 // Process environment of the App-channel script (design §11). The only secret is
 // APP_COLLECTOR_NODE_TOKEN; validation errors name the variable, never its value.
@@ -47,6 +55,10 @@ export const appChannelEnvSchema = z.object({
   // Screen recording of every attempt (PRD FR-A8). Off by default: no recorder is started, the
   // record has no video and a valid sample needs none. The size and bit rate below apply to `on`.
   APP_COLLECTOR_RECORD_SCREEN: z.enum(["on", "off"]).default("off"),
+  APP_COLLECTOR_TARGETED_READS: optIn,
+  APP_COLLECTOR_REUSE_SESSION: optIn,
+  APP_COLLECTOR_EARLY_BACK_RETURN: optIn,
+  APP_COLLECTOR_SINGLE_ACTIVATION: optIn,
   APP_COLLECTOR_RECORD_SIZE: z
     .string()
     .regex(/^[1-9]\d{2,3}x[1-9]\d{2,3}$/u)
@@ -78,6 +90,15 @@ export const appChannelEnvSchema = z.object({
     .default(2_000_000),
 });
 export type AppChannelEnv = z.infer<typeof appChannelEnvSchema>;
+
+export function appReadOptions(env: AppChannelEnv): AppReadOptions {
+  return {
+    targetedReads: env.APP_COLLECTOR_TARGETED_READS === "on",
+    reuseSession: env.APP_COLLECTOR_REUSE_SESSION === "on",
+    earlyBackReturn: env.APP_COLLECTOR_EARLY_BACK_RETURN === "on",
+    singleActivation: env.APP_COLLECTOR_SINGLE_ACTIVATION === "on",
+  };
+}
 
 export function loadAppChannelEnv(env: NodeJS.ProcessEnv = process.env): AppChannelEnv {
   // Only the known keys are read; an empty value means "not set".

@@ -8,6 +8,13 @@ submits the answer. Dispatch contract: `device-v1`, specified in
 Devices, `app-bindings.json`, operator-reviewed contracts, the evidence directory and failure
 classes are the same as for the local trial: see [app-channel-local.md](app-channel-local.md).
 
+The resident process reads four independent App throughput settings at startup. All default to
+`off`. For the environment variables and their effects, see [App read options](app-channel-local.md#app-read-options).
+
+With session reuse enabled, shutdown waits up to ten seconds for foreground locks held by other
+collectors. If a lock stays busy, the node kills its own Appium server process. On that device
+the Appium helper may remain until the next operator or collector takes the lock.
+
 ## What it does and does not do
 
 - It sends only the question text of a task it leased, as it is, in a new conversation. It never

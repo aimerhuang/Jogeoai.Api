@@ -21,7 +21,7 @@ import { ContractSource } from "./app-channel/contract.ts";
 import { AppControlPlaneClient } from "./app-channel/control-plane.ts";
 import { DeviceInspector } from "./app-channel/devices.ts";
 import type { DriverProvider } from "./app-channel/driver.ts";
-import { loadAppChannelEnv, type AppChannelEnv } from "./app-channel/env.ts";
+import { appReadOptions, loadAppChannelEnv, type AppChannelEnv } from "./app-channel/env.ts";
 import { EvidenceStore, batchIdSchema, sha256Text } from "./app-channel/evidence.ts";
 import { AppSetupError, type AppSetupIssue } from "./app-channel/failure.ts";
 import { RateGate } from "./app-channel/rate-gate.ts";
@@ -212,6 +212,7 @@ function inspectorFor(options: AppCollectOptions, env: AppChannelEnv, devices: I
 }
 type InspectorDevices = ConstructorParameters<typeof DeviceInspector>[0]["devices"];
 function driversFor(options: AppCollectOptions, env: AppChannelEnv): DriverProvider {
+  const { targetedReads, reuseSession } = appReadOptions(env);
   return (
     options.drivers ??
     new AppiumDrivers({
@@ -219,6 +220,8 @@ function driversFor(options: AppCollectOptions, env: AppChannelEnv): DriverProvi
       env: options.env ?? process.env,
       port: env.APP_COLLECTOR_APPIUM_PORT,
       logFile: env.APP_COLLECTOR_APPIUM_LOG_FILE,
+      targetedReads,
+      reuseSession: options.argv[0] !== "check" && reuseSession,
       sleep: options.sleep,
     })
   );
@@ -443,6 +446,7 @@ function adapterFor(
 ): AppAdapter {
   const now = options.now ?? (() => new Date());
   return new AppAdapter({
+    features: appReadOptions(env),
     store: parts.store,
     gate: parts.gate,
     // Off by default: no recorder command and no ffprobe are run.

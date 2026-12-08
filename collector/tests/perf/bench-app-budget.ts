@@ -10,7 +10,7 @@ import {
   type AppAdapterOptions,
 } from "../../apps/collector/src/app-channel/adapter.ts";
 import {
-  AppiumDriver,
+  AppiumDrivers,
   type AppiumClient,
 } from "../../apps/collector/src/app-channel/appium-driver.ts";
 import { parseBindings, resolveBindings } from "../../apps/collector/src/app-channel/bindings.ts";
@@ -19,7 +19,12 @@ import {
   appContractSchema,
 } from "../../apps/collector/src/app-channel/contract.ts";
 import { DeviceInspector } from "../../apps/collector/src/app-channel/devices.ts";
-import type { DeviceDriver, UiElement } from "../../apps/collector/src/app-channel/driver.ts";
+import type {
+  DeviceDriver,
+  Selector,
+  UiElement,
+} from "../../apps/collector/src/app-channel/driver.ts";
+import type { AppReadOptions } from "../../apps/collector/src/app-channel/env.ts";
 import { appRecordSchema, type AppRecord } from "../../apps/collector/src/app-channel/evidence.ts";
 import { MockChatApp, MockDriver } from "../../apps/collector/src/app-channel/mock-driver.ts";
 import { disabledScreenRecorder } from "../../apps/collector/src/app-channel/recorder.ts";
@@ -34,6 +39,51 @@ import {
 
 const PAGE_SIZE = 5;
 const GENERATION_MS = 15_000;
+export const allAppReadOptions: AppReadOptions = {
+  targetedReads: true,
+  reuseSession: true,
+  earlyBackReturn: true,
+  singleActivation: true,
+};
+
+function syntheticSelectors(query: string): Selector[] {
+  const prefix = "new UiSelector()";
+  const methods = {
+    resourceId: "id",
+    text: "text",
+    textContains: "textContains",
+    textMatches: "textMatches",
+    description: "desc",
+    descriptionContains: "descContains",
+    descriptionMatches: "descMatches",
+    className: "className",
+    clickable: "clickable",
+  } as const;
+  const selectors: Selector[] = [];
+  const term = /\.(\w+)\(("(?:[^"\\]|\\.)*"|true|false)\)/uy;
+  let index = 0;
+  do {
+    assert.ok(query.startsWith(prefix, index), "unsupported synthetic selector");
+    term.lastIndex = index + prefix.length;
+    const selector: Record<string, string | boolean> = {};
+    while (query[term.lastIndex] === ".") {
+      const match = term.exec(query);
+      assert.ok(match && Object.hasOwn(methods, match[1]!), "unsupported synthetic condition");
+      const key = methods[match[1] as keyof typeof methods];
+      const value = match[2]!;
+      selector[key] =
+        key === "textMatches" || key === "descMatches"
+          ? value.slice(1, -1).replaceAll('\\"', '"')
+          : JSON.parse(value);
+    }
+    assert.ok(Object.keys(selector).length);
+    selectors.push(selector as Selector);
+    index = term.lastIndex;
+    if (index === query.length) return selectors;
+    assert.equal(query[index++], ";");
+  } while (index < query.length);
+  throw new Error("empty synthetic selector");
+}
 
 function endpoint(app: MockChatApp, advance: (ms: number) => void) {
   const mock = new MockDriver(app);
@@ -48,14 +98,11 @@ function endpoint(app: MockChatApp, advance: (ms: number) => void) {
     async findElements(using, query) {
       count("findElements");
       assert.equal(using, "-android uiautomator");
-      // This contract only issues literal resource-id, exact text and substring queries.
-      // Reject an unfamiliar query instead of silently returning an empty result.
-      const match =
-        /^new UiSelector\(\)\.(resourceId|text|textContains)\(("(?:[^"\\]|\\.)*")\)$/u.exec(query);
-      assert.ok(match, "unsupported synthetic selector");
-      const key = match[1] === "resourceId" ? "id" : match[1]!;
-      const matches = await mock.find({ [key]: JSON.parse(match[2]!) as string });
-      return matches.map((element) => {
+      const matches = new Map<string, UiElement>();
+      for (const selector of syntheticSelectors(query)) {
+        for (const element of await mock.find(selector)) matches.set(element.ref, element);
+      }
+      return [...matches.values()].map((element) => {
         elements.set(element.ref, element);
         return { ELEMENT: element.ref };
       });
@@ -163,7 +210,12 @@ function endpoint(app: MockChatApp, advance: (ms: number) => void) {
   };
 }
 
-async function run(requiredLinks: number, directory: string) {
+async function run(
+  requiredLinks: number,
+  directory: string,
+  features: AppReadOptions,
+  missingLink: boolean,
+) {
   const clock = steppingClock();
   let sleepMs = 0;
   const sleep = (ms: number, signal?: AbortSignal) => {
@@ -172,7 +224,10 @@ async function run(requiredLinks: number, directory: string) {
   };
   const sources = Array.from({ length: requiredLinks }, (_, index) => ({
     title: `合成来源 ${index + 1}`,
-    link: `https://example.org/source/${index + 1}`,
+    link:
+      missingLink && index === requiredLinks - 1
+        ? undefined
+        : `https://example.org/source/${index + 1}`,
   }));
   const app = new MockChatApp({
     now: clock.now,
@@ -201,15 +256,29 @@ async function run(requiredLinks: number, directory: string) {
   };
   let sessionsOpened = 0;
   let deviceDriverCalls = 0;
+  const runner = fakeAdb([emulatorA()]);
+  const drivers = new AppiumDrivers({
+    runner,
+    sleep,
+    targetedReads: features.targetedReads,
+    reuseSession: features.reuseSession,
+    startServer: async () => ({ port: 0, stop: async () => {} }),
+    connect: async () => {
+      sessionsOpened++;
+      return client;
+    },
+  });
   const adapter = new AppAdapter({
     store,
+    features,
     recorder: disabledScreenRecorder(clock.now),
-    inspector: new DeviceInspector({ runner: fakeAdb([emulatorA()]), devices: config.devices }),
+    inspector: new DeviceInspector({ runner, devices: config.devices }),
     contracts: new ContractSource({ load: async () => appContractSchema.parse(linksContract()) }),
     drivers: {
-      open: async () => {
-        sessionsOpened++;
-        const driver: DeviceDriver = new AppiumDriver(client, sleep);
+      open: async (target) => {
+        // Give the fake transport a private lock even when two benchmarks run concurrently.
+        // The inspector and recorded task keep the W0 fixture's serial.
+        const driver = await drivers.open({ ...target, serial: directory });
         // Count only calls crossing the collector/driver boundary. Calls inside the driver
         // still use the original receiver and are counted at the fake protocol endpoint.
         return new Proxy(driver, {
@@ -240,15 +309,21 @@ async function run(requiredLinks: number, directory: string) {
     onSendIntent: async () => {},
     onConfirmedSend: async () => {},
   };
-  const outcome = await adapter.collect(request);
+  let outcome;
+  try {
+    outcome = await adapter.collect(request);
+  } finally {
+    await drivers.close();
+  }
   assert.equal(
     outcome.status,
-    "valid",
+    missingLink ? "failed" : "valid",
     `invalid synthetic attempt: ${outcome.failureCode ?? outcome.evidenceIssue}`,
   );
   assert.deepEqual(app.sent, [request.questionText]);
   assert.equal(records.length, 1);
   const record = records[0]!;
+  if (missingLink) assert.equal(record.failureCode, "citation_incomplete");
   assert.equal(record.leasedAt?.utc, request.assignedAt.toISOString());
   assert.ok(record.sentAt && record.completedAt && record.finishedAt);
   assert.ok(record.sentAt.utc >= record.leasedAt!.utc);
@@ -256,9 +331,9 @@ async function run(requiredLinks: number, directory: string) {
   assert.ok(record.finishedAt.utc >= record.completedAt.utc);
   assert.deepEqual(
     record.citations.map((c) => c.url),
-    sources.map((s) => s.link),
+    sources.map((s) => s.link ?? null),
   );
-  return {
+  const budget = {
     requiredLinks,
     sourcesPerScreen: PAGE_SIZE,
     generationMs: GENERATION_MS,
@@ -267,18 +342,32 @@ async function run(requiredLinks: number, directory: string) {
     sleepMs,
     gestureMs: protocol.gestureMs,
     sessionsOpened,
-    // Session establishment uses the synthetic provider; all subsequent commands are counted.
+    // Session establishment is counted separately; commands include the final teardown.
     webDriverCommands: Object.values(commands).reduce((sum, n) => sum + n, 0),
     sourceTitleAttributeReads: protocol.sourceTitleAttributeReads,
     commands,
   };
+  return { budget, record };
 }
 
-for (const count of [0, 10, 28]) {
+export async function runAppBudget(
+  count: number,
+  features: AppReadOptions = {},
+  missingLink = false,
+) {
   const directory = await mkdtemp(join(tmpdir(), "aivc-w0-synthetic-"));
   try {
-    console.log(JSON.stringify(await run(count, directory)));
+    return await run(count, directory, features, missingLink);
   } finally {
     await rm(directory, { recursive: true, force: true });
+  }
+}
+
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  assert.ok(args.length === 0 || (args.length === 1 && args[0] === "--w1"), "expected [--w1]");
+  for (const count of [0, 10, 28]) {
+    const { budget } = await runAppBudget(count, args.length ? allAppReadOptions : {});
+    console.log(JSON.stringify(budget));
   }
 }

@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { lockDevice } from "../device-foreground.ts";
 import { AppiumServer, readDriverTools, type AppiumServerOptions } from "./appium-server.ts";
 import {
   DriverError,
@@ -11,9 +12,17 @@ import {
   type DriverTools,
   type Selector,
   type SwipeDirection,
+  type UiControl,
   type UiElement,
 } from "./driver.ts";
-import { parseBounds, parseHierarchy, type Bounds } from "./hierarchy.ts";
+import {
+  findNodes,
+  isReadable,
+  parseBounds,
+  parseHierarchy,
+  type Bounds,
+  type UiNode,
+} from "./hierarchy.ts";
 import { realSleep, type Sleep } from "./time.ts";
 
 // The real driver: a thin translation of `DeviceDriver` to Appium's UiAutomator2 driver through
@@ -156,7 +165,41 @@ const sameBounds = (a: Bounds | null, b: Bounds | null) =>
     ? a === b
     : a.left === b.left && a.top === b.top && a.right === b.right && a.bottom === b.bottom;
 
+const needsSelectorEscaping = (value: string) => /[;"\\\r\n]/u.test(value);
+function exactLabels(selector: Selector, view: Omit<UiElement, "ref">): Selector {
+  // Page text is untrusted. Only plain literal labels can extend the reviewed selector.
+  const plain = (value: string) =>
+    value.length > 0 && value.length <= 300 && !needsSelectorEscaping(value);
+  return {
+    ...selector,
+    ...(plain(view.className) ? { className: selector.className ?? view.className } : {}),
+    ...(plain(view.text) ? { text: selector.text ?? view.text } : {}),
+    ...(plain(view.desc) ? { desc: selector.desc ?? view.desc } : {}),
+    ...(view.resourceId !== "null" && plain(view.resourceId)
+      ? { id: selector.id ?? view.resourceId }
+      : {}),
+  };
+}
+function hasIdentity(selector: Selector): boolean {
+  return !!(
+    selector.id ||
+    selector.text ||
+    selector.desc ||
+    selector.textContains ||
+    selector.descContains ||
+    selector.textMatches ||
+    selector.descMatches
+  );
+}
+
 export class AppiumDriver implements DeviceDriver {
+  // A snapshot describes a view but does not authorize an action. Keep its selector and
+  // resolve it to a fresh native element only when the caller needs to act or read live text.
+  private readonly snapshotElements = new WeakMap<
+    UiElement,
+    { selector: Selector; byPlace: boolean }
+  >();
+  private readonly nativeControls = new WeakMap<UiControl, Selector>();
   private screen: { width: number; height: number } | undefined;
   // The elements `find` kept by a condition the device did not check (`unlabeled`, `row`). To
   // the server an element found by a UiSelector is not a view but that selector and a number:
@@ -170,6 +213,7 @@ export class AppiumDriver implements DeviceDriver {
   constructor(
     private readonly client: AppiumClient,
     private readonly sleep: Sleep = realSleep,
+    private readonly targetedReads = false,
   ) {}
 
   // Raw driver errors may quote App text; only the kind leaves this class.
@@ -195,14 +239,124 @@ export class AppiumDriver implements DeviceDriver {
     return typeof name === "string" && name !== "" ? name : null;
   }
 
-  async find(selector: Selector): Promise<UiElement[]> {
+  private async references(selector: Selector): Promise<string[]> {
     const found = await this.call("findElements", () =>
       this.client.findElements("-android uiautomator", toUiSelector(selector)),
     );
+    return Array.isArray(found) ? found.map(elementId).filter((ref) => ref !== undefined) : [];
+  }
+  async exists(selector: Selector): Promise<boolean> {
+    if (selector.unlabeled || selector.row) return (await this.find(selector)).length > 0;
+    return (await this.references(selector)).length > 0;
+  }
+  async anyPresent(selectors: readonly Selector[]): Promise<boolean | undefined> {
+    // UiAutomator2's UiAutomatorParser accepts semicolon-separated statements; findMany unions
+    // the native results. Never join quoted delimiters or escaping into a multi-statement query.
+    // Row/unlabeled need a local filter and likewise keep their individual check.
+    if (
+      selectors.some(
+        (s) =>
+          s.row ||
+          s.unlabeled ||
+          Object.values(s).some(
+            (value) => typeof value === "string" && needsSelectorEscaping(value),
+          ),
+      )
+    )
+      return undefined;
+    const query = selectors.map(toUiSelector).join(";");
+    const found = await this.call("findElements", () =>
+      this.client.findElements("-android uiautomator", query),
+    );
+    if (!Array.isArray(found)) throw new DriverError("command_failed", "findElements");
+    return found.length > 0;
+  }
+  async findControls(selector: Selector): Promise<UiControl[]> {
+    if (
+      !hasIdentity(selector) ||
+      selector.unlabeled ||
+      selector.row ||
+      selector.pick === "first" ||
+      selector.pick === "last"
+    )
+      return this.find(selector);
+    return (await this.references(selector)).map((ref) => {
+      const control = { ref, nativeControl: true } as const;
+      this.nativeControls.set(control, selector);
+      return control;
+    });
+  }
+
+  inSnapshot(root: UiNode, selector: Selector, requirePlace = false): UiElement[] {
+    const matches = findNodes(root, selector);
+    const byPlace =
+      requirePlace ||
+      !hasIdentity(selector) ||
+      matches.length > 1 ||
+      !!selector.unlabeled ||
+      !!selector.row;
+    return matches.map(({ text, desc, resourceId, className, bounds }) => {
+      const element = {
+        ref: "",
+        text,
+        desc,
+        resourceId: resourceId === "null" ? "" : resourceId,
+        className,
+        bounds,
+      };
+      this.snapshotElements.set(element, { selector, byPlace });
+      return element;
+    });
+  }
+  async findAt(selector: Selector, view: Omit<UiElement, "ref">): Promise<UiElement | undefined> {
+    if (
+      !view.className ||
+      view.className === "null" ||
+      !view.bounds ||
+      selector.row ||
+      selector.unlabeled ||
+      selector.pick
+    )
+      return;
+    const refs = await this.references(exactLabels(selector, view));
+    if (refs.length !== 1) return;
+    const bounds = await this.call("getElementAttribute", () =>
+      this.client.getElementAttribute(refs[0]!, "bounds"),
+    );
+    if (!sameBounds(parseBounds(bounds ?? ""), view.bounds)) return;
+    const { text, desc, className, resourceId } = view;
+    const element = {
+      ref: "",
+      text,
+      desc,
+      className,
+      resourceId: resourceId === "null" ? "" : resourceId,
+      bounds: view.bounds,
+    };
+    this.snapshotElements.set(element, { selector, byPlace: true });
+    return element;
+  }
+
+  async find(selector: Selector, byPlace = false): Promise<UiElement[]> {
+    // Java/Android and JavaScript disagree on some Unicode character classes. The native
+    // matcher remains authoritative for every contract regex.
+    if (
+      this.targetedReads &&
+      selector.textMatches === undefined &&
+      selector.descMatches === undefined
+    ) {
+      try {
+        const { root } = await this.exportScreen();
+        if (isReadable(root) || findNodes(root, selector).length > 0)
+          return this.inSnapshot(root, selector, byPlace);
+      } catch (error) {
+        if (!(error instanceof DriverError) || error.errorName === "invalid session id")
+          throw error;
+      }
+      // The export may be empty or unavailable while native lookup already works.
+    }
     const elements: UiElement[] = [];
-    for (const reference of Array.isArray(found) ? found : []) {
-      const ref = elementId(reference);
-      if (ref === undefined) continue;
+    for (const ref of await this.references(selector)) {
       try {
         elements.push({ ref, ...(await this.look(ref)) });
       } catch (error) {
@@ -214,9 +368,73 @@ export class AppiumDriver implements DeviceDriver {
     // The conditions no UiSelector expresses, applied to what the lookup returned. The elements
     // stay the driver's own: a tap on one is the same element click as on any other.
     const kept = inRow(selector.unlabeled ? elements.filter(isUnlabeled) : elements, selector);
+    if (this.targetedReads && byPlace) {
+      for (const element of kept) {
+        element.ref = "";
+        this.snapshotElements.set(element, { selector, byPlace: true });
+      }
+      return kept;
+    }
     if (selector.unlabeled || selector.row)
       for (const element of kept) this.foundByPlace.add(element);
     return kept;
+  }
+
+  private async liveRef(element: UiElement, command: string): Promise<string> {
+    if (element.ref) return element.ref;
+    const origin = this.snapshotElements.get(element);
+    const stale = () => new DriverError("stale_element", command);
+    if (!origin) throw stale();
+    const { selector, byPlace } = origin;
+    // The native query below rechecks all native selector conditions on the live screen.
+    // Only a rule about neighbours or explicit screen order needs another full hierarchy.
+    if (selector.row || selector.pick === "first" || selector.pick === "last") {
+      const current =
+        selector.textMatches || selector.descMatches
+          ? await this.find(selector)
+          : findNodes((await this.exportScreen()).root, selector);
+      const matches = current.filter(
+        (node) =>
+          node.text === element.text &&
+          node.desc === element.desc &&
+          node.className === element.className &&
+          node.resourceId === element.resourceId &&
+          sameBounds(node.bounds, element.bounds),
+      );
+      if (matches.length !== 1) throw stale();
+      if (selector.pick === "first" && matches[0] !== current[0]) throw stale();
+      if (selector.pick === "last" && matches[0] !== current.at(-1)) throw stale();
+    }
+    // Native lookup still carries the contract's conditions. Bind the selected view's
+    // nonempty labels for position-based actions, so unrelated classes/rows cost no reads.
+    const query = byPlace ? exactLabels(selector, element) : selector;
+    const refs = await this.references(query);
+    if (!byPlace) {
+      if (refs.length !== 1) throw stale();
+      return refs[0]!;
+    }
+    if (!element.className || element.className === "null" || !element.bounds) throw stale();
+    const atBounds: string[] = [];
+    for (const ref of refs) {
+      const bounds = await this.call(command, () => this.client.getElementAttribute(ref, "bounds"));
+      if (sameBounds(parseBounds(bounds ?? ""), element.bounds)) atBounds.push(ref);
+    }
+    if (atBounds.length !== 1) throw stale();
+    const ref = atBounds[0]!;
+    // Compare empty or nonliteral labels directly on the unique target. None of these
+    // values becomes executable selector syntax, and unrelated candidates cost only bounds.
+    for (const [name, value, queried] of [
+      ["text", element.text, query.text],
+      ["content-desc", element.desc, query.desc],
+      ["class", element.className, query.className],
+      ["resource-id", element.resourceId, query.id],
+    ] as const) {
+      if (queried === value) continue;
+      const actual = await this.call(command, () => this.client.getElementAttribute(ref, name));
+      const normalized = name === "resource-id" && actual === "null" ? "" : (actual ?? "");
+      if (normalized !== value) throw stale();
+    }
+    return ref;
   }
   // What the server says of the view a reference names right now.
   private async look(ref: string): Promise<Omit<UiElement, "ref">> {
@@ -233,8 +451,15 @@ export class AppiumDriver implements DeviceDriver {
       bounds: parseBounds(await attribute("bounds")),
     };
   }
-  async tap(element: UiElement, beforeClick?: () => Promise<void>): Promise<void> {
-    if (this.foundByPlace.has(element)) {
+  async tap(element: UiControl, beforeClick?: () => Promise<void>): Promise<void> {
+    let ref: string;
+    if ("nativeControl" in element) {
+      const selector = this.nativeControls.get(element);
+      const refs = selector && (await this.references(selector));
+      if (refs?.length !== 1) throw new DriverError("stale_element", "elementClick");
+      ref = refs[0]!;
+    } else ref = await this.liveRef(element, "elementClick");
+    if (!("nativeControl" in element) && this.foundByPlace.has(element)) {
       // Still the view that was found: the same labels (none, for a view without any) at the
       // same place. Anything else is another view answering to the reference, or the screen
       // moving under the step; neither is tapped.
@@ -249,17 +474,19 @@ export class AppiumDriver implements DeviceDriver {
         throw new DriverError("stale_element", "elementClick");
     }
     if (beforeClick) await beforeClick();
-    await this.call("elementClick", () => this.client.elementClick(element.ref));
+    await this.call("elementClick", () => this.client.elementClick(ref));
   }
   async setText(element: UiElement, text: string): Promise<void> {
-    await this.call("elementClear", () => this.client.elementClear(element.ref));
+    const ref = await this.liveRef(element, "elementClear");
+    await this.call("elementClear", () => this.client.elementClear(ref));
     if (text !== "")
-      await this.call("elementSendKeys", () => this.client.elementSendKeys(element.ref, text));
+      await this.call("elementSendKeys", () => this.client.elementSendKeys(ref, text));
   }
   async readText(element: UiElement): Promise<string> {
+    const ref = await this.liveRef(element, "getElementAttribute");
     return (
       (await this.call("getElementAttribute", () =>
-        this.client.getElementAttribute(element.ref, "text"),
+        this.client.getElementAttribute(ref, "text"),
       )) ?? ""
     );
   }
@@ -321,19 +548,21 @@ export class AppiumDriver implements DeviceDriver {
 
   // A read that fails or times out is repeated a bounded number of times; an export without any
   // view is returned as it is and the caller decides whether to wait for the App.
-  async hierarchy(): Promise<string> {
+  private async exportScreen() {
     let failure: unknown;
     for (let attempt = 1; attempt <= HIERARCHY_ATTEMPTS; attempt += 1) {
       try {
         const xml = await this.client.getPageSource();
-        parseHierarchy(xml);
-        return xml;
+        return { xml, root: parseHierarchy(xml) };
       } catch (error) {
         failure = error;
       }
       if (attempt < HIERARCHY_ATTEMPTS) await this.sleep(HIERARCHY_RETRY_MS);
     }
     throw driverError(failure, "getPageSource");
+  }
+  async hierarchy(): Promise<string> {
+    return (await this.exportScreen()).xml;
   }
   async screenshot(path: string): Promise<void> {
     await writeFile(path, await this.screenshotBytes(), { mode: 0o600, flag: "wx" });
@@ -350,7 +579,10 @@ export class AppiumDriver implements DeviceDriver {
     return typeof content === "string" ? Buffer.from(content, "base64").toString("utf8") : "";
   }
   async writeClipboardMarker(marker: string): Promise<void> {
-    await this.mobile("setClipboard", { content: Buffer.from(marker, "utf8").toString("base64"), contentType: "plaintext" });
+    await this.mobile("setClipboard", {
+      content: Buffer.from(marker, "utf8").toString("base64"),
+      contentType: "plaintext",
+    });
   }
   async close(): Promise<void> {
     await this.client.deleteSession().catch(() => undefined);
@@ -359,7 +591,7 @@ export class AppiumDriver implements DeviceDriver {
 
 // Session settings (stage 0): keep App data and login state, start nothing, never wait for an
 // idle UI. Only the declared emulator is addressed, by its serial.
-export function sessionCapabilities(serial: string): Record<string, unknown> {
+export function sessionCapabilities(serial: string, reuseSession = false): Record<string, unknown> {
   return {
     platformName: "Android",
     "appium:automationName": "UiAutomator2",
@@ -368,12 +600,18 @@ export function sessionCapabilities(serial: string): Record<string, unknown> {
     "appium:autoLaunch": false,
     "appium:settings[waitForIdleTimeout]": 0,
     // An attempt may wait minutes for an answer between two commands.
-    "appium:newCommandTimeout": 900,
+    // Reusable sessions are explicitly retired under the foreground lock. An idle-timeout
+    // teardown by Appium itself could otherwise run while another collector holds that lock.
+    "appium:newCommandTimeout": reuseSession ? 0 : 900,
     // Plain WebDriver commands only.
     "wdio:enforceWebDriverClassic": true,
   };
 }
-async function connectWebdriverIO(port: number, serial: string): Promise<AppiumClient> {
+async function connectWebdriverIO(
+  port: number,
+  serial: string,
+  reuseSession: boolean,
+): Promise<AppiumClient> {
   // Loaded on first use: `check` without a contract directory and the tests never need it.
   const { remote } = await import("webdriverio");
   const session = await remote({
@@ -384,40 +622,234 @@ async function connectWebdriverIO(port: number, serial: string): Promise<AppiumC
     logLevel: "silent",
     connectionRetryCount: 0,
     connectionRetryTimeout: 120_000,
-    capabilities: sessionCapabilities(serial),
+    capabilities: sessionCapabilities(serial, reuseSession),
   });
   return session as unknown as AppiumClient;
 }
 
 export interface AppiumDriversOptions extends AppiumServerOptions {
-  connect?: (port: number, serial: string) => Promise<AppiumClient>;
+  reuseSession?: boolean;
+  targetedReads?: boolean;
+  connect?: (port: number, serial: string, reuseSession: boolean) => Promise<AppiumClient>;
   startServer?: (options: AppiumServerOptions) => Promise<Pick<AppiumServer, "port" | "stop">>;
 }
-// One Appium server for the script, started on first use; one session per attempt on a device.
+interface CachedSession {
+  deviceId: string;
+  serial: string;
+  client: AppiumClient;
+  retired: boolean;
+  handle?: DeviceDriver;
+}
+
+// One task's view of a session. Even a reference kept by a previous caller cannot issue a
+// command after giving up the lock, or name an element on the next task's screen.
+function taskDriver(
+  driver: AppiumDriver,
+  release: (invalid: boolean) => Promise<void>,
+  restart: () => Promise<DeviceDriver>,
+): DeviceDriver {
+  let active = true;
+  let invalid = false;
+  let closing: Promise<void> | undefined;
+  const pending = new Set<Promise<unknown>>();
+  const elements = new WeakSet<UiControl>();
+  const remember = <T extends UiControl>(found: T[]): T[] => {
+    for (const element of found) elements.add(element);
+    return found;
+  };
+  return new Proxy<DeviceDriver>(driver, {
+    get(target, key: keyof DeviceDriver) {
+      if (key === "sessionInvalid") return invalid;
+      if (key === "inSnapshot")
+        return (root: UiNode, selector: Selector, byPlace?: boolean) => {
+          if (!active || invalid) throw new DriverError("stale_element");
+          return remember(driver.inSnapshot(root, selector, byPlace));
+        };
+      if (key === "close")
+        return () => {
+          if (!active) return closing ?? Promise.resolve();
+          active = false;
+          return (closing = Promise.allSettled(pending).then(() => release(invalid)));
+        };
+      if (key === "restartSession")
+        return async () => {
+          if (!active || !invalid) throw new DriverError("unreachable");
+          const replacement = await restart();
+          active = false;
+          return replacement;
+        };
+      const command = target[key];
+      if (typeof command !== "function") return command;
+      return async (...args: unknown[]) => {
+        if (!active || invalid)
+          throw new DriverError("command_failed", undefined, "invalid session id");
+        if (
+          (key === "tap" || key === "setText" || key === "readText") &&
+          !elements.has(args[0] as UiControl)
+        )
+          throw new DriverError("stale_element");
+        const work: Promise<unknown> = Reflect.apply(command, target, args);
+        pending.add(work);
+        try {
+          const result = await work;
+          if (key === "find" || key === "findControls") remember(result as UiControl[]);
+          if (key === "findAt" && result) elements.add(result as UiElement);
+          return result;
+        } catch (error) {
+          if (error instanceof DriverError && error.errorName === "invalid session id")
+            invalid = true;
+          throw error;
+        } finally {
+          pending.delete(work);
+        }
+      };
+    },
+  });
+}
+
+// A reusable protocol session belongs to one device and transport. Each open still gets a
+// new driver, including its own screen size and element references.
 export class AppiumDrivers implements DriverProvider {
   private server: Promise<Pick<AppiumServer, "port" | "stop">> | undefined;
+  private readonly sessions = new Map<string, CachedSession>();
 
   constructor(private readonly options: AppiumDriversOptions) {}
 
-  async open(target: { deviceId: string; serial: string }): Promise<DeviceDriver> {
+  async open(target: {
+    deviceId: string;
+    serial: string;
+    lockedSerial?: string;
+  }): Promise<DeviceDriver> {
     // A server that cannot start is a setup problem and ends the run; a session that cannot be
     // created is the device's problem.
     const server = await (this.server ??= (this.options.startServer ?? AppiumServer.start)(
       this.options,
     ));
-    try {
-      const client = await (this.options.connect ?? connectWebdriverIO)(server.port, target.serial);
-      return new AppiumDriver(client, this.options.sleep);
-    } catch {
+    const connect = async () => {
+      try {
+        return await (this.options.connect ?? connectWebdriverIO)(
+          server.port,
+          target.serial,
+          this.options.reuseSession === true,
+        );
+      } catch {
+        throw new DriverError("unreachable");
+      }
+    };
+    const driver = (client: AppiumClient) =>
+      new AppiumDriver(client, this.options.sleep, this.options.targetedReads);
+    if (!this.options.reuseSession) return driver(await connect());
+    if (target.lockedSerial !== undefined && target.lockedSerial !== target.serial)
       throw new DriverError("unreachable");
+    // A resident node owns the lock from before leasing. An attended trial takes it here.
+    const unlock = target.lockedSerial === undefined ? await lockDevice(target.serial) : undefined;
+    if (target.lockedSerial === undefined && !unlock) throw new DriverError("unreachable");
+    try {
+      for (const old of this.sessions.values()) {
+        if (old.deviceId === target.deviceId && old.serial !== target.serial) {
+          old.retired = true;
+          const oldUnlock = await lockDevice(old.serial);
+          if (oldUnlock) {
+            // A disconnected old transport may still need cleanup at shutdown. It cannot
+            // affect the task on a new transport or be checked out again in this state.
+            try {
+              await this.discard(old).catch(() => undefined);
+            } finally {
+              await oldUnlock();
+            }
+          }
+        }
+      }
+      let session = this.sessions.get(target.serial);
+      if (session?.handle) throw new DriverError("unreachable");
+      if (session && (session.retired || session.deviceId !== target.deviceId)) {
+        await this.discard(session);
+        session = undefined;
+      }
+      const create = async (): Promise<CachedSession> => {
+        const fresh = {
+          deviceId: target.deviceId,
+          serial: target.serial,
+          client: await connect(),
+          retired: false,
+        };
+        this.sessions.set(fresh.serial, fresh);
+        return fresh;
+      };
+      const scoped = (entry: CachedSession): DeviceDriver => {
+        entry.handle = taskDriver(
+          driver(entry.client),
+          async (invalid) => {
+            delete entry.handle;
+            try {
+              if (invalid || entry.retired) await this.discard(entry, invalid);
+            } finally {
+              await unlock?.();
+            }
+          },
+          async () => {
+            await this.discard(entry, true);
+            return scoped(await create());
+          },
+        );
+        return entry.handle;
+      };
+      return scoped(session ?? (await create()));
+    } catch (error) {
+      await unlock?.();
+      throw error;
     }
+  }
+  private async discard(session: CachedSession, knownInvalid = false): Promise<void> {
+    if (this.sessions.get(session.serial) !== session) return;
+    session.retired = true;
+    try {
+      await session.client.deleteSession();
+    } catch (error) {
+      const failure = driverError(error, "deleteSession");
+      if (!knownInvalid && failure.errorName !== "invalid session id") throw failure;
+    }
+    this.sessions.delete(session.serial);
   }
   describe(): Promise<DriverTools> {
     return readDriverTools();
   }
   async close(): Promise<void> {
+    // Called after the device loops have drained. A different local collector may now own a
+    // serial. Allow a bounded time to regain its lock, shared across all remaining devices.
+    const deadline = performance.now() + (this.options.stopTimeoutMs ?? 10_000);
+    let force = false;
+    for (const session of this.sessions.values()) {
+      if (session.handle) {
+        session.retired = true;
+        try {
+          await session.handle.close();
+        } catch {
+          force = true;
+        }
+        continue;
+      }
+      let unlock = await lockDevice(session.serial);
+      while (!unlock && performance.now() < deadline) {
+        await realSleep(Math.min(100, deadline - performance.now()));
+        unlock = await lockDevice(session.serial);
+      }
+      if (!unlock) {
+        force = true;
+        this.sessions.delete(session.serial);
+        continue;
+      }
+      try {
+        await this.discard(session);
+      } catch {
+        force = true;
+      } finally {
+        await unlock();
+      }
+    }
     const server = await this.server?.catch(() => undefined);
+    this.sessions.clear();
     this.server = undefined;
-    await server?.stop();
+    await server?.stop({ force });
   }
 }

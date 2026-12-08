@@ -800,6 +800,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     task: AppLeasedTask,
     initialDeadline: number,
     leasedAt: Date,
+    lockedSerial: string,
   ) => {
     const { binding } = slot;
     const answerId = newAnswerId();
@@ -935,6 +936,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       outcome = await options.attempt({
         batchId,
         assignedAt: leasedAt,
+        lockedSerial,
         binding,
         questionText: task.questionText,
         signal: AbortSignal.any([attemptAbort.signal, graceOver.signal]),
@@ -1146,7 +1148,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         }
         const task = response.task;
         const deadline = response.deadlineMs ?? -Infinity;
-        await forTask(task.id, () => execute(slot, task, deadline, leasedAt));
+        const lockedSerial = freshSerial;
+        await forTask(task.id, () => execute(slot, task, deadline, leasedAt, lockedSerial));
       } finally {
         await unlock();
       }

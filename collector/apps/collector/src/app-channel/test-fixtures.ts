@@ -4,6 +4,20 @@ import { join } from "node:path";
 import type { CommandResult, CommandRunner } from "./command.ts";
 import type { AppRecord } from "./evidence.ts";
 import { timestampPair, type Sleep } from "./time.ts";
+import { appReadOptions, loadAppChannelEnv } from "./env.ts";
+
+// Exercise the same options as the node while keeping credentials and device settings synthetic.
+export function testAppReadEnv() {
+  return {
+    APP_COLLECTOR_TARGETED_READS: process.env.APP_COLLECTOR_TARGETED_READS,
+    APP_COLLECTOR_REUSE_SESSION: process.env.APP_COLLECTOR_REUSE_SESSION,
+    APP_COLLECTOR_EARLY_BACK_RETURN: process.env.APP_COLLECTOR_EARLY_BACK_RETURN,
+    APP_COLLECTOR_SINGLE_ACTIVATION: process.env.APP_COLLECTOR_SINGLE_ACTIVATION,
+  };
+}
+export function testAppReadOptions() {
+  return appReadOptions(loadAppChannelEnv(testAppReadEnv()));
+}
 
 // Synthetic fixtures only: no real device, account, answer or question bank.
 

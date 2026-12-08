@@ -1,0 +1,3 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "按第 7 节 W1 小节和真机对比小节逐条验收"}
+{"file": "apps/collector/src/app-channel/failure.ts", "reason": "核对 App 失败分类"}
+{"file": "docs/12-08-collector-throughput-w1-app-reads/implement.md", "reason": "合成预算、两组测试和质量门禁的复跑记录"}

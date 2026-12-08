@@ -121,6 +121,19 @@ a second directory starts a second ledger.
 Optional settings (collection timeout, recording size and bit rate, Appium port, tool paths,
 free-space floor) and their defaults are defined in `apps/collector/src/app-channel/env.ts`.
 
+## App read options
+
+Each setting accepts `on` or `off` and defaults to `off`. Set the desired variables in the
+process environment before starting a trial or resident node. Restart the process after changing
+them. Real-device comparison requires separate approval.
+
+| Variable | Effect when enabled |
+| --- | --- |
+| `APP_COLLECTOR_TARGETED_READS` | Uses native presence checks and binds a source card to a live element immediately before tapping it. |
+| `APP_COLLECTOR_REUSE_SESSION` | Reuses an Appium session on the same device across tasks. Each task verifies the installed App version and gets fresh element handles and screen dimensions. |
+| `APP_COLLECTOR_EARLY_BACK_RETURN` | Continues as soon as the expected screen is visible after Back. Consecutive Back presses stay at least two seconds apart. |
+| `APP_COLLECTOR_SINGLE_ACTIVATION` | Activates the App once before the question when recording is off. With recording on, the recorder starts between the two activations. |
+
 ## Screen recording
 
 `APP_COLLECTOR_RECORD_SCREEN` is `off` by default; set it to `on` to record every attempt.

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Bounds } from "./hierarchy.ts";
+import type { Bounds, UiNode } from "./hierarchy.ts";
 
 // Device automation as the collection flow sees it (design §2). The flow, the login probe and
 // the scheduler depend only on this interface: tests use the scripted mock driver and the real
@@ -185,6 +185,8 @@ export interface UiElement {
   resourceId: string;
   bounds: Bounds | null;
 }
+// Actions and existence checks need only a native target, not the view's text or geometry.
+export type UiControl = UiElement | { readonly ref: string; readonly nativeControl: true };
 
 // Direction the finger moves: "up" brings later content on screen, "down" earlier content.
 export type SwipeDirection = "up" | "down";
@@ -192,15 +194,26 @@ export type SwipeDirection = "up" | "down";
 export const MAX_SWIPES_PER_CALL = 10;
 
 export interface DeviceDriver {
+  // Only a scoped reusable session exposes recovery. It is safe to renew only before send intent.
+  readonly sessionInvalid?: boolean;
+  restartSession?(): Promise<DeviceDriver>;
   // Brings the App to the foreground, starting it when needed. Never clears its data.
   activateApp(packageName: string): Promise<void>;
   terminateApp(packageName: string): Promise<void>;
   // Package of the focused window; null when it cannot be told.
   foregroundPackage(): Promise<string | null>;
-  // Visible views matching every condition, in screen order. A targeted lookup, not a hierarchy
-  // export: this is what polling uses.
-  find(selector: Selector): Promise<UiElement[]>;
-  tap(element: UiElement, beforeClick?: () => Promise<void>): Promise<void>;
+  // Visible views matching every condition, in screen order.
+  find(selector: Selector, byPlace?: boolean): Promise<UiElement[]>;
+  findControls?(selector: Selector): Promise<UiControl[]>;
+  // Presence-only lookup; a native selector needs no per-element attributes for a yes/no poll.
+  exists?(selector: Selector): Promise<boolean>;
+  // One native presence query for several independent selectors. Undefined requests individual checks.
+  anyPresent?(selectors: readonly Selector[]): Promise<boolean | undefined>;
+  // Reuse an immediately preceding full screen read; actions still bind to live native elements.
+  inSnapshot?(root: UiNode, selector: Selector, byPlace?: boolean): UiElement[];
+  // Rebind a previously observed row by its native labels and bounds, if still uniquely there.
+  findAt?(selector: Selector, view: Omit<UiElement, "ref">): Promise<UiElement | undefined>;
+  tap(element: UiControl, beforeClick?: () => Promise<void>): Promise<void>;
   // Replaces the content of an input with exactly `text`, as one value (no per-key timing).
   setText(element: UiElement, text: string): Promise<void>;
   readText(element: UiElement): Promise<string>;
@@ -245,7 +258,7 @@ export interface DriverTools {
 }
 // Opens one automation session per device at a time. `serial` comes from `DeviceInspector`.
 export interface DriverProvider {
-  open(target: { deviceId: string; serial: string }): Promise<DeviceDriver>;
+  open(target: { deviceId: string; serial: string; lockedSerial?: string }): Promise<DeviceDriver>;
   describe(): Promise<DriverTools>;
   // Ends everything the provider started (sessions, the automation server).
   close(): Promise<void>;
