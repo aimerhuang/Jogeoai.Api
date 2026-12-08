@@ -1,0 +1,4 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "FR-H1 至 FR-H3 的范围和 KD-7 独立交付约束"}
+{"file": "packages/database/src/index.ts", "reason": "数据库公共入口和 SQL 迁移加载"}
+{"file": "apps/collector/tsup.config.ts", "reason": "App 节点与账号池的构建入口"}
+{"file": "infra/docker/app.Dockerfile", "reason": "Compose 应用的生产依赖与运行文件"}

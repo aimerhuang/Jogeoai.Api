@@ -39,6 +39,8 @@ when inspecting those conversations. Retrieve the exact historical text with
 - [App channel on local emulators](docs/runbooks/app-channel-local.md): the `collector:app:*` commands, limits, contracts, failure classes.
 - [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:activate` enrolls a terminal with an administrator code. `collector:app:serve` starts the resident node that leases App tasks from Jogeoai and submits answers.
 
+To run the App node or account pool from compiled JavaScript, build once with `pnpm --filter @aivc/collector build` after installing dependencies or changing the collector. Use `pnpm collector:app:serve:built` or `pnpm collector:pool:built` with the same host setup and configuration as the corresponding source command.
+
 ## Local setup
 
 ```bash
@@ -50,7 +52,7 @@ DATABASE_URL=postgres://ai_visibility:local-development-only@localhost:55432/ai_
 DATABASE_URL=postgres://ai_visibility:local-development-only@localhost:55432/ai_visibility npx -y pnpm@10.34.5 db:schedule
 ```
 
-The fixture is explicitly synthetic: one tenant, one brand project, ten stable platform entries, and thirty Chinese questions prefixed with `【合成测试】`. Scheduling the same Shanghai calendar date repeatedly reports 300 planned tasks and inserts no duplicates after the first run.
+The database schema is defined by the numbered SQL files in `packages/database/migrations`. The fixture is explicitly synthetic: one tenant, one brand project, ten stable platform entries, and thirty Chinese questions prefixed with `【合成测试】`. Scheduling the same Shanghai calendar date repeatedly reports 300 planned tasks and inserts no duplicates after the first run.
 
 Start the complete Mock topology:
 
@@ -58,6 +60,8 @@ Start the complete Mock topology:
 docker compose --env-file .env up -d --build
 npx -y pnpm@10.34.5 compose:health
 ```
+
+Compose builds separate API, Worker and Collector images with each application's production dependencies. Both regions use the same Collector image. The App node and its Appium tools run on the configured device host.
 
 Local endpoints use non-default ports:
 

@@ -1,0 +1,4 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "按第 7 节 W3 小节逐条验收"}
+{"file": "vitest.integration.config.ts", "reason": "隔离 PostgreSQL 集成测试入口"}
+{"file": "tests/infrastructure/collector-entrypoints.test.ts", "reason": "源码及构建的 App 和账号池任务对照、浏览器内 Markdown"}
+{"file": "tests/infrastructure/compose.test.ts", "reason": "Compose 服务的构建配置和运行隔离"}
