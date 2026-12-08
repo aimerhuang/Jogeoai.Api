@@ -32,7 +32,6 @@ import {
 import { leaseTaskIdsForSessionProfile, tenantUsesSessionProfiles } from "./session-profiles.ts";
 
 export * from "./fixtures.ts";
-export * from "./schema.ts";
 export {
   checkSessionProfileEligibility,
   configurePlatformDispatch,
