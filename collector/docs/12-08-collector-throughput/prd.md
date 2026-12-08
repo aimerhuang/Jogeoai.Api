@@ -19,6 +19,8 @@
 
 W1 已完成离线开发，四项开关均默认关闭。真机对比待 D-2 授权，合成预算和复跑方法见 [W1 验收记录](../12-08-collector-throughput-w1-app-reads/implement.md)。
 
+W2 已完成空闲巡检的离线开发与 C-1 核对。FR-W5 等待读页占比数据，真机对比待 D-2 授权。[W2 验收记录](../12-08-collector-throughput-w2-android-web-idle/implement.md)
+
 - 开工前先提交当前工作区的在途改动。W1、W2 要改的文件都在这批未提交的改动里。
 - W0 完成前不合并任何提速改动（KD-4）。
 - W1 与 W2 不改同一批文件，可以并行。

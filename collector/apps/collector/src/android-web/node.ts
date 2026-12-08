@@ -6,6 +6,7 @@ import { z } from "zod";
 import type { Page } from "playwright";
 import { lockDevice } from "../device-foreground.ts";
 import {
+  DEFAULT_PROBE_INTERVAL_SECONDS,
   sites,
   verifyContract,
   verifyLease,
@@ -19,7 +20,9 @@ import {
 } from "./contracts.ts";
 import {
   identify,
+  IdleDeviceIdentity,
   connectDevice,
+  connectReadyDevice,
   startBrowserIfStopped,
   ownedTarget,
   sitePages,
@@ -34,6 +37,7 @@ import { Journal, type State } from "./journal.ts";
 import { endedReceipt, upload } from "./receipt.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
 import { choosePageReads } from "../concurrent-reads.ts";
+import { watchAdbTransports, type TransportWatch } from "./transport-watch.ts";
 
 const expectedCodes = [
   "login_required",
@@ -71,7 +75,13 @@ const failureReceipt = z.object({
   attemptEnded: z.boolean().nullish(),
 });
 const disposition = (v: unknown) => receipt.parse(v).disposition;
-type Services = { api: WebApi; journal: Journal; config: Config; diagnostics?: LocalDiagnostics };
+type Services = {
+  api: WebApi;
+  journal: Journal;
+  config: Config;
+  diagnostics?: LocalDiagnostics;
+  poll?: DevicePoll;
+};
 type Session = Awaited<ReturnType<typeof connectDevice>>;
 // Only a new conversation-specific path can identify the same conversation after a WebView restart.
 export function conversationHash(url: string, entry: string, initialHash?: string) {
@@ -336,6 +346,7 @@ export async function runLease(
     phase = "upload";
     await upload(api, issued, journal);
   } catch (e) {
+    sv.poll?.block(b, code(e, ""));
     if (phase === "upload" || state?.answer) throw e;
     if (state?.intentAcknowledged === false) {
       await finishBeforeClick(api, journal, task);
@@ -414,6 +425,287 @@ async function readContract(binding: Binding) {
   }
 }
 
+// Per-device state is owned by its single serve loop. A transport list is usable only as
+// long as the same subscription continuously backs the serial used for the foreground lock.
+export class DevicePoll {
+  private readonly identity = new IdleDeviceIdentity(identify);
+  private observation?: ReadonlyMap<string, string>;
+  private readonly renewals = new Map<string, number>();
+  private readonly retryAfter = new Map<string, number>();
+  private readonly blocked = new Set<string>();
+  private readonly idleDurations = new Map<string, number>();
+  private lastIdleMs = 0;
+
+  constructor(private readonly watch?: TransportWatch) {}
+
+  reconcile(config: Config, bindings: Binding[]) {
+    const enabled = new Set(bindings.filter((b) => b.enabled !== false).map((b) => b.bindingId));
+    for (const key of this.renewals.keys()) if (!enabled.has(key)) this.renewals.delete(key);
+    for (const key of this.retryAfter.keys()) if (!enabled.has(key)) this.retryAfter.delete(key);
+    for (const key of this.blocked) if (!enabled.has(key)) this.blocked.delete(key);
+    for (const key of this.idleDurations.keys())
+      if (!enabled.has(key)) this.idleDurations.delete(key);
+    if (!config.periodicProbes) return;
+    const period = (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000;
+    const slot = (config.bindingIntervalMs ?? BINDING_INTERVAL_MS) + this.lastIdleMs;
+    const now = Date.now();
+    // Newly registered or explicitly resumed groups acquire their own staggered schedule.
+    // The deadline of a binding already being served is unaffected by a bindings refresh.
+    const added = [...enabled].filter((key) => !this.renewals.has(key));
+    for (const [index, key] of added.entries())
+      this.renewals.set(key, now + (Math.max(0, period - slot) * index) / added.length);
+  }
+  isBlocked(b: Binding) {
+    return this.blocked.has(b.bindingId);
+  }
+  recordIdleVisit(binding: Binding, elapsed: number) {
+    this.lastIdleMs = Math.max(0, elapsed);
+    this.idleDurations.set(binding.bindingId, this.lastIdleMs);
+  }
+  idleVisitMs(binding: Binding) {
+    return this.idleDurations.get(binding.bindingId) ?? this.lastIdleMs;
+  }
+  block(b: Binding, failure: string) {
+    if (["login_required", "challenge_required", "rate_limited"].includes(failure))
+      this.blocked.add(b.bindingId);
+  }
+  serial() {
+    if (!this.observation || this.observation !== this.watch?.snapshot()) {
+      this.identity.invalidate();
+      this.observation = undefined;
+      return undefined;
+    }
+    return this.identity.peek();
+  }
+  async inspect(config: Config, d: Device, allowIdle: boolean) {
+    const before = this.watch?.snapshot();
+    const cached = this.serial();
+    const id =
+      cached && allowIdle
+        ? await this.identity.forIdle(config, d)
+        : await this.identity.fresh(config, d);
+    if (before !== this.watch?.snapshot()) {
+      this.identity.invalidate();
+      this.observation = undefined;
+      throw new Error("device_offline");
+    }
+    this.observation = before?.has(id.serial) ? before : undefined;
+    return id;
+  }
+  due(config: Config, device: Device, binding: Binding) {
+    if (!config.periodicProbes) return true;
+    if (!this.renewals.has(binding.bindingId)) this.reconcile(config, device.bindings);
+    return (
+      Date.now() >=
+      Math.max(this.renewals.get(binding.bindingId)!, this.retryAfter.get(binding.bindingId) ?? 0)
+    );
+  }
+  renewalResult(config: Config, b: Binding, accepted: boolean) {
+    const due = this.renewals.get(b.bindingId);
+    if (due === undefined) return;
+    const period = (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000;
+    if (!accepted) {
+      this.retryAfter.set(b.bindingId, Date.now() + Math.min(period, BINDING_SYNC_RETRY_MS));
+      return;
+    }
+    this.retryAfter.delete(b.bindingId);
+    this.renewals.set(b.bindingId, due + (1 + Math.floor((Date.now() - due) / period)) * period);
+  }
+}
+
+async function anotherIntent(journal: Journal, d: Device, b: Binding) {
+  for (const other of d.bindings) {
+    if (other.bindingId === b.bindingId) continue;
+    const pending = await journal.read(other.bindingId);
+    if (
+      pending?.intent &&
+      pending.intentAcknowledged !== false &&
+      !pending.answer &&
+      Date.parse(pending.task.executionDeadlineAt) > Date.now()
+    )
+      return true;
+  }
+  return false;
+}
+
+async function readyTabs(
+  id: Identity,
+  d: Device,
+  b: Binding,
+  session: Session,
+  c: Contract,
+  single = false,
+) {
+  const pages = sitePages(session.context.pages(), sites[b.platformCode]);
+  if (!pages.length) {
+    pages.push(await startPage(id, d, b, session));
+    await wait(800);
+  }
+  // When there's only one site tab it is the same candidate whether foreground or background.
+  const front = single && pages.length === 1 ? pages : await foregroundPages(pages);
+  for (const page of front.length ? front : pages) await waitForReadyPage(page, c);
+}
+
+async function visitBinding(
+  sv: Services,
+  poll: DevicePoll,
+  d: Device,
+  b: Binding,
+  stop: AbortSignal,
+  saved?: State,
+) {
+  const started = Date.now();
+  const { config, api, journal } = sv;
+  const restoring = saved?.intent && Date.parse(saved.task.executionDeadlineAt) > Date.now();
+  if (poll.isBlocked(b) || (!restoring && (await anotherIntent(journal, d, b)))) return;
+  const due = !saved && poll.due(config, d, b);
+  let id: Identity | undefined, c: Contract | undefined, session: Session | undefined;
+  let release: (() => Promise<void>) | undefined;
+  let task: Lease | undefined,
+    acceptedScope = false,
+    executing = false,
+    leasedAt: string | undefined;
+  const inspect = (idle = false) => poll.inspect(config, d, idle);
+  // Freshly identify again under the lock if the transport subscription was interrupted.
+  const confirmLock = async (serial: string) => {
+    if (poll.serial() === serial) return;
+    id = await inspect();
+    if (id.serial !== serial) throw new Error("device_offline");
+  };
+  const open = async (id: Identity, purpose: "probe" | "send" | "recover") => {
+    stop.throwIfAborted();
+    if (purpose === "send") await startBrowserIfStopped(id, d);
+    session = purpose === "probe" ? await connectReadyDevice(id, d) : await connectDevice(id, d);
+    await choosePageReads(session.context, id.serial, config.pageReads);
+    return session;
+  };
+  const close = async () => {
+    try {
+      await session?.close();
+    } finally {
+      session = undefined;
+      await release?.();
+      release = undefined;
+    }
+  };
+  // The physical lock is released before the HTTP report. Idle-first mode renews after its
+  // empty lease, so even the slowest renewal doesn't push this binding's lease to a later phase.
+  const renew = async () => {
+    id ??= await inspect(config.cacheIdleIdentity === true && !config.periodicProbes);
+    c = await readContract(b);
+    release = await lockDevice(id.serial);
+    if (!release || (await anotherIntent(journal, d, b))) return false;
+    await confirmLock(id.serial);
+    verifyContract(c, b, id.version);
+    await readyTabs(id, d, b, await open(id, "probe"), c, true);
+    await close();
+    let accepted = false;
+    try {
+      accepted = disposition(await api.probe(d, b, id.version, c.version, "ready")) === "accepted";
+      return accepted;
+    } finally {
+      poll.renewalResult(config, b, accepted);
+    }
+  };
+  try {
+    if (due && !config.idleLeaseFirst && !(await renew())) return;
+    const serial =
+      (config.cacheIdleIdentity ? poll.serial() : id?.serial) ?? (id = await inspect()).serial;
+    release = await lockDevice(serial);
+    if (!release || (!restoring && (await anotherIntent(journal, d, b)))) return;
+    await confirmLock(serial);
+    stop.throwIfAborted();
+    task = (await api.lease(d, b, saved?.intent ? saved.task : undefined)) ?? undefined;
+    if (!task) {
+      await close();
+      if (saved && Date.now() > Date.parse(saved.task.executionDeadlineAt))
+        await journal.clear(saved.task);
+      if (!due) return;
+      if (config.idleLeaseFirst && (stop.aborted || !(await renew()))) return;
+      if (config.pacedIdlePolling) poll.recordIdleVisit(b, Date.now() - started);
+      return;
+    }
+    leasedAt = new Date().toISOString();
+    // No action or failure report may address a lease outside the requested scope.
+    verifyLease(task, d, b, { version: task.contractVersion });
+    if (
+      saved &&
+      saved.task.taskId !== task.taskId &&
+      Date.now() >= Date.parse(saved.task.executionDeadlineAt)
+    ) {
+      await journal.clear(saved.task);
+      saved = undefined;
+    }
+    if (
+      saved &&
+      (saved.task.taskId !== task.taskId ||
+        saved.task.leaseVersion !== task.leaseVersion ||
+        saved.task.checkId !== task.checkId ||
+        saved.task.promptSha256 !== task.promptSha256)
+    )
+      throw new Error("lease_mismatch");
+    acceptedScope = true;
+    if (task.recoveryOnly && !saved?.intent) throw new Error("send_unknown");
+    id = await inspect();
+    if (id.serial !== serial) throw new Error("device_offline");
+    c = await readContract(b);
+    await confirmLock(serial);
+    verifyContract(c, b, id.version);
+    if (task.contractVersion !== c.version) throw new Error("contract_invalid");
+    verifyLease(task, d, b, c);
+    const live = await open(id, saved?.intent ? "recover" : "send");
+    if (!saved?.intent) await readyTabs(id, d, b, live, c, true);
+    executing = true;
+    await runLease(sv, d, b, id, live, c, task, saved, stop, leasedAt);
+  } catch (error) {
+    const failure = code(error, "node_request_failed");
+    poll.block(b, failure);
+    if (task && acceptedScope && !executing) {
+      if (!saved && !task.recoveryOnly) await journal.recordTimes(task, { leasedAt });
+      const ack = await api.task(task, "fail", {
+        code: failure,
+        phase: "open",
+        sendState: saved?.sent
+          ? "sent"
+          : saved?.intent || task.recoveryOnly
+            ? "unknown"
+            : "not_sent",
+        clickObserved: saved?.clicked === true,
+      });
+      if (!saved && !task.recoveryOnly) {
+        if (!endedReceipt.safeParse(ack).success) throw new Error("receipt_unverified");
+        await journal.recordTimes(task, { finishedAt: new Date().toISOString() });
+      } else {
+        const result = failureReceipt.safeParse(ack);
+        if (!result.success) throw new Error("receipt_unverified");
+        if (saved && result.data.attemptEnded === true) await journal.clear(saved.task);
+      }
+    } else if (
+      !task &&
+      [
+        "identity_mismatch",
+        "device_offline",
+        "contract_invalid",
+        "login_required",
+        "rate_limited",
+        "challenge_required",
+      ].includes(failure)
+    ) {
+      c ??= await readContract(b).catch(() => undefined);
+      await api.probe(
+        d,
+        b,
+        id?.version ?? "unknown",
+        c?.platformCode === b.platformCode ? c.version : "unreviewed",
+        failure,
+      );
+    }
+    throw error;
+  } finally {
+    await close();
+  }
+}
+
 export async function bindingStep(sv: Services, d: Device, b: Binding, stop: AbortSignal) {
   const { api, config, journal } = sv;
   let c: Contract | undefined,
@@ -429,6 +721,7 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     await finishBeforeClick(api, journal, saved.task);
     return;
   }
+  if (sv.poll) return visitBinding(sv, sv.poll, d, b, stop, saved);
   try {
     try {
       id = await identify(config, d);
@@ -444,30 +737,13 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     if (!release) return;
     // A different binding on the same foreground device must finish restoring its original tab.
     if (!saved?.intent) {
-      for (const other of d.bindings.filter((other) => other.bindingId !== b.bindingId)) {
-        const pending = await journal.read(other.bindingId);
-        if (
-          pending?.intent &&
-          pending.intentAcknowledged !== false &&
-          !pending.answer &&
-          Date.parse(pending.task.executionDeadlineAt) > Date.now()
-        )
-          return;
-      }
+      if (await anotherIntent(journal, d, b)) return;
     }
     await startBrowserIfStopped(id, d);
     session = await connectDevice(id, d);
     await choosePageReads(session.context, id.serial, config.pageReads);
     if (!saved?.intent) {
-      const pages = sitePages(session.context.pages(), sites[b.platformCode]);
-      if (!pages.length) {
-        pages.push(await startPage(id, d, b, session));
-        await wait(800);
-      }
-      // A healthy background tab cannot clear a blocker on the foreground site.
-      const front = await foregroundPages(pages);
-      const candidates = front.length ? front : pages;
-      for (const p of candidates) await waitForReadyPage(p, c);
+      await readyTabs(id, d, b, session, c);
     }
     if (
       !saved?.intent &&
@@ -519,9 +795,8 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     }
   }
 }
-// Between two bindings of one device. Each binding costs a probe and a lease request, and the
-// device's foreground lock is free only during this pause: the native App node retries that
-// lock once a second, so the pause stays at least that long by default.
+// The native App node retries the same foreground lock once a second. Keep this pause
+// between bindings even when an optimized idle visit releases the device sooner.
 const BINDING_INTERVAL_MS = 1000;
 // How often a device that declares no bindings re-reads them, and how soon after a failed read.
 const BINDING_SYNC_MS = 60_000;
@@ -643,17 +918,26 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
     diagnostics,
   };
   const sync = bindingSync(config, sv.api);
+  const watch =
+    config.idleLeaseFirst || config.cacheIdleIdentity ? watchAdbTransports(signal) : undefined;
   try {
     await Promise.all(
       config.devices.map(async (device) => {
+        const poll =
+          config.idleLeaseFirst || config.periodicProbes || config.cacheIdleIdentity
+            ? new DevicePoll(watch)
+            : undefined;
+        const loopServices = { ...sv, poll };
         while (!signal.aborted) {
           await sync(signal);
+          poll?.reconcile(config, device.bindings);
           const bindings = await dueBindings(device, sv.journal);
           if (!bindings.length) await wait(IDLE_MS, undefined, { signal }).catch(() => {});
           for (const binding of bindings) {
             if (signal.aborted) break;
+            const started = Date.now();
             try {
-              await step(sv, device, binding, signal);
+              await step(loopServices, device, binding, signal);
             } catch (e) {
               console.warn(
                 JSON.stringify({
@@ -663,7 +947,12 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
                 }),
               );
             }
-            await wait(config.bindingIntervalMs ?? BINDING_INTERVAL_MS, undefined, {
+            const pause = config.bindingIntervalMs ?? BINDING_INTERVAL_MS;
+            // Fill only the idle work saved on this device. A completed renewal already
+            // consumed its slot, and the original inter-binding pause always remains free.
+            const idleMs = config.pacedIdlePolling ? (poll?.idleVisitMs(binding) ?? 0) : 0;
+            const delay = Math.max(pause, started + idleMs + pause - Date.now());
+            await wait(delay, undefined, {
               signal,
             }).catch(() => {});
           }
@@ -671,6 +960,7 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
       }),
     );
   } finally {
+    watch?.close();
     clearInterval(sweep);
     await maintenance;
   }

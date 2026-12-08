@@ -54,6 +54,8 @@ export const apiOrigin = z.url().refine((s) => {
     u.pathname === "/"
   );
 });
+// Service readiness expires at five minutes. Leave room for an entire missed renewal.
+export const DEFAULT_PROBE_INTERVAL_SECONDS = 120;
 export const configSchema = z
   .object({
     // Both left out: the identity stored by `collector:android-web:activate` is used.
@@ -71,6 +73,11 @@ export const configSchema = z
     pageReads: z.enum(["auto", "sequential", "together"]).optional(),
     // Pause after each binding before the next one of the same device is looked at.
     bindingIntervalMs: z.int().min(500).max(60_000).optional(),
+    idleLeaseFirst: z.boolean().default(false),
+    periodicProbes: z.boolean().default(false),
+    pacedIdlePolling: z.boolean().default(false),
+    cacheIdleIdentity: z.boolean().default(false),
+    probeIntervalSeconds: z.int().min(1).max(120).default(DEFAULT_PROBE_INTERVAL_SECONDS),
     devices: z.array(deviceSchema).min(1),
   })
   .strict()
@@ -88,7 +95,8 @@ export const configSchema = z
     (c) => c.contractDir !== undefined || c.devices.every((d) => d.bindings),
     "contractDir is required by a device without bindings",
   );
-export type ConfigFile = z.infer<typeof configSchema>;
+// The on-disk file can omit settings that acquire defaults during parsing.
+export type ConfigFile = z.input<typeof configSchema>;
 // `enabled` is known only for a binding read from the control plane.
 export type Binding = z.infer<typeof bindingSchema> & { enabled?: boolean };
 // `synced`: no bindings were declared, the node keeps them in step with the control plane.
@@ -199,7 +207,7 @@ export function verifyLease(
   task: Lease,
   device: Device,
   b: Binding,
-  c: Contract,
+  c: Pick<Contract, "version">,
   now = Date.now(),
 ) {
   if (

@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 import { chromium, type Browser, type Page } from "playwright";
-import type { Config, Device } from "./contracts.ts";
+import { DEFAULT_PROBE_INTERVAL_SECONDS, type Config, type Device } from "./contracts.ts";
 import { allowlistedEnvironment } from "../session-profile.ts";
 import { sentTogether, together } from "../concurrent-reads.ts";
 const exec = promisify(execFile);
@@ -58,6 +58,70 @@ export async function identify(c: Pick<Config, "vmRoot" | "ldconsole" | "adb">, 
   return { serial, version, adb };
 }
 export type Identity = Awaited<ReturnType<typeof identify>>;
+
+// Owned by one device loop. Idle polling needs only a previously observed transport for its
+// lock. Renewals and claimed tasks call fresh() to verify the VM, serial and installed browser.
+export class IdleDeviceIdentity {
+  private cached?: {
+    config: Config;
+    device: Device;
+    identity: Identity;
+    expiresAt: number;
+  };
+  private generation = 0;
+
+  constructor(private readonly inspect: typeof identify = identify) {}
+
+  peek(): string | undefined {
+    if (this.cached && Date.now() < this.cached.expiresAt) return this.cached.identity.serial;
+    return undefined;
+  }
+
+  invalidate(): void {
+    this.generation++;
+    this.cached = undefined;
+  }
+
+  async fresh(config: Config, device: Device): Promise<Identity> {
+    const previous = this.cached;
+    this.invalidate();
+    const generation = this.generation;
+    const result = await this.inspect(config, device);
+    const identity: Identity = {
+      ...result,
+      adb: async (...args) => {
+        try {
+          return await result.adb(...args);
+        } catch (error) {
+          // Even a failed command handled by a caller (such as a startup pid poll or forward
+          // cleanup) invalidates this observation. An obsolete transport cannot evict a newer one.
+          if (this.generation === generation) this.invalidate();
+          throw error;
+        }
+      },
+    };
+    // A remapped serial needs a second fresh inspection before it can act as an idle hint.
+    if (
+      generation === this.generation &&
+      !(previous?.device === device && previous.identity.serial !== identity.serial)
+    ) {
+      this.cached = {
+        config,
+        device,
+        identity,
+        expiresAt:
+          Date.now() + (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000,
+      };
+    }
+    return identity;
+  }
+
+  async forIdle(config: Config, device: Device): Promise<Identity> {
+    if (this.cached?.config === config && this.cached.device === device && this.peek())
+      return this.cached.identity;
+    return this.fresh(config, device);
+  }
+}
 export async function startBrowserIfStopped(id: Identity, device: Device) {
   const processes = await id.adb("shell", "ps", "-A", "-o", "NAME");
   if (processes.split(/\r?\n/u).some((line) => line.trim() === device.browserPackage)) return;
@@ -78,6 +142,19 @@ export async function startBrowserIfStopped(id: Identity, device: Device) {
 export async function connectDevice(id: Identity, d: Device) {
   const pid = await id.adb("shell", "pidof", d.browserPackage);
   if (!/^\d+$/u.test(pid)) throw new Error("device_offline");
+  return connectBrowserProcess(id, pid);
+}
+
+// During a renewal, one unique running browser PID both proves the package is up and
+// names its WebView socket. On an inconclusive lookup use the normal checked startup path.
+export async function connectReadyDevice(id: Identity, d: Device) {
+  const pid = await id.adb("shell", "pidof", d.browserPackage).catch(() => "");
+  if (/^[1-9]\d*$/u.test(pid)) return connectBrowserProcess(id, pid);
+  await startBrowserIfStopped(id, d);
+  return connectDevice(id, d);
+}
+
+async function connectBrowserProcess(id: Identity, pid: string) {
   const socket = "webview_devtools_remote_" + pid;
   if (
     !(await id.adb("shell", "cat", "/proc/net/unix"))

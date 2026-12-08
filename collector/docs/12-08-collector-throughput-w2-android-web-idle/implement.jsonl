@@ -1,0 +1,3 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "需求全集：FR-W1 到 FR-W6、INV-1、INV-8 到 INV-11、C-1、C-2"}
+{"file": "docs/12-08-collector-throughput-w2-android-web-idle/design.md", "reason": "C-1 源码核对、设备锁、续期和 FR-W5 启动条件"}
+{"file": "docs/runbooks/android-web-node.md", "reason": "现有巡检节奏、就绪探测和操作约束"}

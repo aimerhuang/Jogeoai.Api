@@ -21,7 +21,7 @@ import {
 import { Journal, type State } from "./journal.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
 import { deliveryBody, resultHash, upload, verifyReceipt } from "./receipt.ts";
-import { runLease, bindingStep, conversationHash } from "./node.ts";
+import { runLease, bindingStep, conversationHash, DevicePoll } from "./node.ts";
 import { composerText, prepare, readAnswer, waitForReadyPage } from "./page.ts";
 import { ownedTarget } from "./device.ts";
 import * as deviceTransport from "./device.ts";
@@ -390,6 +390,245 @@ it("excludes a second foreground owner while allowing another device", async () 
     await other?.();
   }
 });
+describe("idle-first lease preflight", () => {
+  afterEach(() => vi.restoreAllMocks());
+  async function fixture() {
+    const serial = randomUUID();
+    const transport = { serial: serial as string, version: "9", adb: vi.fn(async () => "") };
+    const identify = vi
+      .spyOn(deviceTransport, "identify")
+      .mockImplementation(async () => ({ ...transport }));
+    const start = vi.spyOn(deviceTransport, "startBrowserIfStopped").mockResolvedValue();
+    const connect = vi
+      .spyOn(deviceTransport, "connectDevice")
+      .mockRejectedValue(new Error("unexpected connection"));
+    vi.spyOn(deviceTransport, "connectReadyDevice").mockImplementation((id, device) =>
+      deviceTransport.connectDevice(id, device),
+    );
+    const binding = { ...b, contract: join(spool, "contract.json") };
+    const device = { ...d, bindings: [binding] };
+    await writeFile(binding.contract, JSON.stringify(c));
+    const api = new WebApi(config, "synthetic");
+    const probe = vi.spyOn(api, "probe").mockResolvedValue({ disposition: "accepted" });
+    const lease = vi.spyOn(api, "lease").mockResolvedValue(null);
+    const fail = vi
+      .spyOn(api, "task")
+      .mockResolvedValue({ disposition: "accepted", attemptEnded: true });
+    let snapshot: ReadonlyMap<string, string> | undefined = new Map([[serial, "1"]]);
+    const poll = new DevicePoll({ snapshot: () => snapshot, close: () => {} });
+    const options = {
+      ...config,
+      idleLeaseFirst: true,
+      periodicProbes: true,
+      cacheIdleIdentity: true,
+      pageReads: "sequential" as const,
+    };
+    return {
+      transport,
+      identify,
+      start,
+      connect,
+      binding,
+      device,
+      api,
+      probe,
+      lease,
+      fail,
+      poll,
+      options,
+      setSnapshot(value: typeof snapshot) {
+        snapshot = value;
+      },
+      visit: () =>
+        bindingStep(
+          { api, config: options, journal, poll },
+          device,
+          binding,
+          new AbortController().signal,
+        ),
+    };
+  }
+  it.each([
+    ["login_required", c.selectors.login],
+    ["challenge_required", c.selectors.challenge],
+    ["rate_limited", c.selectors.rateLimited],
+  ] as const)(
+    "stops before navigation or input when the leased page shows %s",
+    async (failure, marker) => {
+      const h = await fixture();
+      const t = task();
+      let blocked = false;
+      const page = {
+        url: () => entry,
+        context: () => context,
+        locator: (s: string) => {
+          const locator = {
+            filter: () => locator,
+            first: () => locator,
+            isVisible: () =>
+              Promise.resolve(
+                (s === marker && blocked) || s === c.selectors.signedIn || s === c.selectors.mode,
+              ),
+          };
+          return locator;
+        },
+      };
+      const context = { pages: () => [page] };
+      const close = vi.fn(async () => {});
+      h.connect.mockResolvedValue({ context: context as unknown as BrowserContext, close });
+      h.lease.mockImplementationOnce(async () => {
+        expect(await lockDevice(h.transport.serial)).toBeUndefined();
+        blocked = true;
+        return t;
+      });
+      await expect(h.visit()).rejects.toThrow(failure);
+      await h.visit();
+      expect(h.identify).toHaveBeenCalledTimes(2);
+      expect(h.lease).toHaveBeenCalledTimes(1);
+      expect(h.fail).toHaveBeenCalledExactlyOnceWith(t, "fail", {
+        code: failure,
+        phase: "open",
+        sendState: "not_sent",
+        clickObserved: false,
+      });
+      expect(h.probe).not.toHaveBeenCalled();
+      expect(h.transport.adb).not.toHaveBeenCalled();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(await journal.read(b.bindingId)).toBeUndefined();
+    },
+  );
+  it("rejects a changed installed version and requires the server to end the unsent attempt", async () => {
+    const h = await fixture();
+    const t = task();
+    h.lease.mockImplementationOnce(async () => {
+      h.transport.version = "10";
+      return t;
+    });
+    h.fail.mockResolvedValueOnce({ disposition: "accepted" });
+    await expect(h.visit()).rejects.toThrow("receipt_unverified");
+    expect(h.fail).toHaveBeenCalledExactlyOnceWith(t, "fail", {
+      code: "contract_invalid",
+      phase: "open",
+      sendState: "not_sent",
+      clickObserved: false,
+    });
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.connect).not.toHaveBeenCalled();
+    expect((await readTiming(t)).finishedAt).toBeUndefined();
+  });
+  it("rejects a remapped transport after leasing without connecting to either device", async () => {
+    const h = await fixture();
+    const t = task();
+    h.lease.mockImplementationOnce(async () => {
+      h.transport.serial = randomUUID();
+      h.setSnapshot(new Map([[h.transport.serial, "2"]]));
+      return t;
+    });
+    await expect(h.visit()).rejects.toThrow("device_offline");
+    expect(h.start).not.toHaveBeenCalled();
+    expect(h.fail).toHaveBeenCalledExactlyOnceWith(t, "fail", {
+      code: "device_offline",
+      phase: "open",
+      sendState: "not_sent",
+      clickObserved: false,
+    });
+  });
+  it.each(["before lease", "inside leased recheck"] as const)(
+    "discards an identification crossing a topology change %s",
+    async (stage) => {
+      const h = await fixture();
+      const t = task();
+      if (stage === "inside leased recheck") h.identify.mockResolvedValueOnce({ ...h.transport });
+      h.identify.mockImplementationOnce(async () => {
+        h.setSnapshot(new Map([[h.transport.serial, "2"]]));
+        return { ...h.transport };
+      });
+      h.lease.mockResolvedValueOnce(t);
+      await expect(h.visit()).rejects.toThrow("device_offline");
+      expect(h.lease).toHaveBeenCalledTimes(stage === "before lease" ? 0 : 1);
+      expect(h.start).not.toHaveBeenCalled();
+      expect(h.poll.serial()).toBeUndefined();
+    },
+  );
+  it("never dispatches a foreign lease and never reports recovery-only work as unsent", async () => {
+    const h = await fixture();
+    const foreign = { ...task(), deviceId: "other" };
+    h.lease.mockResolvedValueOnce(foreign);
+    await expect(h.visit()).rejects.toThrow("lease_mismatch");
+    expect(h.fail).not.toHaveBeenCalled();
+    const recovery = { ...task(), recoveryOnly: true };
+    h.lease.mockResolvedValueOnce(recovery);
+    h.fail.mockResolvedValueOnce({ disposition: "accepted", attemptEnded: false });
+    await expect(h.visit()).rejects.toThrow("send_unknown");
+    expect(h.fail).toHaveBeenCalledExactlyOnceWith(recovery, "fail", {
+      code: "send_unknown",
+      phase: "open",
+      sendState: "unknown",
+      clickObserved: false,
+    });
+    expect(h.start).not.toHaveBeenCalled();
+  });
+  it("retains the original confirmed send when a recovery preflight fails", async () => {
+    const h = await fixture();
+    const original = task();
+    const saved = { ...state(original), sent: true, clicked: true, intentAcknowledged: true };
+    await journal.put(saved);
+    const recovery = { ...original, recoveryOnly: true };
+    h.lease.mockImplementationOnce(async () => {
+      h.transport.version = "updated";
+      return recovery;
+    });
+    h.fail.mockResolvedValueOnce({ disposition: "accepted", attemptEnded: false });
+    await expect(h.visit()).rejects.toThrow("contract_invalid");
+    expect(h.lease).toHaveBeenCalledExactlyOnceWith(h.device, h.binding, original);
+    expect(h.fail).toHaveBeenCalledExactlyOnceWith(recovery, "fail", {
+      code: "contract_invalid",
+      phase: "open",
+      sendState: "sent",
+      clickObserved: true,
+    });
+    expect(await journal.read(b.bindingId)).toEqual(saved);
+    expect(h.start).not.toHaveBeenCalled();
+  });
+  it("stages newly discovered bindings over the interval even long after startup", async () => {
+    const h = await fixture();
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(0);
+    h.poll.reconcile(h.options, h.device.bindings);
+    now.mockReturnValue(2_000_000);
+    const added = Array.from({ length: 3 }, () => ({ ...b, bindingId: randomUUID() }));
+    h.device.bindings.push(...added);
+    h.poll.reconcile(h.options, h.device.bindings);
+    expect(added.filter((binding) => h.poll.due(h.options, h.device, binding))).toHaveLength(1);
+    now.mockReturnValue(2_120_000);
+    expect(added.filter((binding) => h.poll.due(h.options, h.device, binding))).toHaveLength(3);
+  });
+  it("retries an unacknowledged renewal before advancing its regular deadline", async () => {
+    const h = await fixture();
+    const now = vi.spyOn(Date, "now").mockReturnValue(0);
+    const due = () => h.poll.due(h.options, h.device, h.binding);
+    expect(due()).toBe(true);
+    h.poll.renewalResult(h.options, h.binding, false);
+    now.mockReturnValue(10_000);
+    expect(due()).toBe(false);
+    now.mockReturnValue(15_000);
+    expect(due()).toBe(true);
+    h.poll.renewalResult(h.options, h.binding, true);
+    expect(due()).toBe(false);
+    now.mockReturnValue(120_000);
+    expect(due()).toBe(true);
+  });
+  it("leaves a sibling's pending send alone before inspecting or taking the device", async () => {
+    const h = await fixture();
+    const other = { ...h.binding, bindingId: randomUUID() };
+    h.device.bindings.push(other);
+    await journal.put(state({ ...task(), bindingId: other.bindingId }));
+    await h.visit();
+    expect(h.identify).not.toHaveBeenCalled();
+    expect(h.lease).not.toHaveBeenCalled();
+  });
+});
+
 it("requires a distinct same-origin conversation path for restart recovery", () => {
   for (const url of [
     entry,
@@ -456,7 +695,7 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
     await page.setContent(shell + response);
     await expect(prepare(page, c, "another")).rejects.toThrow("contract_invalid");
   });
-  function runtime(t: Lease, diagnostics?: LocalDiagnostics) {
+  function runtime(t: Lease, diagnostics?: LocalDiagnostics, poll?: DevicePoll) {
     const api = new WebApi(config, "fake-key"),
       events: string[] = [];
     const mock = vi.spyOn(api, "task").mockImplementation(async (_task, action) => {
@@ -480,7 +719,7 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
       mock,
       run: (s?: State, signal = new AbortController().signal) =>
         runLease(
-          { api, config, journal, diagnostics },
+          { api, config, journal, diagnostics, poll },
           d,
           b,
           {
@@ -496,91 +735,132 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
         ),
     };
   }
-  it("leases the next question on the same binding after archiving a rejected result", async () => {
-    const first = task(),
-      second = task();
-    second.promptText = "第二条合成提问";
-    second.promptSha256 = hash(second.promptText);
-    const binding = { ...b, contract: join(spool, "contract.json") };
-    await writeFile(binding.contract, JSON.stringify(c));
-    const clicks: string[] = [];
-    await page.exposeFunction("observeClick", (question: string) => clicks.push(question));
-    documentHtml =
-      shell +
-      `<script>document.querySelector("button").onclick = () => {
+  it("keeps an observed blocker stopped when its failure report loses the connection", async () => {
+    const poll = new DevicePoll();
+    const r = runtime(task(), undefined, poll);
+    await page.setContent(shell + "<div class=challenge>synthetic</div>");
+    r.mock.mockRejectedValue(new WebApiError(503));
+    await expect(r.run()).rejects.toThrow("node_request_failed");
+    expect(poll.isBlocked(b)).toBe(true);
+    expect(r.mock).toHaveBeenCalledWith(
+      expect.anything(),
+      "fail",
+      expect.objectContaining({ code: "challenge_required", sendState: "not_sent" }),
+    );
+  });
+  it.each([false, true])(
+    "leases the next question on the same binding after archiving a rejected result (W2=%s)",
+    async (enabled) => {
+      const first = task(),
+        second = task();
+      second.promptText = "第二条合成提问";
+      second.promptSha256 = hash(second.promptText);
+      const binding = { ...b, contract: join(spool, "contract.json") };
+      await writeFile(binding.contract, JSON.stringify(c));
+      const clicks: string[] = [];
+      await page.exposeFunction("observeClick", (question: string) => clicks.push(question));
+      documentHtml =
+        shell +
+        `<script>document.querySelector("button").onclick = () => {
       const question = document.querySelector("textarea").value;
       observeClick(question);
       document.body.insertAdjacentHTML("beforeend", ${JSON.stringify(response)});
       document.querySelector(".user").textContent = question;
       document.querySelector(".body").textContent = "回答：" + question;
     };</script>`;
-    const identify = vi.spyOn(deviceTransport, "identify").mockResolvedValue({
-      serial: randomUUID(),
-      version: "9",
-      adb: async () => "mCurrentFocus=Window{00 u0 com.android.browser/.Browser}",
-    });
-    const start = vi.spyOn(deviceTransport, "startBrowserIfStopped").mockResolvedValue();
-    const connect = vi
-      .spyOn(deviceTransport, "connectDevice")
-      .mockResolvedValue({ context, close: async () => {} });
-    try {
-      const api = new WebApi(config, "synthetic");
-      vi.spyOn(api, "probe").mockResolvedValue({ disposition: "accepted" });
-      const lease = vi
-        .spyOn(api, "lease")
-        .mockResolvedValueOnce(first)
-        .mockResolvedValueOnce(second);
-      const keys = new Map<string, string>();
-      const action = vi.spyOn(api, "task").mockImplementation(async (t, kind, payload) => {
-        if (kind === "heartbeat") return { disposition: "accepted", leaseUntil: t.leaseUntil };
-        if (kind === "fail") return { disposition: "accepted", attemptEnded: true };
-        if (kind !== "results") return { disposition: "accepted" };
-        const saved = await journal.read(binding.bindingId);
-        expect(saved?.task.checkId).toBe(t.checkId);
-        expect(payload).toMatchObject({
-          idempotencyKey: saved!.idempotencyKey,
-          answerText: "回答：" + t.promptText,
+      const serial = randomUUID();
+      const transports = new Map([[serial, "1"]]);
+      const switches = {
+        ...config,
+        idleLeaseFirst: enabled,
+        periodicProbes: enabled,
+        pacedIdlePolling: enabled,
+        cacheIdleIdentity: enabled,
+      };
+      const identify = vi.spyOn(deviceTransport, "identify").mockResolvedValue({
+        serial,
+        version: "9",
+        adb: async () => "mCurrentFocus=Window{00 u0 com.android.browser/.Browser}",
+      });
+      const start = vi.spyOn(deviceTransport, "startBrowserIfStopped").mockResolvedValue();
+      const connect = vi
+        .spyOn(deviceTransport, "connectDevice")
+        .mockResolvedValue({ context, close: async () => {} });
+      try {
+        const api = new WebApi(switches, "synthetic");
+        const probe = vi.spyOn(api, "probe").mockResolvedValue({ disposition: "accepted" });
+        const lease = vi
+          .spyOn(api, "lease")
+          .mockResolvedValueOnce(first)
+          .mockResolvedValueOnce(second);
+        const keys = new Map<string, string>();
+        const action = vi.spyOn(api, "task").mockImplementation(async (t, kind, payload) => {
+          if (kind === "heartbeat") return { disposition: "accepted", leaseUntil: t.leaseUntil };
+          if (kind === "fail") return { disposition: "accepted", attemptEnded: true };
+          if (kind !== "results") return { disposition: "accepted" };
+          const saved = await journal.read(binding.bindingId);
+          expect(saved?.task.checkId).toBe(t.checkId);
+          expect(payload).toMatchObject({
+            idempotencyKey: saved!.idempotencyKey,
+            answerText: "回答：" + t.promptText,
+          });
+          keys.set(t.checkId, saved!.idempotencyKey);
+          if (t.checkId === first.checkId) throw new WebApiError(400, "INVALID_RESULT");
+          return {
+            disposition: "accepted",
+            originalDisposition: "accepted",
+            checkId: t.checkId,
+            idempotencyKey: saved!.idempotencyKey,
+            resultHash: resultHash(deliveryBody(saved!.answer!)),
+          };
         });
-        keys.set(t.checkId, saved!.idempotencyKey);
-        if (t.checkId === first.checkId) throw new WebApiError(400, "INVALID_RESULT");
-        return {
-          disposition: "accepted",
-          originalDisposition: "accepted",
-          checkId: t.checkId,
-          idempotencyKey: saved!.idempotencyKey,
-          resultHash: resultHash(deliveryBody(saved!.answer!)),
-        };
-      });
-      const poll = () =>
-        bindingStep({ config, journal, api }, d, binding, new AbortController().signal);
-      await poll();
-      expect(action).toHaveBeenCalledWith(first, "fail", {
-        code: "result_rejected",
-        phase: "upload",
-        sendState: "sent",
-        clickObserved: true,
-      });
-      expect(await journal.read(binding.bindingId)).toBeUndefined();
-      const archived = `${binding.bindingId}.${first.taskId}.${first.leaseVersion}.web.enc`;
-      expect(await readdir(join(spool, "review"))).toEqual([archived]);
-      await poll();
-      expect(lease.mock.calls).toEqual([
-        [d, binding, undefined],
-        [d, binding, undefined],
-      ]);
-      expect(
-        action.mock.calls.filter(([, kind]) => kind === "results").map(([t]) => t.checkId),
-      ).toEqual([first.checkId, second.checkId]);
-      expect(new Set(keys.values()).size).toBe(2);
-      expect(clicks).toEqual([first.promptText, second.promptText]);
-      expect(await journal.read(binding.bindingId)).toBeUndefined();
-      expect(await readdir(join(spool, "review"))).toEqual([archived]);
-    } finally {
-      connect.mockRestore();
-      start.mockRestore();
-      identify.mockRestore();
-    }
-  }, 20_000);
+        const cycle = enabled
+          ? new DevicePoll({ snapshot: () => transports, close: () => {} })
+          : undefined;
+        const poll = () =>
+          bindingStep(
+            { config: switches, journal, api, poll: cycle },
+            d,
+            binding,
+            new AbortController().signal,
+          );
+        await poll();
+        expect(action).toHaveBeenCalledWith(first, "fail", {
+          code: "result_rejected",
+          phase: "upload",
+          sendState: "sent",
+          clickObserved: true,
+        });
+        expect(await journal.read(binding.bindingId)).toBeUndefined();
+        const archived = `${binding.bindingId}.${first.taskId}.${first.leaseVersion}.web.enc`;
+        expect(await readdir(join(spool, "review"))).toEqual([archived]);
+        await poll();
+        expect(lease.mock.calls).toEqual([
+          [d, binding, undefined],
+          [d, binding, undefined],
+        ]);
+        expect(
+          action.mock.calls.filter(([, kind]) => kind === "results").map(([t]) => t.checkId),
+        ).toEqual([first.checkId, second.checkId]);
+        expect(new Set(keys.values()).size).toBe(2);
+        expect(clicks).toEqual([first.promptText, second.promptText]);
+        expect(probe).toHaveBeenCalledTimes(enabled ? 0 : 2);
+        // The W2 task path opens the browser only after the lease. The legacy path opens it to probe first.
+        for (const [index, connectOrder] of connect.mock.invocationCallOrder.entries()) {
+          const leaseOrder = lease.mock.invocationCallOrder[index]!;
+          expect(leaseOrder < connectOrder).toBe(enabled);
+        }
+        expect(connect).toHaveBeenCalledTimes(2);
+        expect(await journal.read(binding.bindingId)).toBeUndefined();
+        expect(await readdir(join(spool, "review"))).toEqual([archived]);
+      } finally {
+        connect.mockRestore();
+        start.mockRestore();
+        identify.mockRestore();
+      }
+    },
+    20_000,
+  );
   it("captures an authorized failure only on the bound synthetic page and sends no image or path to the API", async () => {
     const t = task(),
       diag = new LocalDiagnostics(spool, config.nodeId, key, true),
