@@ -350,14 +350,15 @@ export async function runPool(options: PoolOptions): Promise<PoolResult> {
   }
 }
 
-const mainPath = fileURLToPath(new URL("./main.ts", import.meta.url));
+const childArgs = import.meta.filename.endsWith(".ts")
+  ? ["--import", "tsx", fileURLToPath(new URL("./main.ts", import.meta.url))]
+  : [fileURLToPath(new URL("./main.js", import.meta.url))];
 const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
-// Same entry as `pnpm collector:run` (tsx + main.ts). Children get their own process group so a
-// terminal Ctrl+C reaches only the supervisor, which forwards exactly one signal: main.ts
-// handles the first signal gracefully but a second one would kill it without cleanup.
+// Children run the sibling entry in the same format as the supervisor. A separate process
+// group lets the supervisor forward Ctrl+C exactly once so the child can finish cleanup.
 export const spawnCollectorProcess: SpawnCollector = (_entry, env) => {
-  const child = spawn(process.execPath, ["--import", "tsx", mainPath], {
+  const child = spawn(process.execPath, childArgs, {
     cwd: repositoryRoot,
     env,
     stdio: ["ignore", "inherit", "inherit"],

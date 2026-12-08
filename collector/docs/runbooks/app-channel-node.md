@@ -117,6 +117,8 @@ export PATH=/opt/homebrew/opt/node@24/bin:$PATH
 pnpm collector:app:serve
 ```
 
+To use the compiled entry on this host, run `pnpm --filter @aivc/collector build` from the workspace root after installing the workspace dependencies and after a code update. Start the node with `pnpm collector:app:serve:built` using the same environment. The compiled node uses the host's Appium, UiAutomator2 driver, WebdriverIO client and bindings file. Keep the build in `apps/collector/dist` alongside the package installation.
+
 ## Running it as a resident process (macOS)
 
 A launchd agent restarts it after a crash or reboot. Example

@@ -189,6 +189,8 @@ behaves differently with and without a profile:
 
 ## Pool supervisor
 
+To run the supervisor and its children from compiled JavaScript, build from the workspace root with `pnpm --filter @aivc/collector build`, then use `pnpm collector:pool:built` with the pool configuration below. Rebuild after updating the collector. Each child runs the sibling `apps/collector/dist/main.js` with Node.
+
 `pnpm collector:pool` runs one collector child (`apps/collector/src/main.ts`, the same entry as
 `pnpm collector:run`) per entry of a local JSON file. Set the shared real-mode environment
 (API URL, regional token, tenant, expected project, region, egress, page contract paths,

@@ -1,6 +1,7 @@
 import { mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_BINDINGS_FILE,
@@ -215,7 +216,9 @@ describe("bindings file loading", () => {
   });
   it("uses the committed file unless APP_COLLECTOR_BINDINGS_FILE is set", () => {
     expect(bindingsFilePath({})).toBe(DEFAULT_BINDINGS_FILE);
-    expect(DEFAULT_BINDINGS_FILE.endsWith("/apps/collector/app-bindings.json")).toBe(true);
+    expect(DEFAULT_BINDINGS_FILE).toBe(
+      fileURLToPath(new URL("../../app-bindings.json", import.meta.url)),
+    );
     expect(bindingsFilePath({ APP_COLLECTOR_BINDINGS_FILE: "/aivc/other.json" })).toBe(
       "/aivc/other.json",
     );

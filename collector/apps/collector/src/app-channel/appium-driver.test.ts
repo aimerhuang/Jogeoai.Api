@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { lockDevice } from "../device-foreground.ts";
 import {
@@ -753,8 +754,9 @@ describe("Appium server lifecycle", () => {
         env: { ANDROID_HOME: "/sdk", JAVA_HOME: "/jdk", APPIUM_HOME },
       },
     ]);
-    expect(APPIUM_BIN.endsWith("/apps/collector/node_modules/.bin/appium")).toBe(true);
-    expect(APPIUM_HOME.endsWith("/apps/collector/")).toBe(true);
+    const collector = fileURLToPath(new URL("../../", import.meta.url));
+    expect(APPIUM_HOME).toBe(collector);
+    expect(APPIUM_BIN).toBe(join(collector, "node_modules", ".bin", "appium"));
     expect(probed).toEqual(Array(3).fill("http://127.0.0.1:47231/status"));
     await server.stop();
     expect(kills).toEqual(["SIGTERM"]);

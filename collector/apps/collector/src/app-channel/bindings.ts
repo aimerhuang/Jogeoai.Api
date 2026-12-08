@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
-import { isAbsolute } from "node:path";
-import { fileURLToPath } from "node:url";
+import { isAbsolute, join } from "node:path";
 import { platformCodeSchema } from "@aivc/contracts";
 import { z } from "zod";
+import { collectorDirectory } from "../collector-directory.ts";
 import { AppSetupError, setupIssues } from "./failure.ts";
 
 // Ownership configuration (PRD FR-A1, design §3): which App on which emulator belongs to which
@@ -224,9 +224,7 @@ export function parseBindings(json: unknown): AppBindings {
   return parsed.data;
 }
 
-export const DEFAULT_BINDINGS_FILE = fileURLToPath(
-  new URL("../../app-bindings.json", import.meta.url),
-);
+export const DEFAULT_BINDINGS_FILE = join(collectorDirectory, "app-bindings.json");
 export function bindingsFilePath(env: { APP_COLLECTOR_BINDINGS_FILE?: string }): string {
   return env.APP_COLLECTOR_BINDINGS_FILE ?? DEFAULT_BINDINGS_FILE;
 }

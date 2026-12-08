@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { collectorDirectory } from "../collector-directory.ts";
 import type { CommandRunner, RunningCommand } from "./command.ts";
 import type { DriverTools } from "./driver.ts";
 import { AppSetupError } from "./failure.ts";
@@ -12,8 +12,8 @@ import { realSleep, type Sleep } from "./time.ts";
 // Its output is discarded, so nothing an App shows can reach this script's logs through it.
 
 // Appium discovers the UiAutomator2 driver from this package's own dependencies.
-export const APPIUM_HOME = fileURLToPath(new URL("../../", import.meta.url));
-export const APPIUM_BIN = fileURLToPath(new URL("../../node_modules/.bin/appium", import.meta.url));
+export const APPIUM_HOME = collectorDirectory;
+export const APPIUM_BIN = join(APPIUM_HOME, "node_modules", ".bin", "appium");
 // Installed on a device by the UiAutomator2 driver (stage 0); listed in batch.json.
 export const APPIUM_HELPER_PACKAGES = [
   "io.appium.settings",
