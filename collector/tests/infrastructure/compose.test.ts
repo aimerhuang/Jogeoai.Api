@@ -3,6 +3,9 @@ import { execFileSync } from "node:child_process";
 import { describe, expect, it } from "vitest";
 
 interface ComposeService {
+  build?: { args?: { APP?: string } };
+  image?: string;
+  command?: string[];
   environment?: Record<string, string>;
   ports?: Array<{ published?: string | number; target?: number }>;
 }
@@ -18,6 +21,18 @@ describe("local compose topology", () => {
     expect(Object.keys(compose.services).sort()).toEqual(
       ["api", "collector-cn", "collector-overseas", "postgres", "worker"].sort(),
     );
+    for (const [service, app] of [
+      ["api", "api"],
+      ["worker", "worker"],
+      ["collector-cn", "collector"],
+      ["collector-overseas", "collector"],
+    ] as const) {
+      expect(compose.services[service]).toMatchObject({
+        build: { args: { APP: app } },
+        image: `ai-visibility-${app}:local`,
+        command: ["node", `apps/${app}/dist/main.js`],
+      });
+    }
     expect(compose.services.postgres?.ports?.[0]?.published).toBe("55432");
     expect(compose.services.api?.ports?.[0]?.published).toBe("4311");
     expect(compose.services["collector-cn"]?.environment).not.toHaveProperty("DATABASE_URL");

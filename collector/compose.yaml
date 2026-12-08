@@ -1,11 +1,16 @@
 name: ai-visibility-collector
 
-x-app: &app
+x-build: &build
+  context: .
+  dockerfile: infra/docker/app.Dockerfile
+
+x-collector: &collector
   build:
-    context: .
-    dockerfile: infra/docker/app.Dockerfile
+    <<: *build
+    args: { APP: collector }
   image: ai-visibility-collector:local
   restart: unless-stopped
+  command: ["node", "apps/collector/dist/main.js"]
 
 services:
   postgres:
@@ -32,7 +37,11 @@ services:
       retries: 30
 
   api:
-    <<: *app
+    build:
+      <<: *build
+      args: { APP: api }
+    image: ai-visibility-api:local
+    restart: unless-stopped
     command: ["node", "apps/api/dist/main.js"]
     environment:
       DATABASE_URL: postgres://${POSTGRES_APP_USER}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB}
@@ -59,7 +68,11 @@ services:
       retries: 30
 
   worker:
-    <<: *app
+    build:
+      <<: *build
+      args: { APP: worker }
+    image: ai-visibility-worker:local
+    restart: unless-stopped
     command: ["node", "apps/worker/dist/main.js"]
     environment:
       DATABASE_URL: postgres://${POSTGRES_APP_USER}:${POSTGRES_APP_PASSWORD}@postgres:5432/${POSTGRES_DB}
@@ -70,8 +83,7 @@ services:
         condition: service_healthy
 
   collector-cn:
-    <<: *app
-    command: ["node", "apps/collector/dist/main.js"]
+    <<: *collector
     environment:
       COLLECTOR_API_URL: http://api:4311
       COLLECTOR_SERVICE_TOKEN: ${COLLECTOR_CN_SERVICE_TOKEN}
@@ -95,8 +107,7 @@ services:
         condition: service_healthy
 
   collector-overseas:
-    <<: *app
-    command: ["node", "apps/collector/dist/main.js"]
+    <<: *collector
     environment:
       COLLECTOR_API_URL: http://api:4311
       COLLECTOR_SERVICE_TOKEN: ${COLLECTOR_OVERSEAS_SERVICE_TOKEN}
