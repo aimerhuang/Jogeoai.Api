@@ -27,6 +27,15 @@ export const stateSchema = z.object({
   resultHash: z.string().optional(),
 });
 export type State = z.infer<typeof stateSchema>;
+const phaseTimes = z.object({
+  leasedAt: z.iso.datetime().optional(),
+  intentAt: z.iso.datetime().optional(),
+  sentAt: z.iso.datetime().optional(),
+  completedAt: z.iso.datetime().optional(),
+  sourcesReadAt: z.iso.datetime().optional(),
+  receiptAt: z.iso.datetime().optional(),
+  finishedAt: z.iso.datetime().optional(),
+});
 export class Journal {
   constructor(
     private readonly directory: string,
@@ -37,6 +46,33 @@ export class Journal {
   }
   private file(bindingId: string) {
     return join(this.directory, z.uuid().parse(bindingId) + ".web.enc");
+  }
+  // The binding's journal lock serializes updates, including recovery in another process.
+  // Keep only observed milestones. A replay must never replace the first observation.
+  async recordTimes(task: Lease, times: z.infer<typeof phaseTimes>) {
+    try {
+      const directory = join(this.directory, "timings");
+      const taskId = z.uuid().parse(task.taskId);
+      const leaseVersion = z.int().positive().parse(task.leaseVersion);
+      const path = join(directory, `${taskId}.${leaseVersion}.json`);
+      let previous;
+      try {
+        previous = phaseTimes.parse(JSON.parse(await readFile(path, "utf8")));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      await writeJsonAtomic(path, {
+        taskId,
+        leaseVersion,
+        platformCode: task.platformCode,
+        ...phaseTimes.parse(times),
+        ...previous,
+      });
+    } catch {
+      // Timing evidence must not interrupt a lease, a verified receipt or journal cleanup.
+      console.warn("android_web_timing_unavailable");
+    }
   }
   async read(bindingId: string): Promise<State | undefined> {
     let raw: string;
@@ -74,10 +110,12 @@ export class Journal {
       data: data.toString("base64"),
     });
   }
-  async clear(task: Lease) {
+  async clear(task: Lease, receiptAt?: string) {
+    await this.recordTimes(task, { receiptAt, finishedAt: new Date().toISOString() });
     await unlink(this.file(task.bindingId));
   }
-  async retainForReview(task: Lease) {
+  async retainForReview(task: Lease, receiptAt?: string) {
+    await this.recordTimes(task, { receiptAt, finishedAt: new Date().toISOString() });
     const directory = join(this.directory, "review");
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await rename(

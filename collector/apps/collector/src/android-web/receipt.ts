@@ -120,9 +120,13 @@ export async function upload(api: WebApi, state: State, journal: Journal) {
     if (Date.now() < Date.parse(state.task.executionDeadlineAt)) throw error;
     outcome = "delivery_deadline";
   }
-  if (outcome === "accepted") await journal.clear(state.task);
+  // Only a verified result receipt supplies a receipt time (also on replay of a duplicate).
+  if (outcome === "accepted") await journal.clear(state.task, new Date().toISOString());
   else {
-    await journal.retainForReview(state.task);
+    await journal.retainForReview(
+      state.task,
+      outcome === "stale" ? new Date().toISOString() : undefined,
+    );
     console.warn(JSON.stringify({ event: outcome, checkId: state.task.checkId, archived: true }));
   }
 }

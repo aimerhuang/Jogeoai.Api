@@ -1,0 +1,4 @@
+{"file": "docs/2026-12-08-collector-throughput-prd.md", "reason": "需求全集：FR-M1 到 FR-M4、INV-12、INV-13、第 6 节基线表"}
+{"file": ".trellis/spec/backend/index.md", "reason": "后端规范索引"}
+{"file": ".trellis/spec/backend/logging-guidelines.md", "reason": "FR-M2 新增时间戳字段时核对日志与记录的脱敏边界"}
+{"file": ".trellis/spec/backend/directory-structure.md", "reason": "基准脚本和报告的放置位置"}

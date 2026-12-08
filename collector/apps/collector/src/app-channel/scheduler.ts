@@ -234,10 +234,12 @@ export async function runBatch(options: BatchOptions): Promise<BatchResult> {
       platform: platformCode,
       question: questionHash(questionText).slice(0, 12),
     };
-    log({ event: "app_attempt_scheduled", ...identity, at: now().toISOString() });
+    const assignedAt = now();
+    log({ event: "app_attempt_scheduled", ...identity, at: assignedAt.toISOString() });
     try {
       const outcome = await options.attempt({
         batchId,
+        assignedAt,
         binding,
         questionText,
         signal: attemptAbort.signal,

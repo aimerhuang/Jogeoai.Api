@@ -170,7 +170,11 @@ describe("pending cells", () => {
 describe("batch scheduling", () => {
   // AC-A5.
   it("runs one attempt at a time per device while the two devices overlap", async () => {
-    const s = scenario();
+    const dispatched: string[] = [];
+    const s = scenario((request) => {
+      dispatched.push(request.assignedAt.toISOString());
+      return {};
+    });
     const result = await s.run();
     expect(result).toMatchObject({ attempts: 6, valid: 6, notCollected: 0, interrupted: false });
     for (const device of [DEVICE_A, DEVICE_B]) {
@@ -189,6 +193,9 @@ describe("batch scheduling", () => {
       ["app_attempt_scheduled", "app_attempt_done"].includes(line.event as string),
     );
     expect(lines).toHaveLength(12);
+    expect(
+      lines.filter((line) => line.event === "app_attempt_scheduled").map((line) => line.at),
+    ).toEqual(dispatched);
     for (const line of lines)
       expect(line).toMatchObject({ device: expect.any(String), at: expect.any(String) });
   });

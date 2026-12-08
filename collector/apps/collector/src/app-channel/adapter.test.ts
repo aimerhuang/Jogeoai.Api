@@ -1,4 +1,5 @@
-import { lstat, readFile, readdir, rm } from "node:fs/promises";
+import { lstat, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PNG } from "pngjs";
 import { afterEach, describe, expect, it } from "vitest";
@@ -7,13 +8,15 @@ import {
   DEFAULT_TIMINGS,
   createLoginProbe,
   type AdapterTimings,
+  type AppAdapterOptions,
   type AttemptRequest,
 } from "./adapter.ts";
 import { bindingKey, parseBindings, resolveBindings } from "./bindings.ts";
 import { ContractSource, appContractSchema } from "./contract.ts";
 import { DeviceInspector } from "./devices.ts";
 import { DriverError, MAX_SWIPES_PER_CALL, type DeviceDriver } from "./driver.ts";
-import { EvidenceStore, sha256File } from "./evidence.ts";
+import { EvidenceStore, appRecordSchema, sha256File, type AppRecord } from "./evidence.ts";
+import { AppChannelError } from "./failure.ts";
 import {
   MOCK_FOREIGN_PACKAGE,
   MOCK_PACKAGE,
@@ -86,9 +89,19 @@ interface HarnessOptions {
   screen?: (screen: MockScreen, app: MockChatApp) => MockScreen;
 }
 async function harness(options: HarnessOptions = {}) {
-  const clock = steppingClock();
   const store = await EvidenceStore.open(await evidenceDirectory(created));
   stores.push(store);
+  return {
+    ...adapterHarness(options, store),
+    store,
+    records: () => store.readRecords(BATCH),
+    recordFiles: async (answerId = ANSWER_IDS[0]!) =>
+      (await readdir(join(store.root, "batches", BATCH, "records", answerId))).sort(),
+  };
+}
+
+function adapterHarness(options: HarnessOptions, store: AppAdapterOptions["store"]) {
+  const clock = steppingClock();
   const config = parseBindings(bindingsFixture());
   const platformCode = options.platformCode ?? "deepseek";
   const binding = {
@@ -166,19 +179,16 @@ async function harness(options: HarnessOptions = {}) {
   ) =>
     adapter.collect({
       batchId: BATCH,
+      assignedAt: clock.now(),
       binding,
       questionText: options.question ?? QUESTION,
       signal,
       onSent: () => void (sentCallbacks += 1),
       ...leased,
     });
-  const records = () => store.readRecords(BATCH);
-  const recordFiles = async (answerId = ANSWER_IDS[0]!) =>
-    (await readdir(join(store.root, "batches", BATCH, "records", answerId))).sort();
   const driverCalls = () => drivers.opened.flatMap((driver) => driver.calls);
   return {
     clock,
-    store,
     binding,
     app,
     icons,
@@ -188,8 +198,6 @@ async function harness(options: HarnessOptions = {}) {
     hooks,
     logs,
     collect,
-    records,
-    recordFiles,
     driverCalls,
     sentCallbacks: () => sentCallbacks,
   };
@@ -207,6 +215,66 @@ async function expectNothingSent(h: Awaited<ReturnType<typeof harness>>) {
 }
 
 describe("one collection attempt", () => {
+  it.each(["trial", "timeout", "citation_failure", "unsent"] as const)(
+    "records only the reached milestones of a synthetic %s attempt",
+    async (stage) => {
+      const directory = await mkdtemp(join(tmpdir(), "aivc-test-timing-"));
+      created.push(directory);
+      const records: AppRecord[] = [];
+      const h = adapterHarness(
+        {
+          recording: "off",
+          platformCode: stage === "citation_failure" ? "doubao" : "deepseek",
+          app: {
+            neverCompletes: stage === "timeout",
+            sourceEntryDead: stage === "citation_failure",
+            citations: stage === "citation_failure" ? [{ title: "合成来源" }] : [],
+          },
+        },
+        {
+          recordDirectory: async () => directory,
+          writeRecord: async (record) => {
+            records.push(appRecordSchema.parse(record));
+            return join(directory, "record.json");
+          },
+          appendLedger: async () => {},
+          markBindingRateLimited: async () => {},
+          markPlatformUnavailable: async () => {},
+        },
+      );
+      const leased = stage !== "trial";
+      const assignedAt = h.clock.now().toISOString();
+      const outcome = await h.collect(
+        undefined,
+        leased
+          ? {
+              task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+              onSendIntent: async () => {
+                if (stage === "unsent") throw new AppChannelError("collection_timeout", "pre_send");
+              },
+              onConfirmedSend: async () => {},
+            }
+          : undefined,
+      );
+      expect(outcome.status).toBe(stage === "trial" ? "valid" : "failed");
+      expect(records).toHaveLength(1);
+      const record = records[0]!;
+      expect(record[leased ? "leasedAt" : "scheduledAt"]?.utc).toBe(assignedAt);
+      expect(record[leased ? "scheduledAt" : "leasedAt"]).toBeUndefined();
+      expect(record.finishedAt?.utc).toBeDefined();
+      expect(record.sentAt !== null).toBe(stage !== "unsent");
+      expect(record.completedAt !== null).toBe(stage === "trial" || stage === "citation_failure");
+      if (stage === "citation_failure") expect(record.failureCode).toBe("citation_incomplete");
+      const reached = [
+        assignedAt,
+        record.startedAt.utc,
+        record.sentAt?.utc,
+        record.completedAt?.utc,
+        record.finishedAt!.utc,
+      ].filter((time): time is string => time !== undefined);
+      expect(reached).toEqual([...reached].sort());
+    },
+  );
   it("reads an ID-less source list card by card through the slot template", async () => {
     const h = await harness({
       app: {

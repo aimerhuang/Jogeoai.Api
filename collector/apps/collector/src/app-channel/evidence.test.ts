@@ -195,6 +195,9 @@ describe("record schema", () => {
         "citationLists",
         "task",
         "linkStop",
+        "leasedAt",
+        "scheduledAt",
+        "finishedAt",
       ].sort(),
     );
     // A control_plane record names its task; a local trial record never does.

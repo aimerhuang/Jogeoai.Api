@@ -89,7 +89,7 @@ it("verifies the .NET-normalized receipt without changing the original journal p
   expect(submitted.citations[0].title).toBe(answer.citations[0]!.title);
   expect(submitted.searchQueries).toEqual(answer.searchQueries);
   expect(submitted).not.toHaveProperty("completedAt");
-  expect(clear).toHaveBeenCalledWith(state.task);
+  expect(clear).toHaveBeenCalledWith(state.task, expect.any(String));
 });
 
 it("requests review for a fully received but malformed success receipt", async () => {
@@ -107,7 +107,7 @@ it("requests review for a fully received but malformed success receipt", async (
     code: "receipt_unverified",
     leaseVersion: state.task.leaseVersion,
   });
-  expect(archive).toHaveBeenCalledWith(state.task);
+  expect(archive).toHaveBeenCalledWith(state.task, undefined);
 });
 
 it("keeps the original journal when the success response stream is interrupted", async () => {

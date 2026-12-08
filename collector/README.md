@@ -66,6 +66,8 @@ Local endpoints use non-default ports:
 
 ## Quality gates
 
+The [collector throughput baseline](docs/12-08-collector-throughput-w0-baseline/implement.md) gives the offline Doubao App command budget, Android Web idle simulation, and commands for summarizing historical task timings.
+
 Choose checks for the changed behavior. Run a unit suite by file with
 `pnpm exec vitest run --config vitest.config.ts <path-to-test>`. For documentation-only changes,
 verify the affected commands, links and formatting. The workspace provides these checks:

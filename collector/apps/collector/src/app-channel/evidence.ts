@@ -232,11 +232,17 @@ export const appRecordSchema = z
     deviceLocale: z.string().min(1).max(64),
     deviceTimezone: z.string().min(1).max(64),
     accountLabel: z.string().min(1).max(64),
-    // Times, each in UTC and Asia/Shanghai. `sentAt` is the ledger append made right before the
-    // send tap, so it is null exactly when nothing can have been sent.
+    // Local observation times, each in UTC and Asia/Shanghai. Older records start at warm-up
+    // completion (startedAt). New records also keep receipt of the lease or local dispatch.
+    leasedAt: timestampPairSchema.optional(),
+    scheduledAt: timestampPairSchema.optional(),
     startedAt: timestampPairSchema,
+    // Confirmed tap on a lease, conservative ledger boundary before the tap on a local trial.
     sentAt: timestampPairSchema.nullable(),
+    // First observed completion marker, even when a later source read fails.
     completedAt: timestampPairSchema.nullable(),
+    // Source reads, screenshot and recording are final when record.json is ready to write.
+    finishedAt: timestampPairSchema.optional(),
     // Result.
     status: z.enum(["valid", "failed", "evidence_incomplete"]),
     failureCode: appFailureCodeSchema.nullable(),
@@ -283,6 +289,10 @@ export const appRecordSchema = z
       context.addIssue({ code: "custom", path: [path], message });
     if ((record.sampleClass === "control_plane") !== (record.task !== undefined))
       issue("task", "must be set exactly on control_plane records");
+    if (record.leasedAt && record.sampleClass !== "control_plane")
+      issue("leasedAt", "requires a control-plane lease");
+    if (record.scheduledAt && record.sampleClass !== "local_trial")
+      issue("scheduledAt", "requires a local trial");
     if (record.citationFailureCause !== undefined && record.failureCode !== "citation_incomplete")
       issue("citationFailureCause", "requires a citation_incomplete failure");
     if (record.video && record.video.file !== `${record.answerId}.mp4`)
@@ -487,6 +497,7 @@ export const taskStateSchema = z
     bindingId: z.guid().optional(),
     nodeId: z.string().min(1).max(128).optional(),
     deviceId: z.string().min(1).max(128).optional(),
+    leasedAt: z.iso.datetime().optional(),
     finishedAt: z.iso.datetime().optional(),
     batchId: batchIdSchema,
     answerId: z.uuid(),

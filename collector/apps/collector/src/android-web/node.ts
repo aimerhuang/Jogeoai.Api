@@ -131,6 +131,7 @@ export async function runLease(
   task: Lease,
   saved: State | undefined,
   stop: AbortSignal,
+  leasedAt = new Date().toISOString(),
 ) {
   const { api, journal, config } = sv;
   verifyLease(task, device, b, c);
@@ -142,6 +143,7 @@ export async function runLease(
       saved.task.promptSha256 !== task.promptSha256)
   )
     throw new Error("lease_mismatch");
+  if (!task.recoveryOnly && !saved) await journal.recordTimes(task, { leasedAt });
   if (saved?.intentAcknowledged === false) {
     await finishBeforeClick(api, journal, saved.task);
     return;
@@ -273,6 +275,7 @@ export async function runLease(
         idempotencyKey: randomUUID(),
       };
       await journal.put(state);
+      await journal.recordTimes(task, { intentAt: new Date().toISOString() });
       phase = "send";
       active();
       const ack = disposition(await api.task(task, "intent", {}, signal));
@@ -296,6 +299,7 @@ export async function runLease(
     const issued = state,
       used = page;
     phase = "read";
+    let stableAt: string | undefined;
     const answer = await readAnswer(
       used,
       c,
@@ -306,8 +310,10 @@ export async function runLease(
         if (used.url() !== turnUrl) throw new Error("send_unknown");
         await recordLocation(true);
         if (!issued.sent) {
+          const sentAt = new Date().toISOString();
           issued.sent = true;
           await journal.put(issued);
+          if (!recovering) await journal.recordTimes(task, { sentAt });
         }
         reportSent();
       },
@@ -317,11 +323,15 @@ export async function runLease(
         await recordLocation(hasOriginalPrompt);
         if (hasOriginalPrompt && issued.sent) reportSent();
       },
+      (stamp) => {
+        stableAt = stamp;
+      },
     );
     const completedAt = new Date().toISOString();
     await recordLocation(true);
     issued.answer = { ...answer, completedAt };
     await journal.put(issued);
+    await journal.recordTimes(task, { completedAt: stableAt, sourcesReadAt: completedAt });
     signal.throwIfAborted();
     phase = "upload";
     await upload(api, issued, journal);
@@ -357,7 +367,10 @@ export async function runLease(
             : "not_sent",
       }),
     );
-    if (state && failureAck.attemptEnded === true) await journal.clear(task);
+    if (failureAck.attemptEnded === true) {
+      if (state) await journal.clear(task);
+      else await journal.recordTimes(task, { finishedAt: new Date().toISOString() });
+    }
     if (sv.diagnostics?.enabled && page && !page.isClosed()) {
       const failedPage = page;
       await sv.diagnostics
@@ -467,14 +480,15 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
         await journal.clear(saved.task);
       return;
     }
+    const leasedAt = new Date().toISOString();
     if (
       saved &&
       saved.task.taskId !== task.taskId &&
       Date.now() >= Date.parse(saved.task.executionDeadlineAt)
     ) {
       await journal.clear(saved.task);
-      await runLease(sv, d, b, id, session, c, task, undefined, stop);
-    } else await runLease(sv, d, b, id, session, c, task, saved, stop);
+      await runLease(sv, d, b, id, session, c, task, undefined, stop, leasedAt);
+    } else await runLease(sv, d, b, id, session, c, task, saved, stop, leasedAt);
   } catch (e) {
     const failure = code(e, "node_request_failed");
     if (

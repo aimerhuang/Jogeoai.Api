@@ -129,6 +129,47 @@ afterEach(async () => {
   await rm(spool, { recursive: true, force: true });
 });
 
+const readTiming = async (t: Lease) =>
+  JSON.parse(await readFile(join(spool, "timings", `${t.taskId}.${t.leaseVersion}.json`), "utf8"));
+
+it("keeps first observations across recovery and separates lease versions", async () => {
+  const t = task();
+  const first = new Date(1).toISOString(),
+    last = new Date(2).toISOString();
+  await journal.recordTimes(t, { leasedAt: first });
+  const reopened = new Journal(spool, key, config.nodeId);
+  await reopened.recordTimes(t, { leasedAt: last, finishedAt: last });
+  expect(await readTiming(t)).toEqual({
+    taskId: t.taskId,
+    leaseVersion: 1,
+    platformCode: "kimi",
+    leasedAt: first,
+    finishedAt: last,
+  });
+  const second = { ...t, leaseVersion: 2 };
+  await reopened.recordTimes(second, { leasedAt: last });
+  expect(await readTiming(second)).toEqual({
+    taskId: t.taskId,
+    leaseVersion: 2,
+    platformCode: "kimi",
+    leasedAt: last,
+  });
+});
+
+it("clears the completed journal even when timing storage is unavailable", async () => {
+  const s = state();
+  await journal.put(s);
+  await writeFile(join(spool, "timings"), "unavailable");
+  const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    await journal.clear(s.task);
+    expect(await journal.read(b.bindingId)).toBeUndefined();
+    expect(warning).toHaveBeenCalledExactlyOnceWith("android_web_timing_unavailable");
+  } finally {
+    warning.mockRestore();
+  }
+});
+
 it("accepts leases without a versioned prompt and keeps the frozen question checks", () => {
   for (const promptVersionId of [null, undefined]) {
     const lease = leaseSchema.parse({ ...task(), promptVersionId });
@@ -686,6 +727,34 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
       citations: [{ url: "https://example.org/", title: "Title", position: 1 }],
     });
     expect(await journal.read(b.bindingId)).toBeUndefined();
+    const timing = await readTiming(t);
+    const keys = [
+      "leasedAt",
+      "intentAt",
+      "sentAt",
+      "completedAt",
+      "sourcesReadAt",
+      "receiptAt",
+      "finishedAt",
+    ];
+    expect(Object.keys(timing).sort()).toEqual(
+      ["taskId", "leaseVersion", "platformCode", ...keys].sort(),
+    );
+    const instants = keys.map((k) => Date.parse(timing[k]));
+    expect(instants.every(Number.isFinite)).toBe(true);
+    expect(instants).toEqual([...instants].sort((a, b) => a - b));
+    const result = r.mock.mock.calls.find((call) => call[1] === "results")![2];
+    expect(result?.completedAt).toBe(timing.sourcesReadAt);
+    for (const key of [
+      "leasedAt",
+      "intentAt",
+      "sentAt",
+      "sourcesReadAt",
+      "receiptAt",
+      "finishedAt",
+    ]) {
+      expect(result).not.toHaveProperty(key);
+    }
   });
   it("ends an unsent attempt when the intent request fails before reaching the API", async () => {
     const t = task(),
@@ -695,6 +764,14 @@ describe.skipIf(!existsSync(executablePath))("synthetic mobile page and at-most-
       return { disposition: "accepted", attemptEnded: true };
     });
     await expect(r.run()).rejects.toThrow("node_request_failed");
+    expect(await readTiming(t)).toEqual({
+      taskId: t.taskId,
+      leaseVersion: 1,
+      platformCode: "kimi",
+      leasedAt: expect.any(String),
+      intentAt: expect.any(String),
+      finishedAt: expect.any(String),
+    });
     expect(r.mock.mock.calls.map(([, action]) => action)).toEqual(["intent", "fail"]);
     expect(r.mock.mock.calls[1]?.[2]).toMatchObject({
       phase: "send",

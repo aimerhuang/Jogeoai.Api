@@ -79,6 +79,8 @@ type Log = (line: Record<string, unknown>) => void;
 
 export interface AttemptRequest {
   batchId: string;
+  // Time the node received its lease, or the trial scheduler dispatched this question.
+  assignedAt: Date;
   binding: ResolvedBinding;
   questionText: string;
   // Aborts when the run has been asked to stop and the grace period is over: the attempt then
@@ -128,7 +130,14 @@ export const DEFAULT_TIMINGS: AdapterTimings = {
 };
 
 export interface AppAdapterOptions {
-  store: EvidenceStore;
+  store: Pick<
+    EvidenceStore,
+    | "recordDirectory"
+    | "writeRecord"
+    | "appendLedger"
+    | "markBindingRateLimited"
+    | "markPlatformUnavailable"
+  >;
   gate?: RateGate;
   recorder: Pick<ScreenRecorder, "start">;
   inspector: Pick<DeviceInspector, "inspectAll" | "installedAppVersion">;
@@ -2280,8 +2289,12 @@ export class AppAdapter {
       answerId,
       batchId,
       ...(request.task
-        ? { sampleClass: "control_plane" as const, task: request.task }
-        : { sampleClass: "local_trial" as const }),
+        ? {
+            sampleClass: "control_plane" as const,
+            task: request.task,
+            leasedAt: timestampPair(request.assignedAt),
+          }
+        : { sampleClass: "local_trial" as const, scheduledAt: timestampPair(request.assignedAt) }),
       channel: "consumer_app",
       scriptRevision: this.options.scriptRevision,
       questionText,
@@ -2299,7 +2312,7 @@ export class AppAdapter {
       startedAt: timestampPair(startedAt),
     } satisfies Partial<AppRecord>;
     const finish = async (record: AppRecord): Promise<AttemptOutcome> => {
-      await store.writeRecord(record);
+      await store.writeRecord({ ...record, finishedAt: timestampPair(this.now()) });
       this.log({
         event: "app_attempt_finished",
         ...identity,
@@ -2414,11 +2427,10 @@ export class AppAdapter {
       const status: AppRecord["status"] =
         failure !== null ? "failed" : evidenceIssue !== undefined ? "evidence_incomplete" : "valid";
       const keepSourceEvidence = status !== "failed" || failure === "citation_incomplete";
-      const completed = status === "failed" ? null : progress.completedAt;
       const result = await finish({
         ...base,
         sentAt: progress.sentAt ? timestampPair(progress.sentAt) : null,
-        completedAt: completed ? timestampPair(completed) : null,
+        completedAt: progress.completedAt ? timestampPair(progress.completedAt) : null,
         status,
         failureCode: failure,
         ...(citationFailureCause ? {citationFailureCause} : {}),

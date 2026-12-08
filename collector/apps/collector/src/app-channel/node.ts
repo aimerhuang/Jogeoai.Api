@@ -528,7 +528,12 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       // confirmed send in its record and deliver a failure under the original lease.
       log({ event: "app_citation_incomplete", ...identity, cause: error.cause });
       await reportFailure(
-        { ...state, sendState: "sent", sentAt: record.sentAt!.utc },
+        {
+          ...state,
+          sendState: "sent",
+          sentAt: record.sentAt!.utc,
+          finishedAt: record.finishedAt?.utc ?? state.finishedAt,
+        },
         slot.remote.bindingId,
         controlPlaneFailureCode(error.code),
       );
@@ -725,7 +730,6 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       ...state,
       state: "started",
       pendingSubmit: false,
-      finishedAt: state.finishedAt ?? now().toISOString(),
       failure: {
         bindingId,
         failureCode,
@@ -755,7 +759,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     if (hasAnswer(record)) {
       const collected = {
         ...state,
-        finishedAt: record?.completedAt?.utc ?? state.updatedAt,
+        // A restart observes delivery, not the original finish. Legacy records may lack it.
+        finishedAt: record?.finishedAt?.utc ?? state.finishedAt,
         state: "collected" as const,
         pendingSubmit: true,
       };
@@ -772,7 +777,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       state.sendState ??
       (!hasLegacyIntent && record?.phase === "pre_send" ? "not_sent" : "unknown");
     await reportFailure(
-      { ...state, sendState },
+      { ...state, sendState, finishedAt: record?.finishedAt?.utc ?? state.finishedAt },
       originalId,
       record?.failureCode ? controlPlaneFailureCode(record.failureCode) : "app_crashed",
     );
@@ -790,7 +795,12 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   };
 
   // ---- one leased task (design §5, §6)
-  const execute = async (slot: BindingSlot, task: AppLeasedTask, initialDeadline: number) => {
+  const execute = async (
+    slot: BindingSlot,
+    task: AppLeasedTask,
+    initialDeadline: number,
+    leasedAt: Date,
+  ) => {
     const { binding } = slot;
     const answerId = newAnswerId();
     const batchId = `node-${shanghaiDay(now())}`;
@@ -807,6 +817,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     let current: TaskState = {
       version: 1,
       ...base,
+      leasedAt: leasedAt.toISOString(),
       state: "started",
       pendingSubmit: false,
       sendState: "not_sent",
@@ -860,7 +871,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       if (refused) {
         // A refused new lease has its own accurately not-sent attempt; it cannot modify the
         // earlier send fact.
-        await reportFailure(current, task.bindingId, "app_crashed");
+        await reportFailure(
+          { ...current, finishedAt: now().toISOString() },
+          task.bindingId,
+          "app_crashed",
+        );
         return;
       }
     }
@@ -919,6 +934,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     try {
       outcome = await options.attempt({
         batchId,
+        assignedAt: leasedAt,
         binding,
         questionText: task.questionText,
         signal: AbortSignal.any([attemptAbort.signal, graceOver.signal]),
@@ -972,7 +988,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     if (hasAnswer(record)) {
       const state = {
         ...current,
-        finishedAt: record?.completedAt?.utc ?? now().toISOString(),
+        finishedAt: record?.finishedAt?.utc ?? now().toISOString(),
         state: "collected" as const,
         pendingSubmit: true,
       };
@@ -986,7 +1002,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     if (current.sendState === "unknown" && outcome.phase === "pre_send")
       current = { ...current, sendState: "not_sent" };
     await reportFailure(
-      current,
+      { ...current, finishedAt: record?.finishedAt?.utc ?? now().toISOString() },
       task.bindingId,
       controlPlaneFailureCode(outcome.failureCode ?? record?.failureCode ?? "collection_timeout"),
     );
@@ -1110,6 +1126,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           applyEmpty(slot, response.reason!, response.retryAfterSeconds ?? 60);
           continue;
         }
+        const leasedAt = now();
         result.leases += 1;
         log({
           event: "app_task_leased",
@@ -1129,7 +1146,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         }
         const task = response.task;
         const deadline = response.deadlineMs ?? -Infinity;
-        await forTask(task.id, () => execute(slot, task, deadline));
+        await forTask(task.id, () => execute(slot, task, deadline, leasedAt));
       } finally {
         await unlock();
       }

@@ -986,6 +986,7 @@ describe("App collector node (serve)", () => {
       try {
         await vi.advanceTimersByTimeAsync(0);
         expect(requests).toHaveLength(1);
+        const leasedAt = requests[0]!.assignedAt.toISOString();
         disabled = true;
         // Reports at 25 s and 50 s; the first heartbeat is due a third into the 180 s lease.
         await vi.advanceTimersByTimeAsync(59_999);
@@ -998,6 +999,7 @@ describe("App collector node (serve)", () => {
         expect(cp.routes("failures")).toHaveLength(0);
         expect(await store.readTaskState(task.id, 1)).toMatchObject({
           state: "started",
+          leasedAt,
           sendState: "not_sent",
           failure: { failureCode: "collection_timeout", phase: "pre_send", pending: true },
         });
@@ -1330,6 +1332,58 @@ describe("App collector node (serve)", () => {
       await store.close();
     }
   });
+
+  it.each(["record_ready", "interrupted"] as const)(
+    "preserves observed timing milestones on %s recovery",
+    async (stage) => {
+      const binding = resolved()[0]!;
+      const store = memoryStore();
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      const leasedAt = timestampPair(new Date("2026-11-15T03:59:00Z"));
+      const finishedAt = timestampPair(new Date("2026-11-15T04:02:00Z"));
+      const record = recordFixture({
+        sampleClass: "control_plane",
+        task: { taskId: task.id, leaseVersion: 1 },
+        platformCode: binding.platformCode,
+        deviceId: binding.device.id,
+        accountLabel: binding.accountLabel,
+        citations: [],
+        citationsStatus: "absent",
+        leasedAt,
+        finishedAt,
+      });
+      if (stage === "record_ready") store.readRecord = async () => record;
+      await store.writeTaskState({
+        version: 1,
+        bindingKey: binding.key,
+        bindingId: task.bindingId,
+        taskId: task.id,
+        leaseVersion: 1,
+        batchId: record.batchId,
+        answerId: record.answerId,
+        state: "started",
+        pendingSubmit: false,
+        leasedAt: leasedAt.utc,
+        sendState: "sent",
+        sentAt: record.sentAt!.utc,
+        updatedAt: record.sentAt!.utc,
+      });
+      const attempt = vi.fn<NonNullable<NodeOptions["attempt"]>>();
+      await node(
+        { bindings: [binding], store, controlPlane: cp, attempt },
+        () => cp.routes(stage === "record_ready" ? "results" : "failures").length > 0,
+      );
+      const recovered = await store.readTaskState(task.id, 1);
+      expect(recovered).toMatchObject({
+        state: stage === "record_ready" ? "submitted" : "reported",
+        leasedAt: leasedAt.utc,
+        sentAt: record.sentAt!.utc,
+      });
+      expect(recovered!.finishedAt).toBe(stage === "record_ready" ? finishedAt.utc : undefined);
+      expect(attempt).not.toHaveBeenCalled();
+    },
+  );
 
   it.each(["doubao", "kimi"] as const)(
     "recovers an older %s outbox missing a link as a failure of its confirmed send",
@@ -2070,6 +2124,8 @@ describe("mapping to the control plane", () => {
       now: new Date("2026-11-25T08:00:00.000Z"),
     };
     const sources = {
+      sampleClass: "control_plane" as const,
+      task: { taskId: context.taskId, leaseVersion: context.leaseVersion },
       platformCode: "kimi" as const,
       citations: [
         {
@@ -2090,7 +2146,12 @@ describe("mapping to the control plane", () => {
     const evidence = { file: "links-stop.png", sha256: "0".repeat(64), bytes: 1 };
     const without = resultSubmission(recordFixture(sources), context);
     const kept = resultSubmission(
-      recordFixture({ ...sources, linkStop: { screenshot: evidence, hierarchy: null } }),
+      recordFixture({
+        ...sources,
+        leasedAt: timestampPair(new Date("2026-11-15T03:59:00Z")),
+        finishedAt: timestampPair(new Date("2026-11-15T04:12:00Z")),
+        linkStop: { screenshot: evidence, hierarchy: null },
+      }),
       context,
     );
     expect(kept).toEqual(without);

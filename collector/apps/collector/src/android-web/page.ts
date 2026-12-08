@@ -235,6 +235,7 @@ export async function readAnswer(
   onSent: (turnUrl: string) => Promise<void>,
   signal: AbortSignal,
   onLocation?: (hasOriginalPrompt: boolean) => Promise<void>,
+  onVerifiedBody?: (stableAt: string) => void,
 ) {
   const s = c.selectors;
   const end = Math.min(
@@ -303,6 +304,7 @@ export async function readAnswer(
           current === previous &&
           Date.now() - stable >= 2000
         ) {
+          const stableAt = new Date().toISOString();
           const sources = await readSources(page, c, assistant);
           signal.throwIfAborted();
           await checkPage(page, c);
@@ -314,6 +316,7 @@ export async function readAnswer(
           )
             throw new Error("answer_incomplete");
           if (page.url() !== turnUrl) throw new Error("send_unknown");
+          onVerifiedBody?.(stableAt);
           return { answerText: current, ...sources };
         }
         if (current !== previous) {
