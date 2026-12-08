@@ -85,7 +85,7 @@ function syntheticSelectors(query: string): Selector[] {
   throw new Error("empty synthetic selector");
 }
 
-function endpoint(app: MockChatApp, advance: (ms: number) => void) {
+export function syntheticAppiumEndpoint(app: MockChatApp, advance: (ms: number) => void) {
   const mock = new MockDriver(app);
   const elements = new Map<string, UiElement>();
   const commands: Record<string, number> = {};
@@ -236,7 +236,7 @@ async function run(
     sourcesViewport: PAGE_SIZE,
     citations: sources,
   });
-  const protocol = endpoint(app, clock.advance);
+  const protocol = syntheticAppiumEndpoint(app, clock.advance);
   const { client, commands } = protocol;
   const config = parseBindings(bindingsFixture());
   const binding = resolveBindings(config)[0]!;
