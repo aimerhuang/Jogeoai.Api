@@ -303,6 +303,40 @@ public sealed class BrandResearchQuotaSqlTests
         finally { await f.CleanupAsync(); }
     }
 
+    /// <summary>
+    /// 空队列不开领取事务（第二批 W3）：存在性检查为否就直接返回空；有一条可领任务时领取结果与租约字段不变，只开一次领取事务。
+    /// 前提：没有 Worker 连着这个测试库；库内没有其他可领取的研究任务（用例开头只读核对）。
+    /// </summary>
+    [BrandKnowledgeMySqlFact]
+    public async Task IdleLeaseOpensNoTransactionAndOneJobIsLeasedInOne()
+    {
+        var f = Fixture.Create();
+        try
+        {
+            Assert.True(await f.ScalarAsync(ResearchStore.ClaimProbeSql) == 0,
+                "知识库测试库内留有可领取的品牌研究任务（可能是中断运行的残留），空队列断言失去意义。");
+            Assert.Null(await f.Store.LeaseAsync("quota-idle-test", TimeSpan.FromMinutes(3)));
+            Assert.Null(await f.Store.LeaseAsync("quota-idle-test", TimeSpan.FromMinutes(3)));
+            Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+            var (tenant, user) = await f.AddTenantAsync();
+            var site = await f.AddSiteAsync(tenant);
+            var job = await f.Store.EnqueueAsync(tenant, site, user, Request());
+            var lease = await f.Store.LeaseAsync("quota-idle-test", TimeSpan.FromMinutes(3));
+
+            Assert.NotNull(lease);
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal((job.JobId, tenant, site, user, 1), (lease.JobId, lease.TenantId, lease.SiteId, lease.UserId, lease.AttemptCount));
+            Assert.StartsWith("quota-idle-test:", lease.LeaseOwner, StringComparison.Ordinal);
+            Assert.Equal(1, await f.ScalarAsync("""
+                SELECT COUNT(*) FROM brand_research_jobs
+                WHERE id=UUID_TO_BIN(@id) AND status='running' AND lease_owner=@owner AND attempt_count=1
+                  AND lease_until > UTC_TIMESTAMP(6) AND started_at IS NOT NULL;
+                """, ("@id", job.JobId.ToString()), ("@owner", lease.LeaseOwner)));
+        }
+        finally { await f.CleanupAsync(); }
+    }
+
     private static StartBrandResearchRequest Request() => new("https://example.com/", "额度测试品牌", 10);
 
     private sealed class Fixture

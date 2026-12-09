@@ -1,6 +1,6 @@
 # 团队默认监控配置：跟随与单独配置
 
-> 对应 Trellis `11-11-team-monitoring-config`（后端子任务 `-api`、前端子任务 `-web`），迁移 [048](../db/migrations/048_team_monitoring_defaults.sql)。本文按 2026-11-11 的源码、已执行的迁移和本机真实验收编写；命令与证据见 [后端 verification.md](../.trellis/tasks/11-11-team-monitoring-config-api/verification.md)。单元格本身（回答模式、频率、积分口径）的规则见 [品牌监控模型配置说明](brand-monitoring-config.md)。
+> 对应 Trellis `11-11-team-monitoring-config`（后端子任务 `-api`、前端子任务 `-web`），迁移 [048](../db/migrations/048_team_monitoring_defaults.sql)。本文按 2026-11-11 的源码、已执行的迁移和本机真实验收编写；命令与证据见 [后端 verification.md](../.trellis/tasks/archive/2026-12/11-11-team-monitoring-config-api/verification.md)。单元格本身（回答模式、频率、积分口径）的规则见 [品牌监控模型配置说明](brand-monitoring-config.md)。
 
 > **2026-11-30 更新（Trellis `11-30-monitoring-unified-frequency`）**：团队从未保存过默认配置时，改为取主品牌当前启用的监控单元格（§2）；页面频率改为一个五档通用频率（含手机 App，见品牌说明 §1），并去掉了「品牌配置一览」列表。主品牌回退不需要迁移；「3天1次」与手机 App 非每周频率依赖迁移 055。本机状态同品牌说明顶部：本机库已执行 055、API / Worker 已重启为新构建；主品牌回退只有定向单测、隔离库 SQL 测试和前端夹具预览证据（团队接口需真实会话，未在本机真实 API 上验证）。
 

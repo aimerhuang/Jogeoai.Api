@@ -74,6 +74,23 @@ public interface IReputationStore
         CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 增量登记：只读取提及分析完成事件序号大于 <paramref name="afterEventId"/> 的分析结果，按与
+    /// <see cref="EnqueueRecentAsync"/> 相同的资格登记为待判定（INSERT IGNORE，幂等），扫描量与历史回答总量无关。
+    /// 同一事务内先收尾重试耗尽的工作项。没有新完成事件、但后来才变得可以登记的回答不会被本方法看到，须由全量登记兜底。
+    /// </summary>
+    /// <param name="afterEventId">起点事件序号（不含）；取自 <see cref="GetMaxAnalysisEventIdAsync"/> 的较早读数。</param>
+    /// <param name="completedSince">提及分析完成时间下限（UTC），与全量登记相同。</param>
+    /// <param name="limit">本次最多登记条数。</param>
+    /// <param name="maxAttempts">最大尝试次数；超过且租约已过期的处理中工作项在此记为失败。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<int> EnqueueAfterEventAsync(long afterEventId, DateTimeOffset completedSince, int limit, int maxAttempts,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>读取当前最大的提及分析完成事件序号（主键最大值，常数开销）；尚无事件时返回 0。</summary>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<long> GetMaxAnalysisEventIdAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 把尝试次数已达上限、不会再被领取的工作项记为 failed 终态（租约过期的处理中工作项与上限调低后遗留的 retry）；
     /// 不自动登记时也必须执行，否则 Worker 在最后一次尝试中退出的工作项会永久停在待判定。
     /// </summary>

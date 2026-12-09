@@ -19,14 +19,14 @@ internal static class AndroidWebRouting
 
     internal static async Task<IReadOnlyDictionary<string, IReadOnlyList<AndroidWebRoutePlan>>> PlanAsync(
         MySqlConnection c, MySqlTransaction tx, Guid tenantId, Guid siteId, IReadOnlyList<CollectorPlatformSelection> platforms,
-        int promptCount, CancellationToken ct, AndroidWebQueueOptions? options = null)
+        int promptCount, CancellationToken ct, AndroidWebFreshness fresh, AndroidWebQueueOptions? options = null)
     {
         options ??= new();
         // 同一品牌的并发建单依次读取最新队列，已有幂等运行的重放在调用方先处理。
         await RequireSite(c, tx, tenantId, siteId, true, ct);
         try
         {
-            var snapshot = await Load(c, tx, tenantId, ct, options);
+            var snapshot = await Load(c, tx, tenantId, ct, fresh, options);
             return Plan(snapshot, siteId, platforms.Select(p => p.PlatformCode).ToArray(), promptCount, options);
         }
         catch (MySqlException e) when (e.Number is 1146 or 1054)
@@ -65,8 +65,12 @@ internal static class AndroidWebRouting
             throw new CollectorStoreException("SITE_NOT_FOUND", "找不到该租户下的品牌。", 404);
     }
 
+    /// <summary>
+    /// 读取租户的安卓网页容量快照。<paramref name="fresh"/> 由调用方的 Store 在查询前从运行参数（迁移 068）取得：
+    /// 设备新鲜度决定 device_offline，探测新鲜度决定 probe_expired，两者不能混用。
+    /// </summary>
     internal static async Task<AndroidWebForecast> Load(MySqlConnection c, MySqlTransaction tx, Guid tenant, CancellationToken ct,
-        AndroidWebQueueOptions? options = null, bool includeQueuedForecast = true)
+        AndroidWebFreshness fresh, AndroidWebQueueOptions? options = null, bool includeQueuedForecast = true)
     {
         object[] args = [("@tenant", tenant.ToString())];
         var clock = (await QuerySingleAsync(c, tx, "SELECT UTC_TIMESTAMP(6)", ct))!;
@@ -81,11 +85,11 @@ internal static class AndroidWebRouting
             SELECT b.platform_code, BIN_TO_UUID(b.site_id), b.node_id,b.device_id,BIN_TO_UUID(p.id),
               b.qualified_at IS NOT NULL,
               CASE WHEN NOT b.enabled OR node.status<>'active' THEN 'paused'
-                   WHEN NOT d.online OR d.last_reported_at IS NULL OR d.last_reported_at < UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE THEN 'device_offline'
+                   WHEN NOT d.online OR d.last_reported_at IS NULL OR d.last_reported_at < UTC_TIMESTAMP(6)-INTERVAL @device_fresh SECOND THEN 'device_offline'
                    WHEN d.detail_state IS NOT NULL AND d.detail_state<>'ready' THEN 'device_unavailable'
                    WHEN b.contract_reviewed_at IS NULL OR b.contract_reviewed_at <= UTC_TIMESTAMP(6)-INTERVAL 7 DAY THEN 'contract_invalid'
                    WHEN b.session_state <> 'ready' THEN b.session_state
-                   WHEN b.observed_at IS NULL OR b.observed_at < UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE THEN 'probe_expired'
+                   WHEN b.observed_at IS NULL OR b.observed_at < UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND THEN 'probe_expired'
                    WHEN p.status NOT IN ('active','cooling') THEN p.status ELSE 'ready' END,
               p.min_interval_seconds,p.hourly_quota,p.daily_quota,p.last_leased_at,p.cooldown_until,b.cooldown_until,
               (SELECT MAX(CASE WHEN a.ended_at IS NULL THEN a.execution_deadline_at
@@ -103,7 +107,7 @@ internal static class AndroidWebRouting
             JOIN collector_app_nodes node ON node.node_id=b.node_id
             JOIN collector_session_profiles p ON p.id=b.account_id AND p.tenant_id=b.tenant_id AND p.platform_code=b.platform_code AND p.region='cn'
             WHERE b.tenant_id=UUID_TO_BIN(@tenant)
-            """, ct, args))
+            """, ct, [.. args, ("@device_fresh", fresh.DeviceSeconds), ("@probe_fresh", fresh.ProbeSeconds)]))
         {
             var account = Guid.Parse(r[4]);
             if (!f.Accounts.TryGetValue(account, out var quota))

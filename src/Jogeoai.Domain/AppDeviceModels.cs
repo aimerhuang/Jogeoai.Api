@@ -43,7 +43,21 @@ public enum AppDeviceActivity
 /// <summary>采集进程运行信息。</summary>
 /// <param name="RunId">每次启动生成的 16–64 位标识，只含字母、数字、下划线或连字符。</param>
 /// <param name="UptimeSeconds">单调时钟测得的运行秒数，范围 0–31536000。</param>
-public sealed record AppTerminalReport(string? RunId, [property: AppReportSeconds] long? UptimeSeconds);
+public sealed record AppTerminalReport(string? RunId, [property: AppReportSeconds] long? UptimeSeconds)
+{
+    /// <summary>
+    /// 终端正在使用的心跳间隔（秒），1–86400 的整数，可省略；旧采集端不上报。写入终端的 reportedHeartbeatSeconds，
+    /// 省略、不是整数或超出范围时记为空，不影响本次上报的其余内容。必须是 JSON 数值：写成字符串等其他类型时与其他时长字段一样，
+    /// 整个请求按 400 拒绝。
+    /// </summary>
+    [AppReportSeconds] public long? HeartbeatIntervalSeconds { get; init; }
+
+    /// <summary>
+    /// 终端正在使用的网页探测间隔（秒），1–86400 的整数，可省略。只有网页终端的在线心跳记录它（reportedWebProbeSeconds）；
+    /// App 绑定上报忽略该字段。
+    /// </summary>
+    [AppReportSeconds] public long? WebProbeIntervalSeconds { get; init; }
+}
 
 /// <summary>一次模拟器状态观察。</summary>
 /// <param name="DeviceId">声明的模拟器标识。</param>
@@ -53,7 +67,9 @@ public sealed record AppDeviceReport(string? DeviceId, string? State, [property:
 
 /// <summary>未接受的模拟器观察。</summary>
 /// <param name="DeviceId">请求中的模拟器标识，缺失时为空。</param>
-/// <param name="Code">原因代码，表示字段不合规、状态未知、标识重复或尚未登记。</param>
+/// <param name="Code">
+/// 原因代码，表示字段不合规、状态未知、标识重复或尚未登记；网页终端的在线心跳里还有超出终端设备配额的 device_limit_exceeded。
+/// </param>
 public sealed record AppIgnoredDevice(string? DeviceId, string Code);
 
 /// <summary>运维可见的一台模拟器及其绑定统计。</summary>

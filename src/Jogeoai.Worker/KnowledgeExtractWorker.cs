@@ -3,6 +3,7 @@ using System.Text;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
+using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Worker;
 
@@ -12,6 +13,7 @@ namespace Jogeoai.Worker;
 /// finalize（原文依据校验、批内去重与已有条目查重）→ 写入候选。网页正文只在内存中使用，不落库、不写日志；
 /// 心跳发现任务被取消或租约丢失时立即放弃本次执行。
 /// </summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class KnowledgeExtractWorker(
     IKnowledgeExtractJobStore store,
     IArticleSourceReader reader,
@@ -19,7 +21,8 @@ public sealed class KnowledgeExtractWorker(
     IKnowledgeExtractProvider provider,
     IBrandKnowledgeItemStore items,
     IResearchStore research,
-    ILogger<KnowledgeExtractWorker> logger) : BackgroundService
+    ILogger<KnowledgeExtractWorker> logger,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
     /// <summary>网页正文的最少字数，少于该值直接失败为 KNOWLEDGE_EXTRACT_SOURCE_TOO_SHORT。</summary>
     public const int MinPageCharacters = 200;
@@ -27,6 +30,7 @@ public sealed class KnowledgeExtractWorker(
     public const int MaxModelTimeoutSeconds = 180;
 
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
     private readonly string workerId = $"knowledge-extract-{Environment.MachineName}-{Guid.NewGuid():N}";
 
     /// <summary>心跳间隔（默认 30 秒，租约 2 分钟）；测试可缩短以验证取消。</summary>
@@ -41,14 +45,19 @@ public sealed class KnowledgeExtractWorker(
     /// <summary>AI 联网读取两次尝试之间的等待（默认 <see cref="DefaultModelPageReadRetryDelay"/>）；测试可缩短。</summary>
     public TimeSpan ModelPageReadRetryDelay { get; init; } = DefaultModelPageReadRetryDelay;
 
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (!await RunOnceAsync(stoppingToken)) await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                if (await RunOnceAsync(stoppingToken)) idle.Reset();
+                else await Task.Delay(idle.Next(), Clock, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception)

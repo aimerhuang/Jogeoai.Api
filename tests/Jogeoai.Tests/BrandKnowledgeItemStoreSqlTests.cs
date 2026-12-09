@@ -404,6 +404,37 @@ public sealed class BrandKnowledgeItemStoreSqlTests
         finally { await f.CleanupAsync(); }
     }
 
+    // 空队列不开领取事务（第二批 W3）；有一条待同步条目时领取结果与租约字段不变，只开一次领取事务。
+    [BrandKnowledgeMySqlFact]
+    public async Task IdleSyncClaimOpensNoTransactionAndOneItemIsClaimedInOne()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            Assert.True(await f.ScalarAsync(BrandKnowledgeItemStore.SyncClaimProbeSql, ("@max", BrandKnowledgeItemStore.MaxSyncAttempts)) == 0,
+                "知识库测试库内留有待同步的品牌知识条目（可能是中断运行的残留），空队列断言失去意义。");
+            Assert.Null(await f.Store.ClaimSyncAsync("brand-knowledge-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Null(await f.Store.ClaimSyncAsync("brand-knowledge-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+            var item = (await f.Store.CreateManyAsync(f.Tenant, f.Site, f.User,
+                [Create(BrandKnowledgeDimension.SellingPoint, "空闲领取", "整机 1.2 千克。")], BrandKnowledgeItemSource.Manual)).Single();
+            await f.PrioritizeAsync(item.ItemId);
+            var lease = await f.Store.ClaimSyncAsync("brand-knowledge-idle-test", TimeSpan.FromMinutes(2));
+
+            Assert.NotNull(lease);
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal((item.ItemId, f.Tenant, f.Site, 1, 1, false, "brand-knowledge-idle-test"),
+                (lease.ItemId, lease.TenantId, lease.SiteId, lease.ContentVersion, lease.AttemptCount, lease.Deleted, lease.LeaseOwner));
+            var row = await f.ReadSyncAsync(item.ItemId);
+            Assert.Equal(("pending", "brand-knowledge-idle-test", 1), (row.Status, row.LeaseOwner, row.Attempts));
+            Assert.Equal(1, await f.ScalarAsync(
+                "SELECT COUNT(*) FROM brand_knowledge_items WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@id) AND sync_lease_until > UTC_TIMESTAMP(6);",
+                ("@tenant", f.Tenant.ToString()), ("@id", item.ItemId.ToString())));
+        }
+        finally { await f.CleanupAsync(); }
+    }
+
     [BrandKnowledgeMySqlFact]
     public async Task SyncWorkerProjectsItemIntoKnowledgeDocumentVersionsAndDisablesOnDelete()
     {

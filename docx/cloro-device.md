@@ -43,4 +43,4 @@ Google AI Overview 与 Google AI Mode 各有两个可以独立选择的采集目
 
 2026-12-02 已在隔离 MySQL 和 HTTP 夹具核对迁移与重放、旧库行为、设备请求体、租约、每条 10 积分的预占与模拟提交结算，以及设备筛选和历史回答展示。前端已通过生产构建、定向测试与浏览器夹具验收。
 
-同日 20:09，本机共享库 `jogeoai` 备份后执行 062。22:18 重启 5260 API 与 Worker，目标目录返回两个 Google 引擎各自的安卓行。当日的本机发布记录止于这一步。2026-12-03 再次只读核对，三张表的设备列都存在，063 的 `cloro_android_rollout` 标记表尚不存在。真实付费冒烟、AI Mode 移动设备身份、来源与账单核对、对团队的通知和首个到期时隙仍待验收。见[部署与验证记录](../.trellis/tasks/12-02-cloro-web-android-channel/verification.md)。
+同日 20:09，本机共享库 `jogeoai` 备份后执行 062。22:18 重启 5260 API 与 Worker，目标目录返回两个 Google 引擎各自的安卓行。当日的本机发布记录止于这一步。2026-12-03 再次只读核对，三张表的设备列都存在，063 的 `cloro_android_rollout` 标记表尚不存在。真实付费冒烟、AI Mode 移动设备身份、来源与账单核对、对团队的通知和首个到期时隙仍待验收。见[部署与验证记录](../.trellis/tasks/archive/2026-12/12-02-cloro-web-android-channel/verification.md)。

@@ -47,6 +47,7 @@ public interface IAppCollectorAdminStore
     /// <summary>
     /// 设置节点可登记的不同设备数上限（迁移 052）。取值必须在 1–64 之间，否则返回 400 INVALID_APP_LIMITS；
     /// 低于该节点已登记的不同设备数时返回 409 APP_NODE_MAX_DEVICES_BELOW_REGISTERED，不做修改（不允许出现“已登记但超限”）。
+    /// 已登记的设备是 App 绑定的设备与设备行（含只跑网页采集的设备）的并集，同一设备只算一台，与设备配额判定、终端视图的设备数同一口径。
     /// 与现值相同时返回 false，不写事件。节点不存在时返回 404 APP_NODE_NOT_FOUND。
     /// 与绑定上报用同一把节点行锁，调低上限和同时到达的上报不会互相越过。
     /// </summary>

@@ -298,6 +298,9 @@ public sealed class QdrantVectorIndex : IVectorIndex
     private readonly string profile;
     private readonly int dimensions;
     private readonly SemaphoreSlim ensureLock = new(1, 1);
+    // 已校验存在且维度相符的集合名。集合名和维度在实例生命周期内不变，所以校验结果可以复用；
+    // 校验失败不写入，写入、检索或删除收到 404 时清空并重建一次。
+    private volatile string? verifiedCollection;
 
     /// <summary>从 Knowledge:Qdrant 配置连接，并以当前 Embedding 档案隔离集合。</summary>
     public QdrantVectorIndex(HttpClient httpClient, IConfiguration configuration, IEmbeddingProvider embeddingProvider)
@@ -325,9 +328,8 @@ public sealed class QdrantVectorIndex : IVectorIndex
     {
         ValidateVectors(vectors, chunks.Count);
         if (chunks.Count == 0) return;
-        var collection = await EnsureCollectionAsync(cancellationToken);
         var points = chunks.Zip(vectors, (chunk, vector) => new { id = chunk.ChunkId, vector, payload = new { tenantId = tenantId.ToString(), versionId = versionId.ToString(), chunkId = chunk.ChunkId.ToString() } }).ToArray();
-        await SendJsonAsync(HttpMethod.Put, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points?wait=true", new { points }, cancellationToken);
+        await WithCollectionAsync(collection => SendJsonAsync(HttpMethod.Put, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points?wait=true", new { points }, cancellationToken), cancellationToken);
     }
 
     /// <inheritdoc />
@@ -336,9 +338,8 @@ public sealed class QdrantVectorIndex : IVectorIndex
     {
         ValidateVector(query);
         if (versionIds.Count == 0 || topK <= 0) return [];
-        var collection = await EnsureCollectionAsync(cancellationToken);
         var body = new { vector = query, limit = Math.Clamp(topK, 1, 100), with_payload = true, filter = new { must = new object[] { new { key = "tenantId", match = new { value = tenantId.ToString() } }, new { key = "versionId", match = new { any = versionIds.Select(item => item.ToString()).ToArray() } } } } };
-        using var document = await SendJsonAsync(HttpMethod.Post, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points/search", body, cancellationToken);
+        using var document = await WithCollectionAsync(collection => SendJsonAsync(HttpMethod.Post, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points/search", body, cancellationToken), cancellationToken);
         if (!document.RootElement.TryGetProperty("result", out var result) || result.ValueKind != JsonValueKind.Array) throw new InvalidOperationException("Qdrant response did not contain results.");
         var output = new List<(Guid, double)>();
         foreach (var item in result.EnumerateArray())
@@ -352,17 +353,39 @@ public sealed class QdrantVectorIndex : IVectorIndex
     /// <inheritdoc />
     public async Task DeleteVersionAsync(Guid tenantId, Guid versionId, CancellationToken cancellationToken = default)
     {
-        var collection = await EnsureCollectionAsync(cancellationToken);
         var filter = new { filter = new { must = new object[] { new { key = "tenantId", match = new { value = tenantId.ToString() } }, new { key = "versionId", match = new { value = versionId.ToString() } } } } };
-        await SendJsonAsync(HttpMethod.Post, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points/delete?wait=true", filter, cancellationToken);
+        await WithCollectionAsync(collection => SendJsonAsync(HttpMethod.Post, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}/points/delete?wait=true", filter, cancellationToken), cancellationToken);
+    }
+
+    /// <summary>
+    /// 在已校验的集合上执行一次操作。集合在运行中被外部删除时，操作收到 404：清空缓存、重新校验（集合不存在会重建），再重试一次；
+    /// 重试仍失败照常抛出。写入按点 ID 覆盖、删除按条件、检索只读，重试都是安全的。
+    /// </summary>
+    private async Task<T> WithCollectionAsync<T>(Func<string, Task<T>> operation, CancellationToken cancellationToken)
+    {
+        var collection = await EnsureCollectionAsync(cancellationToken);
+        try
+        {
+            return await operation(collection);
+        }
+        catch (QdrantNotFoundException)
+        {
+            verifiedCollection = null;
+        }
+        collection = await EnsureCollectionAsync(cancellationToken);
+        return await operation(collection);
     }
 
     private async Task<string> EnsureCollectionAsync(CancellationToken cancellationToken)
     {
+        var cached = verifiedCollection;
+        if (cached is not null) return cached;
         var collection = $"{collectionPrefix}_{Sanitize(profile)}";
         await ensureLock.WaitAsync(cancellationToken);
         try
         {
+            cached = verifiedCollection;
+            if (cached is not null) return cached;
             using var response = await SendAsync(HttpMethod.Get, $"{endpoint}/collections/{Uri.EscapeDataString(collection)}", null, cancellationToken, allowNotFound: true);
             if (response.StatusCode == HttpStatusCode.NotFound)
             {
@@ -375,6 +398,7 @@ public sealed class QdrantVectorIndex : IVectorIndex
             using var json = await JsonDocument.ParseAsync(await verified.Content.ReadAsStreamAsync(cancellationToken), cancellationToken: cancellationToken);
             var size = FindVectorSize(json.RootElement);
             if (size != dimensions) throw new InvalidOperationException($"Qdrant collection dimension {size} does not match configured {dimensions}.");
+            verifiedCollection = collection;
             return collection;
         }
         finally { ensureLock.Release(); }
@@ -392,9 +416,18 @@ public sealed class QdrantVectorIndex : IVectorIndex
         if (body is not null) request.Content = JsonContent.Create(body);
         if (!string.IsNullOrWhiteSpace(apiKey)) request.Headers.Add("api-key", apiKey);
         var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        if (!response.IsSuccessStatusCode && !(allowNotFound && response.StatusCode == HttpStatusCode.NotFound)) { response.Dispose(); throw new InvalidOperationException($"Qdrant returned HTTP {(int)response.StatusCode}."); }
+        if (!response.IsSuccessStatusCode && !(allowNotFound && response.StatusCode == HttpStatusCode.NotFound))
+        {
+            var status = response.StatusCode;
+            response.Dispose();
+            var message = $"Qdrant returned HTTP {(int)status}.";
+            throw status == HttpStatusCode.NotFound ? new QdrantNotFoundException(message) : new InvalidOperationException(message);
+        }
         return response;
     }
+
+    /// <summary>Qdrant 返回 404（集合不存在）；消息与其他 HTTP 失败相同，外部仍按 <see cref="InvalidOperationException"/> 捕获。</summary>
+    private sealed class QdrantNotFoundException(string message) : InvalidOperationException(message);
 
     private void ValidateVectors(IReadOnlyList<float[]> vectors, int expectedCount) { if (vectors.Count != expectedCount) throw new ArgumentException("Vector count does not match chunk count."); foreach (var vector in vectors) ValidateVector(vector); }
     private void ValidateVector(float[] vector) { if (vector.Length != dimensions || vector.Any(item => float.IsNaN(item) || float.IsInfinity(item))) throw new ArgumentException("Vector dimensions or numeric values are invalid."); }

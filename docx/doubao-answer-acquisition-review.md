@@ -10,7 +10,7 @@
 | 数据库 | 003 迁移建了 `collector_platforms`、`collector_platform_entries`、`collector_tasks`、`collector_attempts`、`collector_result_submissions`，seed 七个国内平台 | `db/migrations/003_domestic_collector.sql` |
 | Worker | 只做每 30 秒一次的租约过期回收，不生成任务、不触发浏览器 | `src/Jogeoai.Worker/Worker.cs` |
 | 数据面（浏览器） | 相邻仓库 `Ai-visiblility-collector` 的 Node.js + Playwright，`DoubaoAdapter` 继承通用 `ConsumerWebAdapter`，靠外置 page contract（选择器清单）驱动 | `apps/collector/src/adapters/doubao.ts`、`consumer-web.ts` |
-| 真实闭环 | 2026-09-07 在参考项目自己的 Postgres API（4314）上跑过 4 条豆包问题；对 Jogeoai 的真实闭环从未完成。2026-09-26 验证时本机未配置 `Collector:ChinaServiceToken`（401），七平台 contract 全部超过 7 天（`page_contract_unverified`） | `.trellis/tasks/09-26-verify-domestic-collector-seven-platforms/results.md`，归档任务 `implement.md` 阶段 6/7 全部未勾选 |
+| 真实闭环 | 2026-09-07 在参考项目自己的 Postgres API（4314）上跑过 4 条豆包问题；对 Jogeoai 的真实闭环从未完成。2026-09-26 验证时本机未配置 `Collector:ChinaServiceToken`（401），七平台 contract 全部超过 7 天（`page_contract_unverified`） | `.trellis/tasks/archive/2026-12/09-26-verify-domestic-collector-seven-platforms/results.md`，归档任务 `implement.md` 阶段 6/7 全部未勾选 |
 
 ## 2. 评审结论
 
@@ -24,7 +24,7 @@
 
 1. **Collector 的 real 模式是"受控冒烟"，不是采集器。** 硬编码 4 条问题白名单（`approval-guard.ts` 的 `APPROVED_QUESTIONS`），每次运行最多 4 条（`COLLECTOR_MAX_TASKS_PER_RUN` 上限 4），同一问题在 Profile 账本内永不重复提问，单进程只能绑定一个平台、capacity 固定 1、`headless=false`、需人工登录，遇验证码直接停机。要做每日监控，这些保护都得重写，而重写的方向正是账号风控和合规风险所在。
 2. **page contract 7 天人工复审。** 七个平台每周都要有人打开真实页面核对 13 个选择器并改 `reviewedAt`，否则 probe 直接拒绝。09-26 的验证就是这样全部卡住的。这是长期运维成本，不是一次性工作。
-3. **结果合同太薄，前端无法等价展示。** 国内结果只有 `answerText` 和引用 URL；没有搜索词、引用标题、模型版本、`resultQuality`，入库时也不写 `search_queries`、`model_version`、`query_availability`（对比 `CloroVisibilityStore.cs:423`）。而新前端"大模型回答记录"页的豆包样例已经假定有搜索词和引用面板（`.trellis/tasks/10-17-fe-model-answer/verification.md`）。页面抓取本身也拿不到豆包实际检索的关键词。
+3. **结果合同太薄，前端无法等价展示。** 国内结果只有 `answerText` 和引用 URL；没有搜索词、引用标题、模型版本、`resultQuality`，入库时也不写 `search_queries`、`model_version`、`query_availability`（对比 `CloroVisibilityStore.cs:423`）。而新前端"大模型回答记录"页的豆包样例已经假定有搜索词和引用面板（`.trellis/tasks/archive/2026-12/10-17-fe-model-answer/verification.md`）。页面抓取本身也拿不到豆包实际检索的关键词。
 4. **与主编排链路割裂。** 新编排的 Target 校验明确写着"本期新编排仅支持 Cloro Target"（`ManagementStore.Targets.cs:166`，`CollectionScheduleStore.cs:530`），国内平台进不了预览、每日计划、自动监控，也不写 `usage_ledger`，不扣项目积分。国内请求仍走旧的 `platforms` 兼容入口，单样本。
 5. **出口网络和账号。** Collector 强制 `--no-proxy-server` 直连，`egressCountry=CN` 只是配置断言。生产需要国内服务器和专用授权账号；本机 Clash TUN 全局模式会直接影响地区判断。用个人账号模拟消费者浏览违反豆包用户协议中的自动化访问条款，B 端产品不能建立在这上面。
 

@@ -1,31 +1,40 @@
 using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Worker;
 
 /// <summary>领取产品信息识别任务：读取来源 → 调用 Luna 多模态识别 → 写入待核验草稿。</summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class ProductParseWorker(
     IKnowledgeProductStore store,
     IKnowledgeProductSourceReader reader,
     IProductParseProvider provider,
     IResearchStore research,
-    ILogger<ProductParseWorker> logger) : BackgroundService
+    ILogger<ProductParseWorker> logger,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan HeartbeatInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private readonly string workerId = $"product-parse-{Environment.MachineName}-{Guid.NewGuid():N}";
+
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 var job = await store.ClaimParseJobAsync(workerId, Lease, stoppingToken);
-                if (job is null) { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); continue; }
+                if (job is null) { await Task.Delay(idle.Next(), Clock, stoppingToken); continue; }
+                idle.Reset();
                 await ProcessAsync(job, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

@@ -1,5 +1,6 @@
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Worker;
 
@@ -7,23 +8,30 @@ namespace Jogeoai.Worker;
 /// 品牌知识条目检索投影的唯一写入方：领取待同步条目 → 未删除时渲染 Markdown 上传为知识库资料（首次新建、之后为新版本），
 /// 已删除时停用资料 → 只在内容版本未再变化时写 synced。上传后的摄取由 <see cref="KnowledgeIngestWorker"/> 完成。日志不含条目标题与正文。
 /// </summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class KnowledgeItemSyncWorker(
     IBrandKnowledgeItemStore store,
     IKnowledgeStore knowledge,
-    ILogger<KnowledgeItemSyncWorker> logger) : BackgroundService
+    ILogger<KnowledgeItemSyncWorker> logger,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
     private static readonly TimeSpan Lease = TimeSpan.FromMinutes(2);
     private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
     private readonly string workerId = $"knowledge-item-sync-{Environment.MachineName}-{Guid.NewGuid():N}";
 
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                if (!await RunOnceAsync(stoppingToken)) await Task.Delay(IdleDelay, stoppingToken);
+                if (await RunOnceAsync(stoppingToken)) idle.Reset();
+                else await Task.Delay(idle.Next(), Clock, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception exception)

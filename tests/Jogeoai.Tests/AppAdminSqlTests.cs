@@ -246,6 +246,61 @@ public sealed class AppAdminSqlTests
         Assert.NotNull(approved.Binding.ApprovedAt);
     });
 
+    // One count everywhere: the emulators with an App binding ∪ the emulators with a device row (an emulator that only runs web
+    // collection has a row and no App binding), each once. The terminal view shows it, the cap cannot go below it, and it is
+    // the number the quota check of the next report uses — the page no longer says "1 / 4" on a terminal that is full.
+    [AppChannelMySqlFact]
+    public Task TheTerminalViewAndTheLowestCapCountEmulatorsThatOnlyHaveADeviceRow() => PoolAsync(async (pool, _) =>
+    {
+        var ops = BuildOps(pool);
+        var c = ops.Controller;
+        var (node, _) = await pool.NodeAsync("mac", defaultDeviceCap: true);
+        var (other, _) = await pool.NodeAsync("mac", defaultDeviceCap: true);
+        Task DeviceRowAsync(string onNode, string device) => pool.ExecAsync("""
+            INSERT INTO collector_app_devices(node_id,device_id,online,status_changed_at,last_reported_at,created_at,updated_at)
+            VALUES(@n,@d,FALSE,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+            """, ("@n", onNode), ("@d", device));
+        async Task<AppNodeView> ViewAsync(string of) => Ok(await c.ListNodes(default)).Single(item => item.NodeId == of);
+
+        // One emulator with App bindings on two platforms (two binding rows, one device row), and two emulators that only have
+        // the device row a web heartbeat or the administrator's web binding registration writes. Another terminal's row is not counted.
+        await pool.BindAsync(node, "AVD_A", "doubao");
+        await pool.BindAsync(node, "AVD_A", "kimi");
+        await DeviceRowAsync(node, "WEB_1");
+        await DeviceRowAsync(node, "WEB_2");
+        await DeviceRowAsync(other, "WEB_9");
+
+        var view = await ViewAsync(node);
+        Assert.Equal((3, 4, 2, 1), (view.Devices, view.MaxDevices, view.Bindings, view.OnlineDevices));
+        Assert.Equal(3, (await ops.Pool.GetNodeAsync(node)).Devices);
+        Assert.Equal((1, 0), ((await ViewAsync(other)).Devices, (await ViewAsync(other)).Bindings));
+
+        // The cap cannot be lowered to 2 (below the three registered); nothing changes and no event is written.
+        AssertError((await c.SetNodeMaxDevices(node, new(2), default)).Result, 409, "APP_NODE_MAX_DEVICES_BELOW_REGISTERED");
+        Assert.Equal(4, (await ViewAsync(node)).MaxDevices);
+        Assert.Empty(await OperatorEventsAsync(pool, ops));
+
+        // Exactly three is allowed; the event records the same count.
+        var lowered = Ok(await c.SetNodeMaxDevices(node, new(3), default));
+        Assert.Equal((true, 3, 3), (lowered.Changed, lowered.Node.MaxDevices, lowered.Node.Devices));
+        Assert.Equal(["node_max_devices_changed"], await OperatorEventsAsync(pool, ops));
+        var change = JsonSerializer.Deserialize<JsonElement>(await pool.RowAsync(
+            "SELECT CAST(detail AS CHAR) FROM collector_app_events WHERE node_id = @node AND event_kind = 'node_max_devices_changed';", ("@node", node)));
+        Assert.Equal((4, 3, 3), (change.GetProperty("from").GetInt32(), change.GetProperty("to").GetInt32(), change.GetProperty("registeredDevices").GetInt32()));
+
+        // The next report sees a full terminal: a new emulator is refused, the first App binding on an emulator that so far
+        // only had a device row is not, and the count stays three.
+        var report = await ops.Pool.ReportBindingsAsync(new AppBindingReportCommand(node, "test-rev",
+        [
+            new AppBindingReport("AVD_B", "doubao", $"doubao-{Guid.NewGuid():N}", "pkg.doubao", "1.0", "1.0", "15", "ok"),
+            new AppBindingReport("web_1", "doubao", $"doubao-{Guid.NewGuid():N}", "pkg.doubao", "1.0", "1.0", "15", "ok"),
+        ]));
+        Assert.Equal(("AVD_B", AppPoolRules.DeviceLimitExceededCode), (Assert.Single(report.Rejected).DeviceId, Assert.Single(report.Rejected).Code));
+        Assert.Equal("web_1", Assert.Single(report.Bindings).DeviceId);
+        view = await ViewAsync(node);
+        Assert.Equal((3, 3, 3), (view.Devices, view.MaxDevices, view.Bindings));
+    });
+
     // PRD A10: by task id an operator sees every attempt in lease order — device, account label, whether and when the question
     // was sent, why it failed — and which attempt produced the formal answer. Read-only; no question or answer text.
     [AppChannelMySqlFact]

@@ -2,6 +2,45 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-09 采集参数（心跳间隔与网页探测间隔）：执行 068，重建 API 与 Worker
+
+- **部署**：Trellis `12-09-zero-touch-heartbeat-interval`，经用户确认。
+  - 16:38 先用 root 全库备份到 `.backups/jogeoai-db-pre-068-20261209-163758.sql.gz`（68 MB，141 张表）。
+  - 再用应用账号、utf8mb4 对 `jogeoai` 执行 [068](../db/migrations/068_collector_runtime_settings.sql)：新增 `collector_runtime_settings`（一行，60 / 120）；`collector_app_nodes` 新增 `reported_heartbeat_seconds`、`reported_web_probe_seconds`，现有 2 个终端均为 NULL。表数 141 → 142。
+  - 16:39 重建并重启两个容器：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build`。镜像 `jogeoai-api:local` 为 `de59d25547b0`，`jogeoai-worker:local` 为 `4b901dd97183`。
+  - 构建取的是当时的整个工作树，除本任务外还包含同日其他任务已在源码里的改动。
+- **核对**：
+  - `/health/live`、`/health/ready` 为 200；两个容器启动日志没有错误。
+  - `/openapi/v1.json` 共 275 个路径，含 `/api/v1/admin/collector-runtime-settings` 和 `/internal/collector/android-web/heartbeat`。
+  - 不带会话请求 `GET /api/v1/admin/collector-runtime-settings` 返回 401 `AUTHENTICATION_REQUIRED`（只带 `X-Tenant-Id` 同样是 401）；不带节点令牌请求网页心跳返回 401。
+- **带系统管理员会话的核对**（16:58，用户在 3001 的真实接口预览里登录；没有插入临时会话行）：
+  - 读取 200，60 / 120，`updatedAt` 为微秒精度。
+  - 在页面上保存 45 / 120 成功，再保存回 60 / 120 成功；库里最终是 60 / 120。
+  - 旧 `expectedUpdatedAt` 返回 409 `COLLECTOR_RUNTIME_SETTINGS_CONFLICT`；心跳 10 和 30.5 都返回 400，值不变。
+  - `collector_app_events` 新增 2 条 `runtime_settings_changed`（60 → 45、45 → 60），操作者是最后修改人。这 2 条事件保留在库里。
+- **未验证**：
+  - 真实终端：采集端尚未升级，两个终端没有自报间隔；改间隔后的上报节奏没有观察。
+- **回滚**：
+  - 改动前的镜像已另打标签 `jogeoai-api:pre-068-20261209`（`1324479a8769`）、`jogeoai-worker:pre-068-20261209`（`b347f17242f3`）。把它们重新标为 `:local` 后用同一文件执行 `up -d --no-build`。
+  - 旧镜像不读 068 的对象，结构可以保留；要删除时执行 `db/migrations/rollback/068_collector_runtime_settings_rollback.sql`。
+
+## 2026-12-09 API 与 Worker 效率第二批（只重建 Worker）
+
+- **部署**：Trellis 父任务 `12-09-eff2-collection-analysis-write-path`，依次部署 W2、W3、W1、W4、W6。没有执行迁移。
+  - 每次只重建 worker：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps worker`。
+  - API 容器没有重建，仍是 12-09 00:03 的镜像。本批改动只在 Worker 执行。
+- **数据变更**：W6 心跳清理经用户确认启用。Worker 启动后第一轮删除 `collector_attempts` 里 452 行超过 30 天的心跳（2026-10-21 至 10-30）。其余 1,807 行的行数与校验值前后一致。没有其他业务数据写入。
+- **核对**：
+  - 每次重建后 `/health/live`、`/health/ready` 为 200，Worker 日志无错误。
+  - 整批空载 10 分钟，语句累计 2,343.6 ms、7,444 条（第一批终点 5,062 ms、21,172 条）。
+- **回滚**：
+  - W3：`IdlePolling__MaxDelaySeconds=2`；
+  - W6：`CollectorHeartbeatCleanup__Enabled=false`；
+  - W1、W2、W4：用上一个构建重启 Worker。
+  - 都不需要修数据。
+- **未验证**：本机没有分析流量和网页采集流量，写回、领取和恢复扫描在真实任务上的表现，以隔离库测试为准。
+- **隔离库**：经用户确认，先撤销应用账号授权再删除。本批 9 个（stage1/2/3、reputation、knowledge、content、collector、app_channel、collector_pool）已全部删除。
+
 ## 2026-12-07 API 提速与代码压缩（20:23 北京时间已重建 5260 的 API 容器）
 
 - **部署**：Trellis `12-07-api-slim-perf`。没有执行迁移。
@@ -65,7 +104,7 @@ Trellis 任务 `12-07-collection-task-status-panel`，本次无迁移。
 | 063 · 安卓历史回填 | 未查到一次性标记表 `cloro_android_rollout`。 |
 | 064 · 历史补算批次 | `analytics_history_batches`、`analytics_history_batch_items` 两表均在。 |
 
-12 月 2 日的记录包含执行 062、重启 API 和 Worker，以及从运行中的 API 读到两个 Google 引擎安卓目标的结果。付费 Cloro 冒烟、AI Mode 移动浏览器身份、真实首个到期时隙与账单仍待验证。见[部署凭证](../.trellis/tasks/12-02-cloro-web-android-channel/verification.md)和[设备发布顺序](cloro-device.md)。
+12 月 2 日的记录包含执行 062、重启 API 和 Worker，以及从运行中的 API 读到两个 Google 引擎安卓目标的结果。付费 Cloro 冒烟、AI Mode 移动浏览器身份、真实首个到期时隙与账单仍待验证。见[部署凭证](../.trellis/tasks/archive/2026-12/12-02-cloro-web-android-channel/verification.md)和[设备发布顺序](cloro-device.md)。
 
 复核数据库时，在仓库根目录使用下列只读查询入口。表结构与约束分别对照 [054](../db/migrations/054_app_device_status.sql) 和 [062](../db/migrations/062_cloro_device.sql)。
 
@@ -275,7 +314,7 @@ DBX 连接发现因系统钥匙串不可读返回 `KEYRING_ACCESS_FAILED`；改�
 - 5280 上有一个 2026-10-17 01:11 以 `--no-build --no-launch-profile` 启动的临时 OpenAPI 实例（PID 45095/45072，含 `MonitoringRecordPage`、不含 `ArticleListPage`），属 `10-17-fe-model-answer` 遗留；2026-10-18 内容任务因此改用 5281 并已停止。
 - 相邻前端 `Jogeoai.web` 的夹具预览进程：3003/5272（2026-10-15 23:51）、3004/5273（2026-10-17 09:35）、3002/5271 smoke 模式（2026-10-15 20:52）均早于 `tests/content-fixture.mjs`，不能用于文章页走查；本次使用并已停止 3005/5274。3001 为新前端开发服务器，3000 为旧 `Jogeoai.vue`。
 - MySQL 容器可见非系统库：`jogeoai`（业务库）、`jogeoai_registration_20260929`（注册说明要求保留）、`jogeoai_content_test_20261018`（文章 SQL 测试隔离库，86 张表，待确认后清理）；`10-17` 的 `jogeoai_dashboard_test_20261017` 已不存在。
-- 规则：根 `AGENTS.md` 新增新前端 / 旧前端只读边界一条；相邻 `Jogeoai.web/AGENTS.md` 指向本仓库 `.trellis/tasks/10-15-frontend-rebuild*`，两边一致。`.agents/skills` 与 `.claude/skills` 为 Trellis 平台生成物，差异不在本轮处理范围。
+- 规则：根 `AGENTS.md` 新增新前端 / 旧前端只读边界一条；相邻 `Jogeoai.web/AGENTS.md` 指向本仓库 `.trellis/tasks/archive/2026-12/10-15-frontend-rebuild*`，两边一致。`.agents/skills` 与 `.claude/skills` 为 Trellis 平台生成物，差异不在本轮处理范围。
 - 文档门禁：对本次改动的 18 份文档（含相邻前端 README / AGENTS）做本地链接、代码围栏与 JSON/JSONL 解析检查；修复了 `10-18-fe-content-articles/prd.md` 指向 `content-management.md` 的相对路径死链。
 
 ### 2026-10-19 新增的删除候选（未删除）

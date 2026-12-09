@@ -480,6 +480,68 @@ public sealed class KnowledgeExtractJobStoreSqlTests
         finally { await f.CleanupAsync(); }
     }
 
+    // 空队列不开领取事务（第二批 W3）；有一条可领任务时领取结果与租约字段不变，只开一次领取事务。
+    [BrandKnowledgeMySqlFact]
+    public async Task IdleClaimOpensNoTransactionAndOneJobIsClaimedInOne()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            Assert.True(await f.ScalarAsync(KnowledgeExtractJobStore.ClaimProbeSql) == 0,
+                "知识库测试库内留有可领取的网址识别任务（可能是中断运行的残留），空队列断言失去意义。");
+            Assert.Null(await f.Store.ClaimAsync("extract-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Null(await f.Store.ClaimAsync("extract-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+            var job = await f.Store.EnqueueAsync(f.Tenant, f.Site, f.User, new KnowledgeExtractRequest(Url));
+            var lease = await f.ClaimMineAsync(job.JobId);
+
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal((f.Tenant, f.Site, f.User, 1, "extract-sql-test"),
+                (lease.TenantId, lease.SiteId, lease.RequestedBy, lease.AttemptCount, lease.LeaseOwner));
+            Assert.Equal(1, await f.ScalarAsync("""
+                SELECT COUNT(*) FROM brand_knowledge_extract_jobs
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@job) AND status='running' AND step='fetch'
+                  AND lease_owner='extract-sql-test' AND attempt_count=1 AND lease_until > UTC_TIMESTAMP(6) AND started_at IS NOT NULL;
+                """, ("@tenant", f.Tenant.ToString()), ("@job", job.JobId.ToString())));
+            Assert.True(await f.Store.FailAsync(lease, "KNOWLEDGE_LINK_UNREADABLE", "网页拒绝了读取请求。", false));
+        }
+        finally { await f.CleanupAsync(); }
+    }
+
+    // 品牌已归档的任务与中断次数用尽的任务满足同一段筛选条件：检查为真、各开一次领取事务，在事务里记为失败，领取返回空。
+    [BrandKnowledgeMySqlFact]
+    public async Task ArchivedAndExhaustedJobsAreStillFailedBehindTheIdleCheck()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            var exhausted = await f.Store.EnqueueAsync(f.Tenant, f.OtherSite, f.User, new KnowledgeExtractRequest(Url));
+            await f.ExecAsync("""
+                UPDATE brand_knowledge_extract_jobs SET status='running', attempt_count=@attempts, lease_owner='crashed-worker',
+                    lease_until=DATE_SUB(UTC_TIMESTAMP(6), INTERVAL 1 MINUTE), next_attempt_at='2000-01-01 00:00:01', started_at=UTC_TIMESTAMP(6)
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@job);
+                """, ("@attempts", KnowledgeExtractJobStore.MaxAttempts), ("@tenant", f.Tenant.ToString()), ("@job", exhausted.JobId.ToString()));
+            var archived = await f.Store.EnqueueAsync(f.Tenant, f.Site, f.User, new KnowledgeExtractRequest(Url));
+            await f.ExecAsync("""
+                UPDATE brand_knowledge_extract_jobs SET next_attempt_at='2000-01-01 00:00:00' WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@job);
+                UPDATE sites SET status='archived' WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@site);
+                """, ("@tenant", f.Tenant.ToString()), ("@job", archived.JobId.ToString()), ("@site", f.Site.ToString()));
+
+            // 先归档品牌的任务（排在最前），再中断次数用尽的任务。
+            Assert.Null(await f.Store.ClaimAsync("extract-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            var archivedView = (await f.Store.GetAsync(f.Tenant, f.Site, archived.JobId))!;
+            Assert.Equal(("failed", "RESOURCE_NOT_FOUND"), (archivedView.Status, archivedView.ErrorCode));
+
+            Assert.Null(await f.Store.ClaimAsync("extract-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(2L, f.Store.ClaimTransactionsOpened);
+            var exhaustedView = (await f.Store.GetAsync(f.Tenant, f.OtherSite, exhausted.JobId))!;
+            Assert.Equal(("failed", "KNOWLEDGE_EXTRACT_RETRYABLE"), (exhaustedView.Status, exhaustedView.ErrorCode));
+        }
+        finally { await f.CleanupAsync(); }
+    }
+
     [BrandKnowledgeMySqlFact]
     public async Task JobsOfArchivedBrandsAreFailedAtClaimInsteadOfLeased()
     {

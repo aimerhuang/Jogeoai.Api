@@ -2,27 +2,37 @@ using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
+using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Worker;
 
 /// <summary>执行可恢复的官网研究；续期租约，取消任务时停止网络及模型调用。</summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class BrandResearchWorker(
     IResearchStore store,
     IEnumerable<IResearchProvider> providers,
     IHttpClientFactory clients,
-    ILogger<BrandResearchWorker> logger) : BackgroundService
+    ILogger<BrandResearchWorker> logger,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
     private static readonly TimeSpan LeaseDuration = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
+
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var workerId = $"research-{Guid.NewGuid():N}";
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
                 var job = await store.LeaseAsync(workerId, LeaseDuration, stoppingToken);
-                if (job is null) { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); continue; }
+                if (job is null) { await Task.Delay(idle.Next(), Clock, stoppingToken); continue; }
+                idle.Reset();
                 await ProcessAsync(job, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

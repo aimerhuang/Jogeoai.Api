@@ -144,7 +144,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
 
         var plans = androidBrowser
             ? await AndroidWebRouting.PlanAsync(connection, transaction, command.TenantId, command.SiteId, platforms,
-                command.PromptIds.Count, cancellationToken, queueOptions?.Value)
+                command.PromptIds.Count, cancellationToken,
+                (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, transaction, cancellationToken)).WebFreshness,
+                queueOptions?.Value)
             : null;
         var runId = Guid.NewGuid();
         await ExecuteAsync(connection, transaction, """
@@ -579,7 +581,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         var hasNext = rows.Count > limit;
         if (hasNext) rows.RemoveAt(rows.Count - 1);
         var availability = snapshot is not null && rows.Any(r => r[20] is "pending" or "retryable_failed")
-            ? await AndroidWebRouting.Load(connection, snapshot, tenantId, cancellationToken, queueOptions?.Value, includeQueuedForecast: false)
+            ? await AndroidWebRouting.Load(connection, snapshot, tenantId, cancellationToken,
+                (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, snapshot, cancellationToken)).WebFreshness,
+                queueOptions?.Value, includeQueuedForecast: false)
             : null;
         var items = new List<VisibilityCheckView>();
         foreach (var row in rows)
@@ -625,33 +629,39 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                 next_attempt_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
             WHERE status IN ('leased', 'collecting') AND lease_until < UTC_TIMESTAMP(6) AND channel = 'consumer_web' AND NOT {AndroidRunTask};
             """, cancellationToken);
-        await ExecuteAsync(connection, transaction, $"""
-            UPDATE visibility_runs r
-            JOIN (
-                SELECT run_id,
-                       COUNT(*) AS total,
-                       SUM(status = 'succeeded') AS succeeded,
-                       SUM(status IN ('retryable_failed', 'terminal_failed')) AS failed
-                FROM collector_tasks
-                WHERE channel = 'consumer_web' AND NOT {AndroidRunTask}
-                GROUP BY run_id
-            ) x ON x.run_id = r.id
-            SET r.status = CASE
-                    WHEN x.succeeded = x.total THEN 'succeeded'
-                    WHEN x.failed > 0 AND x.succeeded > 0 THEN 'partial_failed'
-                    WHEN x.failed = x.total THEN 'failed'
-                    ELSE 'running'
-                END,
-                r.succeeded_checks = x.succeeded,
-                r.failed_checks = x.failed,
-                r.started_at = CASE WHEN x.succeeded + x.failed > 0 THEN COALESCE(r.started_at, UTC_TIMESTAMP(6)) ELSE r.started_at END,
-                r.completed_at = CASE WHEN x.succeeded + x.failed = x.total THEN COALESCE(r.completed_at, UTC_TIMESTAMP(6)) ELSE NULL END,
-                r.updated_at = UTC_TIMESTAMP(6)
-            WHERE r.status IN ('queued', 'running');
-            """, cancellationToken);
+        await ExecuteAsync(connection, transaction, RecoverRunAggregateSql, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return recovered;
     }
+
+    // 恢复扫描的运行汇总只对未结束（queued/running）运行的网页任务分组：外层本来只更新这两种状态的运行，
+    // 已结束运行的历史任务算了也用不上，扫描量因此只随未结束运行的任务数增长。SET 与外层 WHERE 与原全表分组版本逐字相同。
+    internal const string RecoverRunAggregateSql = $"""
+        UPDATE visibility_runs r
+        JOIN (
+            SELECT collector_tasks.run_id,
+                   COUNT(*) AS total,
+                   SUM(collector_tasks.status = 'succeeded') AS succeeded,
+                   SUM(collector_tasks.status IN ('retryable_failed', 'terminal_failed')) AS failed
+            FROM visibility_runs active
+            JOIN collector_tasks ON collector_tasks.run_id = active.id
+            WHERE active.status IN ('queued', 'running')
+              AND collector_tasks.channel = 'consumer_web' AND NOT {AndroidRunTask}
+            GROUP BY collector_tasks.run_id
+        ) x ON x.run_id = r.id
+        SET r.status = CASE
+                WHEN x.succeeded = x.total THEN 'succeeded'
+                WHEN x.failed > 0 AND x.succeeded > 0 THEN 'partial_failed'
+                WHEN x.failed = x.total THEN 'failed'
+                ELSE 'running'
+            END,
+            r.succeeded_checks = x.succeeded,
+            r.failed_checks = x.failed,
+            r.started_at = CASE WHEN x.succeeded + x.failed > 0 THEN COALESCE(r.started_at, UTC_TIMESTAMP(6)) ELSE r.started_at END,
+            r.completed_at = CASE WHEN x.succeeded + x.failed = x.total THEN COALESCE(r.completed_at, UTC_TIMESTAMP(6)) ELSE NULL END,
+            r.updated_at = UTC_TIMESTAMP(6)
+        WHERE r.status IN ('queued', 'running');
+        """;
 
     /// <summary>一次国内网页采集运行最多包含的 Prompt 数。</summary>
     internal const int MaxRunPrompts = 200;

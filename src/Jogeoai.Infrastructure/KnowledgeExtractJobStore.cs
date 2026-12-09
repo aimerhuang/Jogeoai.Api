@@ -243,26 +243,48 @@ public sealed class KnowledgeExtractJobStore(MySqlDatabase database) : IKnowledg
         return view!;
     }
 
+    // Claimable extract jobs, written once for the unlocked probe and the locked claim; ClaimSql stays byte-identical to the
+    // claim literal before extraction (IdleClaimSqlTextTests). The site join is a LEFT JOIN without a site condition, so jobs
+    // of archived brands pass the probe and are failed by the claim.
+    internal const string ClaimCandidateSql = """
+        FROM brand_knowledge_extract_jobs j
+        LEFT JOIN sites s ON s.tenant_id=j.tenant_id AND s.id=j.site_id
+        WHERE (j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
+           OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6))
+        """;
+
+    internal const string ClaimProbeSql = "SELECT EXISTS (SELECT 1 " + ClaimCandidateSql + ");";
+
+    internal const string ClaimSql = $"""
+        SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.site_id), s.display_name, BIN_TO_UUID(j.requested_by),
+               j.url, j.dimensions_json, j.attempt_count, j.status, s.status = 'active'
+        {ClaimCandidateSql}
+        ORDER BY j.next_attempt_at, j.created_at, j.id
+        LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<KnowledgeExtractJobLease?> ClaimAsync(string workerId, TimeSpan lease, CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // 空队列不开事务：不加锁的存在性检查不承担正确性，领取仍由事务内的 FOR UPDATE OF j SKIP LOCKED 决定。
+        // 品牌已归档、或中断次数用尽的任务同样满足这段筛选条件，检查为真，照旧在下面的领取事务里记为失败。
+        await using (var probe = new MySqlCommand(ClaimProbeSql, connection))
+            if (Convert.ToInt64(await probe.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
+                return null;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Interlocked.Increment(ref claimTransactionsOpened);
         KnowledgeExtractJobLease? job = null;
         string? status = null;
         var siteActive = false;
         // LEFT JOIN：品牌已归档或已不存在的任务也要被选中，才能在下面记为失败；只锁任务行，不锁品牌行。
-        await using (var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.site_id), s.display_name, BIN_TO_UUID(j.requested_by),
-                   j.url, j.dimensions_json, j.attempt_count, j.status, s.status = 'active'
-            FROM brand_knowledge_extract_jobs j
-            LEFT JOIN sites s ON s.tenant_id=j.tenant_id AND s.id=j.site_id
-            WHERE (j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
-               OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6))
-            ORDER BY j.next_attempt_at, j.created_at, j.id
-            LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
-            """, connection, transaction))
+        await using (var command = new MySqlCommand(ClaimSql, connection, transaction))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             if (await reader.ReadAsync(cancellationToken))

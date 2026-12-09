@@ -197,6 +197,64 @@ public sealed class KnowledgeProductStoreSqlTests
         }
     }
 
+    // 空队列不开领取事务（第二批 W3）；有一条可领任务时领取结果与租约字段不变，只开一次领取事务。
+    [KnowledgeProductMySqlFact]
+    public async Task IdleParseClaimOpensNoTransactionAndOneJobIsClaimedInOne()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            Assert.True(await f.ScalarAsync(KnowledgeProductStore.ParseClaimProbeSql) == 0,
+                "知识库测试库内留有可领取的产品识别任务（可能是中断运行的残留），空队列断言失去意义。");
+            Assert.Null(await f.Store.ClaimParseJobAsync("knowledge-product-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Null(await f.Store.ClaimParseJobAsync("knowledge-product-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+            var product = await f.Store.CreateAsync(f.Tenant, f.Site, f.User, new KnowledgeProductWrite("空闲领取产品", "人工介绍"));
+            var job = await f.Store.EnqueueParseAsync(f.Tenant, f.Site, product.ProductId, f.User, new ProductParseRequest(ProductParseJobKind.Completion));
+            await f.MoveToQueueFrontAsync(job.JobId, order: 1);
+            var lease = await f.Store.ClaimParseJobAsync("knowledge-product-idle-test", TimeSpan.FromMinutes(2));
+
+            Assert.NotNull(lease);
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal((job.JobId, f.Tenant, f.Site, product.ProductId, 1, "knowledge-product-idle-test"),
+                (lease.JobId, lease.TenantId, lease.SiteId, lease.ProductId, lease.AttemptCount, lease.LeaseOwner));
+            Assert.Equal(1, await f.ScalarAsync("""
+                SELECT COUNT(*) FROM knowledge_product_parse_jobs
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@job) AND status='running' AND lease_owner=@owner
+                  AND attempt_count=1 AND lease_until > UTC_TIMESTAMP(6) AND started_at IS NOT NULL;
+                """, ("@tenant", f.Tenant.ToString()), ("@job", job.JobId.ToString()), ("@owner", "knowledge-product-idle-test")));
+        }
+        finally
+        {
+            await f.CleanupAsync();
+        }
+    }
+
+    // 过期且次数用尽的任务满足同一段筛选条件：检查为真、开一次领取事务，在事务里记为失败，领取返回空。
+    [KnowledgeProductMySqlFact]
+    public async Task ExpiredParseJobAtAttemptCapIsStillFailedBehindTheIdleCheck()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            var product = await f.Store.CreateAsync(f.Tenant, f.Site, f.User, new KnowledgeProductWrite("空闲检查重领上限产品", "人工介绍"));
+            var job = await f.Store.EnqueueParseAsync(f.Tenant, f.Site, product.ProductId, f.User, new ProductParseRequest(ProductParseJobKind.Completion));
+            await f.SimulateInterruptedRunsAsync(job.JobId, KnowledgeProductStore.MaxAttempts, order: 1);
+            await f.AssertOwnJobsSortFirstAsync();
+
+            Assert.Null(await f.Store.ClaimParseJobAsync("knowledge-product-idle-test", TimeSpan.FromMinutes(2)));
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            var failed = (await f.Store.GetJobAsync(f.Tenant, f.Site, product.ProductId, job.JobId))!;
+            Assert.Equal(("failed", "PRODUCT_PARSE_INTERRUPTED"), (failed.Status, failed.ErrorCode));
+            Assert.Equal(KnowledgeProductStatus.ParseFailed, (await f.Store.GetAsync(f.Tenant, f.Site, product.ProductId))!.Status);
+        }
+        finally
+        {
+            await f.CleanupAsync();
+        }
+    }
+
     private sealed class Fixture
     {
         private readonly string connectionString;

@@ -98,15 +98,27 @@ public sealed partial class AppCollectorPoolStore
                     last_reported_at = IF(@observed, @at, last_reported_at), android_version = COALESCE(@android, android_version), updated_at = @at
                 WHERE node_id = @node AND device_id = @device;
                 """, ct, values);
-            var flipped = Flag(row[3]) != online;
-            if (flipped || fromState != toState)
-            {
-                var kind = flipped ? (online ? "device_online" : "device_offline") : "device_state_changed";
-                await InsertEventAsync(c, t, new AppEvent(kind, NodeActor(nodeId), nodeId,
-                    Detail: new { deviceId = device, fromState, toState, since = AppAdminSql.Text(flipped ? row[4] : row[7]) }), ct);
-            }
+            await DeviceChangedEventAsync(c, t, nodeId, device, Flag(row[3]), online, fromState, toState,
+                AppAdminSql.Text(row[4]), AppAdminSql.Text(row[7]), ct);
         }
         return ignored;
+    }
+
+    /// <summary>
+    /// 已登记设备的状态变化事件，App 绑定上报与网页终端的在线心跳共用：在线状态翻转写 device_online / device_offline；在线状态不变而
+    /// 详细状态变化写 device_state_changed；两者都没变时不写。actor 是终端，detail 为 deviceId、fromState、toState 和 since
+    /// （变化之前那个状态开始的时间：翻转时取原在线状态的开始时间，否则取原详细状态的开始时间）。调用方只在设备行确实被这次观察更新时调用。
+    /// </summary>
+    /// <returns>是否写了事件。</returns>
+    internal static async Task<bool> DeviceChangedEventAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string device,
+        bool wasOnline, bool online, string? fromState, string? toState, string? onlineSince, string? stateSince, CancellationToken ct)
+    {
+        var flipped = wasOnline != online;
+        if (!flipped && fromState == toState) return false;
+        var kind = flipped ? (online ? "device_online" : "device_offline") : "device_state_changed";
+        await InsertEventAsync(c, t, new AppEvent(kind, NodeActor(nodeId), nodeId,
+            Detail: new { deviceId = device, fromState, toState, since = flipped ? onlineSince : stateSince }), ct);
+        return true;
     }
 
     /// <inheritdoc />
@@ -141,7 +153,7 @@ public sealed partial class AppCollectorPoolStore
             HAVING @state IS NULL OR device_state = @state
             ORDER BY COALESCE(n.display_name, n.node_id), n.node_id, d.device_id;
             """, cancellationToken, ("@node", nodeId), ("@state", state.HasValue ? AppContractNames.ToStorage(state.Value) : null),
-                ("@stale", appChannel?.Value.TerminalStaleSeconds ?? AppChannelOptions.DefaultTerminalStaleSeconds));
+                ("@stale", await TerminalStaleSecondsAsync(c, cancellationToken)));
         return rows.Select(row =>
         {
             var state = Enum.Parse<AppDeviceState>(row[3], true);

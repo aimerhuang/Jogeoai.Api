@@ -69,11 +69,12 @@ public static class SiteIconRules
     /// <summary>与两字母国家码组成公共后缀的二级标签（如 com.cn、co.id、gov.cn），用于可注册域名判断。</summary>
     private static readonly HashSet<string> SecondLevelSuffixLabels = new(StringComparer.Ordinal) { "com", "net", "org", "gov", "edu", "co", "ac" };
 
-    private static readonly Regex Comment = new("<!--.*?-->", RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex LinkTag = new("<link\\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
+    private static readonly Regex Comment = new("<!--.*?-->", RegexOptions.Singleline | RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
+    private static readonly Regex LinkTag = new("<link\\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled,
+        RegexTimeouts.MatchTimeout);
     private static readonly Regex Attribute = new(
         "([a-zA-Z_:][-a-zA-Z0-9_:.]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s\"'>]+))",
-        RegexOptions.Singleline | RegexOptions.Compiled);
+        RegexOptions.Singleline | RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
 
     /// <summary>
     /// 规范化并校验站点域名：小写、去掉末尾点、长度 ≤ 253、每段 1–63 个 <c>[a-z0-9-]</c> 且不以连字符开头结尾、至少两段；
@@ -188,40 +189,49 @@ public static class SiteIconRules
     /// 从首页 HTML 中解析 <c>&lt;link rel="icon" | "shortcut icon" | "apple-touch-icon"&gt;</c> 的 href，
     /// 相对 <paramref name="baseUri"/> 解析为绝对 http(s) 地址；丢弃 <c>data:</c> 与 SVG。
     /// 排序：显式 png/ico 的 icon（sizes 越接近 64 越靠前）→ 其他 icon → apple-touch-icon；最多返回 <paramref name="max"/> 个。
+    /// 解析超时（<see cref="RegexTimeouts.MatchTimeout"/>）时视为首页没有声明图标，返回空列表。
     /// </summary>
     public static IReadOnlyList<Uri> ParseIconLinks(string html, Uri baseUri, int max = MaxHtmlCandidates)
     {
         if (string.IsNullOrEmpty(html) || max <= 0) return [];
         var candidates = new List<(Uri Url, int Group, int Distance, int Order)>();
         var order = 0;
-        foreach (Match tag in LinkTag.Matches(Comment.Replace(html, " ")))
+        try
         {
-            var attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-            foreach (Match attribute in Attribute.Matches(tag.Value))
+            foreach (Match tag in LinkTag.Matches(Comment.Replace(html, " ")))
             {
-                var name = attribute.Groups[1].Value;
-                if (attributes.ContainsKey(name)) continue;
-                var raw = attribute.Groups[2].Success ? attribute.Groups[2].Value
-                    : attribute.Groups[3].Success ? attribute.Groups[3].Value : attribute.Groups[4].Value;
-                attributes[name] = WebUtility.HtmlDecode(raw).Trim();
+                var attributes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                foreach (Match attribute in Attribute.Matches(tag.Value))
+                {
+                    var name = attribute.Groups[1].Value;
+                    if (attributes.ContainsKey(name)) continue;
+                    var raw = attribute.Groups[2].Success ? attribute.Groups[2].Value
+                        : attribute.Groups[3].Success ? attribute.Groups[3].Value : attribute.Groups[4].Value;
+                    attributes[name] = WebUtility.HtmlDecode(raw).Trim();
+                }
+                if (!attributes.TryGetValue("rel", out var rel) || !attributes.TryGetValue("href", out var href) || href.Length == 0) continue;
+                var tokens = rel.ToLowerInvariant().Split((char[])[' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
+                var isIcon = tokens.Contains("icon");
+                var isApple = tokens.Contains("apple-touch-icon") || tokens.Contains("apple-touch-icon-precomposed");
+                if (!isIcon && !isApple) continue;
+                if (href.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+                    || href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!Uri.TryCreate(baseUri, href, out var url) || url.Scheme is not ("http" or "https")) continue;
+                var type = attributes.TryGetValue("type", out var typeValue) ? typeValue.ToLowerInvariant() : string.Empty;
+                var path = url.AbsolutePath.ToLowerInvariant();
+                if (type.Contains("svg", StringComparison.Ordinal) || path.EndsWith(".svg", StringComparison.Ordinal)
+                    || path.EndsWith(".svgz", StringComparison.Ordinal)) continue;
+                var explicitBitmap = type is "image/png" or "image/x-icon" or "image/vnd.microsoft.icon" or "image/ico" or "image/icon"
+                    || path.EndsWith(".png", StringComparison.Ordinal) || path.EndsWith(".ico", StringComparison.Ordinal);
+                var group = isIcon ? (explicitBitmap ? 0 : 1) : 2;
+                var size = attributes.TryGetValue("sizes", out var sizes) ? ClosestSize(sizes) : null;
+                candidates.Add((url, group, size is null ? 1000 : Math.Abs(size.Value - 64), order++));
             }
-            if (!attributes.TryGetValue("rel", out var rel) || !attributes.TryGetValue("href", out var href) || href.Length == 0) continue;
-            var tokens = rel.ToLowerInvariant().Split((char[])[' ', '\t', '\r', '\n', '\f'], StringSplitOptions.RemoveEmptyEntries);
-            var isIcon = tokens.Contains("icon");
-            var isApple = tokens.Contains("apple-touch-icon") || tokens.Contains("apple-touch-icon-precomposed");
-            if (!isIcon && !isApple) continue;
-            if (href.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
-                || href.StartsWith("javascript:", StringComparison.OrdinalIgnoreCase)) continue;
-            if (!Uri.TryCreate(baseUri, href, out var url) || url.Scheme is not ("http" or "https")) continue;
-            var type = attributes.TryGetValue("type", out var typeValue) ? typeValue.ToLowerInvariant() : string.Empty;
-            var path = url.AbsolutePath.ToLowerInvariant();
-            if (type.Contains("svg", StringComparison.Ordinal) || path.EndsWith(".svg", StringComparison.Ordinal)
-                || path.EndsWith(".svgz", StringComparison.Ordinal)) continue;
-            var explicitBitmap = type is "image/png" or "image/x-icon" or "image/vnd.microsoft.icon" or "image/ico" or "image/icon"
-                || path.EndsWith(".png", StringComparison.Ordinal) || path.EndsWith(".ico", StringComparison.Ordinal);
-            var group = isIcon ? (explicitBitmap ? 0 : 1) : 2;
-            var size = attributes.TryGetValue("sizes", out var sizes) ? ClosestSize(sizes) : null;
-            candidates.Add((url, group, size is null ? 1000 : Math.Abs(size.Value - 64), order++));
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Treat a page that cannot be parsed in time as declaring no icon; the fetcher falls back to /favicon.ico.
+            return [];
         }
         return candidates
             .OrderBy(candidate => candidate.Group).ThenBy(candidate => candidate.Distance).ThenBy(candidate => candidate.Order)

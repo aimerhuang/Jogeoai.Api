@@ -97,7 +97,11 @@ public sealed record AppActivationRequest(string? Code, string? InstallationId, 
 /// <param name="Token">新签发的终端凭证明文。</param>
 /// <param name="MaxDevices">模拟器配额。</param>
 /// <param name="ServerTime">服务器激活时刻（UTC，毫秒）。</param>
-public sealed record AppActivationResult(string NodeId, string Name, string Token, int MaxDevices, string ServerTime);
+public sealed record AppActivationResult(string NodeId, string Name, string Token, int MaxDevices, string ServerTime)
+{
+    /// <summary>当前的心跳间隔与网页探测间隔；未执行迁移 068 时为默认值 60 / 120。</summary>
+    public CollectorRuntimeIntervals Runtime { get; init; } = CollectorRuntimeIntervals.Default;
+}
 
 /// <summary>生成授权码的结果，仅本次显示明文。</summary>
 /// <param name="Id">授权码记录标识。</param>

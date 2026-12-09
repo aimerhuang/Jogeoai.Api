@@ -15,6 +15,13 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
 {
     private readonly AndroidWebQueueOptions options = config.Value;
 
+    /// <summary>
+    /// 设备与探测的新鲜度阈值，由运行参数（迁移 068，进程内缓存 30 秒）推算；默认参数或未迁移时两者都是 300 秒。
+    /// 缓存过期时用当前连接读取，不加锁。
+    /// </summary>
+    private async Task<AndroidWebFreshness> Freshness(MySqlConnection c, MySqlTransaction tx, CancellationToken ct)
+        => (await CollectorRuntimeSettingsStore.CurrentAsync(db, c, tx, ct)).WebFreshness;
+
     private async Task<T> WithSite<T>(Guid tenant, Guid site, bool write, CancellationToken ct,
         Func<MySqlConnection, MySqlTransaction, Task<T>> operation)
     {
@@ -36,7 +43,7 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
     public Task<AndroidWebAvailability> Availability(Guid tenant, Guid site, string[]? selection, int count, CancellationToken ct)
         => WithSite<AndroidWebAvailability>(tenant, site, false, ct, async (c, tx) =>
         {
-            var f = await Load(c, tx, tenant, ct, options);
+            var f = await Load(c, tx, tenant, ct, await Freshness(c, tx, ct), options);
             var hidden = await ModelVisibilityStore.ReadDisabledAsync(c, tx, ct);
             var enabledEntries = (await QueryRowsAsync(c, tx, """
                 SELECT DISTINCT e.platform_code FROM collector_platform_entries e
@@ -92,7 +99,7 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                 candidates?.Distinct(StringComparer.Ordinal).Count() != candidates?.Length ||
                 request.Mode == "qualification" && candidates?.Length != 1)
                 throw Invalid("路由模式或候选设备集合无效，单机验收需要一台指定设备。");
-            var f = await Load(c, tx, tenant, ct, options);
+            var f = await Load(c, tx, tenant, ct, await Freshness(c, tx, ct), options);
             var slots = f.Slots.Where(s => s.SiteId == site && s.Platform == platform).ToArray();
             if (candidates?.Any(id => slots.Count(s => s.Device == id) != 1) == true)
                 throw Invalid("候选设备必须在该品牌和平台有唯一的网页绑定。");
@@ -188,11 +195,13 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                 throw Invalid("验收需要两个不同的检查标识。");
             object[] args = [("@id",id.ToString()),("@tenant",tenant.ToString()),("@site",site.ToString()),
                 ("@short",input.ShortCheckId.ToString()),("@business",input.BusinessCheckId.ToString()),("@sources",input.RequireCompleteBusinessSources)];
+            // The qualification precondition is a recent probe of this binding: probe freshness, not device freshness.
             if (await QuerySingleAsync(c, tx, """
                 SELECT 1 FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@id) AND tenant_id=UUID_TO_BIN(@tenant)
-                 AND site_id=UUID_TO_BIN(@site) AND enabled AND session_state='ready' AND observed_at>=UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE
+                 AND site_id=UUID_TO_BIN(@site) AND enabled AND session_state='ready' AND observed_at>=UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND
                  AND contract_reviewed_at>UTC_TIMESTAMP(6)-INTERVAL 7 DAY FOR UPDATE
-                """, ct, args) is null) throw new CollectorStoreException("WEB_ANDROID_PROBE_REQUIRED", "请先确认本品牌绑定和最新探测。");
+                """, ct, [.. args, ("@probe_fresh", (await Freshness(c, tx, ct)).ProbeSeconds)]) is null)
+                throw new CollectorStoreException("WEB_ANDROID_PROBE_REQUIRED", "请先确认本品牌绑定和最新探测。");
             var evidence = await QuerySingleAsync(c, tx, """
                 SELECT COUNT(DISTINCT c.id), COUNT(DISTINCT c.prompt_id) FROM collector_android_web_bindings b
                 JOIN collector_android_web_attempts a ON a.binding_id=b.id AND a.contract_version=b.contract_version AND a.account_id=b.account_id

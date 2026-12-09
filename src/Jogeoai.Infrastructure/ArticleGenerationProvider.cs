@@ -44,9 +44,11 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
     ];
     private static readonly Regex DangerousMarkdown = new(
         "<\\s*(script|iframe|object|embed|form)\\b|javascript\\s*:|data\\s*:\\s*(text|image|application)/|<\\s*/?\\s*(system|user|assistant)\\b|on[a-z]+\\s*=|`{3,}",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly Regex SecretShape = new("(?:sk|rk)-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._~+/=-]{12,}",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
+    // English word count for the en-US length check.
+    private static readonly Regex EnglishWord = new(@"[\p{L}\p{N}]+", RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
 
     /// <inheritdoc />
     public string Provider => ArticleModelRules.LegacyProvider;
@@ -448,8 +450,7 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
         var title = payload.Title?.Trim() ?? string.Empty;
         var body = payload.BodyMarkdown?.Trim() ?? string.Empty;
         if (title.Length is < 1 or > 200 || body.Length == 0 || body.Length > 100_000
-            || DangerousMarkdown.IsMatch(title) || SecretShape.IsMatch(title)
-            || DangerousMarkdown.IsMatch(body) || SecretShape.IsMatch(body)
+            || HasUnsafeMarkup(title) || HasUnsafeMarkup(body)
             || body.Any(character => char.IsControl(character) && character is not ('\n' or '\r' or '\t'))
             || body.Contains("{{", StringComparison.Ordinal) || body.Contains("}}", StringComparison.Ordinal)
             || body.Contains("evidenceId", StringComparison.OrdinalIgnoreCase))
@@ -467,9 +468,9 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
         var uncertainties = (payload.Uncertainties ?? []).Where(item => !string.IsNullOrWhiteSpace(item))
             .Select(item => Limit(item.Trim(), 500)).Take(50).ToArray();
         var disclosure = Limit(payload.Disclosure?.Trim() ?? string.Empty, 2000);
-        if ((payload.Summary is not null && (DangerousMarkdown.IsMatch(payload.Summary) || SecretShape.IsMatch(payload.Summary)))
-            || (payload.SeoTitle is not null && (DangerousMarkdown.IsMatch(payload.SeoTitle) || SecretShape.IsMatch(payload.SeoTitle)))
-            || (payload.SeoDescription is not null && (DangerousMarkdown.IsMatch(payload.SeoDescription) || SecretShape.IsMatch(payload.SeoDescription))))
+        if ((payload.Summary is not null && HasUnsafeMarkup(payload.Summary))
+            || (payload.SeoTitle is not null && HasUnsafeMarkup(payload.SeoTitle))
+            || (payload.SeoDescription is not null && HasUnsafeMarkup(payload.SeoDescription)))
             throw new CollectorStoreException("ARTICLE_GENERATION_SCHEMA_INVALID", "模型返回的文章字段未通过安全校验。", 502);
         if (workItem.WithoutRag && (uncertainties.Length == 0 || disclosure.Length == 0))
             throw new CollectorStoreException("ARTICLE_GENERATION_UNVERIFIED", "未使用知识库时必须披露待核对项。", 502);
@@ -484,14 +485,19 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             workItem.PromptSnapshot.Length, rawResponse.Length);
     }
 
+    // Unsafe markup or a leaked secret; a check that times out counts as a hit.
+    private static bool HasUnsafeMarkup(string value)
+        => RegexGuard.IsMatchOrTimeout(DangerousMarkdown, value) || RegexGuard.IsMatchOrTimeout(SecretShape, value);
+
     // The tier range only guides the prompt. Reject only bodies so short that the model
     // evidently did not finish (empty, truncated or outline-only); longer is accepted.
     private static void ValidateLength(string body, string language, string profile, string strategy)
     {
         var normalizedLanguage = language.Trim();
         var minimum = ArticleWritingRules.MinimumAcceptableLength(language, profile, strategy);
+        // A word count that cannot finish in time (RegexGuard returns null) counts as 0, i.e. too short.
         var count = normalizedLanguage.Equals("en-US", StringComparison.OrdinalIgnoreCase)
-            ? Regex.Matches(body, @"[\p{L}\p{N}]+", RegexOptions.CultureInvariant).Count
+            ? RegexGuard.CountOrNull(EnglishWord, body) ?? 0
             : body.Count(c => !char.IsWhiteSpace(c));
         if (count < minimum)
             throw new CollectorStoreException("ARTICLE_GENERATION_LENGTH_INVALID", "模型返回的文章正文过短，可能未完整生成。", 502);
@@ -511,7 +517,8 @@ public sealed class ArticleGenerationProvider(IHttpClientFactory clients, IManag
             originalRequest = JsonSerializer.Deserialize<JsonElement>(original),
             // A malformed payload may put private text in keys or invalid values.
             // Safe field/type hints suffice for schema repair; do not echo that payload.
-            previousOutput = schemaIssue is null ? SecretShape.Replace(Sanitize(previousOutput, 100_000), "[redacted]") : null,
+            // Output whose redaction cannot finish in time is not echoed at all (RegexGuard returns null).
+            previousOutput = schemaIssue is null ? RegexGuard.ReplaceOrNull(SecretShape, Sanitize(previousOutput, 100_000), "[redacted]") : null,
         }, JsonOptions);
 
     private static void ValidateConfiguration(ArticleModelConfiguration configuration)

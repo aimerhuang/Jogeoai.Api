@@ -411,6 +411,35 @@ public sealed partial class ContentStore
         return await GetGenerationBatchAsync(tenantId, siteId, batchId, cancellationToken);
     }
 
+    // Claimable generation tasks, written once for the unlocked probe and the locked claim. Eligibility depends on the batch
+    // state and the held credit reservation, so both joins are part of the filter; GenerationClaimSql stays byte-identical
+    // to the claim literal before extraction (IdleClaimSqlTextTests).
+    internal const string GenerationClaimCandidateSql = """
+        FROM article_generation_tasks t
+        JOIN article_generation_batches b ON b.tenant_id=t.tenant_id AND b.id=t.batch_id
+        JOIN credit_reservations r ON r.tenant_id=t.tenant_id AND r.id=t.reservation_id AND r.status='held'
+        WHERE b.status IN ('queued','running')
+          AND ((t.status='pending' AND t.next_attempt_at<=UTC_TIMESTAMP(6)) OR (t.status='running' AND t.lease_until<UTC_TIMESTAMP(6)))
+        """;
+
+    internal const string GenerationClaimProbeSql = "SELECT EXISTS (SELECT 1 " + GenerationClaimCandidateSql + ");";
+
+    // Migration 040 adds the studio columns; they only extend the select list.
+    private const string GenerationStudioClaimColumns = ",t.pipeline,t.include_competitors,t.optimization_goal,BIN_TO_UUID(t.prompt_id)";
+
+    internal static string GenerationClaimSql(bool studioColumns) => $"""
+        SELECT BIN_TO_UUID(t.id),BIN_TO_UUID(t.batch_id),BIN_TO_UUID(t.article_id),BIN_TO_UUID(t.tenant_id),BIN_TO_UUID(t.site_id),BIN_TO_UUID(b.requested_by),
+               t.prompt_snapshot,t.target_snapshot,t.knowledge_selection_snapshot,t.context_snapshot,t.reference_snapshot,t.material_notes,t.language,t.strategy_key,t.length_profile,t.style,t.audience,t.keywords_json,t.extra_requirements,BIN_TO_UUID(t.context_id),t.context_snapshot_hash,t.without_rag,t.attempt_count,t.reservation_id
+               ,r.amount{(studioColumns ? GenerationStudioClaimColumns : string.Empty)}
+        {GenerationClaimCandidateSql}
+        ORDER BY t.created_at,t.id LIMIT 1 FOR UPDATE SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Generation claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<ArticleGenerationWorkItem?> ClaimGenerationTaskAsync(string workerId, TimeSpan lease,
         CancellationToken cancellationToken = default)
@@ -418,21 +447,14 @@ public sealed partial class ContentStore
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         // Migration 040 adds the studio columns.  Before it is applied the claim keeps reading only the
         // original columns, so the legacy wizard and Worker are unaffected by the deployment order.
-        var studioColumns = await ArticleStudioSchema.ExistsAsync(connection, cancellationToken)
-            ? ",t.pipeline,t.include_competitors,t.optimization_goal,BIN_TO_UUID(t.prompt_id)"
-            : string.Empty;
+        var studioColumns = await ArticleStudioSchema.ExistsAsync(connection, cancellationToken);
+        // An idle queue must not open a transaction. The unlocked probe uses the same joins and conditions (batch state and
+        // held credit reservation) as the claim and carries no correctness: FOR UPDATE SKIP LOCKED below still decides.
+        var probe = await RowAsync(connection, null, GenerationClaimProbeSql, cancellationToken);
+        if (probe is null || probe[0] == "0") return null;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var row = await RowAsync(connection, transaction, $"""
-            SELECT BIN_TO_UUID(t.id),BIN_TO_UUID(t.batch_id),BIN_TO_UUID(t.article_id),BIN_TO_UUID(t.tenant_id),BIN_TO_UUID(t.site_id),BIN_TO_UUID(b.requested_by),
-                   t.prompt_snapshot,t.target_snapshot,t.knowledge_selection_snapshot,t.context_snapshot,t.reference_snapshot,t.material_notes,t.language,t.strategy_key,t.length_profile,t.style,t.audience,t.keywords_json,t.extra_requirements,BIN_TO_UUID(t.context_id),t.context_snapshot_hash,t.without_rag,t.attempt_count,t.reservation_id
-                   ,r.amount{studioColumns}
-            FROM article_generation_tasks t
-            JOIN article_generation_batches b ON b.tenant_id=t.tenant_id AND b.id=t.batch_id
-            JOIN credit_reservations r ON r.tenant_id=t.tenant_id AND r.id=t.reservation_id AND r.status='held'
-            WHERE b.status IN ('queued','running')
-              AND ((t.status='pending' AND t.next_attempt_at<=UTC_TIMESTAMP(6)) OR (t.status='running' AND t.lease_until<UTC_TIMESTAMP(6)))
-            ORDER BY t.created_at,t.id LIMIT 1 FOR UPDATE SKIP LOCKED;
-            """, cancellationToken);
+        Interlocked.Increment(ref claimTransactionsOpened);
+        var row = await RowAsync(connection, transaction, GenerationClaimSql(studioColumns), cancellationToken);
         if (row is null) { await transaction.CommitAsync(cancellationToken); return null; }
         var attempt = int.Parse(row[22], CultureInfo.InvariantCulture) + 1;
         var until = DateTime.UtcNow.Add(lease);

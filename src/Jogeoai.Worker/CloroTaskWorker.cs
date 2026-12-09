@@ -17,6 +17,17 @@ public sealed class CloroTaskWorker(
     IOptions<CloroKeyPoolOptions> poolOptions) : BackgroundService
 {
     private readonly string workerId = $"cloro-{Environment.MachineName}-{Guid.NewGuid():N}";
+    // MinValue: the first loop after start recovers immediately.
+    private DateTimeOffset nextRecoveryAt = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Expired-lease recovery runs at most this often per worker instance (and on the first loop). The shortest lease is
+    /// Cloro's 90 s, so a recovered task waits at most 30 s longer than before.
+    /// </summary>
+    internal static readonly TimeSpan RecoveryInterval = TimeSpan.FromSeconds(30);
+
+    // Decides when recovery is due and drives the idle wait; tests replace it.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -25,11 +36,16 @@ public sealed class CloroTaskWorker(
         {
             try
             {
-                var recovered = await store.RecoverExpiredTasksAsync(AnswerProviderDefinition.Cloro.Provider, stoppingToken);
-                if (recovered > 0) logger.LogInformation("Recovered {Count} expired Cloro task leases.", recovered);
+                var now = Clock.GetUtcNow();
+                if (now >= nextRecoveryAt)
+                {
+                    var recovered = await store.RecoverExpiredTasksAsync(AnswerProviderDefinition.Cloro.Provider, stoppingToken);
+                    if (recovered > 0) logger.LogInformation("Recovered {Count} expired Cloro task leases.", recovered);
+                    nextRecoveryAt = now + RecoveryInterval;
+                }
                 var tasks = await store.LeaseTasksAsync(workerId, 10, 90, AnswerProviderDefinition.Cloro.Provider, stoppingToken);
                 foreach (var task in tasks) await ProcessAsync(task, stoppingToken);
-                if (tasks.Count == 0) await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                if (tasks.Count == 0) await Task.Delay(TimeSpan.FromSeconds(2), Clock, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
             catch (Exception exception)

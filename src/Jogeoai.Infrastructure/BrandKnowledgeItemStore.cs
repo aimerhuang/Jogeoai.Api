@@ -394,23 +394,47 @@ public sealed class BrandKnowledgeItemStore(MySqlDatabase database) : IBrandKnow
         return new ArticleProductRef(itemId, tenantId, siteId, reader.GetString(0), Guid.Parse(reader.GetString(1)));
     }
 
+    // Items due for sync, written once for the unlocked probe and the locked claim; SyncClaimSql stays byte-identical to the
+    // claim literal before extraction (IdleClaimSqlTextTests). An item whose dimension cannot be parsed passes the probe and
+    // is still returned as null by the claim, exactly as before.
+    internal const string SyncClaimCandidateSql = """
+        FROM brand_knowledge_items i
+        WHERE i.sync_status IN ('pending','failed') AND i.sync_next_at <= UTC_TIMESTAMP(6) AND i.sync_attempts < @max
+          AND (i.sync_lease_until IS NULL OR i.sync_lease_until < UTC_TIMESTAMP(6))
+        """;
+
+    internal const string SyncClaimProbeSql = "SELECT EXISTS (SELECT 1 " + SyncClaimCandidateSql + ");";
+
+    internal const string SyncClaimSql = $"""
+        SELECT BIN_TO_UUID(i.id), BIN_TO_UUID(i.tenant_id), BIN_TO_UUID(i.site_id), i.dimension, i.title, i.content, i.source_url,
+               i.content_version, i.synced_version, BIN_TO_UUID(i.knowledge_document_id), i.deleted_at IS NOT NULL, i.sync_attempts
+        {SyncClaimCandidateSql}
+        ORDER BY i.sync_next_at, i.id
+        LIMIT 1 FOR UPDATE SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Sync claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<BrandKnowledgeSyncLease?> ClaimSyncAsync(string workerId, TimeSpan lease, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(workerId);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // 空队列不开事务：不加锁的存在性检查不承担正确性，领取仍由事务内的 FOR UPDATE SKIP LOCKED 决定。
+        await using (var probe = new MySqlCommand(SyncClaimProbeSql, connection))
+        {
+            probe.Parameters.AddWithValue("@max", MaxSyncAttempts);
+            if (Convert.ToInt64(await probe.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
+                return null;
+        }
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Interlocked.Increment(ref claimTransactionsOpened);
         BrandKnowledgeSyncLease? claimed = null;
-        await using (var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(i.id), BIN_TO_UUID(i.tenant_id), BIN_TO_UUID(i.site_id), i.dimension, i.title, i.content, i.source_url,
-                   i.content_version, i.synced_version, BIN_TO_UUID(i.knowledge_document_id), i.deleted_at IS NOT NULL, i.sync_attempts
-            FROM brand_knowledge_items i
-            WHERE i.sync_status IN ('pending','failed') AND i.sync_next_at <= UTC_TIMESTAMP(6) AND i.sync_attempts < @max
-              AND (i.sync_lease_until IS NULL OR i.sync_lease_until < UTC_TIMESTAMP(6))
-            ORDER BY i.sync_next_at, i.id
-            LIMIT 1 FOR UPDATE SKIP LOCKED;
-            """, connection, transaction))
+        await using (var command = new MySqlCommand(SyncClaimSql, connection, transaction))
         {
             command.Parameters.AddWithValue("@max", MaxSyncAttempts);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);

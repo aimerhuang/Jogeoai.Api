@@ -1,0 +1,580 @@
+# analysis_events rows=6
+## check_analysis (release_id, check_id, tenant_id, site_id, status, configuration_missing) rows=6
+release:site:A:v1	check:C1-en	tenant:A	site:A	completed	False
+release:site:A:v1	check:C2-zh	tenant:A	site:A	completed	False
+release:site:A:v1	check:C3-long	tenant:A	site:A	completed	False
+release:site:A:v1	check:C4-collector	tenant:A	site:A	completed	False
+release:site:A:v1	check:C5-empty	tenant:A	site:A	completed	False
+release:site:B:v1	check:C6-missing-config	tenant:B	site:B	completed	True
+## check_subject_presence (release_id, check_id, subject_id, subject_type, first_offset) rows=9
+release:site:A:v1	check:C1-en	site:A	brand	0
+release:site:A:v1	check:C1-en	subject:Beta	competitor	23
+release:site:A:v1	check:C1-en	subject:优联	competitor	45
+release:site:A:v1	check:C2-zh	site:A	brand	2
+release:site:A:v1	check:C2-zh	subject:Beta	competitor	6
+release:site:A:v1	check:C2-zh	subject:优联	competitor	9
+release:site:A:v1	check:C3-long	site:A	brand	0
+release:site:A:v1	check:C3-long	subject:Beta	competitor	124
+release:site:A:v1	check:C4-collector	site:A	brand	7
+## mention_evidence (release_id, check_id, subject_id, subject_type, matched_text, snippet, match_basis, offset_start, offset_end, extractor_version, subject_config_version) rows=16
+release:site:A:v1	check:C1-en	site:A	brand	Acme	Acme is a strong pick. Beta follows closely;	name	0	4	mention-v2	3
+release:site:A:v1	check:C1-en	site:A	brand	Acme	st for details. Many teams still choose Acme, and Beta's pricing page compares both.	name	137	141	mention-v2	3
+release:site:A:v1	check:C1-en	site:A	brand	acme.test	ws closely; 优联 is popular in China. See acme.test or www.beta.test for details. Many team	additional_domain	73	82	mention-v2	3
+release:site:A:v1	check:C1-en	subject:Beta	competitor	Beta	Acme is a strong pick. Beta follows closely; 优联 is popular in China	name	23	27	mention-v2	3
+release:site:A:v1	check:C1-en	subject:Beta	competitor	Beta	ails. Many teams still choose Acme, and Beta's pricing page compares both.	name	147	151	mention-v2	3
+release:site:A:v1	check:C1-en	subject:Beta	competitor	www.beta.test	联 is popular in China. See acme.test or www.beta.test for details. Many teams still choose Ac	domain	86	99	mention-v2	3
+release:site:A:v1	check:C1-en	subject:优联	competitor	优联	is a strong pick. Beta follows closely; 优联 is popular in China. See acme.test or w	name	45	47	mention-v2	3
+release:site:A:v1	check:C2-zh	site:A	brand	www.acme.test	推荐艾克美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 beta.test。	additional_domain	17	30	mention-v2	3
+release:site:A:v1	check:C2-zh	site:A	brand	艾克美	推荐艾克美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 b	alias	2	5	mention-v2	3
+release:site:A:v1	check:C2-zh	subject:Beta	competitor	beta.test	美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 beta.test。	domain	44	53	mention-v2	3
+release:site:A:v1	check:C2-zh	subject:Beta	competitor	贝塔	推荐艾克美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 beta	alias	6	8	mention-v2	3
+release:site:A:v1	check:C2-zh	subject:Beta	competitor	贝塔	推荐艾克美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 beta.test。	alias	37	39	mention-v2	3
+release:site:A:v1	check:C2-zh	subject:优联	competitor	优联	推荐艾克美和贝塔，优联也很好。访问www.acme.test获取更多信息，贝塔的官网是 beta.te	name	9	11	mention-v2	3
+release:site:A:v1	check:C3-long	site:A	brand	Acme	Acme........................................	name	0	4	mention-v2	3
+release:site:A:v1	check:C3-long	subject:Beta	competitor	Beta	........................................Beta	name	124	128	mention-v2	3
+release:site:A:v1	check:C4-collector	site:A	brand	艾克美	豆包的回答提到艾克美。	alias	7	10	mention-v2	3
+## check_query_events (release_id, check_id, query_hash, query_key, original_query, first_position, included, exclusion_reason, normalization_version) rows=11
+release:site:A:v1	check:C1-en	834b41ccfd6d02eb9b86eb1c32bc61086762377d275c83beab0d6dd1faf45db7	BEST TOOLS FOR TEAMS	best tools for teams	1	False	same_as_prompt	query-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	ACME VS BETA PRICING 2026	acme vs beta pricing 2026	5	True	NULL	query-v1
+release:site:A:v1	check:C1-en	e2f79e5b60330bba4c289962231b6ba2957d0b14e7deb3110417003c79dea635	N/A	N/A	4	False	unavailable_sentinel	query-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	TOOL COMPARISON FOR REMOTE TEAMS	tool comparison for remote teams	2	True	NULL	query-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	最好的团队协作工具 2026	最好的团队协作工具 2026	2	True	NULL	query-v1
+release:site:A:v1	check:C2-zh	6423aa7a41135ba5b93022f20a4a2ff572fe916b185b40486b45811ddf634025	团队协作工具推荐	团队协作工具推荐	1	False	same_as_prompt	query-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	协作 软件 对比 ACME	协作 软件 对比 Acme	3	True	NULL	query-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ACME ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ W001 W002 W003 W004 W005 W006 W007 W008 W009 W010 W011 W012 W013 W014 W015 W016 W017 W018 W019 W020 W021 W022 W023 W024 W025 W026 W027 W028 W029 W030 W031 W032 W033 W034 W035 W036 W037 W038 W039 W040 W041 W042 W043 W044 W045 W046 W047 W048 W049 W050 W051 W052 W053 W054 W055 W056 W057 W058 W059 W060 W061 W062 W063 W064 W065 W066 W067 W068 W069 W070 W071 W072 W073 W074 W075 W076 W077 W078 W079 W080 W081 W082 W083 W084 W085 W086 W087 W088 W089 W090 W091 W092 W093 W094 W095 W096 W097 W098 W099 W100 W101 W102 W103 W104 W105 W106 W107 W108 W109 W110 W111 W112 W113 W114 W115 W116 W117 W118 W119 W120 W121 W122 W123 W124 W125 W126 W127 W128 W129 W130 W131 W132 W133 W134 W135 W136 W137 W138 W139 W140 W141 W142 W143 W144 W145 W146 W147 W148 W149 W150 W151 W152 W153 W154 W155 W156 W157 W158 W159 W160 W161 W162 W163 W164 W165 W166 W167 W168 W169 W170 W171 W172 W173 W174 W175 W176 W177 W178 W179 W180 W181 W182 W183 W184 W185 W186 W187 W188 W189 W190 W191 W192 W193 W194 W195 W196 W197 W198 W199 W200 W201 W202 W203 W204 W205 W206 W207 W208 W209 W210 W211 W212 W213 W214 W215 W216 W217 W218 W219 W220 W221 W222 W223 W224 W225 W226 W227 W228 W229 W230 W231 W232 W233 W234 W235 W236 W237 W238 W239 W240 W241 W242 W243 W244 W245 W246 W247 W248 W249 W250 W251 W252 W253 W254 W255 W256 W257 W258 W259 W260 W261 W262 W263 W264 W265 W266 W267 W268 W269 W270 W271 W272 W273 W274 W275 W276 W277 W278 W279 W280 W281 W282 W283 W284 W285 W286 W287 W288 W289 W290 W291 W292 W293 W294 W295 W296 W297 W298 W299 W300 W301 W302 W303 W304 W305 W306 W307 W308 W309 W310 W311 W312 W313 W314 W315 W316 W317 W318 W319 W320 W321 W322 W323 W324 W325 W326 W327 W328 W329 W330 W331 W332 W333 W334 W335 W336 W337 W338 W339 W340 W341 W342 W343 W344 W345 W346 W347 W348 W3	Acme zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz w001 w002 w003 w004 w005 w006 w007 w008 w009 w010 w011 w012 w013 w014 w015 w016 w017 w018 w019 w020 w021 w022 w023 w024 w025 w026 w027 w028 w029 w030 w031 w032 w033 w034 w035 w036 w037 w038 w039 w040 w041 w042 w043 w044 w045 w046 w047 w048 w049 w050 w051 w052 w053 w054 w055 w056 w057 w058 w059 w060 w061 w062 w063 w064 w065 w066 w067 w068 w069 w070 w071 w072 w073 w074 w075 w076 w077 w078 w079 w080 w081 w082 w083 w084 w085 w086 w087 w088 w089 w090 w091 w092 w093 w094 w095 w096 w097 w098 w099 w100 w101 w102 w103 w104 w105 w106 w107 w108 w109 w110 w111 w112 w113 w114 w115 w116 w117 w118 w119 w120 w121 w122 w123 w124 w125 w126 w127 w128 w129 w130 w131 w132 w133 w134 w135 w136 w137 w138 w139 w140 w141 w142 w143 w144 w145 w146 w147 w148 w149 w150 w151 w152 w153 w154 w155 w156 w157 w158 w159 w160 w161 w162 w163 w164 w165 w166 w167 w168 w169 w170 w171 w172 w173 w174 w175 w176 w177 w178 w179 w180 w181 w182 w183 w184 w185 w186 w187 w188 w189 w190 w191 w192 w193 w194 w195 w196 w197 w198 w199 w200 w201 w202 w203 w204 w205 w206 w207 w208 w209 w210 w211 w212 w213 w214 w215 w216 w217 w218 w219 w220 w221 w222 w223 w224 w225 w226 w227 w228 w229 w230 w231 w232 w233 w234 w235 w236 w237 w238 w239 w240 w241 w242 w243 w244 w245 w246 w247 w248 w249 w250 w251 w252 w253 w254 w255 w256 w257 w258 w259 w260 w261 w262 w263 w264 w265 w266 w267 w268 w269 w270 w271 w272 w273 w274 w275 w276 w277 w278 w279 w280 w281 w282 w283 w284 w285 w286 w287 w288 w289 w290 w291 w292 w293 w294 w295 w296 w297 w298 w299 w300 w301 w302 w303 w304 w305 w306 w307 w308 w309 w310 w311 w312 w313 w314 w315 w316 w317 w318 w319 w320 w321 w322 w323 w324 w325 w326 w327 w328 w329 w330 w331 w332 w333 w334 w335 w336 w337 w338 w339 w340 w341 w342 w343 w344 w345 w346 w347 w348 w3	1	True	NULL	query-v1
+release:site:A:v1	check:C3-long	834b41ccfd6d02eb9b86eb1c32bc61086762377d275c83beab0d6dd1faf45db7	BEST TOOLS FOR TEAMS	best tools for teams	2	False	same_as_prompt	query-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	豆包 搜索 协作工具	豆包 搜索 协作工具	1	True	NULL	query-v1
+release:site:B:v1	check:C6-missing-config	9cf9e9897470ae8a63cd71bb20971cf85968cf69c76e8605b0b11d873b3b8f2d	GAMMA TOOLS COMPARED	gamma tools compared	1	True	NULL	query-v1
+## query_term_facts (release_id, check_id, query_hash, term_hash, term, relation, tokenizer_version) rows=491
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	158a323a7ba44870f23d96f1516dd70aa48e9a72db4ebb026b0a89e212a208ab	2026	added	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	16b7940e30c20d40fbf33678ab8eba9d289148d7932dd3fa8c6d92cdf9947b17	BEST	removed	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	48b484e1202f016bb614a4af2fd53c1283f57be2f25abe8b7775988602d5f97d	TOOLS	removed	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	639181fd63cbad6e274ecd205b79f5c3e7c11971cac617ee8bddcac6e79b20e7	BETA	added	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	8db1a2e199a2464612e8cca8094efd9375149b55674e03e7763f957bde5ea3ac	VS	added	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	a3b0e8567eae36d870af4bdc07ef25d36567004354729d8178ab90a5aeeab93d	TEAMS	removed	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	a8308e8e2e4b73307d860de2effdc675fa122f64c2095e7974d8ef804b9d3b70	ACME	added	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	c1f8db4b1c91223e4435521f485d5b97e47bc8b547ce3141c9bba343144f7d3a	PRICING	added	term-v1
+release:site:A:v1	check:C1-en	c9d0ec750c67e1fad7a6837ac1fc37031e23d31cb4478a93cfcae0a013a21429	e8150c40ae29372dabb70316675db4e855ed6c4f4d879c8d43573a65d94dd78b	FOR	removed	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	16b7940e30c20d40fbf33678ab8eba9d289148d7932dd3fa8c6d92cdf9947b17	BEST	removed	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	2131cd6371005fcc97970ed7f9f16fa5dcee10496951f4a909f01b0fb5855297	REMOTE	added	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	2aacbc3e5199866197ae33305e6a947cccd20c106bdb1ae341499166e2eb4da7	COMPARISON	added	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	48b484e1202f016bb614a4af2fd53c1283f57be2f25abe8b7775988602d5f97d	TOOLS	removed	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	91b097d7d4c6a45d9fbe081e0deda6905bb714203eda4271fd81d670be0b7485	TOOL	added	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	a3b0e8567eae36d870af4bdc07ef25d36567004354729d8178ab90a5aeeab93d	TEAMS	retained	term-v1
+release:site:A:v1	check:C1-en	eed4dcbb69137221bb3332c7d750588dafaeacadb709705ed540b918b76a2892	e8150c40ae29372dabb70316675db4e855ed6c4f4d879c8d43573a65d94dd78b	FOR	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	010d2dd940a42e942bf58f0b00a9b39ed791cd54861fb63332cd34d4d49ced46	队	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	041e0910b5cc4e44cbbf55e8c3787537158c4e10526297a26f8dece1cf21dd5a	最好	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	0b301faf8ede92a2fae8b270a6801798d0a163a84dff63b9a9fc2a8151c69dfc	团	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	1452deafc6d96546b7ab40acde3d93027b476b3609202fef2ffc875644ada8f6	推荐	removed	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	150617a89b449d773c44294572c8fed128a02daefb0284b8f0a15b361d8855a9	最	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	158a323a7ba44870f23d96f1516dd70aa48e9a72db4ebb026b0a89e212a208ab	2026	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	19bf536853e2e78a427a7c3ae2bdf90d42667eef58067cfd7b86c01adcd037ab	协作	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	4be4f38702242a0b31226a6f51b4cb017443815b3ab96fd18a68890ac9e94892	的团	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	536edaf7cdd1aebb542d0245c0819ac4e67222bd60690d4c2b796431dd2ff551	好的	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	5ca6730d441522017552bf309fcddbed161b77440dc3a11d9945788d802afdb3	工具	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	5ddf67f00b685d13f19435ca23a445fee180298982f2ae67da10f87a9f6be1a7	队协	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	7bf924a7ac60fd012b245e92b3c3c983b79a226bda7cba8ad4ae74698fc403e9	具推	removed	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	7e92752bff47baf33b978c0a89250f13f52d6708e78a547503c7b4ddcdeb16ca	推	removed	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	7ff9df9923a86fd93571b4f8a7006765c87929a626901c07a5555b43f2ad6810	作	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	8af2350cfd65805bd50b6813ab70f85f1d71d94ad39f9d8915176d7a33168f8b	的	added	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	acdf17f4e9c43ea0a24a172a5781935e75d53286f3fbbd096e6f80dd8b10a60e	团队	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	bb6a90660bf98c4df4508da7b222d59c8eb711362f563fdf3f23fdd895576479	工	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	c3d7c8b39abe3836be0a173a3542e133c06eb5a1c95e75dd07070ce3bfb97d8f	协	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	d4eb6fd5c879e5669b5b8ad44de301a9c0fba00e550583814577b3a079652da7	荐	removed	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	ee33ff9c5f1da5ed35a1e1c9c5985ff2de9682ad8205f2afe97e817b99fd4624	作工	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	f2cb95fe3372c26b33a2ec7b7db536a4533b67a56616edf5266c2484ac6c5892	具	retained	term-v1
+release:site:A:v1	check:C2-zh	45ba5a3328a6c4a2bd9d5e21294f4b4ed5015cdc8e0d62f0ca7d56042474d702	f867f34178594f891eb70a4260f62b1d9289cfa60394f9fee1cbbe4a8b4bf436	好	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	010d2dd940a42e942bf58f0b00a9b39ed791cd54861fb63332cd34d4d49ced46	队	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	0b301faf8ede92a2fae8b270a6801798d0a163a84dff63b9a9fc2a8151c69dfc	团	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	1452deafc6d96546b7ab40acde3d93027b476b3609202fef2ffc875644ada8f6	推荐	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	19bf536853e2e78a427a7c3ae2bdf90d42667eef58067cfd7b86c01adcd037ab	协作	retained	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	5ca6730d441522017552bf309fcddbed161b77440dc3a11d9945788d802afdb3	工具	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	5ddf67f00b685d13f19435ca23a445fee180298982f2ae67da10f87a9f6be1a7	队协	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	74570c72706a38b1dcaef58d6236a48457feee467acf65acae3604fa64c02a89	对	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	7bf924a7ac60fd012b245e92b3c3c983b79a226bda7cba8ad4ae74698fc403e9	具推	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	7c00255577088ec97073b119d89568137dd45b0ae2a515aaefc6eef4523d1865	件	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	7e92752bff47baf33b978c0a89250f13f52d6708e78a547503c7b4ddcdeb16ca	推	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	7ff9df9923a86fd93571b4f8a7006765c87929a626901c07a5555b43f2ad6810	作	retained	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	960ee891fbcd2ad5d41b0e26dc798328f5134d996c9007e522275d1e7dc28f5f	软	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	a8308e8e2e4b73307d860de2effdc675fa122f64c2095e7974d8ef804b9d3b70	ACME	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	ab158a8483c3b86ea459a25c1850b91d650ffc0024d39fe2bc26d7e07940ed63	比	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	acdf17f4e9c43ea0a24a172a5781935e75d53286f3fbbd096e6f80dd8b10a60e	团队	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	bb6a90660bf98c4df4508da7b222d59c8eb711362f563fdf3f23fdd895576479	工	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	bc4b2dbbb77b9e5b49ef77feed2025092523a3ffcd6d458865cde64d1fbfac95	对比	added	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	c3d7c8b39abe3836be0a173a3542e133c06eb5a1c95e75dd07070ce3bfb97d8f	协	retained	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	d4eb6fd5c879e5669b5b8ad44de301a9c0fba00e550583814577b3a079652da7	荐	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	ee33ff9c5f1da5ed35a1e1c9c5985ff2de9682ad8205f2afe97e817b99fd4624	作工	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	f2cb95fe3372c26b33a2ec7b7db536a4533b67a56616edf5266c2484ac6c5892	具	removed	term-v1
+release:site:A:v1	check:C2-zh	8c8e1684513689108669f6086e88e9547a7c437ebe6d168c0204e494377262cd	fa3d7d159a1383b2959b2f3600fd40aab98c5cc48028c1aff801ee75735ec44d	软件	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	00acd7563396a573025e5bda8b7c52fe0765fdf1a73b5842acef31e1bba769c8	W136	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	010bf55a9fa47e8ff304210cf840cfcd05f1566a942f19096eee2c709fc475fa	W230	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0138dc1a57e5c8b6c0abe077cf3ff0a1b9d3f9258ba8803b89c91bd168eb7394	W351	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	019e24df34646a84323304183b4fb0f0b601ed224f5fed8f41300099857d205c	W257	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	02b33319ee29b5af0915088e671b851dc9b1b5564a9c681e8de1cd474d193638	W272	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	02bf792c6350987a9223ff1a70843d53cc0ad8a044e3289b7a5fe7a66580870c	W163	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	037dc94acaadea4276bb65f55899a48c69a8e2aa785dab493e222f9140724396	W072	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	03f8964ccc1648db9ebd3b717217c2b24ccb916d63b3190aec64b21dbf683401	W236	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	041efabda6ce417f2f9b16206a9ed8fb3ce52aca19ee4e69a56f9fcfb89cd3ba	W322	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	04dba9eacd1074203106c9d3a9865de6a853d197ac40753f488dcd489f48c526	W305	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	05af1de78b8102d5f631a0bdb1726a3fc7053d2abc8b9274daa102305c22980b	W386	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	05e7826b8a703fae6273ab0f950de3c92cffb6fa95f5c0eb64780d81fe69dd3a	W117	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	05e7ac530e6bfe3aefb49fc2b57ce6cc7a3c637aec23e644a19f39eecfdac3ba	W188	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	07173f82d74d37c27ca201a7ed8625f311ac6b5d9f71dd850f76ed573521a067	W126	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	07466b11b7884dd3e2edeff0adc3f7fb86de75a0315e766ca87a6547b2438485	W037	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	080dfb80837860610eb4ab0b4254721b551661088db2237a44efd99b12b3d788	W179	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0867f5ed99f0b5b0c1147f0b27f245f48e4630cd0f877775ee1e371ef1fe91d0	W239	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	087aaeec562de3ccb236d97ebf61ab730e1037f0b41303fd8f14317150905a36	W294	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	08ee0cea2d03343269ce3cd2363202a45843b5112fa3a6c706971306d6559ecb	W146	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0922f172f7bd6a550ef529982a5600d219d4ac864995b8422c85dcc497331c1a	W210	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	093a8410c22654dfcf6e1aed16ae2ccf29d8e14106d15c510dd3b8c5f2c6c868	W366	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0974735be56d96569391e149e4f773270b54509b23317511a05c56a21f8a37cb	W247	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	09767024b2afd5075b323ba95ea03cf17fe731b18131810204998ad9c259f0dd	W121	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	09e14bfc80da9bebef5867877262060650bde39e8cf4e382604a3d098e337182	W266	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0a188bc54422dedaf0ec052588ccc24984758049e288843c7648f8b09e251dff	W024	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0a93170f723c8f34915dd5707d8200f2e896c9e9eeb2ea38d242a95dac3818fd	W367	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0c8e5dcacf8bf4d76ef4bb0e1dbf5d899e6f1c28b1b3cc319185e7f49b2eb5d2	W340	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0d1ac098aba69b982352dafba32f9876e8d57fd7ca1f838174c07f208e036f12	W289	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0d5cca1643d7d4bc3f343b60241cfff515aca5eb81f4007835a9b6974f3b0e04	W224	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0d67951a640151d46f752966008e4e66d1534b652dad2dac205f76e5f07e5762	W093	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0eb8d00692c46a9d0b23b821736f936704bfcca26afabb7b4de7b4428687c41d	W209	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	0ffd9ab6be99cbcaa87b385ab8ca3f30787641a41b24f4add7a7f5297d5516a4	W296	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	12efa3b9a563e17757bd93840f2f395afd364c347393ca9ded1158767545155e	W009	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	13a9160227b4ef551decfcfaa156f5faf089138cdc0f333e05cd4e2b530a7cec	W283	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	13f9f610d344b54ec721b7cc2b1f5842d5076d5191490d3f4da99c148295e0cd	W398	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	140a0d3a4d4329ab494dfb76d3bcb1ea3ad9e0803ecf87bfe8d236337d21f34e	W187	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	15a8e57ef390c52112509fbd9dd8622cef62f4b5a6e37deffc5951b036b7b359	W202	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	163b76837982c20361aa9ef800a024f579e9036d2e5b80a4b4dc571ac6764598	W252	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1667137d4ae9546d4d5b4bec0965b954cd1573f8a764b0881e146d7aff0750fe	W339	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	16858e5b867adac5022fe4a293c6d133d2e83ef0d96d722bbb18cd677606cbcb	W112	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	16b7940e30c20d40fbf33678ab8eba9d289148d7932dd3fa8c6d92cdf9947b17	BEST	removed	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	16c2177f7607484bdea0831bf0a5f6881c9e34a5df330cec454336d197f3e358	W199	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1722451ebc7782f4d0fb65adf16bbb0ff08fdf9b2f2ade1644a946c3d4f93a39	W241	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	177cce2ea37c80d2d8fd2847f45de3b18403032f7a99a8ec02101a4d008f80a6	W062	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	18132fc10f44e5708aed8e8a5d452beafa7d81e6fd4ff8629efb4b4eb65b9fcd	W284	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	18e4e1bfd38ee02b3888575a8542071db97a461764600cca5c0bb854cc66ec94	W055	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1997b926c31159f9bea5a553ef719d22b5c4464ffb6a394266ad83b2e487280f	W106	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1a1a14dadf6c4ee4bbea6e645cec67dbc3ee948630f04a8a9f840fccaeff27e3	W350	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1b38c61433209b17462b5996f277f19166f33896b52c488f23bcee0f1b345e32	W035	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1b45e2e381c33d2d65534e55ace3c7e624cc118d03fe09628895b5cf627de68d	W333	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1bf373858f1bd6e7b8f852048355425814637f9b8e4e94f044ef2431cf5682a0	W057	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1c4ca809e5ab9d2d29a74bc0b1050ee8f7cf471c67a764a3d6fc47fc1ae6c1e4	W141	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	1c6bf61d3600436fa7d3b316eeea3c102d52368517dd804d2897a0377908070f	W347	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2000e24d9bcd302e90be5daa6bf9d061e687f575a5224daacdf58ab8c142d315	W315	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	205245c14de4feaa7fc630f14bfb293825c4102f759e17eedfa23842d3de2538	W023	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	21571d109180adb542393b77584396464dacba2f80d493b25b25efe24223cea6	W096	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	23082c608ca6fc9288c1f765b2efd463b6fc782c630bfd495a3e8041b689048c	W128	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	23aa185948d88e83b0b8bcd9b445a2d14ae4a634923ebea9f6363159e122038d	W140	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	23ec26e56bcd0d246b9601bb87f03dd9cb2e9b781618513687ac8c45f7212f0e	W248	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	245cb832d8604f827a00cbb70ea656640d949e8d9b2f3762ade7a8d97d620108	W245	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	24a452db57cac312b0b70a9245a09f94d0cdc203a35710a741ab9044a1727536	W233	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	25bcaf5eb03b7a418c07cace865f3e0737f1d18d15dd9254254179326b345b09	W276	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	26108ec5fcd55f58107f89437e5d241c637f888e1a84f17d7a2a8e8f19d0754f	W192	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2673cd7f92de24995688cab7dba116da2138fef1d0adcc3f6d228d7843150d73	W219	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	26fa83f1c84751622e6c409fe4933d774e996ef0207b211896c5cc0282fbf8ff	W201	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	27fd504a4d534769a76e0d1d17d001313fd35d6e7ff6e6d66141bce93bed2205	W049	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	29bb5d6c56207b5e28dce3af0f27cb52ae6802b7bb9c0ac51ad8573adad170cd	W100	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2a5bebb41397477219471afa48660c144c3f25f317940cfcfbbd19e018231b8c	W045	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2af071d377a564cb7324c7edaa8b70982da9f2766614608c1c9facba1519e954	W131	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2af206548995c0ce405fecae76e1bcb08f6b57ad890558735b91642897f61a82	W047	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2b0b3342caade263fdb1e4a5cdbe6dcaa996d99c0fac459d52f2b45370a959f4	W021	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2b20b87e18aa2688f8c79c64774034ed377f154853e7ce480e5afdde6ec5c66a	W292	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2b71d1bf232e63602d7f9cf2ee0cabc8b3dc95abe6c42cb9daa6fbaa4a467a19	W017	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2d18d8a0f356df444dc19f23357bdee19aa884a8563e73984b4933541b6348eb	W120	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2d419cc67db5b1793fe284393ea4214fd0780c4062499848b25f6883a4098ee1	W259	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2e217b2e886243e008165746827639d5150178409d5efbe54f48d4685510d7b4	W223	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2e83a93ffeab4497457f1d3c960250d2532abfc885239ce0d1952fc9b853434b	W019	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	2f53fe5c128110e9320f286b72ace5d5b4984f6629f5a750eabf1fcb9903e19b	W309	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	302302154fdeb64017a58d06d6aaee2374c595e1fecb4d47e37d09d7cd13ca3e	W018	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	30c3d9b16f3591ab82d4042474a1146965d7aa7a83aa71d13db5eb710b65656b	W022	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3148a1b5164ebb773a47186b93be221707a2e0c4b4d489535962cdf3659d1f3b	W157	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	335a285e1d9f56a4b80dbb30b014c3a24238e41609667e69e004c717929c114a	W056	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	33abcb91b5a0685b0813adcdebacfe483e4a2f7da14e774f6d629b27a04eee98	W041	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	33dd9488551bfc6bf32e6aaa1ba6e97c0605e310a45a45e1f62b2c03b084af0a	W313	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	352101600fb7c9f757dcc422d14015853a0e8e7c1696287f902b7e83fb3c40ad	W220	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3739d079146d4e876d5d4f050fbfec7a60347dd3641c09778856a90864ccc064	W102	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	37a6f593f7aab6a4c6590bbed4c41284b5d8cf7e6d6c044f7aa8490fa9a2ceb6	W054	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	37d782e9ff13178c2f494b1dc3a0583b7fa079878da83ebcadbc06ca3a0d9c77	W330	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	37fd9f6ae84f623cb9b4e16f85ea401300c298532bbe0a5bb354a094c9c8f8f7	W185	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	394bd1e783646020293b28aebc58c28ac8bf4a362d420e235aa3f350cf2cb28a	W116	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	39702a6a4c4c930c0f26096daa76e616a2e9d36280f36daad9a327120251fc59	W162	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3ab23c35af9b6e3edf29a92153b2df561e3b14b6100cd3fdee253c211969a2a7	W293	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3bbe907d80ec00e41703ef863572e5aa11942fd6cda1d20440323f20b9785071	W329	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3c60adafc85d4a9d4a45309e52864d6463ac8b5d7a21b2a483c2904ba5b5addf	W372	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3c9c3108c7dad60bd0ef21bbfcc1de374114ecb6e9ed158237657822709a27e2	W147	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3cd684623887e9e30c5e35c702f854f4ea397d577e93f62c77201c27766bd0f2	W079	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3de5b0080c0834ef3abe0f8db6ae487cdbbd71e148c077edc52d39aee31e0959	W184	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3e363217666a4f171fc360bbf06924133dc642f575b6c3f4547d49e4af89ce12	W278	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3e36df1a8faa18a09647bcb8f2e71cea939dd7aa15653ac4e1977fa6cb54f8da	W331	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3ed461ba684448cde63b6a593e85fdbf03f1034cf97a96f731bfc67a2f5943be	W025	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3f1620a9712225edc45c28c5074b4b2fa0fa71066a1fa0f409cb66440b99bac4	W288	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3f25a5d17de8fcd13b5f73123738a14792ee8fe08bb7ba2b32df88e166215cff	W173	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	3f284b2406ebd29066aaad48b5c53528c88511bee01775a6c95a7b12b63c562c	W265	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4004e6a605eb9d753d5c5576d12a031eecc230c5db88db909fc6e15a992eb8ec	W007	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	408e4eb32fe1d8b27b51725ae7ab602a94a49c4881920b105b89a5e68edaca53	W344	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	413bfe7d11d8b70527495b72abc91f3302ad2da10491179509085eba87b01757	W281	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	41c92b370cb9d9b459e39a80b77d7deea6af312bbc969793ccd577b43ceb4b91	W258	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	426613b01cdb5a451c59eb60129f1c54c148d0cc28dd56776618068599d5497e	W051	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	432fc89169c835e6127a4872064cf62947a95407558339ecd379846a5f2dd656	W255	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	435f2c62ad85b7ffbfe9be4fd2eeaa6b4ad5424697375f95355e6b41df2ff796	W059	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4407a4f0212a12dc86ff5933dbebc8b91aad62297bf445fc827edea5ed430ef9	W071	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	451e96429c2a945b001a8b1a30a3bfb2df591b71c7b09b319c7dc08a11c8e797	W348	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	452e6fabe7c3535136915b74131686fbe1deb70ecaa293a096ca1fa83ae79357	W362	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4623b99d9109dfb804fe748c693b43d38850c61cf18953832ca1bbc3700c765b	W300	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	46967be493616ec634c98556ce357dc19199d333ad51e24fb3a8310eaa22ac1c	W180	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	46a833a640ca325d9435fbe92015ed6b79c868b83eb69510dd959c564da66f9e	W154	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	48614edd4d7050f9d6ee1d264cb4367e3ba6998a621e576695528ac935126c98	W285	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	48b484e1202f016bb614a4af2fd53c1283f57be2f25abe8b7775988602d5f97d	TOOLS	removed	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	48e79e44c967b7600aaa2c7de8f7f9dcdbd316b0ad4ddadca4037578ef20e913	W036	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4958f65ae3e78885d0fbad1ab2cda869df1e8e1d5ee91c9aa90a844007e1e021	W149	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4a6fb78dc7c962da188ac688b67f915afbfcf1ba4a7bffcb98412bb675767f7c	W039	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4bcd8a316055d01fdb3ac1a3341cec703a90c2171984814870ddd6f4a84693db	W005	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4c27ce17ce32a4698a547b4bf395df01cc439c269ccacf2a6da982d58ad772a3	W010	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4d477710e15f07981e906e1814ca258ac93f17007ab6b85be8457be111b0cd30	W287	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4d62ebe136ffc0230db4a04a9fdd236fa3909be9688f7037e1c2a6c4d708c69e	W050	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4e075717d058969208d318f461e7107a33923cd0e40ccb9d8fc19dc9016747b3	W260	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4e460842833d43a32f70870fe0c01b55b576b94bf8426266a960732fe6008ce5	W295	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4e99d4be0e5a050712770f7c99512bb78fb3bd7ee994fa9342fc92c8e52f13cc	W148	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4f60e6a3ff9d48d5a7e4ff3d7ed00165fa2d75da9ccf75521f1aeca8d9b373dd	W262	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	4f760cfe13aed2d39a28d69b5db8eb9c49b677cad5df2033e1fd75eeb44559b2	W317	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5042f55528183126c72fb0d9bc16b5211f319e114f49a1c24e40b4ed8edf119b	W214	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	53951d1cb4b7166725a9a7ee6111733f047af5093a30b8892945c347115a79dc	W103	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	544b2dad72dbf669dfec9147d9d421f479abc25956c6c7b2e2bdc0538776e99c	W020	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	558361dd42e2a5dd76b784ef62b2d7faef836cdca58ebeea026d7a91e0ae9ec6	W183	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5645aaa6b0960ac6cf92705720051ab19ae21b4308ce25aaa82c7b025a4e803e	W111	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	566515c8b7df525ac0a00cdb5f6116b18e01de378c51389318568bb87713a7de	W341	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	56c8f1c65356945df9585c861b832bdba5faf2b4409b54e93e10893265081b07	W277	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	57a77d37bf06ee6ab64e79d1fbf6eac44775724169eb35260a14c1f086894175	W270	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	57cafc67c9b6c02393aa060100c083a35e0028a47a09ea92b7b07d2f82903bfc	W205	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	585f6b336e149f2400bf5590e1e66077776682f8ad9f460f43e4335d7153868f	W399	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	58da658972cb990c91c32eff37b8c35dde93716320b9445726f30b561d7fdd7c	W075	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5a889020c7e32a0daeca2e8d3c45fc2a699b86ed2418a8d6141e9a708f698b90	W060	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5ae521ea7c9d966296de1f5f9576d42dc69fd6580d49f26c0afe9eac40542649	W342	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5afcbbf1154e76e3bc533f7493756241504dc995e8b43ac92502e3b648c13b25	W360	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5b210b4e31cb03d21e1c816703974d4e9a6765c307ee8d7584d61dd54c2d9f66	W251	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5b2d36f41e90845e1486acb2d292006ee800e7ed29bb52af443434f1d7fefdc3	W083	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5c1d5ec8d4c4a6bedaaf80e1c3964453b5f5f6d749e81e33dab098847b288606	W175	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5c4a16f03ea03807384cf88af74879fcca38448dd11ddfc75ca0c7b164f145f5	W271	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5c9839f904e38e88e2d60903ee010f1f7ae3c7f6c534efee02bc88c589fe4c6d	W137	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5ce56fc6d6f9766c9f2cf753e12a188bab2e6be203a14a5623eac7179c646165	W189	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5d7199b6f87d43ad0b5808dd8c14ae738e62334aeeb9df7840ad7e71f3894959	W026	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5d87dab4e3338a237abd4696b0ef27fa11119d993ff5cf4f7a7dbf15ae7df59d	W275	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5f9da5110f1197e8cb56c766d5d37d24f383d63d70edd7fb7e71bcd9f7711867	W358	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	5feafaefccc16458c77c6a7edd6b7dd3673d20f66efac5e7c15be569c5b2d77f	W074	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	615255793aeca09626b6cc1644382ce6523de745b4bee366060b4103962fb214	W107	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	61b2c51e19a933fd1d85f687c85eaff5fc14c61945fff0c5d617357ca5a93e6a	W134	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	61d61d6592881408d74260ea9f8410e6ad328281580dc02d6da425ec9599b3e8	W383	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	61e593af35fa5cbca9032ced842ac01c5dc3abde49065fb9a48a55deed9a863e	W308	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	61e8999f9b8509a82abbeac64c97be542bbe86a3283e34d5d018ab8010be8af4	W119	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	626c5da18cbd8a77cd846062e1b5a4704f8af4ed1709767c3fc101acea8a17c6	W268	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	62d188f307ebfc49f6ce69889ac981ba91af616bef3c6c0a2e4051c4dd3eb72d	W235	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	62f1f52feb1ce646bcc8acfc03433276016567b7efcb2ba96da766ad8458964a	W319	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	64528aaf3c07632995390f0d9da2f6c926c94b459f59ab33e619f89cf98b4fb1	W142	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6452d24290d78e756ca4bbbfa3f964cae1c300d61a5a18f636b369080cdaeeb7	W318	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	64d528a249369d40d733b0ad407b678f2cff06a06e2516b3fc9f4707c1ce6a71	W077	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6560b384a1a974eec81e9e470b5a2887dce6c0bb96e9cb8d356ea31ab9a59927	W095	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	67fbc64d83b41fdaac8e9e9c56857f95b45667109ab26e06dd3c6090fded13e7	W336	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6807d7df1de89c18fee62e8c05b5b48013abfc0aa67e8bd7cfecb8ae1fc75f86	W044	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	68d44aa53db22899d22565a8e6faf88f367e0e1dd0dcd99f166aec43c8c4ad93	W310	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6a6964c54ae66986779e855641d8ad3179f7cd433de8705fec85e7b3f46bcaf4	TAIL	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6b6d5886e9f9b7c380f5c409ef639fd7c06c0a932a3af557aff61aaf8e40f446	W011	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6b80b304468137fdbca925d116a9939f9ef3457dbc66e0b5593d0d2efda2876f	W089	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6e3111fde2a6e99d62dde7e0cfa1cb3d78b8832f8e7b219cd4abd0e2a34f86bd	W365	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6e41b283162508b404a540c5c2ca5819094560d2462380ff7631286dbb4b7f8d	W264	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6e914601c492d1f810e68ad1504edb20d46bde25443738468bd2f947c9cf88c0	W168	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6f1a9d0f7e670d7ee28cd243cd9751da1a4006e2d9570328c5a86420a867d2dd	W298	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	6f7d6c72a3898650f5611999d01416603e9d9dc47601e09658ea0d0b2fef254b	W324	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	706910a8b5a0474f1771920f30be4966f37140709524c5ce0c91382106677e8b	W249	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	717cad1d6d7846e1f6478bb94b8a96b684c05b048c00fb12b4036981755caafa	W226	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	723d2e677d76384d7cc8bd8e8e92e4db6351a51ddd739c309d6661dd295f4f51	W335	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	72706f923da6480c207975f7442f32504e93f7ada68e7e3288a7495d2a7e3cee	W181	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	72a3204dc7f11ca259ab238dae1bb92bdb6b82b96e5cf9994bcce59c74d6878f	W378	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	72bf04e02146e4b0cd9107529335d8bd4c96b5adf850c4b4dcff0e98c7be2edb	W078	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	72ea12cf7efe95cd1f4eb47489cac24df033ba95b609396bbe21b8e25866af26	W066	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	74acf77f05bdcccd495f22639d5eef6001fcb08e4445a959453f3332c8a24b49	W212	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	74c9c8181674d1f5897459447e26d0b990da216ee3eec8eca0138a602bd03f55	W301	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	756d62612f0f435c3a6acabcf11cf2e74055bb80eee5bfe5a920c64a424cac02	W225	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	7601276207dfc4a9007245b008e5cbc6f6debe64576d4719bdac963ca020ed71	W222	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	764ce01927e68fefab8f8197d8278e573b44c98bbd6aeca91e6000712bcce169	W354	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	7702ab277a924e07b04dd0fe8108bdd6f5ba3cdde1c6cd0c15e197515b062667	W384	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	7789cb7794c38e6bee0bf1a1984cf9e51725c5371a7311a0368f4df7911abd47	W115	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	77907d3c6fd36a6755d973c861bfe6ac02cec59fbe1988b06ca18316c140eccd	W063	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	77d32453eeda44d472d94e38c1c7965ba7bdf674fbf42db0bba3c38206791723	W380	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	788995f19b7e7266c6f3cba8f3cd52f23b18a79efb86e1a4bd7fe356a6d66367	W261	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	78f773581061c901fba35f31fe925866fb1b87b5abf9f07c84527d0667892a0c	W290	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	7d8a59a9c0e47c4dbb344498c7352e13b4651de8ae5d801cf6724228ff5f0f0d	W229	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	7f971b53d08a3855d723d4fc053a5e27d790cd5cfd8cfd683157e26d1b62d304	W387	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8051ce248007b0f450fbdafbed3b67fc043a1c517cfb4f6be553c64f26784aec	W232	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8072ea2399b2718ee4ac4c11c4da94915ed7f0b81de0b1256eb5030d50689b5e	W343	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	81268d1be32559c7afe7ba355d114dcc07687a4505267d7eaa100d81e7279959	W208	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8194da5908641acfcd6a57535a670a1739784266d4a5c53c12a5040e99ae5f31	W129	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	81c2d4f0c0da5eb669a42ac817884e83fc90036753801e09f26ffda6ce56aa9d	W353	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	82f92a8ef38527b1ecbd29602658378f464fef2a2ab5592e32ca4d8154157483	W396	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	83776ff529ddfba09b141e4d3a9e1691db49c62a5717a8598e7d25c299dadc19	W349	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	840363c8af309137658b90d3f30047724312680f2101d5e05ad70be4be7720ec	W008	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	84bf6f95a3a299707903792bcbcf5559ccb84eb69b3af50ee14995e7720fe09d	W382	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8764364dbad86ea62647d7e572d666afafd4a70fad1bf41573e78d06845724c8	W177	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	87f76c609f331ca725e645cfd6f6071846eb21859b6f0702be926870be61c894	W393	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	87fda250373da8a6df58f219a80f46a6d197017d9c108d182b4eac9cea62ece0	W002	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	880d6d2e006581a6cfb7deab61cba88875db7720cb045cc9d65d2ed60e3df668	W363	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8835c63433f2037532d1cd09c62ab2e15d4b4d8459ed0d372f8753cf49889243	W299	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	88d7ae1509ee5d11c646775d03430c56add53ab50196d114c482b25edf74edc0	W388	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	89c750d27acab1a5917789929e552424a98b88a18c694198ccd33a97478d8f8f	W203	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8aa259d520b8598bee27577a67ff4a38d337a8e775c4b56ada9353aa29307da5	W028	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8aea85bfeec23751796f1c5335edd3f73227a638b992fdf965e99cd7c2ee4019	W015	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8bfe96b7ab7217459a0d2f0b4b020a21e5976fec991eba4803711536093ca1b2	ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8d9f888cb3ec5cdaffb24494865cebf040e46036c1926e7cbb9025bd4b6d56fd	W326	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8ecf6c263fc9f62811ac17ac4b9a4113892c82e075c30a3965d41e786eeb15c1	W234	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8ef3f914566ae0ca8f3960132e92700ab536f71f144e8dfe315cc8deb85f5cdf	W338	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8f8accb3b6df1733fc36be62001dd41ba00c339dfd90edc53882bffa27e60cc8	W099	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	8fccbf5e352debe90ab8aa63459e8b54536947511dcf8f7b55f4ef0714bc5386	W328	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	90b79d623e13ddeff2294252d174f5a80ac8a6a2f05668120a6bdc8ab2389fc6	W302	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	910a7a857742f9efddabcc3aba59c3e09c46ec4a18be97ce5922a35a9e6cde0a	W153	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9143abda5e14b120b769dcff0c82f0b12fa6b384d016dc5baae2aa95209418b4	W196	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	91900ed70227ee1b36133fe172cc5dab4151fd3c9d52dc09fde67b454d469dff	W337	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	933bf93cd8af90d7430d2ba0beed3ab917804ec1b49c49b4647e32bee5203672	W073	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9358c00c97ce16f1d42a84b4fe8dd65f409487b95eaa7038826beddd3ac1cb4f	W238	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	93a047c020e36fc9c6d5a916898afc90c58567bcfd4678d75622b80cc29baae0	W279	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	93e0f724b633250fb7b06b53b2234adcce5ac6bb3d7a54652669288461ee60e9	W014	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	93fc94ce6d93767097df85422fe9604625fd908bcd68ad68bbc9a37288e0f9b2	W269	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9424ea9290dda3da794cbb7756c4b499bc48d0ac303204eb95e6b2a6a8708de0	W256	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	957c6275ca84568d6a146bb68ba8a096a2cb89b975a186428401cd4e4f7a1add	W280	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	95c16393f6b97c2c3186b4bc88a3858381e0f3618ef3e71b90be5d68e8f9e021	W178	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	95cfe4f29bb62d71b72b42e4b4728dc568cff857d8e2ab3304a60d9ea77b2338	W244	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	97b59c1d9d1e4c77483faf4a92f457adef95491dd6ade4682f24ac53c64a6c75	W242	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9826ace2d91aeeaa7b4e957389a9dc2f25acbf30fe6a390d9a2681acdcd9b211	W122	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9841e0b22967f121589451e88b41bd297ed982ae48df4727a0d8d0b677cd835f	W253	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9961efed5ec4bdcb94438812a46bf9146fd9b51d8a64eb88cb0a028f3fcdd60c	W065	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9ad3da72dc1979c2d5bdf774fc4a55c8d9b855a294d8289923411502bc7e7adc	W379	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9aff911929e10a3e5f09df81d6bf5b03e1e47394a47bc9e5a5bde8fd36d8c1a2	W182	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9bc19421830e761794886f5cafe055a0d9e289f5fd732cc32370af504de8cd09	W067	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9cc31b9e4801c9dffd5e0b70b3f6f12ef5517e8f83920f62caed1e9d2b09768e	W164	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9cc857417365f5c3a63ad177c1a22b4900af5319a558abe4fa74b79bfb2fc8db	W218	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9e22f68a671e62fd3768e97598401f3c510791651fe8a38c5d45ffd38e4e1e60	W032	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9f7cc866d230c608e34eab104a5450550cb9f2a5b4cc5d1b287c04a39d39e41b	W211	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	9fd95b78b1614211221a2495d97bfb229df660d0d910ef11e4a545560848a1da	W160	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a025f7f6950d89908c31a4768e7b293affa922ea5e55079eb7024cc88bd921c9	W186	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a05630f1f1c34e7a8ba68c774aeedf51be48e8dfc8e04eb530a4b172e59ff3e5	W323	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a137edfb7ed28c319f85314232ed6cef0ce5e3885f569e92436e3c1deb61b0f6	W076	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a16d5a548abbee1d8b9b2d97b64b9b1a9cea3770b8733e7d22e67e8136666175	W133	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a1e12a89b97f5d7c7df4aa454d8f44ab12c280a73e51d4c1a76be4df105bebb9	W016	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a29ca0d5cc0b103cd5e8a5c7813ed88de6615da45b0d5d448d87369fb9cbda72	W084	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a3b0e8567eae36d870af4bdc07ef25d36567004354729d8178ab90a5aeeab93d	TEAMS	removed	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a3edbcdea670b13d066ba3e0241b45ffaedfa05b7c1ba98a820dfd79e3397d9c	W088	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a48393e7abc22d6fcc798a96fd2954e90192339a4c82c5566a471081c3537f42	W207	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a56401bc5b3f5d181903c2c2c8dc7a5477b0d930a23f2e8cbb70af1fd936e214	W042	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a5a490d22152645dd8d5dbd1930d2987c53f5d61d13a877740d39720c996b936	W282	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a5f7e36489b44ebbce8bb1a3e84943a8c7a2b8486d3021c08343ee3f54a51edf	W204	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a617c11ae5c3b8407209dc9d4e084b6a151a52368a35c7fffeb5885f3a1f9da6	W191	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a6aefae6583579640c396c6b9aea207af195e7d346e54d030f196e1bd563d6e5	W172	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a6f7e77318a30b33e4ba8e0a5adf505047dabe3b8680ce786929b819fd41de96	W144	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a7120ad86a305230e0bb51caf18a4b11f9f8e9110ca86bed7df98c611abd88d3	W274	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a81c198946ee037d8788ef582472a2f52e9d0676e59a2c5a6f15988db95b1e7b	W165	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a8308e8e2e4b73307d860de2effdc675fa122f64c2095e7974d8ef804b9d3b70	ACME	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a86641618b8eb13f7311b925db842b16a56be976ca8f48563b324a0ecf714705	W086	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a8800e488635935becffed7a3e9c8634a458bce37af5a886dd09ce0aa7f93acd	W243	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	a9bb2b4065c15775caff23236f1359adaea4ccc8091bef7068e59d0c03c495d6	W159	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ab561cf06e975991ced40dcf2fe1a6f161e9fe559bc3b49584044146eda43e7f	W227	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ab6e2dc030e9aa3cd6ab9c563df434f43abb570a6dee0d7603482cc4ee1465c4	W114	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ac28d0af05b13996e152126935c7b761ba3f7526c46852ba1ec4f8d892062e74	W356	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	acfac07862e42dd18d7b29fe19c7460ed80e5c97af54bd952cdf66b4c2ff0536	W312	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ae1519137da117e797729999cff750b2f3d809d238394fef20ce02791c2d9851	W221	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	aedb6caddf8f81157633981f8c65491126653152840b06496507fe80a6926e43	W101	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b0388ec1d50eaa72bcc578adfdee7ba961bf60779ef8f4d1fb85e3877e0411ea	W166	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b0c73fac509f085558e21e1f008d36497118e019e66c353783eab1029deba2d1	W325	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b21b6b4e53621071580431c3f0ec83decca11d13eac659c48ec2e2cd1471a093	W127	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b2b269063f93865c632feda474c98a0133355d3ba4b558312ae889a4c0c6bca7	W097	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b38ac909820039366ad38b3c32e75f328fc03eb97ef68571d7a8f15e6d8905b0	W381	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b4e788723d16ec977f0aaade299d4bb523b0dd5b7d53153b307d6a8a752d7727	W027	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b5066c99859389d6ac7479964a6f5e65437793f0e9ad4f9c1dd6d04f36a97600	W118	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b5ad985b8b6b25c909da21309e9814b1ca5701e770b092b1bc88ba4e59a1ddb5	W013	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b6bee06d00dcf4f06b9f8f35441999f4d7c0abc2770ecb20dd20985a492d0133	W150	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b72f0d6518c69524d1d5d2312b31b86410f1494ca98c919e596a8d5a5ee0d7f1	W158	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b786b1af9ee8cdf2415834761410d36bd8ba5e42fe5d0184cec7f4364f122a5f	W110	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b7e11b7b2b921f600485cf36cf041f1b7a2cea28228aba896043eda6ee75d12b	W171	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b8c85f5d00f6c50187ff3ad44e5bca77b28adc4112a1bc7a09d42b26d56684e2	W370	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b9309a199eb89db20d63ccd00ef69c26ef88124943edb2d8a64e1c754676598c	W361	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	b9932de3e4b0566b90822952de6f8432a4af9855c853eb81a5efe0f418dcd60c	W123	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bb18129cedbd96eba54c33641b43d97ca68040c1dde3ab43fbb7ad25646698c0	W145	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bc72ddf29822955cd5e78ea61fce1050ac8f594158a5be59fb9134c5532fe842	W052	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bd002966d3766b1f93262c1b530be28df08dc22884422129094743931049f109	W006	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bd081313e1906f979a4c764d1104b5e224d32542581ae7e4f37909f3a3b5ee38	W053	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bd4a3488f526c9170b16db4e90f7943e5277db12d87f0d8fa5f8e44b53b1827c	W195	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	bd6023c6ae1bd961152b394a7ba1a3c483d2cab6a7daa43a97e899b58e3942be	W357	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	be04076a00fcc8c7a73fb0703141ed7272db8b997abe5fbf987c1775aca4f735	W082	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	be98b2a4c0d050a40c1fc1406e6e74a68a19975f194b8679d2ead169b238c3e6	W303	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c11176000ccda8d5d2d4bfabbc40dfa0010408a60d18638760107c1e056efe16	W174	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c2158d55b738c1fa7d603c3703527eea1c56ba275700fc542c55288d61809952	W198	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c228a2fc4504ae9bdf20c28bb2efeac10dadfd86826b13e6742eb90eeec19342	W031	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c27a8cabdbaa889cb88f3b2ec7f903a98212a5aaa510f926b07498cd3ef46955	W392	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c350cbab5cd9bf7cf841acf4b99a12d1c2f1ce23c11cec61ac5675cc9007a750	W081	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c3595d33146f390afaee528cb66e91f0ba594751e48631e5c38fe06b4f4eee3c	W231	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c3621f533aa30af6c27a0f1ad55660df1fb9c6f7b434a98d421b97eb96705a36	W215	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c3a5683cf19b413c6afd3f080d0fdf41bb3c69a4de30c8c9df845f4f12793234	W375	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c3de7b0c50c5cf27646c37aa4b972ea5fbce4d41afb44f834e2f84134677b81b	W345	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c3ea0ad1ce983cdd486cf2401bdd1f963f33d696215ee44e9fb79111138958a1	W376	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c4a2a5b3d7b16f2ae660f41338b137735aa1aa2f5f6a87e6a41d65ad4ab92738	W038	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c4b3aa07092c0856296fc7cc96627a982552b9d012dcb6740cbbed5c7a3d3f8d	W012	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c504bf3b9d20ec4e6ebcc7413d717e00bea43a9bee6665491d0415bab0a58b00	W316	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c5470a1325c3f46a00b48dd9289b7cae39dfebb21ec82bb7f590a05a2f2382b3	W200	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c5d0f912588a65e2e759d365e932deddc5a77aff390bf89ea8f986a6007ceb0c	W029	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c7af35f11a70cba0ae0b6385520da5a8e9f22b0879e68dd57bf655db74740bbd	W359	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c7e6d5cfc4faed927f8380d756170158794a6ec7be57846f792b0a53192c19d9	W058	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c8263598f2439fb8be6143de01c664d5f21af03eb3a1f8c3018cde28cfec0b48	W307	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	c91a044291213fa5a30fde2b1329d8b4819687b163c25bedc30ab207af03eaee	W373	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cb8f609fd932247ff601f0a196c7f40e1c2006e4498e297d84de8e7b5f0c2ce1	W194	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cc52227b3ff6b39e46af22501563fbdc16c3d759adb70666cee7d76681084b62	W254	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cc646afb388c7f1c592a2c4179c613f28406d784e38c08e13c867fe65df3bd10	W216	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ce05447849b9b77289bfea1e81a4e237c11b7551336c6b73091d201f48327d74	W143	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ce564122930ff227a7d487ff0ec740f8184326548915c8d78ad424affd17f1e3	W104	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ceeda6372dcd8e0df39469866ca455785bb4c5c2861ed1752e8dfa602711be6e	W152	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cf1321da8655e1160ba229c898b9ae7e4a2a0a9c3c62941ff8a1b2fabf49ee07	W004	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cf3f43b644ac9b0c4da9fdb3808c42a834ae6849a66da71791ad0a47b3e6362f	W151	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cfe9b4f9e4ff8d0b9e950de32c8a93e2aab6f2a314330f93eb5504468aa7350d	W390	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	cff19de6f17d76420580d5a8c08f152c9d21e980242c6b03a43a9526cc152a39	W132	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d02585283452cf28572b8491ec1172e98af0e5ec1bccb61d731d675d5ecccaeb	W030	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d109d8cb93421259b022723accb791bed6d1a566928a85121ee68c57f1782b64	W364	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d18efa2af88d3a9752f5d41fd9a6e2f72fc03f410e1ec5a31045d4efbb87c12a	W094	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d1fe9dd126021666a9febf549ba207f0221611e0f31602591d6dedbe84cd5872	W374	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d3087240fbb70ca2016e3a6827c6b7f7c08a3398c28b883917eda9cbaa6f722b	W033	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d381eedd943f8a05836ce154c9d8b4fd2ab753eac87cd47c99e44f2865d9ae89	W105	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d383dd2eaf1bec963be37c3dbfa58f79a35dfa1914460428315f1aa8745a01af	W213	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d392303523ce21c51d572656d1813b9cc44f4f964046e5c5c1d57f745b61170a	W092	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d50b372c4f0c2c359ef5251e4447a91840f43036ede0790aa989f369ea415989	W391	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d5b123be42f5fbc58335be75a71f241d12ae4016465f11436740fc2600a64dd6	W320	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d7c4e2a062910076c81fe1ee8e0f01c446ad7cea27f934d6bdc64c8eae07490e	W400	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d89872ade3295b59406e492dfe0f353a6971f819c7bbbf0f8d44e1e1802cf511	W040	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	d8a8135f8cbcb1aad7ad9822cc55526aeb3898a1162f6ea0d5ceba9849e0d3b3	W291	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	da89333d65d5aef1ac2e3c74fa0bc0f98e431ce741ab1cbf574346701607a8fb	W113	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	dc1b9196ae20e5a54ac3009def70f90da27d2d95c5f66f5921b6bf0c81f086a4	W250	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	dceb63c39c8ab71200a074d16b62de46fb906d0d8b67ffd824eb03a3f31a2881	W080	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ddc05511ae553284886f3d4961f5c01c724d5eba1787c2519a4b4d0aac05710c	W130	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	df052e38a6120a1d9e9b5c756fc3dabfb2f6cca81d4b463f7fb4ff3afc3c0ba1	W061	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	df0ecd64b039d7ffcfe6dff03fc88e75c24f49dcc8ae0408f129fe9cb570731b	W043	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	df5730d3ed0c4c7df5e2e4aa2aa6c74049a125b08449143698b72c759be310c8	W197	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	df61d894267fcca95b0923fc04833d3a95a3af9053b39c90d718b239828b0c75	W190	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	df68d4a4c6ebc7cb59cd9c32b1af947fd6207026629c7fbadbfe28693845b6bc	W003	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e040f0ca2243a38073b000ba1bc9c457c7c66e37f1c28577239bcb7192e1e2e3	W098	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e0b2e66bb2b9210779f9cb8756154b2237401cce2d6d52f40c7a6924a11c0764	W246	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e10d51d824d7f46ea2a4377c43694d1637180e773998bfd060acfedc94db452d	W125	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e172afc8a9215bad35272111ee92da6ef22b66fd4ed56662b861552925819374	W085	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e2487e4c25bcfa7ecc947ab4cfa58cf9b9a2a9d677ee0a7727327d08d0e8f827	W001	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e2fe39749adc1b63165e28a2ca06a83faef960c52ccbc312cacd64bf7d9e00b5	W368	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e320567f92cc0abfad96b7f104171d658553931be6ae3df25a942e4c851da849	W395	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e32bccca124977f95333c8117201f65de25ae492db80b46dbb98c9abb8392901	W369	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e33691604aaa3d138bb2f352ca37ed225a16fd68c887010825c79931cda6ddbe	W304	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e4158817d12a2ac1304eeebc8ddbefb4fd175d2bbc828c80cd06a370bad29955	W355	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e503fb47bbbe206444a319ca0fd31511bb0d3876d6ff5a67af7a7ff41a40f0c5	W087	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e7aa9fbc1c26bd53ce25b1a367263174fa29934c99830ef932b4a49462044b86	W068	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e7f20a9ba412892dc2adca5fe4eef9d01eb379757388e59f5af9abf5800b7ab9	W263	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e8150c40ae29372dabb70316675db4e855ed6c4f4d879c8d43573a65d94dd78b	FOR	removed	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e8a4d8c2f38b67d42365d9ae885603a292e92d1f409937aebfdf570c190ab144	W206	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e8d8ac4bafc3d25dda5959bea383bd63e97bc6274fa4b25fb9064b8af6095155	W167	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e97ca01f75301a02272eda2c0eb0ecb4ad1e466cc5a7a02bba85e1e4f79218f3	W069	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e997e93cadd27174a5e50541a3f7de7cc2f70f876618dca8fab59791f4da667e	W394	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e9a15d299833a6afc3b0178e1f2f3b3079f5c1e88bd76da731e5c482ca0ff348	W135	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e9a4d2df89c1934fc4db124014b6406c18018403788ffa6a5a9b6defd984579b	W332	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	e9e7f022e1f0ef9e002a3b37e5b9dd67bbdd56812d3dc3d43c4eb6ad6b73155f	W385	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ea8ab65b680e24efc9aaac173ac3daa5963c6c0d54636e81746d6378fec4ca9a	W138	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	eab2b993d3d93990bc05fe4278061cb56b76fa334f994b14e496dfe0c137fd59	W170	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ead2c979df5776e54046de70d0c656c27d783ce0e8d5fbe54fe45ee4c466312d	W108	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	eb892ef27c6571fdd0ef2a14b97f9f0de821fbe27c2025d2336ed8bf273d90cc	W217	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	eb8d920cd57f61b2d7abf246055a6a21dcf53a77d9ae315faf8d664917900c75	W091	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	eb933deea900e6e8a41b14da8eb02f0795cb319e8d85ee206b2b421a4a0fc188	W346	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ebdec058a4bf51d6691b5f151f0ee5e4ebc01098a26cf52db8705bc7bd0ab7b1	W397	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	eca8cae24599dfd779afcc3afea80abc0db044191ce479a96dfa20a2d72b3bb1	W155	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ed6360a29dfe0ddde71021d44030d8a15060ca989bbaa517070ac74c7766130b	W169	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ee2940eef6b8438b7ff0deff8117b5127ef57748d1973f715c0d748b8b748e9b	W273	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	ef793298515381103abde0cb08dad150a6ec316ce8e7be78b177beee02378e54	W139	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f01cdb18f2f09d1daaa42c118a385dde30993634f4ff84dac4d86f4b7a1061d9	W371	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f064e8b7adbadea18f0091163f3fb61d323254cc7a82b9a731ec6725bf8ddbc6	W321	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f0a01f14fa8771bf33ac2c2ef98f7f714446e1c3a38182997bf734b5bd441f0b	W377	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f13cff44e95f4d1fbccd050cdb0b63a878121dc663dd15c4db0a8f21828c86e0	W070	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f15c5fc24aacedd6de8a90235c35c780ac5378792b11cad7189daf782ad68f2c	W352	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f16a22f0657eea1e16554d988758a8156c1696cce8cb22fb3cc2468e8d4619e7	W314	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f26ac07068e63dac345d4d6b4e8f71bc60a9605e382395851ae2f8d784a90813	W297	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f4cdd57edd4d6401efd6acc455b52a1a96c97c480409cecf6034fa9efb3f33a3	W311	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f4e2fcbe32ebdc9a1d7e712194413c96feb5802f1d268c981a95427bd8e513df	W046	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f5bdcd1e7eda91f6df9f364a103e01a4d9bb2dfec9e6968cf9dc302b6155a03e	W267	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f5fce9d17dbec94e6b57ee4fb296f2be7ed96386f3792d2e129d40935d3a3a5b	W237	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f6650ff967ce1c010a7e94f384f30a1d0f36fc3ed0ae3cde9219ef9ddac323f8	W228	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f696227785c61ad9776077a8ccbccb9e568f92c1daefc3303ae4f4020d465514	W156	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f79c627e35e1e28dd393b2b248c827b82988837fbcdffd48f28feaff23e4570c	W334	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f91f3f41ec5302fec4bf9c972c0225765bd14d09c50a4401dec2f5311ee0b763	W389	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	f97dbfcac5cf53d4bc475c9420d78351844cde6d0e41b779fda8b22289cdce3f	W240	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fa11a9e3f4c0b02ac0ab843aa2fdc488e43578717a5214022cc21b7b40a1debf	W124	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fa724b84dbdcefd88fb87cc602eed333e59ce6f230620059824c5121e9fb2de1	W327	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fc84b118eb592cf3a069d52ce9b76306e83dd6b503e6b13da5a4e7fe692189b6	W161	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fc9048d6a7c5392f0c73c1dce67ec90dde0a362c85c692406a692bfe26ff117e	W109	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fcb511f4bff1ced7db3b432d993dfa8ba59cfb7d26ed1deb95e0395df3f56582	W064	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fd04aa36c3f41df5bb84af7e46ee851c6c396a5e4b74f1249ab87d798baadfc3	W048	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fd63be3304c8b237502c91e1900338eb01fdbd74b8ad80a53969558f58123f9f	W193	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fdd0b51fb2e5bddf67aad554069f10de40e1b919ad9f7cf4703ec1cfb4cc2bbf	W176	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fe11f4282df5fdcefb85545a5dfddab7526d7942e40c11acbaeafbfa90b98f69	W090	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fe7ba64bf1b995ce01fbf9924bf71961a69a0011a446903c93166f033976cb2b	W306	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	feb5049e9761b9c34b2f722791fa604437bcf868ed06fe1dc36ff3a7d47e6efe	W034	added	term-v1
+release:site:A:v1	check:C3-long	57e3dd6ece1add4f5572ac89933b3d448b6eadab288246f4650e735a2c65b716	fffd9541d47a35c5540bd5b1d4962487d146f431e5c94ec80780349230fe5e36	W286	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	010d2dd940a42e942bf58f0b00a9b39ed791cd54861fb63332cd34d4d49ced46	队	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	0b301faf8ede92a2fae8b270a6801798d0a163a84dff63b9a9fc2a8151c69dfc	团	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	1452deafc6d96546b7ab40acde3d93027b476b3609202fef2ffc875644ada8f6	推荐	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	19bf536853e2e78a427a7c3ae2bdf90d42667eef58067cfd7b86c01adcd037ab	协作	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	26b9c4d2448e01e48844c03a46ce419830293176f30bfe9ec116ccbfff82bf1b	包	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	44ce7ae909bbb28bbbe3cbbba8d617b71217869d62741b4c104dc123a6ef603d	搜索	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	5ca6730d441522017552bf309fcddbed161b77440dc3a11d9945788d802afdb3	工具	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	5cc70be56ed0f669b098733524991ef2ed597e38244156594b9112138fa4bd5b	豆	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	5ddf67f00b685d13f19435ca23a445fee180298982f2ae67da10f87a9f6be1a7	队协	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	7bf924a7ac60fd012b245e92b3c3c983b79a226bda7cba8ad4ae74698fc403e9	具推	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	7e92752bff47baf33b978c0a89250f13f52d6708e78a547503c7b4ddcdeb16ca	推	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	7ff9df9923a86fd93571b4f8a7006765c87929a626901c07a5555b43f2ad6810	作	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	96e6a64f3586ccc9ccbeb1bf1e416766c71b6aee10111f2af315463339b941a2	索	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	acdf17f4e9c43ea0a24a172a5781935e75d53286f3fbbd096e6f80dd8b10a60e	团队	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	bb6a90660bf98c4df4508da7b222d59c8eb711362f563fdf3f23fdd895576479	工	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	c3d7c8b39abe3836be0a173a3542e133c06eb5a1c95e75dd07070ce3bfb97d8f	协	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	c96e7731f214b0163c933438793a612ce705477645db85a6dbd76f4bb165233f	搜	added	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	d4eb6fd5c879e5669b5b8ad44de301a9c0fba00e550583814577b3a079652da7	荐	removed	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	ee33ff9c5f1da5ed35a1e1c9c5985ff2de9682ad8205f2afe97e817b99fd4624	作工	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	f2cb95fe3372c26b33a2ec7b7db536a4533b67a56616edf5266c2484ac6c5892	具	retained	term-v1
+release:site:A:v1	check:C4-collector	e44de626fa257db4f59d97709da1f8f3c6c49bf591d0b005f99dc819009f259d	f64660efbe61dd28d59620b9cad6dc440af50570d5e42bd5757eb70ef47504ff	豆包	added	term-v1
+release:site:B:v1	check:C6-missing-config	9cf9e9897470ae8a63cd71bb20971cf85968cf69c76e8605b0b11d873b3b8f2d	1f44219b9f35e5f38ae264568b82b89b8ea76a69912c62e71035ba7179892b40	COMPARED	added	term-v1
+release:site:B:v1	check:C6-missing-config	9cf9e9897470ae8a63cd71bb20971cf85968cf69c76e8605b0b11d873b3b8f2d	48b484e1202f016bb614a4af2fd53c1283f57be2f25abe8b7775988602d5f97d	TOOLS	retained	term-v1
+release:site:B:v1	check:C6-missing-config	9cf9e9897470ae8a63cd71bb20971cf85968cf69c76e8605b0b11d873b3b8f2d	9b192f676f7bc594d854a85019729dfde8e77b2c37eeb5a4e47b514fcfb5986c	GAMMA	retained	term-v1
+## google_internal_events (release_id, check_id, url_hash, normalized_url, kind, search_query, product, availability, ownership, subject_id, first_position, rule_version) rows=3
+release:site:A:v1	check:C1-en	063c4ed0fa167621840753dd2afd3be48f5163c7ce3bdae8e000840f827c1754	https://google.com/shopping/product/123?q=acme+widget	shopping	acme widget	Acme Widget	available	brand	site:A	6	citation-v1
+release:site:A:v1	check:C1-en	3ae6cf243a6437636c2bb803edeea694d132a7fcb9151f43b473ec09f13e13ad	https://google.com/search?q=best+tools+for+teams	search	best tools for teams	NULL	available	NULL	NULL	5	citation-v1
+release:site:B:v1	check:C6-missing-config	e300a73b74dda0a326611544462cb3f829ae45d371f3a0960fdd24bf71c9cfc1	https://google.com/search?q=gamma+tools	search	gamma tools	NULL	available	NULL	NULL	2	citation-v1
+## citation_events (release_id, check_id, url_hash, normalized_url, domain, title, first_position, url_version, normalization_status) rows=14
+release:site:A:v1	check:C1-en	16f1f74e5c5c806d9f83ad958626d8aa8a980256e04c0dd74caff699c5dc1362	https://ulink.test/p?ref=1	ulink.test	优联产品	9	url-v2	complete
+release:site:A:v1	check:C1-en	2b178be1c4ebec7500c8e1f22c1fc8405866469faf7f664715b71c2fa8c598d2	https://media.test/news/1?id=2	media.test	Media article	4	url-v2	complete
+release:site:A:v1	check:C1-en	53ada314f4aa1e2b1dda46b3e6c38f5ff79b5566f2e785b4b453647cdb51e1d1	https://beta.test/product	beta.test	Beta product	3	url-v2	complete
+release:site:A:v1	check:C1-en	65545185ddaaf12b83e1f09655a795092c5a51bf22fb26fc74b5a78ef9ee5179	https://acme.test/x	acme.test	Own title	1	url-v2	complete
+release:site:A:v1	check:C1-en	956f17a0713660c5f95f2bc30394a3df70580cadc0547c68527bd5b6a5bc8fd8	https://github.com/acme/repo	github.com	Acme repo	7	url-v2	complete
+release:site:A:v1	check:C1-en	c06970a43a96ad3e813e3a1809146fee77ef345210dc9bc95220943d4691402b	https://docs.thirdparty.test/docs/guide	docs.thirdparty.test	Guide	8	url-v2	complete
+release:site:A:v1	check:C2-zh	05024a78dca70e25904e4d136ec29b1a7c03fdda73744c28633c246a251db6aa	https://ulink.test/p	ulink.test	优联产品	2	url-v2	complete
+release:site:A:v1	check:C2-zh	b3ec56288d68834fa177286d8e68997d4dab205c8e8547400a697df5d4e4b0df	https://zhihu.test/question/1	zhihu.test	知乎：团队协作工具	1	url-v2	complete
+release:site:A:v1	check:C2-zh	e08c03114794f867717f280d7b0eb091560e2f655873b9e924db740fa866bb86	https://acme.test/zh/	acme.test	艾克美中文	3	url-v2	complete
+release:site:A:v1	check:C3-long	18a4abaa5dac2d1c2c2c1e6dc253dccef73efc4553506dcf102457fc692a65fb	https://acme.test/	acme.test	Home	1	url-v2	complete
+release:site:A:v1	check:C4-collector	05a9f82841c9faa12c1dbc5f5261ec5436780c50a895c4a909208c14c0d5b1bb	https://news.test/a	news.test	新闻甲	1	url-v2	complete
+release:site:A:v1	check:C4-collector	a493c9cbd97dcf2cf22e1bb52bbdcfeb65ae860f9e3d3ccce88c7e2acf010b4d	https://blog.test/b	blog.test	博客乙	2	url-v2	complete
+release:site:B:v1	check:C6-missing-config	598c1831f0db0795d685dbb109c2f73ea3017dc9af1749921f6b740ab94c9d40	https://other.test/b	other.test	Other	3	url-v2	complete
+release:site:B:v1	check:C6-missing-config	ada216c32d0e82ed850d82e19b4f8cae971bd128c5a8c4207494ee22b3d29cba	https://golden-gamma.test/a	golden-gamma.test	Gamma	1	url-v2	complete
+## citation_classifications (release_id, check_id, url_hash, source_category, page_type, ownership, subject_id, rule_version, rule_basis) rows=14
+release:site:A:v1	check:C1-en	16f1f74e5c5c806d9f83ad958626d8aa8a980256e04c0dd74caff699c5dc1362	competitor	other	competitor	subject:优联	citation-v1	configured_domain
+release:site:A:v1	check:C1-en	2b178be1c4ebec7500c8e1f22c1fc8405866469faf7f664715b71c2fa8c598d2	editorial	article	third_party	NULL	citation-v1	url_or_title_pattern
+release:site:A:v1	check:C1-en	53ada314f4aa1e2b1dda46b3e6c38f5ff79b5566f2e785b4b453647cdb51e1d1	competitor	product	competitor	subject:Beta	citation-v1	configured_domain
+release:site:A:v1	check:C1-en	65545185ddaaf12b83e1f09655a795092c5a51bf22fb26fc74b5a78ef9ee5179	brand	other	brand	site:A	citation-v1	configured_domain
+release:site:A:v1	check:C1-en	956f17a0713660c5f95f2bc30394a3df70580cadc0547c68527bd5b6a5bc8fd8	developer	other	third_party	NULL	citation-v1	maintained_host_rule
+release:site:A:v1	check:C1-en	c06970a43a96ad3e813e3a1809146fee77ef345210dc9bc95220943d4691402b	other	doc	third_party	NULL	citation-v1	url_or_title_pattern
+release:site:A:v1	check:C2-zh	05024a78dca70e25904e4d136ec29b1a7c03fdda73744c28633c246a251db6aa	competitor	other	competitor	subject:优联	citation-v1	configured_domain
+release:site:A:v1	check:C2-zh	b3ec56288d68834fa177286d8e68997d4dab205c8e8547400a697df5d4e4b0df	other	other	third_party	NULL	citation-v1	unknown
+release:site:A:v1	check:C2-zh	e08c03114794f867717f280d7b0eb091560e2f655873b9e924db740fa866bb86	brand	other	brand	site:A	citation-v1	configured_domain
+release:site:A:v1	check:C3-long	18a4abaa5dac2d1c2c2c1e6dc253dccef73efc4553506dcf102457fc692a65fb	brand	homepage	brand	site:A	citation-v1	configured_domain
+release:site:A:v1	check:C4-collector	05a9f82841c9faa12c1dbc5f5261ec5436780c50a895c4a909208c14c0d5b1bb	other	other	third_party	NULL	citation-v1	unknown
+release:site:A:v1	check:C4-collector	a493c9cbd97dcf2cf22e1bb52bbdcfeb65ae860f9e3d3ccce88c7e2acf010b4d	other	other	third_party	NULL	citation-v1	unknown
+release:site:B:v1	check:C6-missing-config	598c1831f0db0795d685dbb109c2f73ea3017dc9af1749921f6b740ab94c9d40	other	other	unknown	NULL	citation-v1	configuration_missing
+release:site:B:v1	check:C6-missing-config	ada216c32d0e82ed850d82e19b4f8cae971bd128c5a8c4207494ee22b3d29cba	other	other	unknown	NULL	citation-v1	configuration_missing
+## check_detailed_completions (release_id, check_id, tenant_id, site_id, detail_version, url_normalization_version, completion_version) rows=6
+release:site:A:v1	check:C1-en	tenant:A	site:A	detail-v2	url-v2	detailed-completion-v1
+release:site:A:v1	check:C2-zh	tenant:A	site:A	detail-v2	url-v2	detailed-completion-v1
+release:site:A:v1	check:C3-long	tenant:A	site:A	detail-v2	url-v2	detailed-completion-v1
+release:site:A:v1	check:C4-collector	tenant:A	site:A	detail-v2	url-v2	detailed-completion-v1
+release:site:A:v1	check:C5-empty	tenant:A	site:A	detail-v2	url-v2	detailed-completion-v1
+release:site:B:v1	check:C6-missing-config	tenant:B	site:B	detail-v2	url-v2	detailed-completion-v1

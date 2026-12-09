@@ -42,13 +42,16 @@ public sealed class AppEstimateSqlTests
     private static readonly string[] EstimateMembers = ["promptCount", "weeklyChecks", "weeklyCredits", "nextSlotChecks", "nextSlotCredits", "cells",
         "balance", "shortfall", "blockers", "unitPrice", "sampleCount", "nextSlotAt", "nextSlotKind"];
     private static readonly string[] CellMembers = ["targetKey", "engine", "answerMode", "frequency", "weeklyRuns", "promptCount"];
+    // Since the 12-03 Cloro device feature a Cloro cell also carries its device ("desktop" for the historical web key); cells of other
+    // providers omit it (docx/cloro-device.md), so they keep the pre-device members.
+    private static readonly string[] CloroCellMembers = [.. CellMembers, "device"];
     private static readonly string[] TeamMembers = ["unitPrice", "balance", "weeklyChecks", "weeklyCredits", "nextSlotCredits", "shortfall", "brands"];
     private static readonly string[] TeamBrandMembers = ["siteId", "displayName", "promptCount", "weeklyChecks", "weeklyCredits", "nextSlotChecks",
         "nextSlotCredits", "blockers"];
 
     // 2 prompts × (ChatGPT + DeepSeek) daily: 28 a week; the next slot is a 09:01 main slot with every daily cell due (4 checks).
     private static string PinnedEstimate(decimal balance) => $$"""
-        {"promptCount":2,"weeklyChecks":28,"weeklyCredits":280,"nextSlotChecks":4,"nextSlotCredits":40,"cells":[{"targetKey":"{{ChatGptKey}}","engine":"chatgpt","answerMode":"fast","frequency":"daily","weeklyRuns":7,"promptCount":2},{"targetKey":"{{DeepSeekKey}}","engine":"deepseek","answerMode":"fast","frequency":"daily","weeklyRuns":7,"promptCount":2}],"balance":{{balance.ToString(System.Globalization.CultureInfo.InvariantCulture)}},"shortfall":0,"blockers":[],"unitPrice":10,"sampleCount":1,"nextSlotKind":"main"}
+        {"promptCount":2,"weeklyChecks":28,"weeklyCredits":280,"nextSlotChecks":4,"nextSlotCredits":40,"cells":[{"targetKey":"{{ChatGptKey}}","engine":"chatgpt","answerMode":"fast","frequency":"daily","weeklyRuns":7,"promptCount":2,"device":"desktop"},{"targetKey":"{{DeepSeekKey}}","engine":"deepseek","answerMode":"fast","frequency":"daily","weeklyRuns":7,"promptCount":2}],"balance":{{balance.ToString(System.Globalization.CultureInfo.InvariantCulture)}},"shortfall":0,"blockers":[],"unitPrice":10,"sampleCount":1,"nextSlotKind":"main"}
         """;
 
     // implement 8.1: without an App cell both estimates are exactly what they were before the App channel — in a tenant the App
@@ -77,7 +80,12 @@ public sealed class AppEstimateSqlTests
             Assert.All(estimate.Cells, cell => Assert.Null(cell.Channel));
             var node = JsonSerializer.SerializeToNode(estimate, Api)!.AsObject();
             Assert.Equal(EstimateMembers, node.Select(member => member.Key));
-            Assert.All(node["cells"]!.AsArray(), cell => Assert.Equal(CellMembers, cell!.AsObject().Select(member => member.Key)));
+            Assert.All(node["cells"]!.AsArray(), cell =>
+            {
+                var cloro = cell!["targetKey"]!.GetValue<string>() == ChatGptKey;
+                Assert.Equal(cloro ? CloroCellMembers : CellMembers, cell.AsObject().Select(member => member.Key));
+                Assert.Equal(cloro ? "desktop" : null, cell["device"]?.GetValue<string>());
+            });
             brandJson.Add(Json(estimate, "nextSlotAt"));
 
             // Team: one following brand, an API-only default.

@@ -137,7 +137,9 @@ public sealed partial class AppCollectorPoolStore
             await InsertEventAsync(c, t, new AppEvent("node_activated", NodeActor(nodeId), nodeId,
                 Detail: new { codeId = id, purpose = row[0], reactivation = Flag(node![2]), retry }), ct);
             var time = (await QuerySingleAsync(c, t, $"SELECT {Iso("activated_at")} FROM collector_app_nodes WHERE node_id=@node;", ct, ("@node", nodeId)))![0];
-            return Done(new AppActivationResult(nodeId, node[0], token, Int(node[1]), time));
+            // The intervals the terminal starts with (068; the defaults without it). Cached for 30 seconds.
+            var runtime = (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, ct)).ToRuntime();
+            return Done(new AppActivationResult(nodeId, node[0], token, Int(node[1]), time) { Runtime = runtime });
         }, cancellationToken);
     }
 

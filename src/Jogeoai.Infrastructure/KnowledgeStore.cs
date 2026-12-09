@@ -265,45 +265,42 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
         return (await GetDocumentAsync(tenantId, documentId, cancellationToken))!;
     }
 
+    /// <summary>
+    /// 在已有资料上上传新版本，分三段共用调用方的连接，对象上传期间不持有租户行锁和资料行锁：
+    /// 1. 预检（短事务，只读，结束时回滚）：<see cref="CheckVersionUploadAsync"/> 按原顺序执行全部检查；失败直接抛出、不上传，幂等重放返回已有资料。
+    /// 2. 上传（无事务）：对象键按 versionId 生成，与版本号无关。
+    /// 3. 入库（短事务）：再执行一次同一组检查，然后在租户锁和资料行锁内读下一个版本号并写入，提交。配额与版本插入在同一事务里。
+    /// 第 3 段只要没有提交成功（检查失败、重放、写入异常、取消），都在 finally 里删除第 2 段上传的对象。
+    /// </summary>
     private async Task<KnowledgeDocumentView> CreateDocumentVersionAsync(MySqlConnection connection, Guid tenantId,
         Guid? siteId, Guid documentId, KnowledgeUploadCommand command, string sourceKind, string extension, string fileName, string title,
         IReadOnlyList<string> tags, string language, string documentType, string? productKey, byte[] bytes, string hash,
         CancellationToken cancellationToken)
     {
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockTenantQuotaAsync(connection, transaction, tenantId, cancellationToken);
-        var row = await ReadDocumentScopeAsync(connection, transaction, tenantId, documentId, cancellationToken);
-        if (row is null || row.Value.Status == "disabled"
-            || (row.Value.SiteId is null) != (siteId is null)
-            || row.Value.SiteId != siteId)
-            throw Error("RESOURCE_NOT_FOUND", "资料不存在或不属于当前资料范围。", 404);
-        // 条目投影只能由条目同步路径（UploadKnowledgeItemDocumentAsync，sourceKind=item）上传新版本；
-        // 公开上传与产品同步都不能借 DocumentId 覆盖它。行已在锁内读取，判断与写入不会交错。
-        if (sourceKind != BrandKnowledgeRules.ItemDocumentSourceKind) AssertNotItemManaged(row.Value.SourceKind);
-        if (command.FolderId is not null)
-            await AssertFolderAsync(connection, tenantId, siteId, command.FolderId.Value, cancellationToken, transaction);
-        if (!string.IsNullOrWhiteSpace(command.IdempotencyKey))
+        await using (var precheck = await connection.BeginTransactionAsync(cancellationToken))
         {
-            var existing = await FindByIdempotencyAsync(connection, tenantId, command.IdempotencyKey!, cancellationToken, transaction);
-            if (existing is not null)
+            var replay = await CheckVersionUploadAsync(connection, precheck, tenantId, siteId, documentId, command, sourceKind,
+                bytes.LongLength, cancellationToken);
+            await precheck.RollbackAsync(CancellationToken.None);
+            if (replay) return (await GetDocumentAsync(tenantId, documentId, cancellationToken))!;
+        }
+        var versionId = Guid.NewGuid();
+        var jobId = Guid.NewGuid();
+        string objectKey;
+        await using (var content = new MemoryStream(bytes, writable: false))
+            objectKey = await objectStorage.PutAsync(tenantId, versionId, content, cancellationToken);
+        var committed = false;
+        try
+        {
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            if (await CheckVersionUploadAsync(connection, transaction, tenantId, siteId, documentId, command, sourceKind,
+                    bytes.LongLength, cancellationToken))
             {
-                if (existing.DocumentId != documentId || existing.SiteId != siteId)
-                    throw Error("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "幂等键已用于其他资料。", 409);
+                // 上传期间同一个幂等键已经提交：返回已有资料，本次上传的对象在 finally 里删除。
                 await transaction.RollbackAsync(CancellationToken.None);
                 return (await GetDocumentAsync(tenantId, documentId, cancellationToken))!;
             }
-        }
-        var usage = await ReadUsageAsync(connection, tenantId, cancellationToken, transaction);
-        if (usage.UsedBytes > QuotaBytes - bytes.LongLength)
-            throw Error("KNOWLEDGE_QUOTA_EXCEEDED", $"知识库容量已用 {usage.UsedBytes} 字节，上限为 {QuotaBytes} 字节。", 413);
-        var nextVersion = await ReadNextVersionAsync(connection, transaction, tenantId, documentId, cancellationToken);
-        var versionId = Guid.NewGuid();
-        var jobId = Guid.NewGuid();
-        var objectKey = string.Empty;
-        try
-        {
-            await using var content = new MemoryStream(bytes, writable: false);
-            objectKey = await objectStorage.PutAsync(tenantId, versionId, content, cancellationToken);
+            var nextVersion = await ReadNextVersionAsync(connection, transaction, tenantId, documentId, cancellationToken);
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO knowledge_document_versions
                     (id, tenant_id, document_id, version_number, original_file_name, extension,
@@ -338,15 +335,49 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
                 ("@effective", ToUtc(command.EffectiveAt)), ("@expires", ToUtc(command.ExpiresAt)),
                 ("@tenant", tenantId.ToString()), ("@document", documentId.ToString()));
             await transaction.CommitAsync(cancellationToken);
+            committed = true;
         }
-        catch
+        finally
         {
-            await transaction.RollbackAsync(CancellationToken.None);
-            if (!string.IsNullOrEmpty(objectKey))
-                await objectStorage.DeleteAsync(objectKey, CancellationToken.None);
-            throw;
+            if (!committed) await objectStorage.DeleteAsync(objectKey, CancellationToken.None);
         }
         return (await GetDocumentAsync(tenantId, documentId, cancellationToken))!;
+    }
+
+    /// <summary>
+    /// 新版本上传的全部检查，按原顺序：锁租户行 → 锁资料行并核对范围和状态 → 条目托管 → 文件夹 → 幂等键 → 配额。
+    /// 预检和入库两段都调用它，错误码、HTTP 状态和检查顺序与原来相同。返回 true 表示同一资料的幂等重放（不检查配额）。
+    /// 调用方负责结束事务。
+    /// </summary>
+    private async Task<bool> CheckVersionUploadAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
+        Guid? siteId, Guid documentId, KnowledgeUploadCommand command, string sourceKind, long byteLength,
+        CancellationToken cancellationToken)
+    {
+        await LockTenantQuotaAsync(connection, transaction, tenantId, cancellationToken);
+        var row = await ReadDocumentScopeAsync(connection, transaction, tenantId, documentId, cancellationToken);
+        if (row is null || row.Value.Status == "disabled"
+            || (row.Value.SiteId is null) != (siteId is null)
+            || row.Value.SiteId != siteId)
+            throw Error("RESOURCE_NOT_FOUND", "资料不存在或不属于当前资料范围。", 404);
+        // 条目投影只能由条目同步路径（UploadKnowledgeItemDocumentAsync，sourceKind=item）上传新版本；
+        // 公开上传与产品同步都不能借 DocumentId 覆盖它。行在锁内读取，入库段的判断与写入不会交错。
+        if (sourceKind != BrandKnowledgeRules.ItemDocumentSourceKind) AssertNotItemManaged(row.Value.SourceKind);
+        if (command.FolderId is not null)
+            await AssertFolderAsync(connection, tenantId, siteId, command.FolderId.Value, cancellationToken, transaction);
+        if (!string.IsNullOrWhiteSpace(command.IdempotencyKey))
+        {
+            var existing = await FindByIdempotencyAsync(connection, tenantId, command.IdempotencyKey!, cancellationToken, transaction);
+            if (existing is not null)
+            {
+                if (existing.DocumentId != documentId || existing.SiteId != siteId)
+                    throw Error("KNOWLEDGE_IDEMPOTENCY_CONFLICT", "幂等键已用于其他资料。", 409);
+                return true;
+            }
+        }
+        var usage = await ReadUsageAsync(connection, tenantId, cancellationToken, transaction);
+        if (usage.UsedBytes > QuotaBytes - byteLength)
+            throw Error("KNOWLEDGE_QUOTA_EXCEEDED", $"知识库容量已用 {usage.UsedBytes} 字节，上限为 {QuotaBytes} 字节。", 413);
+        return false;
     }
 
     /// <inheritdoc />
@@ -578,24 +609,45 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
         return new KnowledgeUsageView(usage.UsedBytes, QuotaBytes, usage.Count, Math.Max(0, QuotaBytes - usage.UsedBytes));
     }
 
+    // Claimable ingest jobs, written once for the unlocked probe and the locked claim; IngestClaimSql stays byte-identical to
+    // the claim literal before extraction (IdleClaimSqlTextTests).
+    internal const string IngestClaimCandidateSql = """
+        FROM knowledge_ingest_jobs j
+        JOIN knowledge_document_versions v ON v.tenant_id=j.tenant_id AND v.id=j.version_id
+        JOIN knowledge_documents d ON d.tenant_id=j.tenant_id AND d.id=j.document_id
+        WHERE ((j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
+            OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6)))
+          AND d.status <> 'disabled'
+        """;
+
+    internal const string IngestClaimProbeSql = "SELECT EXISTS (SELECT 1 " + IngestClaimCandidateSql + ");";
+
+    internal const string IngestClaimSql = $"""
+        SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.document_id), BIN_TO_UUID(j.version_id),
+               v.object_key, v.original_file_name, v.extension, j.attempt_count, j.status
+        {IngestClaimCandidateSql}
+        ORDER BY j.next_attempt_at, j.created_at, j.id
+        LIMIT 1 FOR UPDATE SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Ingest claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<KnowledgeIngestJobLease?> ClaimIngestJobAsync(string workerId, TimeSpan lease,
         CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
+        // 空队列不开事务：不加锁的存在性检查不承担正确性，领取仍由事务内的 FOR UPDATE SKIP LOCKED 决定。
+        // 过期且次数用尽的 running 任务同样满足这段筛选条件，检查为真，照旧在下面的领取事务里记为失败。
+        await using (var probe = new MySqlCommand(IngestClaimProbeSql, connection))
+            if (Convert.ToInt64(await probe.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
+                return null;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.document_id), BIN_TO_UUID(j.version_id),
-                   v.object_key, v.original_file_name, v.extension, j.attempt_count, j.status
-            FROM knowledge_ingest_jobs j
-            JOIN knowledge_document_versions v ON v.tenant_id=j.tenant_id AND v.id=j.version_id
-            JOIN knowledge_documents d ON d.tenant_id=j.tenant_id AND d.id=j.document_id
-            WHERE ((j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
-                OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6)))
-              AND d.status <> 'disabled'
-            ORDER BY j.next_attempt_at, j.created_at, j.id
-            LIMIT 1 FOR UPDATE SKIP LOCKED;
-            """, connection, transaction);
+        Interlocked.Increment(ref claimTransactionsOpened);
+        await using var command = new MySqlCommand(IngestClaimSql, connection, transaction);
         // The reader must be closed before any further command (including
         // rollback) runs on this connection.
         KnowledgeIngestJobLease? job = null;
@@ -692,29 +744,63 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
             SET status='deleted', updated_at=UTC_TIMESTAMP(6)
             WHERE tenant_id=UUID_TO_BIN(@tenant) AND version_id=UUID_TO_BIN(@version);
             """, cancellationToken, ("@tenant", job.TenantId.ToString()), ("@version", job.VersionId.ToString()));
-        foreach (var chunk in chunks)
-            await ExecuteAsync(connection, transaction, """
+        // 切片和向量记录按批多行写入（每批最多 PublishBatchMaxRows 行、估算不超过 PublishBatchMaxBytes），先写完全部切片再写全部向量记录。
+        // 列、ON DUPLICATE KEY UPDATE 子句和每行的参数值与逐行写入时相同；多行语句按行的顺序逐行插入或更新。
+        var locations = new string[chunks.Count];
+        var rowBytes = new long[chunks.Count];
+        for (var index = 0; index < chunks.Count; index++)
+        {
+            locations[index] = JsonSerializer.Serialize(new { value = chunks[index].Location });
+            rowBytes[index] = EstimatePublishRowBytes(chunks[index].Text, chunks[index].HeadingPath, locations[index]);
+        }
+        var batches = PlanPublishBatches(rowBytes);
+        foreach (var (start, count) in batches)
+        {
+            var values = new StringBuilder();
+            var parameters = new List<(string Name, object? Value)>(count * 10);
+            for (var row = 0; row < count; row++)
+            {
+                var chunk = chunks[start + row];
+                if (row > 0) values.Append(",\n       ");
+                values.Append(CultureInfo.InvariantCulture, $"(UUID_TO_BIN(@id_{row}),UUID_TO_BIN(@tenant_{row}),UUID_TO_BIN(@document_{row}),UUID_TO_BIN(@version_{row}),@ordinal_{row},@text_{row},@heading_{row},@location_{row},@characters_{row},@hash_{row},'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+                parameters.Add(($"@id_{row}", chunk.ChunkId.ToString())); parameters.Add(($"@tenant_{row}", job.TenantId.ToString()));
+                parameters.Add(($"@document_{row}", job.DocumentId.ToString())); parameters.Add(($"@version_{row}", job.VersionId.ToString()));
+                parameters.Add(($"@ordinal_{row}", chunk.Ordinal)); parameters.Add(($"@text_{row}", chunk.Text));
+                parameters.Add(($"@heading_{row}", chunk.HeadingPath)); parameters.Add(($"@location_{row}", locations[start + row]));
+                parameters.Add(($"@characters_{row}", chunk.Text.Length));
+                parameters.Add(($"@hash_{row}", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(chunk.Text))).ToLowerInvariant()));
+            }
+            await ExecuteAsync(connection, transaction, $"""
                 INSERT INTO knowledge_document_chunks
                     (id,tenant_id,document_id,version_id,ordinal,text,heading_path,location_json,character_count,content_hash,status,created_at,updated_at)
-                VALUES (UUID_TO_BIN(@id),UUID_TO_BIN(@tenant),UUID_TO_BIN(@document),UUID_TO_BIN(@version),@ordinal,@text,@heading,@location,@characters,@hash,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                VALUES {values}
                 ON DUPLICATE KEY UPDATE text=VALUES(text), heading_path=VALUES(heading_path), location_json=VALUES(location_json),
                     character_count=VALUES(character_count), content_hash=VALUES(content_hash), status='active', updated_at=UTC_TIMESTAMP(6);
-                """, cancellationToken, ("@id", chunk.ChunkId.ToString()), ("@tenant", job.TenantId.ToString()),
-                ("@document", job.DocumentId.ToString()), ("@version", job.VersionId.ToString()), ("@ordinal", chunk.Ordinal),
-                ("@text", chunk.Text), ("@heading", chunk.HeadingPath), ("@location", JsonSerializer.Serialize(new { value = chunk.Location })),
-                ("@characters", chunk.Text.Length), ("@hash", Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(chunk.Text))).ToLowerInvariant()));
-        foreach (var chunk in chunks)
+                """, cancellationToken, [.. parameters]);
+        }
+        // 向量记录每行远小于对应的切片行，沿用切片的分批。
+        foreach (var (start, count) in batches)
         {
-            var embeddingId = StableGuid($"{job.TenantId:N}:{chunk.ChunkId:N}:{embeddingProvider.Profile}");
-            var vectorKey = $"{job.TenantId:N}/{job.VersionId:N}/{embeddingProvider.Profile}/{chunk.ChunkId:N}";
-            await ExecuteAsync(connection, transaction, """
+            var values = new StringBuilder();
+            var parameters = new List<(string Name, object? Value)>(count * 7);
+            for (var row = 0; row < count; row++)
+            {
+                var chunk = chunks[start + row];
+                var embeddingId = StableGuid($"{job.TenantId:N}:{chunk.ChunkId:N}:{embeddingProvider.Profile}");
+                var vectorKey = $"{job.TenantId:N}/{job.VersionId:N}/{embeddingProvider.Profile}/{chunk.ChunkId:N}";
+                if (row > 0) values.Append(",\n       ");
+                values.Append(CultureInfo.InvariantCulture, $"(UUID_TO_BIN(@id_{row}),UUID_TO_BIN(@tenant_{row}),UUID_TO_BIN(@chunk_{row}),@profile_{row},@model_{row},@dimensions_{row},@vector_{row},'indexed',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))");
+                parameters.Add(($"@id_{row}", embeddingId.ToString())); parameters.Add(($"@tenant_{row}", job.TenantId.ToString()));
+                parameters.Add(($"@chunk_{row}", chunk.ChunkId.ToString())); parameters.Add(($"@profile_{row}", embeddingProvider.Profile));
+                parameters.Add(($"@model_{row}", embeddingProvider.Model)); parameters.Add(($"@dimensions_{row}", embeddingProvider.Dimensions));
+                parameters.Add(($"@vector_{row}", vectorKey));
+            }
+            await ExecuteAsync(connection, transaction, $"""
                 INSERT INTO knowledge_embeddings
                     (id,tenant_id,chunk_id,profile,model,dimensions,vector_key,status,created_at,updated_at)
-                VALUES (UUID_TO_BIN(@id),UUID_TO_BIN(@tenant),UUID_TO_BIN(@chunk),@profile,@model,@dimensions,@vector,'indexed',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))
+                VALUES {values}
                 ON DUPLICATE KEY UPDATE model=VALUES(model), dimensions=VALUES(dimensions), vector_key=VALUES(vector_key), status='indexed', updated_at=UTC_TIMESTAMP(6);
-                """, cancellationToken, ("@id", embeddingId.ToString()), ("@tenant", job.TenantId.ToString()),
-                ("@chunk", chunk.ChunkId.ToString()), ("@profile", embeddingProvider.Profile), ("@model", embeddingProvider.Model),
-                ("@dimensions", embeddingProvider.Dimensions), ("@vector", vectorKey));
+                """, cancellationToken, [.. parameters]);
         }
         await ExecuteAsync(connection, transaction, """
             UPDATE knowledge_document_versions SET status='ready', completed_at=UTC_TIMESTAMP(6), error_code=NULL, error_message=NULL
@@ -737,6 +823,24 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
             """, cancellationToken, ("@tenant", job.TenantId.ToString()), ("@version", job.VersionId.ToString()), ("@document", job.DocumentId.ToString()), ("@job", job.JobId.ToString()), ("@owner", job.LeaseOwner));
         await transaction.CommitAsync(cancellationToken);
     }
+
+    /// <summary>版本发布时一条多行写入语句最多包含的行数。</summary>
+    internal const int PublishBatchMaxRows = 200;
+
+    /// <summary>版本发布时一条多行写入语句的估算字节上限（2 MiB，远低于 max_allowed_packet）。</summary>
+    internal const long PublishBatchMaxBytes = 2L * 1024 * 1024;
+
+    /// <summary>一行切片写入的估算字节数：正文、标题路径、定位 JSON 的 UTF-8 字节数之和乘 2（最坏情况下的转义）再加 256。</summary>
+    internal static long EstimatePublishRowBytes(string text, string? headingPath, string locationJson)
+        => MultiRowInsert.EstimateRowBytes(text, headingPath, locationJson);
+
+    /// <summary>
+    /// 按原顺序把各行分成连续的批次：每批不超过 <paramref name="maxRows"/> 行，估算字节不超过 <paramref name="maxBytes"/>；
+    /// 单行超过字节上限时单独成一批。空输入没有批次。算法在 <see cref="MultiRowInsert.PlanBatches"/>，与分析写回共用。
+    /// </summary>
+    internal static IReadOnlyList<(int Start, int Count)> PlanPublishBatches(IReadOnlyList<long> rowBytes,
+        int maxRows = PublishBatchMaxRows, long maxBytes = PublishBatchMaxBytes)
+        => MultiRowInsert.PlanBatches(rowBytes, maxRows, maxBytes);
 
     /// <inheritdoc />
     public async Task FailIngestJobAsync(KnowledgeIngestJobLease job, string errorCode, string errorMessage,
@@ -1154,46 +1258,102 @@ public sealed class KnowledgeStore(MySqlDatabase database, IObjectStorage object
             throw Error("RESOURCE_NOT_FOUND", "租户不存在。", 404);
     }
 
+    /// <summary>
+    /// 为一页资料补全标签、当前版本和最新版本。每个租户最多 3 条 SQL（标签、当前版本、最新版本），与资料数无关；
+    /// 输入为空不发 SQL，没有任何当前版本时跳过当前版本那条。结果按输入行的顺序组装。
+    /// </summary>
     private async Task<IReadOnlyList<KnowledgeDocumentView>> HydrateDocumentsAsync(MySqlConnection connection, IEnumerable<(Guid Id, Guid Tenant, Guid? Site, string Scope, Guid? Folder, string Title, string Status,
         string Language, string Type, string? Product, DateTime? Effective, DateTime? Expires, Guid? Current, DateTime Created, DateTime Updated, int ConfigVersion, string SourceKind, string? SourceUrl)> rows, CancellationToken cancellationToken)
     {
-        var result = new List<KnowledgeDocumentView>();
-        foreach (var row in rows)
+        var input = rows.ToList();
+        var result = new List<KnowledgeDocumentView>(input.Count);
+        if (input.Count == 0) return result;
+        var tags = new Dictionary<(Guid Tenant, Guid Document), List<string>>();
+        var currentVersions = new Dictionary<(Guid Tenant, Guid Version), KnowledgeVersionView>();
+        var latestVersions = new Dictionary<(Guid Tenant, Guid Document), KnowledgeVersionView>();
+        foreach (var tenantRows in input.GroupBy(row => row.Tenant))
         {
-            var tags = new List<string>();
-            await using (var tagCommand = new MySqlCommand("SELECT tag FROM knowledge_document_tags WHERE tenant_id=UUID_TO_BIN(@tenant) AND document_id=UUID_TO_BIN(@document) ORDER BY tag;", connection))
-            { tagCommand.Parameters.AddWithValue("@tenant", row.Tenant.ToString()); tagCommand.Parameters.AddWithValue("@document", row.Id.ToString()); await using var tagReader = await tagCommand.ExecuteReaderAsync(cancellationToken); while (await tagReader.ReadAsync(cancellationToken)) tags.Add(tagReader.GetString(0)); }
-            KnowledgeVersionView? version = null;
-            if (row.Current is not null)
-            {
-                await using var versionCommand = new MySqlCommand("""
-                    SELECT BIN_TO_UUID(id), version_number, original_file_name, extension, detected_content_type, byte_length, sha256,
-                      status, error_code, error_message, character_count, page_count, created_at, completed_at, content_kind
-                    FROM knowledge_document_versions WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@version) LIMIT 1;
-                    """, connection);
-                versionCommand.Parameters.AddWithValue("@tenant", row.Tenant.ToString()); versionCommand.Parameters.AddWithValue("@version", row.Current.Value.ToString());
-                await using var vr = await versionCommand.ExecuteReaderAsync(cancellationToken);
-                if (await vr.ReadAsync(cancellationToken)) version = ReadVersion(vr);
-            }
-            KnowledgeVersionView? latestVersion;
-            await using (var latestCommand = new MySqlCommand("""
-                SELECT BIN_TO_UUID(id), version_number, original_file_name, extension, detected_content_type, byte_length, sha256,
-                  status, error_code, error_message, character_count, page_count, created_at, completed_at, content_kind
-                FROM knowledge_document_versions
-                WHERE tenant_id=UUID_TO_BIN(@tenant) AND document_id=UUID_TO_BIN(@document)
-                ORDER BY version_number DESC LIMIT 1;
+            var tenant = tenantRows.Key;
+            var documentIds = tenantRows.Select(row => row.Id).Distinct().ToArray();
+            var documentList = InList("@d", documentIds.Length);
+
+            // 标签：同一篇内按 tag 排序（utf8mb4_0900_bin），与逐篇 ORDER BY tag 相同。
+            await using (var tagCommand = new MySqlCommand($"""
+                SELECT BIN_TO_UUID(document_id), tag FROM knowledge_document_tags
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND document_id IN ({documentList})
+                ORDER BY document_id, tag;
                 """, connection))
             {
-                latestCommand.Parameters.AddWithValue("@tenant", row.Tenant.ToString());
-                latestCommand.Parameters.AddWithValue("@document", row.Id.ToString());
-                await using var latestReader = await latestCommand.ExecuteReaderAsync(cancellationToken);
-                latestVersion = await latestReader.ReadAsync(cancellationToken) ? ReadVersion(latestReader) : null;
+                tagCommand.Parameters.AddWithValue("@tenant", tenant.ToString());
+                AddInParameters(tagCommand, "@d", documentIds);
+                await using var tagReader = await tagCommand.ExecuteReaderAsync(cancellationToken);
+                while (await tagReader.ReadAsync(cancellationToken))
+                {
+                    var key = (tenant, Guid.Parse(tagReader.GetString(0)));
+                    if (!tags.TryGetValue(key, out var list)) tags[key] = list = [];
+                    list.Add(tagReader.GetString(1));
+                }
             }
+
+            // 当前版本：仍按租户加版本主键取，不加 document_id。
+            var currentIds = tenantRows.Where(row => row.Current is not null).Select(row => row.Current!.Value).Distinct().ToArray();
+            if (currentIds.Length > 0)
+            {
+                await using var versionCommand = new MySqlCommand($"""
+                    SELECT BIN_TO_UUID(id), version_number, original_file_name, extension, detected_content_type, byte_length, sha256,
+                      status, error_code, error_message, character_count, page_count, created_at, completed_at, content_kind
+                    FROM knowledge_document_versions WHERE tenant_id=UUID_TO_BIN(@tenant) AND id IN ({InList("@c", currentIds.Length)});
+                    """, connection);
+                versionCommand.Parameters.AddWithValue("@tenant", tenant.ToString());
+                AddInParameters(versionCommand, "@c", currentIds);
+                await using var versionReader = await versionCommand.ExecuteReaderAsync(cancellationToken);
+                while (await versionReader.ReadAsync(cancellationToken))
+                {
+                    var version = ReadVersion(versionReader);
+                    currentVersions[(tenant, version.VersionId)] = version;
+                }
+            }
+
+            // 最新版本：(tenant_id, document_id, version_number) 唯一，每篇取版本号最大的那一行。第 16 列是资料标识，前 15 列交给 ReadVersion。
+            await using (var latestCommand = new MySqlCommand($"""
+                SELECT BIN_TO_UUID(v.id), v.version_number, v.original_file_name, v.extension, v.detected_content_type, v.byte_length, v.sha256,
+                  v.status, v.error_code, v.error_message, v.character_count, v.page_count, v.created_at, v.completed_at, v.content_kind,
+                  BIN_TO_UUID(v.document_id)
+                FROM knowledge_document_versions v
+                JOIN (SELECT document_id, MAX(version_number) AS latest
+                      FROM knowledge_document_versions
+                      WHERE tenant_id=UUID_TO_BIN(@tenant) AND document_id IN ({documentList})
+                      GROUP BY document_id) m
+                  ON m.document_id=v.document_id AND m.latest=v.version_number
+                WHERE v.tenant_id=UUID_TO_BIN(@tenant);
+                """, connection))
+            {
+                latestCommand.Parameters.AddWithValue("@tenant", tenant.ToString());
+                AddInParameters(latestCommand, "@d", documentIds);
+                await using var latestReader = await latestCommand.ExecuteReaderAsync(cancellationToken);
+                while (await latestReader.ReadAsync(cancellationToken))
+                    latestVersions[(tenant, Guid.Parse(latestReader.GetString(15)))] = ReadVersion(latestReader);
+            }
+        }
+        foreach (var row in input)
+        {
+            var version = row.Current is null ? null : currentVersions.GetValueOrDefault((row.Tenant, row.Current.Value));
+            var latestVersion = latestVersions.GetValueOrDefault((row.Tenant, row.Id));
+            IReadOnlyList<string> documentTags = tags.TryGetValue((row.Tenant, row.Id), out var list) ? list : new List<string>();
             result.Add(new KnowledgeDocumentView(row.Id, row.Tenant, row.Site, row.Scope, row.Folder, row.Title, row.Status, row.Language, row.Type, row.Product,
-                tags, ToOffset(row.Effective), ToOffset(row.Expires), row.Current, version, ToOffset(row.Created)!.Value, ToOffset(row.Updated)!.Value, row.ConfigVersion, latestVersion,
+                documentTags, ToOffset(row.Effective), ToOffset(row.Expires), row.Current, version, ToOffset(row.Created)!.Value, ToOffset(row.Updated)!.Value, row.ConfigVersion, latestVersion,
                 row.SourceKind, row.SourceUrl));
         }
         return result;
+    }
+
+    private static string InList(string prefix, int count)
+        => string.Join(", ", Enumerable.Range(0, count).Select(index => $"UUID_TO_BIN({prefix}{index})"));
+
+    private static void AddInParameters(MySqlCommand command, string prefix, IReadOnlyList<Guid> values)
+    {
+        for (var index = 0; index < values.Count; index++)
+            command.Parameters.AddWithValue($"{prefix}{index}", values[index].ToString());
     }
 
     private static (Guid Id, Guid Tenant, Guid? Site, string Scope, Guid? Folder, string Title, string Status,

@@ -25,4 +25,10 @@ public sealed class DashboardOpsSqlTests
                      "c.captured_at >= @from", "c.captured_at < @to", "a.check_id = c.id AND a.id <= @arrival" })
             Assert.Contains(fence, sql);
     }
+
+    // R1 (12-08): the summary query feeds seven callers and none of them uses the answer body; the records list reads
+    // it for the current page only.
+    [Fact]
+    public void SummaryQueryDoesNotSelectTheAnswerBody()
+        => Assert.DoesNotContain("c.answer", AnalyticsQueryStore.DashboardOpsSql, StringComparison.OrdinalIgnoreCase);
 }

@@ -290,13 +290,15 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="to">可选创建时间上界，含端点。</param>
     /// <param name="cursor">上页返回的筛选绑定游标。</param>
     /// <param name="limit">每页数量，范围 1 到 100。</param>
+    /// <param name="requiredWebExecutor">可选，只接受 android_browser，仅返回显式要求安卓浏览器执行的国内网页运行。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("/api/v1/sites/{siteId:guid}/visibility-runs"), ProducesResponseType<CursorPage<VisibilityRunSummary>>(200)]
     public async Task<ActionResult<CursorPage<VisibilityRunSummary>>> ListSiteRuns(Guid siteId, [FromQuery] string? status,
         [FromQuery] string? provider, [FromQuery(Name = "from")] DateTimeOffset? from,
         [FromQuery(Name = "to")] DateTimeOffset? to, [FromQuery] string? cursor, [FromQuery] int limit = 50,
-        CancellationToken cancellationToken = default)
-        => await Query(() => runQueryStore.ListSiteRunsAsync(Tenant(), siteId, status, provider, from, to, cursor, limit, cancellationToken));
+        [FromQuery] string? requiredWebExecutor = null, CancellationToken cancellationToken = default)
+        => await Query(() => runQueryStore.ListSiteRunsAsync(Tenant(), siteId, status, provider, from, to, cursor, limit,
+            requiredWebExecutor, cancellationToken));
 
     /// <summary>分页查询运行中的回答和引用。</summary>
     /// <param name="runId">运行标识。</param>

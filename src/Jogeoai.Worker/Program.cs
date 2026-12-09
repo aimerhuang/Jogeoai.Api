@@ -73,6 +73,8 @@ builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：Worker 的时隙与 App 计划经 ModelVisibilityStore 在事务内直接读表剔除已关闭渠道；与 API 必须同批发布。
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
+// 采集端运行参数（迁移 068）：Worker 建单与预估读安卓网页新鲜度阈值（进程内缓存 30 秒）；未迁移时按默认值运行；与 API 必须同批发布。
+builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
 builder.Services.AddSingleton<IResearchProvider, OpenAiCompatibleResearchProvider>();
 builder.Services.AddKnowledgeServices(builder.Configuration);
 builder.Services.AddSingleton<ICreditStore, CreditStore>();
@@ -127,6 +129,10 @@ builder.Services.Configure<ReputationSentimentWorkerOptions>(builder.Configurati
 builder.Services.AddSingleton<IReputationStore, ReputationStore>();
 builder.Services.AddSingleton<IReputationClassifierSettings, ResearchStoreReputationClassifierSettings>();
 builder.Services.AddSingleton<IReputationSentimentClassifier, LunaReputationSentimentClassifier>();
+// 空闲退避（第二批 W3）：品牌研究、文章生成、知识入库、产品解析、条目同步、网址识别与提及分析 Worker 连续空轮询时把等待从初始间隔
+// 逐次翻倍到 IdlePolling:MaxDelaySeconds（默认 10，限定 1–60），领到任务后回到初始间隔。所有运行模式都绑定。
+// 回滚：置 IdlePolling__MaxDelaySeconds=2 后重启 Worker，各 Worker 回到原来的固定间隔（提及分析仍为 3 秒）。口碑 Worker 不退避。
+builder.Services.Configure<IdlePollingOptions>(builder.Configuration.GetSection(IdlePollingOptions.Section));
 if (reputationOnly)
     builder.Services.AddHostedService<ReputationSentimentWorker>();
 else if (!monitoringOnly) builder.Services.AddHostedService<BrandResearchWorker>();
@@ -156,6 +162,18 @@ if (!researchOnly && !reputationOnly)
         builder.Services.Configure<SubscriptionOptions>(builder.Configuration.GetSection("Subscription"));
         builder.Services.AddSingleton<ISubscriptionStore, SubscriptionStore>();
         builder.Services.AddHostedService<SubscriptionWorker>();
+        // 过期分析快照清理：小批量删除过期超过宽限期（默认 1 小时）的 analytics_snapshots 及其投影子行，不需要迁移；
+        // 回滚：置 AnalyticsSnapshotCleanup__Enabled=false 后重启 Worker，不注册该后台任务。
+        builder.Services.Configure<AnalyticsSnapshotCleanupOptions>(builder.Configuration.GetSection(AnalyticsSnapshotCleanupOptions.Section));
+        builder.Services.AddSingleton<IAnalyticsSnapshotCleanupStore, AnalyticsSnapshotCleanupStore>();
+        if (builder.Configuration.GetValue<bool?>($"{AnalyticsSnapshotCleanupOptions.Section}:Enabled") ?? true)
+            builder.Services.AddHostedService<AnalyticsSnapshotCleanupWorker>();
+        // 采集心跳行保留期（第二批 W6）：按租户与地区小批量删除 collector_attempts 中超过保留期（默认 30 天）的心跳行，
+        // 其他事件行不动，不需要迁移；回滚：置 CollectorHeartbeatCleanup__Enabled=false 后重启 Worker，不注册该后台任务。
+        builder.Services.Configure<CollectorHeartbeatCleanupOptions>(builder.Configuration.GetSection(CollectorHeartbeatCleanupOptions.Section));
+        builder.Services.AddSingleton<ICollectorHeartbeatCleanupStore, CollectorHeartbeatCleanupStore>();
+        if (builder.Configuration.GetValue<bool?>($"{CollectorHeartbeatCleanupOptions.Section}:Enabled") ?? true)
+            builder.Services.AddHostedService<CollectorHeartbeatCleanupWorker>();
         // 文章链接自动发现与每日监控计费；依赖迁移 027，ArticleLinkMonitoring:Enabled=false 时不注册以便回滚。
         builder.Services.Configure<ArticleLinkMonitoringOptions>(builder.Configuration.GetSection("ArticleLinkMonitoring"));
         builder.Services.AddSingleton<IArticleLinkMonitoringStore, ArticleLinkMonitoringStore>();

@@ -191,10 +191,15 @@ public sealed partial class AppCycleRunSqlTests
             Assert.Empty(check.PromptTagsSnapshot!);
         });
         Assert.Equal("哪个记账工具好用？", page.Items.First(check => check.PromptId == first).PromptSnapshot);
-        // Nothing about the collector node, the binding, the device or the account is part of this view.
-        var members = JsonSerializer.SerializeToNode(page.Items[0], Api)!.AsObject().Select(member => member.Key).ToArray();
+        // Nothing about the collector node, the binding or the account is part of this view. Its `device` member is the Cloro device
+        // added by the 12-03 Cloro device feature (docx/cloro-device.md): always serialized, and empty for every provider but Cloro,
+        // so a native App row never names a collector device.
+        var checkNode = JsonSerializer.SerializeToNode(page.Items[0], Api)!.AsObject();
+        var members = checkNode.Select(member => member.Key).ToArray();
         Assert.Contains("provider", members);
-        Assert.DoesNotContain(members, name => new[] { "node", "binding", "account", "device", "collector", "label" }
+        Assert.Contains("device", members);
+        Assert.Null(checkNode["device"]);
+        Assert.DoesNotContain(members, name => new[] { "node", "binding", "account", "collector", "label" }
             .Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase)));
 
         // Paging, and the filters.

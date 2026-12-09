@@ -43,17 +43,20 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
     /// <inheritdoc />
     public async Task<CursorPage<VisibilityRunSummary>> ListSiteRunsAsync(Guid tenantId, Guid siteId, string? status,
         string? provider, DateTimeOffset? from, DateTimeOffset? to, string? cursor, int limit,
-        CancellationToken cancellationToken = default)
+        string? requiredWebExecutor = null, CancellationToken cancellationToken = default)
     {
         if (limit is < 1 or > 100) throw Error("INVALID_LIMIT", "limit 必须在 1–100。", 400);
         status = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
         provider = string.IsNullOrWhiteSpace(provider) ? null : provider.Trim().ToLowerInvariant();
         if (status is not null && !Statuses.Contains(status)) throw Error("INVALID_STATUS", "运行状态无效。", 400);
         if (provider is not null && !Providers.Contains(provider)) throw Error("INVALID_PROVIDER", "Provider 无效。", 400);
+        requiredWebExecutor = string.IsNullOrWhiteSpace(requiredWebExecutor) ? null : requiredWebExecutor.Trim().ToLowerInvariant();
+        if (requiredWebExecutor is not null && requiredWebExecutor != "android_browser")
+            throw Error("INVALID_WEB_EXECUTOR", "requiredWebExecutor 只接受 android_browser。", 400);
         if (from > to) throw Error("INVALID_TIME_RANGE", "from 不能晚于 to。", 400);
         var fromUtc = from?.ToUniversalTime();
         var toUtc = to?.ToUniversalTime();
-        var scope = Hash(JsonSerializer.Serialize(new { tenantId, siteId, status, provider, fromUtc, toUtc }));
+        var scope = Hash(JsonSerializer.Serialize(new { tenantId, siteId, status, provider, fromUtc, toUtc, requiredWebExecutor }));
         RunCursor? position = null;
         if (cursor is not null)
         {
@@ -90,6 +93,10 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
             """);
         if (status is not null) sql.Append(" AND r.status = @status");
         if (provider is not null) sql.Append(" AND EXISTS (SELECT 1 FROM run_engines e WHERE e.run_id = r.id AND e.provider = @provider)");
+        // 与上面 SELECT 读取同一字段：只保留显式要求安卓浏览器执行的国内网页运行。
+        if (requiredWebExecutor is not null)
+            sql.Append(" AND EXISTS (SELECT 1 FROM run_engines re2 WHERE re2.run_id = r.id AND re2.provider = 'domestic_collector'"
+                + " AND JSON_UNQUOTE(JSON_EXTRACT(re2.request_options,'$.requiredWebExecutor')) = @requiredWebExecutor)");
         if (fromUtc is not null) sql.Append(" AND r.created_at >= @from");
         if (toUtc is not null) sql.Append(" AND r.created_at <= @to");
         if (position is not null) sql.Append(" AND (r.created_at > @last OR (r.created_at = @last AND r.id > UUID_TO_BIN(@lastId)))");
@@ -101,6 +108,7 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         command.Parameters.AddWithValue("@limit", limit + 1);
         if (status is not null) command.Parameters.AddWithValue("@status", status);
         if (provider is not null) command.Parameters.AddWithValue("@provider", provider);
+        if (requiredWebExecutor is not null) command.Parameters.AddWithValue("@requiredWebExecutor", requiredWebExecutor);
         if (fromUtc is not null) command.Parameters.AddWithValue("@from", fromUtc.Value.UtcDateTime);
         if (toUtc is not null) command.Parameters.AddWithValue("@to", toUtc.Value.UtcDateTime);
         if (position is not null)

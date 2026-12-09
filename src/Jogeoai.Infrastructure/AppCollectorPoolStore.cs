@@ -122,7 +122,7 @@ public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptio
 
     private static string Operator(Guid? operatorUserId) => operatorUserId is { } id ? $"operator:{id:N}" : "operator";
 
-    private static string NodeActor(string nodeId) => $"node:{nodeId}"[..Math.Min(128, nodeId.Length + 5)];
+    internal static string NodeActor(string nodeId) => $"node:{nodeId}"[..Math.Min(128, nodeId.Length + 5)];
 
     /// <summary>审计事件（只追加）。detail 不含提问原文、回答内容或可识别的账号信息。</summary>
     internal sealed record AppEvent(string Kind, string Actor, string? NodeId = null, Guid? BindingId = null, string? PlatformCode = null,

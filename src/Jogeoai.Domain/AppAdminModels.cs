@@ -112,7 +112,10 @@ public sealed record AppNodeView(string NodeId, AppNodeStatus Status, [property:
     /// <summary>最近激活时间。</summary>
     [AppUtcTimestamp]
     public DateTimeOffset? ActivatedAt { get; init; }
-    /// <summary>已占用配额的模拟器数。</summary>
+    /// <summary>
+    /// 已占用配额的模拟器数：有 App 绑定的模拟器与有设备行的模拟器（含只跑网页采集、没有 App 绑定的）合并去重，同一台只算一次。
+    /// 与设备配额判定、调低设备上限时的下限是同一个数。
+    /// </summary>
     public int Devices { get; init; }
     /// <summary>终端在线时，上报为在线的模拟器数。</summary>
     public int OnlineDevices { get; init; }
@@ -128,6 +131,10 @@ public sealed record AppNodeView(string NodeId, AppNodeStatus Status, [property:
     public bool DeviceDetailSupported { get; init; }
     /// <summary>这个终端当前可以使用的未消费授权记录。</summary>
     public AppPendingCodeView? PendingCode { get; init; }
+    /// <summary>终端最近一次自报的、正在使用的心跳间隔（秒）；旧采集端不上报，或未执行迁移 068 时为空。</summary>
+    public int? ReportedHeartbeatSeconds { get; init; }
+    /// <summary>网页终端最近一次在线心跳自报的、正在使用的网页探测间隔（秒）；没有网页在线心跳的终端，或未执行迁移 068 时为空。</summary>
+    public int? ReportedWebProbeSeconds { get; init; }
 
 }
 

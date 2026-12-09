@@ -32,16 +32,30 @@ public sealed class ResearchStore(MySqlDatabase database, IBrandKnowledgeItemSto
     /// 租户的排序值是它最近一次被服务的时间（该租户任务 started_at 的最大值）；从未被服务过的租户没有这个时间，用任务自己的创建时间代替，
     /// 所以新租户排在“上次服务早于它入队时间”的租户之后，而不是排在所有人之前（否则每注册一个新租户就能插队一次）。
     /// </summary>
-    internal const string ClaimSql = """
+    internal const string ClaimSql = $"""
         SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.site_id), BIN_TO_UUID(j.user_id),
                j.request_json, j.attempt_count, j.result_json
-        FROM brand_research_jobs j
-        WHERE (j.status = 'pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
-           OR (j.status = 'running' AND j.lease_until < UTC_TIMESTAMP(6))
+        {ClaimCandidateSql}
         ORDER BY COALESCE((SELECT MAX(s.started_at) FROM brand_research_jobs s WHERE s.tenant_id = j.tenant_id), j.created_at),
                  j.created_at, j.id
         LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
         """;
+
+    // Claimable jobs, written once for the unlocked probe and the locked claim; ClaimSql stays byte-identical to the
+    // literal before extraction (IdleClaimSqlTextTests). The correlated subquery in ORDER BY only orders tenants, so it is
+    // not part of the probe.
+    internal const string ClaimCandidateSql = """
+        FROM brand_research_jobs j
+        WHERE (j.status = 'pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
+           OR (j.status = 'running' AND j.lease_until < UTC_TIMESTAMP(6))
+        """;
+
+    internal const string ClaimProbeSql = "SELECT EXISTS (SELECT 1 " + ClaimCandidateSql + ");";
+
+    private long claimTransactionsOpened;
+
+    // Claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
 
     public async Task<BrandResearchAccepted> EnqueueAsync(Guid tenantId, Guid siteId, Guid userId,
         StartBrandResearchRequest request, CancellationToken cancellationToken = default)
@@ -156,7 +170,12 @@ public sealed class ResearchStore(MySqlDatabase database, IBrandKnowledgeItemSto
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // 空队列不开事务：不加锁的存在性检查不承担正确性，领取仍由事务内的 FOR UPDATE OF j SKIP LOCKED 决定；
+        // 检查之后才变为可领的任务在下一轮领取。
+        var probe = await Row(connection, null, ClaimProbeSql, cancellationToken);
+        if (probe is null || probe[0] == "0") return null;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Interlocked.Increment(ref claimTransactionsOpened);
         // 租户间公平：最近最少被服务的租户优先，按租户最近一次开始时间升序；从未被领取过的租户（MAX(started_at) 为 NULL）
         // 以任务自己的 created_at 参与排序，不享有优先。同一租户内仍按创建顺序。
         // started_at 与 created_at 都是数据库的 UTC_TIMESTAMP(6)，可以直接比较；started_at 由下面的 UPDATE 在任务首次被领取时写入，

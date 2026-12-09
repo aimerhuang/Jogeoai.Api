@@ -1,6 +1,6 @@
 # Cloro 多账号 API Key 池
 
-> 现状（2026-10-11）：后端代码已实现，定向测试 202 项通过。2026-10-11 已在本机 `jogeoai` 备份后执行 022，并用真实账号完成切换验收：故意无效的 key 被 Cloro 以 401 拒绝后，同一次调用内换到下一个账号提交成功；Worker 链路的任务绑定提交账号并轮询完成。两个任务实际各扣 7 Cloro 积分。本机池中现有 4 个账号（`default`、`account-b/c/d`）。真实的 403 积分不足、429、排队后积分不足重提和 2 小时上限尚未在真实环境触发。其他运行库仍须先执行 022：未执行时 Worker 不会领取 Cloro 任务（`CLORO_KEY_POOL_SCHEMA_NOT_MIGRATED`），管理接口返回 503。证据见 `.trellis/tasks/10-10-cloro-key-pool/research/live-acceptance-20261011.md`。需求与设计见 `.trellis/tasks/10-10-cloro-key-pool/`。
+> 现状（2026-10-11）：后端代码已实现，定向测试 202 项通过。2026-10-11 已在本机 `jogeoai` 备份后执行 022，并用真实账号完成切换验收：故意无效的 key 被 Cloro 以 401 拒绝后，同一次调用内换到下一个账号提交成功；Worker 链路的任务绑定提交账号并轮询完成。两个任务实际各扣 7 Cloro 积分。本机池中现有 4 个账号（`default`、`account-b/c/d`）。真实的 403 积分不足、429、排队后积分不足重提和 2 小时上限尚未在真实环境触发。其他运行库仍须先执行 022：未执行时 Worker 不会领取 Cloro 任务（`CLORO_KEY_POOL_SCHEMA_NOT_MIGRATED`），管理接口返回 503。证据见 `.trellis/tasks/archive/2026-12/10-10-cloro-key-pool/research/live-acceptance-20261011.md`。需求与设计见 `.trellis/tasks/archive/2026-12/10-10-cloro-key-pool/`。
 
 ## 概念
 

@@ -25,7 +25,7 @@ public sealed class ReputationMySqlFactAttribute : FactAttribute
 /// 端到端：采集事实 → 提及分析 → 口碑工作项 → Worker（测试替身分类器，不访问网关）→ 聚合 / 回答列表 / 详情。
 /// 断言同一快照下各区块计数与 monitoring/records?sentiment=&amp;term= 一致、快照栅栏、过期、跨租户与补录任务。
 /// </summary>
-public sealed class ReputationSqlTests
+public sealed partial class ReputationSqlTests
 {
     [ReputationMySqlFact]
     public async Task AggregatesRecordsAndDetailShareOneSnapshotAndOneStateResolution()

@@ -20,7 +20,7 @@ Trellis 任务：`10-29-domestic-52pay-api-provider`（千问 / 智谱清言 / K
 
 - 迁移 `db/migrations/036_packy_answer_providers.sql` 依赖 025，只插入三行种子（未启用、无凭据；超时千问 540 秒、GLM / Kimi 240 秒），可重复执行。执行时要加 `--default-character-set=utf8mb4`。回滚：`DELETE FROM answer_provider_settings WHERE provider IN ('packy_qwen','packy_glm','packy_kimi')`。
 - Key 写入：
-  - 本机约定是 `python3 -I .trellis/tasks/10-29-domestic-52pay-api-provider/research/store_packy_keys.py`：依次用 getpass 输入三个分组的 key，写库并启用。
+  - 本机约定是 `python3 -I .trellis/tasks/archive/2026-12/10-29-domestic-52pay-api-provider/research/store_packy_keys.py`：依次用 getpass 输入三个分组的 key，写库并启用。
   - 也可以由系统管理员调用 `PUT /api/v1/providers/packy/{qwen|glm|kimi|yuanbao}/settings`。
 - 迁移 `db/migrations/046_packy_yuanbao_provider.sql` 依赖 025：只插入 `packy_yuanbao` 种子行（`hy4`、超时 540 秒、`maxToolCalls=3`，未启用、无凭据），可重复执行；回滚 `DELETE FROM answer_provider_settings WHERE provider='packy_yuanbao'`（先停用品牌目标）。
 - 迁移 `db/migrations/037_packy_glm_fast_mode.sql` 依赖 036：把仍是种子模型 `glm-5.2` 的 `packy_glm` 行改为 `glm-5.3-flash` 加 `reasoningEffort=low`，不动凭据、开关和超时，可重复执行；回滚 SQL 写在文件头。

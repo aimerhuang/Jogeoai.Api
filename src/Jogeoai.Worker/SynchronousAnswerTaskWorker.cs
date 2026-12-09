@@ -23,6 +23,17 @@ public abstract class SynchronousAnswerTaskWorker<TOptions> : BackgroundService 
     private readonly string rateLimitedCode;
     private readonly string requestFailedCode;
     private readonly string workerId;
+    // MinValue: the first loop after start recovers immediately.
+    private DateTimeOffset nextRecoveryAt = DateTimeOffset.MinValue;
+
+    /// <summary>
+    /// Expired-lease recovery runs at most this often per worker instance (and on the first loop). Synchronous API leases
+    /// default to 300 s (Packy 600 s), so a recovered task waits at most 30 s longer than before.
+    /// </summary>
+    internal static readonly TimeSpan RecoveryInterval = TimeSpan.FromSeconds(30);
+
+    // Decides when recovery is due and drives the idle wait; tests replace it.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <summary>创建任务循环。</summary>
     /// <param name="logger">日志；只记录任务标识、错误码与耗时，不记录正文、问题或凭据。</param>
@@ -60,13 +71,18 @@ public abstract class SynchronousAnswerTaskWorker<TOptions> : BackgroundService 
         {
             try
             {
-                var recovered = await store.RecoverExpiredTasksAsync(provider, stoppingToken);
-                if (recovered > 0) logger.LogInformation("Recovered {Count} expired {Provider} task leases.", recovered, name);
+                var now = Clock.GetUtcNow();
+                if (now >= nextRecoveryAt)
+                {
+                    var recovered = await store.RecoverExpiredTasksAsync(provider, stoppingToken);
+                    if (recovered > 0) logger.LogInformation("Recovered {Count} expired {Provider} task leases.", recovered, name);
+                    nextRecoveryAt = now + RecoveryInterval;
+                }
                 var tasks = await store.LeaseTasksAsync(workerId, Math.Clamp(settings.BatchSize, 1, 10),
                     Math.Clamp(settings.LeaseSeconds, 10, 900), provider, stoppingToken);
                 await Task.WhenAll(tasks.Select(task => ProcessGatedAsync(gate, task, stoppingToken)));
                 if (tasks.Count == 0)
-                    await Task.Delay(settings.IdleDelay > TimeSpan.Zero ? settings.IdleDelay : TimeSpan.FromSeconds(2), stoppingToken);
+                    await Task.Delay(settings.IdleDelay > TimeSpan.Zero ? settings.IdleDelay : TimeSpan.FromSeconds(2), Clock, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
             catch (Exception exception)

@@ -77,7 +77,7 @@ public sealed partial class AndroidWebNodeStore
                 ORDER BY q.created_at,q.id LIMIT 1 FOR UPDATE SKIP LOCKED;
                 """, token, args);
             if (task is null) return null;
-            if (gate[0] == "pilot" && await OlderDeviceAvailable(c, t, b, task, token)) return null;
+            if (gate[0] == "pilot" && await OlderDeviceAvailable(c, t, b, task, b.Fresh, token)) return null;
             object[] claim = [.. args, ("@id", task[0]), ("@audit", Guid.NewGuid().ToString())];
             await ExecuteAsync(c, t, """
                 UPDATE collector_tasks SET status='leased',lease_owner=@n,lease_version=lease_version+1,attempt_count=attempt_count+1,
@@ -100,9 +100,10 @@ public sealed partial class AndroidWebNodeStore
             return await ReadLease(c, t, b, task[0], false, token);
         }, ct);
 
-    private static async Task<bool> OlderDeviceAvailable(MySqlConnection c, MySqlTransaction t, Binding b, string[] task, CancellationToken ct)
+    private static async Task<bool> OlderDeviceAvailable(MySqlConnection c, MySqlTransaction t, Binding b, string[] task,
+        AndroidWebFreshness fresh, CancellationToken ct)
     {
-        var capacity = await AndroidWebRouting.Load(c, t, b.Tenant, ct, includeQueuedForecast: false);
+        var capacity = await AndroidWebRouting.Load(c, t, b.Tenant, ct, fresh, includeQueuedForecast: false);
         var sites = capacity.Eligible(b.Site, b.Platform, capacity.Routes[(b.Site, b.Platform)], AndroidWebRouting.Devices(task[1]))
             .Where(s => capacity.NextStart(s) <= capacity.Now).Select(s => (s.Node, s.Device)).ToHashSet();
         if (sites.Count == 0) return false;

@@ -187,7 +187,9 @@ public sealed class AppBindingApprovalRulesTests
             [new AppBindingResponse("AI_Apps_4KB", "doubao", binding, AppBindingStatus.Stopped, AppBindingStopReason.DisabledByOperator, null, 100, null)],
             [new AppBindingRejection("AI_Apps_4KB_5", "doubao", AppPoolRules.DeviceLimitExceededCode, "超出设备上限")]);
         var json = JsonSerializer.SerializeToNode(response, Api)!.AsObject();
-        Assert.Equal(["bindings", "rejected", "dispatchProtocol", "terminalAccepted", "ignoredDevices"], json.Select(member => member.Key));
+        // "runtime" (068) is appended after the existing members; the collector's response schema is not strict.
+        Assert.Equal(["bindings", "rejected", "dispatchProtocol", "terminalAccepted", "ignoredDevices", "runtime"], json.Select(member => member.Key));
+        Assert.Equal(["heartbeatIntervalSeconds", "webProbeIntervalSeconds"], json["runtime"]!.AsObject().Select(member => member.Key));
         Assert.Equal(["deviceId", "platformCode", "bindingId", "status", "stopReason", "cooldownUntil", "minIntervalSeconds", "dailyQuota"],
             json["bindings"]![0]!.AsObject().Select(member => member.Key));
         Assert.Equal(("stopped", "disabled_by_operator"), ((string)json["bindings"]![0]!["status"]!, (string)json["bindings"]![0]!["stopReason"]!));

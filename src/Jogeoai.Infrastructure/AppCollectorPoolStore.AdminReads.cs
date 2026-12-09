@@ -27,17 +27,20 @@ public sealed partial class AppCollectorPoolStore
         }
     }
 
-    private static string NodeSelect(string where) => $"""
+    // reportedIntervals: whether the two self-reported interval columns of 068 exist; without them both members are read as NULL.
+    private static string NodeSelect(string where, bool reportedIntervals) => $"""
         SELECT n.node_id, n.status, {Iso("n.last_seen_at")}, {Iso(AppAdminSql.NodeLastActivity)},
                n.status = 'active' AND ({AppAdminSql.NodeLastActivity} IS NULL
                    OR {AppAdminSql.NodeLastActivity} <= UTC_TIMESTAMP(6) - INTERVAL {AppDailyReportRules.NodeOfflineMinutes} MINUTE),
                n.collector_build_revision, COALESCE(b.total, 0), COALESCE(b.active, 0), {Iso("n.created_at")}, {Iso("n.updated_at")},
                n.max_devices, n.display_name, {AppAdminSql.TerminalState}, n.hostname, n.last_seen_ip, {Iso("n.activated_at")},
-               COALESCE(b.devices, 0), COALESCE(d.online_count, 0), ROUND(n.clock_skew_ms / 1000),
+               COALESCE(r.devices, 0), COALESCE(d.online_count, 0), ROUND(n.clock_skew_ms / 1000),
                BIN_TO_UUID(e.id), e.purpose, {Iso("e.expires_at")}, {Iso("n.process_started_at")},
-               GREATEST(0, TIMESTAMPDIFF(SECOND, {AppAdminSql.NodeLastActivity}, UTC_TIMESTAMP(6))), n.device_detail_supported
+               GREATEST(0, TIMESTAMPDIFF(SECOND, {AppAdminSql.NodeLastActivity}, UTC_TIMESTAMP(6))), n.device_detail_supported,
+               {(reportedIntervals ? "n.reported_heartbeat_seconds, n.reported_web_probe_seconds" : "NULL, NULL")}
         FROM collector_app_nodes n
         {AppAdminSql.NodeBindingsJoin}
+        {AppAdminSql.NodeRegisteredDevicesJoin}
         LEFT JOIN (SELECT node_id, SUM(online) AS online_count FROM collector_app_devices GROUP BY node_id) d ON d.node_id = n.node_id
         LEFT JOIN collector_app_enrollment_codes e ON e.id = (
             SELECT id FROM collector_app_enrollment_codes WHERE node_id = n.node_id AND consumed_at IS NULL
@@ -61,10 +64,17 @@ public sealed partial class AppCollectorPoolStore
             ClockSkewSeconds = row[18].Length == 0 ? null : AppAdminSql.Long(row[18]), PendingCode = pending,
             ProcessStartedAt = ParseIsoOrNull(row[22]), SecondsSinceLastActivity = row[23].Length == 0 ? null : AppAdminSql.Long(row[23]),
             DeviceDetailSupported = Flag(row[24]),
+            ReportedHeartbeatSeconds = AppAdminSql.IntOrNull(row[25]), ReportedWebProbeSeconds = AppAdminSql.IntOrNull(row[26]),
         };
     }
 
-    private int TerminalStaleSeconds => appChannel?.Value.TerminalStaleSeconds ?? AppChannelOptions.DefaultTerminalStaleSeconds;
+    /// <summary>
+    /// 终端失联阈值（秒）：max(配置的 AppChannel:TerminalStaleSeconds, 3 × 心跳间隔)。心跳间隔取自运行参数（迁移 068，进程内缓存 30 秒）；
+    /// 默认 60 秒（未迁移时同样是 60 秒）时为 max(配置值, 180)：配置值不低于 180 时等于配置值，低于 180 时是 180。
+    /// </summary>
+    private async Task<int> TerminalStaleSecondsAsync(MySqlConnection connection, CancellationToken ct)
+        => (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, null, ct))
+            .TerminalStaleSeconds(appChannel?.Value.TerminalStaleSeconds ?? AppChannelOptions.DefaultTerminalStaleSeconds);
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<AppNodeView>> ListNodesAsync(CancellationToken cancellationToken = default)
@@ -72,7 +82,9 @@ public sealed partial class AppCollectorPoolStore
         await using var connection = await OpenMigratedAsync(cancellationToken);
         await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
-        return (await QueryRowsAsync(connection, null, NodeSelect(""), cancellationToken, ("@stale", TerminalStaleSeconds))).Select(NodeView).ToArray();
+        var reported = await CollectorRuntimeSettingsSchema.HasNodeReportColumnsAsync(connection, null, cancellationToken);
+        return (await QueryRowsAsync(connection, null, NodeSelect("", reported), cancellationToken,
+            ("@stale", await TerminalStaleSecondsAsync(connection, cancellationToken)))).Select(NodeView).ToArray();
     }
 
     /// <inheritdoc />
@@ -82,7 +94,9 @@ public sealed partial class AppCollectorPoolStore
         await using var connection = await OpenMigratedAsync(cancellationToken);
         await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
-        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node"), cancellationToken, ("@node", nodeId), ("@stale", TerminalStaleSeconds))
+        var reported = await CollectorRuntimeSettingsSchema.HasNodeReportColumnsAsync(connection, null, cancellationToken);
+        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node", reported), cancellationToken, ("@node", nodeId),
+                ("@stale", await TerminalStaleSecondsAsync(connection, cancellationToken)))
             ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集节点不存在。", 404);
         return NodeView(row);
     }

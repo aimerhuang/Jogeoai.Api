@@ -9,6 +9,7 @@ using Xunit.Abstractions;
 
 namespace Jogeoai.Tests;
 
+[Collection(AnalysisStage3SqlCollection.Name)]
 public sealed class DetailedAnalyticsSqlTests(ITestOutputHelper output)
 {
     [Fact]

@@ -8,6 +8,12 @@ public interface IAnalysisStore
     /// <summary>领取并处理一批已持久化的回答。</summary>
     Task<int> ProcessPendingAsync(string workerId, int limit = 10, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 本进程是否有被节流跳过、待下次 <see cref="ProcessPendingAsync"/> 补做的进度统计。为真时分析 Worker 不拉长空闲间隔，
+    /// 保持约 3 秒轮询，使进度最多滞后约 5 秒。默认实现返回 false。
+    /// </summary>
+    bool HasDeferredProgressRefresh => false;
+
     /// <summary>按幂等键创建新的待发布重算版本。</summary>
     Task<AnalysisJobView> CreateJobAsync(Guid tenantId, Guid siteId, string idempotencyKey,
         AnalysisJobRequest request, CancellationToken cancellationToken = default);

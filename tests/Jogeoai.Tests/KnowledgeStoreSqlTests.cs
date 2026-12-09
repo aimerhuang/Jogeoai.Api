@@ -163,6 +163,73 @@ public sealed class KnowledgeStoreSqlTests
         }
     }
 
+    // Requires the isolated stage-1 test database with migration 012 already applied.
+    // 空队列不开领取事务（第二批 W3）；有一条可领任务时领取结果与租约字段不变，只开一次领取事务。
+    [Stage1MySqlFact]
+    public async Task MigratedMySql_IdleIngestClaimOpensNoTransactionAndOneJobIsClaimedInOne()
+    {
+        var f = await IngestFixture.CreateAsync();
+        try
+        {
+            var claimable = await f.RowAsync(KnowledgeStore.IngestClaimProbeSql);
+            Assert.True(Convert.ToInt64(claimable[0], System.Globalization.CultureInfo.InvariantCulture) == 0,
+                "stage1 测试库内留有可领取的摄取任务（可能是中断运行的残留），空队列断言失去意义。");
+            Assert.Null(await f.Store.ClaimIngestJobAsync("knowledge-idle-test", TimeSpan.FromMinutes(5)));
+            Assert.Null(await f.Store.ClaimIngestJobAsync("knowledge-idle-test", TimeSpan.FromMinutes(5)));
+            Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+            var document = await f.AddDocumentAsync("pending");
+            var version = await f.AddVersionAsync(document, 1, "pending");
+            var job = await f.AddJobAsync(document, version, "pending", 0, leaseExpired: false, order: 1);
+            await f.AssertOwnJobsSortFirstAsync();
+            var lease = await f.Store.ClaimIngestJobAsync("knowledge-idle-test", TimeSpan.FromMinutes(5));
+
+            Assert.NotNull(lease);
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal((job, f.Tenant, document, version, 1, "knowledge-idle-test"),
+                (lease!.JobId, lease.TenantId, lease.DocumentId, lease.VersionId, lease.AttemptCount, lease.LeaseOwner));
+            var claimed = await f.RowAsync("""
+                SELECT status, lease_owner, lease_until > UTC_TIMESTAMP(6), attempt_count, started_at IS NOT NULL
+                FROM knowledge_ingest_jobs WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@id);
+                """, ("@id", job.ToString()));
+            Assert.Equal(("running", "knowledge-idle-test", 1L, 1L, 1L),
+                ((string)claimed[0]!, (string)claimed[1]!, Convert.ToInt64(claimed[2], System.Globalization.CultureInfo.InvariantCulture),
+                    Convert.ToInt64(claimed[3], System.Globalization.CultureInfo.InvariantCulture),
+                    Convert.ToInt64(claimed[4], System.Globalization.CultureInfo.InvariantCulture)));
+            Assert.Equal("parsing", await f.StatusAsync("knowledge_document_versions", version));
+            Assert.Equal("processing", await f.StatusAsync("knowledge_documents", document));
+        }
+        finally
+        {
+            await f.CleanupAsync();
+        }
+    }
+
+    // Requires the isolated stage-1 test database with migration 012 already applied.
+    // 过期且已执行 3 次的任务满足同一段筛选条件：检查为真、开一次领取事务，在事务里记为失败，领取返回空。
+    [Stage1MySqlFact]
+    public async Task MigratedMySql_ExpiredJobAtAttemptCapIsStillFailedBehindTheIdleCheck()
+    {
+        var f = await IngestFixture.CreateAsync();
+        try
+        {
+            var document = await f.AddDocumentAsync("processing");
+            var version = await f.AddVersionAsync(document, 1, "parsing");
+            var job = await f.AddJobAsync(document, version, "running", KnowledgeStore.MaxIngestAttempts, leaseExpired: true, order: 1);
+            await f.AssertOwnJobsSortFirstAsync();
+
+            Assert.Null(await f.Store.ClaimIngestJobAsync("knowledge-idle-test", TimeSpan.FromMinutes(5)));
+            Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+            Assert.Equal("failed", await f.StatusAsync("knowledge_ingest_jobs", job));
+            Assert.Equal("failed", await f.StatusAsync("knowledge_document_versions", version));
+            Assert.Equal("failed", await f.StatusAsync("knowledge_documents", document));
+        }
+        finally
+        {
+            await f.CleanupAsync();
+        }
+    }
+
     /// <summary>每个测试一个新租户：只用 012 的列直接插入资料、版本和任务，结束时只删除本租户的行。</summary>
     private sealed class IngestFixture
     {

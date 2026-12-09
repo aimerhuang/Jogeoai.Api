@@ -244,6 +244,80 @@ public class AndroidWebNodeSqlTests
         }
     }
 
+    /// <summary>运行列表的 requiredWebExecutor 筛选：只返回安卓网页运行，非法值 400，且筛选绑定游标。</summary>
+    [AndroidWebNodeSqlFact]
+    public async Task SiteRunListFiltersAndroidBrowserRunsAndBindsTheFilterToTheCursor()
+    {
+        var cs = Environment.GetEnvironmentVariable(AndroidWebNodeSqlFactAttribute.Variable)!;
+        Assert.StartsWith("jogeoai_android_web_test", new MySqlConnectionStringBuilder(cs).Database, StringComparison.Ordinal);
+        var db = new MySqlDatabase(cs);
+        var pool = new AppLeaseSqlTests.Pool(cs);
+        var web = new AndroidWebNodeStore(db, Options.Create(new AndroidWebQueueOptions()));
+        var tenant = await SeedTenantAsync(cs);
+        var (node, _) = await pool.NodeAsync("android-web-list");
+        const string device = "emulator-list";
+        var profile = Guid.NewGuid();
+        var binding = Guid.NewGuid();
+        var ct = CancellationToken.None;
+        try
+        {
+            await pool.BindAsync(node, device, "qwen");
+            var site = await SeedBrandAsync(cs, tenant, "android-list-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
+            var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "运行列表筛选？", 1);
+            await ExecAsync(cs, """
+                INSERT INTO collector_session_profiles (id,tenant_id,platform_code,region,label,status,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@profile),UUID_TO_BIN(@tenant),'qwen','cn',@node,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
+                VALUES(UUID_TO_BIN(@b),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@node,@dev,'qwen','com.android.browser',
+                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
+                VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'qwen','qualification',JSON_ARRAY(@dev),UTC_TIMESTAMP(6));
+                """, ("@profile", profile.ToString()), ("@b", binding.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@node", node), ("@dev", device));
+            var probe = new AndroidWebProbe(binding, device, "com.android.browser", "9", "qwen", "2026-01", DateTimeOffset.UtcNow, "ready");
+            Assert.Equal("accepted", await web.ProbeAsync(node, probe, ct));
+            var source = new DomesticCollectorStore(db);
+            var desktop = await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString()), ct);
+            var android = await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(),
+                RequiredWebExecutor: "android_browser"), ct);
+            var runs = new VisibilityRunQueryStore(db);
+
+            var all = await runs.ListSiteRunsAsync(tenant, site, null, null, null, null, null, 50, cancellationToken: ct);
+            Assert.Equal(new[] { desktop.RunId, android.RunId }.Order(), all.Items.Select(item => item.RunId).Order());
+            // Values are trimmed and case-folded like the other filters.
+            var filtered = await runs.ListSiteRunsAsync(tenant, site, null, null, null, null, null, 50, " Android_Browser ", ct);
+            var only = Assert.Single(filtered.Items);
+            Assert.Equal(android.RunId, only.RunId);
+            Assert.Equal("android_browser", only.RequiredWebExecutor);
+            Assert.Null(filtered.NextCursor);
+            Assert.Single((await runs.ListSiteRunsAsync(tenant, site, null, "domestic_collector", null, null, null, 50, "android_browser", ct)).Items);
+
+            var invalid = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                runs.ListSiteRunsAsync(tenant, site, null, null, null, null, null, 50, "desktop_browser", ct));
+            Assert.Equal(("INVALID_WEB_EXECUTOR", 400), (invalid.Code, invalid.StatusCode));
+
+            // A cursor issued without the filter cannot be reused once the filter changes.
+            var firstPage = await runs.ListSiteRunsAsync(tenant, site, null, null, null, null, null, 1, cancellationToken: ct);
+            Assert.NotNull(firstPage.NextCursor);
+            var mismatch = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+                runs.ListSiteRunsAsync(tenant, site, null, null, null, null, firstPage.NextCursor, 1, "android_browser", ct));
+            Assert.Equal(("INVALID_CURSOR", 400), (mismatch.Code, mismatch.StatusCode));
+        }
+        finally
+        {
+            await ExecAsync(cs, """
+                DELETE FROM collector_android_web_attempts WHERE node_id=@n;
+                DELETE FROM collector_android_web_bindings WHERE node_id=@n;
+                DELETE FROM collector_app_events WHERE node_id=@n;
+                DELETE FROM collector_app_bindings WHERE node_id=@n;
+                DELETE FROM collector_app_devices WHERE node_id=@n;
+                DELETE FROM collector_app_nodes WHERE node_id=@n;
+                """, ("@n", node));
+            if (await pool.CountAsync("SELECT COUNT(*) FROM collector_session_health_events WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString())) == 0)
+                await AppSiteTargetsSqlTests.DeleteTenantAsync(cs, tenant);
+        }
+    }
+
     /// <summary>2026-12-07 故障复验报告中由 API 判定的部分：执行截止前的回传、回传被拒、控制面短时失败、未识别虚机的探测和采集时间。</summary>
     [AndroidWebNodeSqlFact]
     public async Task SendsRegisteredBeforeTheExecutionLimitAreJudgedByAttemptOwnership()

@@ -29,7 +29,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             return new AppBindingReportResponse(result.Bindings.Select(binding => new AppBindingResponse(binding.DeviceId, binding.PlatformCode,
                 binding.BindingId, binding.Status, binding.StopReason, IsoUtc(binding.CooldownUntil),
                 binding.MinIntervalSeconds, binding.DailyQuota)).ToArray(), result.Rejected)
-                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices };
+                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices, Runtime = result.Runtime };
         }, cancellationToken);
 
     /// <summary>为一个绑定领取至多一条 App 任务；没有领到时 task 为 null，并给出原因和建议的重试间隔。</summary>
@@ -213,7 +213,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符。</param>
 /// <param name="Bindings">本节点的绑定，最多 200 条；没有出现在这里的已登记绑定保持不变。</param>
-/// <param name="Terminal">采集程序本次运行标识和已运行的秒数，可省略。</param>
+/// <param name="Terminal">采集程序本次运行标识、已运行的秒数和正在使用的心跳间隔，可省略。</param>
 /// <param name="Devices">最多 64 条模拟器观察，可省略。</param>
 public sealed record AppBindingReportRequest(string? NodeId, string? CollectorBuildRevision, IReadOnlyList<AppBindingReport>? Bindings,
     AppTerminalReport? Terminal = null, IReadOnlyList<AppDeviceReport?>? Devices = null);
@@ -229,6 +229,8 @@ public sealed record AppBindingReportResponse(IReadOnlyList<AppBindingResponse> 
     public bool TerminalAccepted { get; init; }
     /// <summary>被忽略的模拟器观察和原因，未忽略时为空数组。</summary>
     public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
+    /// <summary>当前的心跳间隔与网页探测间隔，采集器下一个上报周期起按心跳间隔上报；未执行迁移 068 时为默认值 60 / 120。</summary>
+    public CollectorRuntimeIntervals Runtime { get; init; } = CollectorRuntimeIntervals.Default;
 }
 
 /// <summary>一条绑定在控制面里的状态。限速值和停用以控制面为准，采集器不能放宽。</summary>

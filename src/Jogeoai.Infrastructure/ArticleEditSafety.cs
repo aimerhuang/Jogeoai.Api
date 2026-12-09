@@ -57,25 +57,33 @@ public static class ArticleMarkdown
 public static class ArticleEditSafety
 {
     private static readonly Regex DangerousTag = new(@"<\s*/?\s*(script|iframe|object|embed|form)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     // A scheme is only dangerous in a URL position: after "(", "<", a quote or "=" (Markdown destinations, autolinks,
     // HTML attributes). Prose such as "JavaScript: The Good Parts" is plain text and stays allowed.
     private static readonly Regex ScriptScheme = new(@"[(<""'=]\s*(?:java|vb)script\s*:",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly Regex DataUri = new(@"[(<""'=]\s*data\s*:\s*[a-z]+\s*/\s*[a-z0-9.+-]+\s*[;,]",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     // An on* attribute only matters inside an HTML start tag; plain prose such as "conditional=" is allowed.
     private static readonly Regex EventAttribute = new(@"<[a-z][^<>]*?[\s/""']on[a-z]+\s*=",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
-    private static readonly Regex HtmlImage = new(@"<\s*img\b[^>]*>", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
+    private static readonly Regex HtmlImage = new(@"<\s*img\b[^>]*>",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly Regex HtmlSource = new(@"\bsrc\s*=\s*(?:""([^""]*)""|'([^']*)'|([^\s>]+))",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly string[] BlockedLinkSchemes = ["javascript:", "vbscript:", "data:", "file:"];
+    // Category reported when a check cannot finish within RegexTimeouts.MatchTimeout; callers treat it as unsafe.
+    private const string CheckTimedOut = "无法在限定时间内完成安全检查";
 
-    /// <summary>校验标题与正文；不通过时抛出 400 ARTICLE_CONTENT_UNSAFE 或 ARTICLE_IMAGE_SOURCE_INVALID。</summary>
+    /// <summary>
+    /// 校验标题与正文；不通过时抛出 400 ARTICLE_CONTENT_UNSAFE 或 ARTICLE_IMAGE_SOURCE_INVALID。检查超时按 ARTICLE_CONTENT_UNSAFE 拒绝。
+    /// </summary>
     /// <param name="title">标题。</param>
     /// <param name="body">Markdown 正文。</param>
-    /// <param name="baseBody">编辑所基于的当前版本正文；正文与之完全相同时跳过正文检查，其中已有的非危险图片地址允许保留。</param>
+    /// <param name="baseBody">
+    /// 编辑所基于的当前版本正文；正文与之完全相同时跳过正文检查，其中已有的非危险图片地址允许保留。
+    /// 其中的 HTML 图片在限定时间内提取不完时不予保留，但不因此拒绝本次编辑。
+    /// </param>
     public static void Validate(string? title, string? body, string? baseBody = null)
     {
         if (FindUnsafe(title) is { } titleReason)
@@ -102,9 +110,16 @@ public static class ArticleEditSafety
                     throw new CollectorStoreException(ArticleEditorErrorCodes.ContentUnsafe, "正文包含不允许的链接协议。", 400);
             }
         }
-        foreach (Match image in HtmlImage.Matches(body))
-            if (!IsAllowedImage(HtmlImageSource(image.Value), existing))
-                throw new CollectorStoreException(ArticleEditorErrorCodes.ImageSourceInvalid, "图片只允许平台上传图片或 https 链接。", 400);
+        try
+        {
+            foreach (Match image in HtmlImage.Matches(body))
+                if (!IsAllowedImage(HtmlImageSource(image.Value), existing))
+                    throw new CollectorStoreException(ArticleEditorErrorCodes.ImageSourceInvalid, "图片只允许平台上传图片或 https 链接。", 400);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            throw new CollectorStoreException(ArticleEditorErrorCodes.ContentUnsafe, $"正文包含不允许的内容（{CheckTimedOut}）。", 400);
+        }
     }
 
     /// <summary>图片地址是否允许：平台图片地址或带主机名的 https 链接。</summary>
@@ -115,18 +130,23 @@ public static class ArticleEditSafety
     /// <summary>
     /// 返回第一处危险标记的类别；安全时返回空。原文与 HTML 实体解码后的文本都会检查。用于标题、摘要、SEO 字段、微调指令与模型输出：
     /// 危险标签、事件属性，以及出现在地址位置（括号、尖括号、引号或等号之后）的 javascript: / vbscript: / data: 协议。
+    /// 检查超时（<see cref="RegexTimeouts.MatchTimeout"/>）时返回「无法在限定时间内完成安全检查」，按不安全处理。
     /// </summary>
     /// <param name="text">待检查文本。</param>
     public static string? FindUnsafe(string? text)
     {
         if (string.IsNullOrEmpty(text)) return null;
-        foreach (var candidate in new[] { text, WebUtility.HtmlDecode(text) })
+        try
         {
-            if (DangerousTag.IsMatch(candidate)) return "script/iframe/object/embed/form 标签";
-            if (ScriptScheme.IsMatch(candidate)) return "javascript: 链接";
-            if (DataUri.IsMatch(candidate)) return "data: 链接";
-            if (EventAttribute.IsMatch(candidate)) return "on* 事件属性";
+            foreach (var candidate in new[] { text, WebUtility.HtmlDecode(text) })
+            {
+                if (DangerousTag.IsMatch(candidate)) return "script/iframe/object/embed/form 标签";
+                if (ScriptScheme.IsMatch(candidate)) return "javascript: 链接";
+                if (DataUri.IsMatch(candidate)) return "data: 链接";
+                if (EventAttribute.IsMatch(candidate)) return "on* 事件属性";
+            }
         }
+        catch (RegexMatchTimeoutException) { return CheckTimedOut; }
         return null;
     }
 
@@ -137,7 +157,17 @@ public static class ArticleEditSafety
     {
         if (string.IsNullOrEmpty(baseBody)) return new HashSet<string>(StringComparer.Ordinal);
         var urls = new HashSet<string>(ArticleMarkdown.ImageUrls(baseBody), StringComparer.Ordinal);
-        foreach (Match image in HtmlImage.Matches(baseBody)) urls.Add(HtmlImageSource(image.Value));
+        try
+        {
+            var htmlImages = new List<string>();
+            foreach (Match image in HtmlImage.Matches(baseBody)) htmlImages.Add(HtmlImageSource(image.Value));
+            urls.UnionWith(htmlImages);
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // A stored body that cannot be scanned in time grants no HTML image exemption, but must not block the edit;
+            // otherwise such an article could never be saved again.
+        }
         urls.Remove(string.Empty);
         return urls;
     }

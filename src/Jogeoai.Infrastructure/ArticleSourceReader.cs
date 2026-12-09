@@ -19,13 +19,19 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
 
     private const int MaxBytes = 10 * 1024 * 1024;
     private const int MaxRedirects = 5;
-    private static readonly Regex Script = new("<(script|style|noscript|form|iframe)\\b[^>]*>.*?(?:</\\1>|$)", RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex Tags = new("<[^>]+>", RegexOptions.Singleline | RegexOptions.Compiled);
-    private static readonly Regex Whitespace = new("\\s+", RegexOptions.Compiled);
-    private static readonly Regex LoginOrScriptChallenge = new("(?:enable\\s+javascript|javascript\\s+required|sign\\s+in\\s+to\\s+continue|log\\s+in\\s+to\\s+continue|cf-chl-|access\\s+denied)", RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex Script = new("<(script|style|noscript|form|iframe)\\b[^>]*>.*?(?:</\\1>|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
+    private static readonly Regex Tags = new("<[^>]+>", RegexOptions.Singleline | RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
+    private static readonly Regex Whitespace = new("\\s+", RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
+    private static readonly Regex LoginOrScriptChallenge = new(
+        "(?:enable\\s+javascript|javascript\\s+required|sign\\s+in\\s+to\\s+continue|log\\s+in\\s+to\\s+continue|cf-chl-|access\\s+denied)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     // Keep synchronous preview/import reads bounded across all requests.  The
     // product contract caps one batch at four concurrent URL fetches.
     private static readonly SemaphoreSlim ReadSlots = new(4, 4);
+
+    // Total budget for one page's text processing; tests shrink it to exercise the cumulative check.
+    internal TimeSpan TextProcessingBudget { get; init; } = RegexTimeouts.TextProcessingBudget;
 
     /// <summary>创建无代理、禁止自动跳转并在连接时重新校验公网地址的 Handler。</summary>
     /// <remarks>
@@ -127,8 +133,10 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
                     if (buffer.Length > MaxBytes) return Failed(url, current, redirects, "SOURCE_TOO_LARGE", "网页内容超过大小限制。");
                 }
                 var text = Encoding.UTF8.GetString(buffer.ToArray());
-                var title = ExtractTitle(text);
-                var body = CleanText(contentType == "text/plain" ? text : Script.Replace(text, " "));
+                // Regex work holds a read slot: each match has RegexTimeouts.MatchTimeout and all replacements share one budget.
+                var deadline = new TextProcessingDeadline(TextProcessingBudget);
+                var title = ExtractTitle(text, deadline);
+                var body = CleanText(contentType == "text/plain" ? text : RegexGuard.Replace(Script, text, " ", deadline), deadline);
                 if (body.Length == 0) return Failed(url, current, redirects, "SOURCE_EMPTY", "网页没有可读取的正文。");
                 if (LooksLikeLoginOrScriptChallenge(title, body))
                     return Failed(url, current, redirects, "SOURCE_LOGIN_REQUIRED", "网页需要登录或启用脚本才能读取正文。");
@@ -145,6 +153,11 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
         }
         catch (HttpRequestException)
         {
+            return Failed(url, current, redirects, "SOURCE_UNREADABLE", "网页暂时无法读取。");
+        }
+        catch (RegexMatchTimeoutException)
+        {
+            // Text processing exceeded a match timeout or the total budget. SOURCE_TIMEOUT stays reserved for the network.
             return Failed(url, current, redirects, "SOURCE_UNREADABLE", "网页暂时无法读取。");
         }
         finally
@@ -241,13 +254,13 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
         => host is "localhost" or "metadata.google.internal" || host.EndsWith(".localhost", StringComparison.Ordinal)
            || host.EndsWith(".local", StringComparison.Ordinal) || host.EndsWith(".internal", StringComparison.Ordinal);
 
-    private static string CleanText(string value)
+    private static string CleanText(string value, TextProcessingDeadline deadline)
     {
-        var decoded = WebUtility.HtmlDecode(Tags.Replace(value, " "));
+        var decoded = WebUtility.HtmlDecode(RegexGuard.Replace(Tags, value, " ", deadline));
         // Decode entities before the second pass so an encoded tag cannot be
         // carried into an imported Markdown body as active HTML.
-        decoded = Tags.Replace(decoded, " ");
-        return Whitespace.Replace(decoded, " ").Trim();
+        decoded = RegexGuard.Replace(Tags, decoded, " ", deadline);
+        return RegexGuard.Replace(Whitespace, decoded, " ", deadline).Trim();
     }
 
     private static bool LooksLikeLoginOrScriptChallenge(string? title, string body)
@@ -259,10 +272,12 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
         return body.Length < 4_000 && LoginOrScriptChallenge.IsMatch(body);
     }
 
-    private static string? ExtractTitle(string html)
+    private static string? ExtractTitle(string html, TextProcessingDeadline deadline)
     {
-        var match = Regex.Match(html, "<title\\b[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
-        return match.Success ? CleanText(match.Groups[1].Value)[..Math.Min(500, CleanText(match.Groups[1].Value).Length)] : null;
+        var match = Regex.Match(html, "<title\\b[^>]*>(.*?)</title>", RegexOptions.IgnoreCase | RegexOptions.Singleline, RegexTimeouts.MatchTimeout);
+        if (!match.Success) return null;
+        var title = CleanText(match.Groups[1].Value, deadline);
+        return title[..Math.Min(500, title.Length)];
     }
 
     private static ArticleSourceReadResult Failed(string original, string normalized, IReadOnlyList<string> redirects,

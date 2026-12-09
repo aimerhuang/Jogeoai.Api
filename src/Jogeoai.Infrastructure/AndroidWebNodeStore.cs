@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Data;
 using System.Globalization;
 using Jogeoai.Application;
@@ -14,8 +15,9 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
     // Placeholder sent by Windows nodes that failed before identifying the emulator.
     internal const string UnidentifiedBrowserVersion = "unknown";
     private static readonly string[] Health = ["ready", "login_required", "challenge_required", "rate_limited", "contract_invalid", "device_offline", "identity_mismatch"];
+    // Fresh: the thresholds GetBinding read for this transaction; later checks of the same transaction reuse them.
     private sealed record Binding(Guid Id, Guid Tenant, Guid Site, string Node, string Device, string Platform,
-        string Package, Guid Account, string Contract, bool Enabled, bool Ready, string SessionState);
+        string Package, Guid Account, string Contract, bool Enabled, bool Ready, string SessionState, AndroidWebFreshness Fresh);
     private static CollectorStoreException Invalid(string msg) => new("INVALID_ANDROID_WEB_REQUEST", msg, 400);
     private static CollectorStoreException Forbidden() => new("WEB_BINDING_FORBIDDEN", "网页绑定不存在或不属于当前节点及设备。", 403);
     private static CollectorStoreException Stale() => new("STALE_LEASE", "网页租约已经失效。", 409);
@@ -41,8 +43,19 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
             }
         }
     }
-    internal static async Task<bool> Installed(MySqlConnection c, MySqlTransaction? t, CancellationToken ct) =>
-        await QuerySingleAsync(c, t, "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='collector_android_web_attempts';", ct) is not null;
+    // Migrations are forward-only while a process runs (rolling back 067 requires the old build or a restart), so only a
+    // positive probe is cached; an unmigrated database is re-probed until 067 is applied.
+    private static readonly ConcurrentDictionary<string, bool> Migrated = new(StringComparer.Ordinal);
+
+    internal static async Task<bool> Installed(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (Migrated.ContainsKey(key)) return true;
+        var installed = await QuerySingleAsync(c, t,
+            "SELECT 1 FROM information_schema.tables WHERE table_schema=DATABASE() AND table_name='collector_android_web_attempts';", ct) is not null;
+        if (installed) Migrated.TryAdd(key, true);
+        return installed;
+    }
 
     internal static Task<string[]?> LockDevice(MySqlConnection c, MySqlTransaction t, string node, string device, CancellationToken ct) =>
         QuerySingleAsync(c, t, "SELECT device_id FROM collector_app_devices WHERE node_id=@n AND device_id=@d FOR UPDATE;", ct, ("@n", node), ("@d", device));
@@ -61,24 +74,34 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
         return CollectorSessionDispatch.ParseDouble(row![0]);
     }
 
-    private static async Task<Binding> GetBinding(MySqlConnection c, MySqlTransaction t, string node, Guid id, string device, CancellationToken ct)
+    /// <summary>
+    /// 设备与探测的新鲜度阈值，由运行参数（迁移 068，进程内缓存 30 秒）推算；默认参数或未迁移时两者都是 300 秒。
+    /// 缓存过期时用当前连接读取，不加锁。
+    /// </summary>
+    private async Task<AndroidWebFreshness> Freshness(MySqlConnection c, MySqlTransaction t, CancellationToken ct)
+        => (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, ct)).WebFreshness;
+
+    private async Task<Binding> GetBinding(MySqlConnection c, MySqlTransaction t, string node, Guid id, string device, CancellationToken ct)
     {
         if (id == Guid.Empty || string.IsNullOrWhiteSpace(device) || device.Length > 128) throw Forbidden();
+        var fresh = await Freshness(c, t, ct);
         if (await LockDevice(c, t, node, device, ct) is null) throw Forbidden();
+        // Ready: the device row is compared with the device freshness (heartbeat), the binding probe with the probe freshness.
         var row = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(b.tenant_id),BIN_TO_UUID(b.site_id),b.device_id,b.platform_code,b.browser_package,BIN_TO_UUID(b.account_id),
                 b.contract_version,b.enabled,
-                (d.online=1 AND d.last_reported_at>=UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE AND (d.detail_state IS NULL OR d.detail_state='ready')
-                 AND b.session_state='ready' AND b.observed_at>=UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE
+                (d.online=1 AND d.last_reported_at>=UTC_TIMESTAMP(6)-INTERVAL @device_fresh SECOND AND (d.detail_state IS NULL OR d.detail_state='ready')
+                 AND b.session_state='ready' AND b.observed_at>=UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND
                  AND b.contract_reviewed_at BETWEEN UTC_TIMESTAMP(6)-INTERVAL 7 DAY AND UTC_TIMESTAMP(6)
                  AND (b.cooldown_until IS NULL OR b.cooldown_until<=UTC_TIMESTAMP(6))) IS TRUE,b.session_state
             FROM collector_android_web_bindings b JOIN collector_app_devices d ON d.node_id=b.node_id AND d.device_id=b.device_id
             JOIN collector_app_nodes n ON n.node_id=b.node_id
             WHERE b.id=UUID_TO_BIN(@b) AND b.node_id=@n AND b.device_id=@d AND n.status='active' FOR UPDATE;
-            """, ct, ("@b", id.ToString()), ("@n", node), ("@d", device));
+            """, ct, ("@b", id.ToString()), ("@n", node), ("@d", device),
+            ("@device_fresh", fresh.DeviceSeconds), ("@probe_fresh", fresh.ProbeSeconds));
         if (row is null || !string.Equals(row[2], device, StringComparison.Ordinal)) throw Forbidden();
         return new(id, Uuid(row[0]), Uuid(row[1]), node, device, row[3], row[4], Uuid(row[5]), row[6],
-            CollectorSessionDispatch.ParseBool(row[7]), CollectorSessionDispatch.ParseBool(row[8]), row[9]);
+            CollectorSessionDispatch.ParseBool(row[7]), CollectorSessionDispatch.ParseBool(row[8]), row[9], fresh);
     }
 
     /// <inheritdoc/>
@@ -103,11 +126,13 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
         if (!b.Enabled) return "paused";
         if (b.SessionState == "identity_mismatch" && probe.State != "identity_mismatch") return "operator_required";
         var state = b.Package != probe.BrowserPackage ? "identity_mismatch" : b.Contract != probe.ContractVersion ? "contract_invalid" : probe.State;
+        // The acceptance window of a probe timestamp follows the probe freshness (web probe interval), not the device one.
         var admissible = await QuerySingleAsync(c, t, """
-            SELECT ( @obs BETWEEN UTC_TIMESTAMP(6)-INTERVAL 5 MINUTE AND UTC_TIMESTAMP(6)+INTERVAL 5 SECOND
+            SELECT ( @obs BETWEEN UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND AND UTC_TIMESTAMP(6)+INTERVAL 5 SECOND
                        AND (observed_at IS NULL OR @obs>observed_at)) IS TRUE
             FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@b);
-            """, token, ("@obs", probe.ObservedAt.UtcDateTime), ("@b", b.Id.ToString()));
+            """, token, ("@obs", probe.ObservedAt.UtcDateTime), ("@b", b.Id.ToString()),
+            ("@probe_fresh", b.Fresh.ProbeSeconds));
         if (!CollectorSessionDispatch.ParseBool(admissible![0])) return "stale";
         // A probe establishes physical liveness only after the approved instance and package have matched.
         // A newer native observation always wins; a conflicting identity must never turn another device online.

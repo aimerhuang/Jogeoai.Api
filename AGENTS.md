@@ -16,7 +16,7 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供采集、分析、品牌�
 
 ## 技术栈
 - ASP.NET Core Controllers、OpenAPI、BackgroundService、MySQL 8.4。
-- 业务 Store 与连接探测使用 MySqlConnector 和显式 SQL；SqlSugarCore 已引用，尚未用于实体映射或仓储。
+- 业务 Store 与连接探测使用 MySqlConnector 和显式 SQL；未引入 ORM（SqlSugarCore 一直未被使用，已于 2026-12-09 移除）。
 - `global.json` 使用 .NET 10 SDK 的 `latestFeature` 滚动策略。
 
 ## 目录与约定
@@ -24,7 +24,7 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供采集、分析、品牌�
 - Domain、Application、Infrastructure 与 Providers 项目按各自层次扩展。
 - `docx/` 存放当前功能说明与目标设计，`scripts/` 存放可重复使用的本地启动脚本。
 - `references/elmo/` 仅为只读参考，不加入解决方案、不安装依赖或套用其项目规则。
-- 新前端在相邻的 `/Library/Project/Jogeoai.web`（约定见其 AGENTS.md，规划与验收记录在本仓库 `.trellis/tasks/10-15-frontend-rebuild*`）；旧前端 `/Library/Project/Jogeoai.vue` 只读参考，不修改。后端公开契约变更后需重新生成前端类型并同步两边 README。
+- 新前端在相邻的 `/Library/Project/Jogeoai.web`（约定见其 AGENTS.md，规划与验收记录在本仓库 `.trellis/tasks/archive/2026-12/10-15-frontend-rebuild*`）；旧前端 `/Library/Project/Jogeoai.vue` 只读参考，不修改。后端公开契约变更后需重新生成前端类型并同步两边 README。
 - `.env` 和 User Secrets 保存本地配置；不将密钥、连接串值或原始敏感响应写进文档与日志。
 - 修改数据库配置时同步 `.env` 的 `MYSQL_*` 和连接串；已有数据卷不会因环境变量变化重建账号。
 - 不把设计文档中的目标内容直接描述为已实现；只有当前源码、已执行 migration 或真实运行态验证过的 `/api/v1`、任务状态和迁移才能写入现状说明。
@@ -45,6 +45,7 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供采集、分析、品牌�
 - 引用域名网站分类 v2 依赖 034 与 056。先迁移，再发布 API 与前端；字典细类经审核写入，旧快照须整体刷新。发布与验证见 README「当前实现」。
 - Cloro 移动网页设备依赖 062 / 063。先执行 062，再同时发布 API/Worker、发布前端，经授权完成真实冒烟并通知积分与统计口径变化后执行 063。见[设备说明](docx/cloro-device.md)。
 - 全渠道报表和只读 `audit` 可在 064 前使用。`repair`、`status`、`unrecoverable`、`publish` 依赖 064 的批次表，可用应用账号迁移，再同时发布 API 和 Worker，最后发布前端。见[全渠道统计与历史补算](docx/all-channel-analytics.md)。
+- 采集参数（心跳间隔、网页探测间隔，设备管理页「采集参数」）依赖 068（应用账号、utf8mb4）。先迁移，再**同时**发布 API / Worker，然后发布前端，最后升级采集端；未迁移时按默认 60 / 120 秒运行，只有管理接口返回 503。采集端尚未接入，真实终端未验证。见 [App 渠道说明](docx/app-channel.md)。
 - 下一步按各模块待验收项补 API + MySQL + Worker 端到端证据；已有真实轮次、隔离 SQL、性能和完整 PRD 验收分别记录。
 - 收尾时同步现状文档；清理数据卷或会话残留前列明对象并取得确认。
 

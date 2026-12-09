@@ -8,7 +8,7 @@ public sealed partial class AnalyticsQueryStore
     // Provider tasks currently persist poll attempts and lease renewals in the
     // same counter; they cannot be reported as retry counts without an
     // operation snapshot. Keep this nullable until that snapshot is available.
-    private sealed record DashboardOps(string? Answer, string PromptLocale, long CitationCount, long? ProviderRetries);
+    private sealed record DashboardOps(string PromptLocale, long CitationCount, long? ProviderRetries);
     private sealed record TargetIdentity(string Provider, string Engine, string Country, string Locale,
         string CaptureMode, bool Enabled);
 
@@ -125,17 +125,15 @@ public sealed partial class AnalyticsQueryStore
                 sentimentFilter, termKey, polarityFilter));
         }
         var filtered = matching.ToArray();
+        // 摘要只依赖正文，分页、游标与总数只依赖行的顺序和数量：先以空摘要分页，再只为本页读取正文（下方 items）。
         var rows = filtered
             .Select(f =>
             {
-                var answer = ops.TryGetValue(f.CheckId, out var op) ? op.Answer : null;
-                var summary = string.IsNullOrWhiteSpace(answer) ? "" : answer.Trim();
-                var truncated = summary.Length > 240;
-                if (truncated) summary = summary[..240];
+                var op = ops.GetValueOrDefault(f.CheckId);
                 var visible = (data.Snapshot.Filter.CollectionScope is null || f.AnswerPresent) && f.MentionedSubjects.Contains(data.Configuration.BrandId);
                 return new MonitoringRecordView(f.CheckId, f.CapturedAt, f.Engine, f.Provider, f.Engine,
                     f.ModelVersion, ModelVersionUnavailable(f), f.Country, f.Locale, f.PromptId.ToString(),
-                    f.PromptSnapshot ?? "", summary, truncated, f.AnswerPresent, visible,
+                    f.PromptSnapshot ?? "", "", false, f.AnswerPresent, visible,
                     visible ? "mentioned" : f.AnswerPresent ? "not_mentioned" : "no_answer",
                     f.Status, f.AnalysisStatus, f.DurationMs, op?.ProviderRetries, f.CitationCount,
                     f.QueryAvailability, $"/api/v1/visibility-checks/{f.CheckId}",
@@ -144,6 +142,7 @@ public sealed partial class AnalyticsQueryStore
             }).ToArray();
         var page = Page(data.Meta, rows, offset, limit, data.Snapshot, "monitoring-records", scope);
         var pageIds = page.Items.Select(row => row.CheckId).ToArray();
+        var answers = await LoadPageAnswersAsync(data.Snapshot, pageIds, cancellationToken);
         var quality = await LoadResultQualityAsync(data.Snapshot, pageIds, cancellationToken);
         // 回答模式与详情读取同一列 visibility_checks.answer_mode；047 未执行或历史检测为空。
         var answerModes = await LoadAnswerModesAsync(data.Snapshot, pageIds, cancellationToken);
@@ -155,18 +154,54 @@ public sealed partial class AnalyticsQueryStore
         if (reputationReady && reputation is null)
             reputation = await LoadReputationStatesAsync(data.Snapshot, data.Configuration.BrandId, null, null,
                 pageIds, false, cancellationToken);
-        var items = page.Items.Select(row => row with
+        var items = page.Items.Select(row =>
         {
-            ResultQuality = quality.GetValueOrDefault(row.CheckId),
-            ModelVersionUnavailable = row.ModelVersionUnavailable || quality.GetValueOrDefault(row.CheckId)?.ModelVersionProvided == false,
-            BrandMetrics = DashboardAnalyticsProjector.CheckBrandMetrics(factsById[row.CheckId], data.Configuration,
-                stats.GetValueOrDefault(row.CheckId)),
-            ReputationSentiment = reputation is null ? null : RecordReputationSentiment(factsById[row.CheckId],
-                data.Configuration.BrandId, reputation),
-            AnswerMode = answerModes.GetValueOrDefault(row.CheckId),
-            ErrorCode = errorCodes.GetValueOrDefault(row.CheckId)
+            // 摘要规则在应用侧：.NET Trim 去掉全部前导 / 尾随空白（MySQL TRIM 只去空格），再取前 240 个字符。
+            var answer = answers.GetValueOrDefault(row.CheckId);
+            var summary = string.IsNullOrWhiteSpace(answer) ? "" : answer.Trim();
+            var truncated = summary.Length > 240;
+            if (truncated) summary = summary[..240];
+            return row with
+            {
+                AnswerSummary = summary,
+                AnswerSummaryTruncated = truncated,
+                ResultQuality = quality.GetValueOrDefault(row.CheckId),
+                ModelVersionUnavailable = row.ModelVersionUnavailable || quality.GetValueOrDefault(row.CheckId)?.ModelVersionProvided == false,
+                BrandMetrics = DashboardAnalyticsProjector.CheckBrandMetrics(factsById[row.CheckId], data.Configuration,
+                    stats.GetValueOrDefault(row.CheckId)),
+                ReputationSentiment = reputation is null ? null : RecordReputationSentiment(factsById[row.CheckId],
+                    data.Configuration.BrandId, reputation),
+                AnswerMode = answerModes.GetValueOrDefault(row.CheckId),
+                ErrorCode = errorCodes.GetValueOrDefault(row.CheckId)
+            };
         }).ToArray();
         return new MonitoringRecordPage(page.Meta, items, page.NextCursor, filtered.LongLength);
+    }
+
+    // 回答记录列表的摘要只为本页读取正文；租户、品牌与到达水位过滤同汇总查询（本页记录已在同一快照窗口内）。
+    // 空页不访问数据库；一次最多读取 limit 条。
+    private async Task<Dictionary<Guid, string?>> LoadPageAnswersAsync(Snapshot snapshot,
+        IReadOnlyList<Guid> checkIds, CancellationToken ct)
+    {
+        var result = new Dictionary<Guid, string?>();
+        if (checkIds.Count == 0) return result;
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        var ids = string.Join(",", checkIds.Select((_, i) => $"UUID_TO_BIN(@id{i})"));
+        await using var command = new MySqlCommand($"""
+            SELECT BIN_TO_UUID(c.id), c.answer
+            FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
+              AND ar.tenant_id = c.tenant_id AND ar.site_id = c.site_id
+            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
+              AND ar.id <= @arrival AND c.id IN ({ids});
+            """, connection);
+        command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
+        command.Parameters.AddWithValue("@site", snapshot.SiteId.ToString());
+        command.Parameters.AddWithValue("@arrival", snapshot.ArrivalWatermark);
+        for (var i = 0; i < checkIds.Count; i++) command.Parameters.AddWithValue($"@id{i}", checkIds[i].ToString());
+        await using var reader = await command.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct)) result[Guid.Parse(reader.GetString(0))] = NullString(reader, 1);
+        return result;
     }
 
     private async Task<Dictionary<Guid, ResultQualityView?>> LoadResultQualityAsync(Snapshot snapshot,
@@ -502,8 +537,9 @@ public sealed partial class AnalyticsQueryStore
     // Count citations by Check without expanding/sorting the potentially 1 MiB answer.
     // citations.id and analytics_check_arrivals.check_id are unique, so this preserves
     // the original distinct-row count, including multiple positions for the same URL.
+    // The answer body is not selected: only the records list needs it, and it reads the current page (LoadPageAnswersAsync).
     internal const string DashboardOpsSql = """
-            SELECT BIN_TO_UUID(c.id), c.answer, p.locale,
+            SELECT BIN_TO_UUID(c.id), p.locale,
                    (SELECT COUNT(*) FROM citations ci WHERE ci.check_id = c.id), NULL
             FROM visibility_checks c JOIN prompts p ON p.id = c.prompt_id
             JOIN analytics_check_arrivals a ON a.check_id = c.id AND a.id <= @arrival
@@ -525,9 +561,7 @@ public sealed partial class AnalyticsQueryStore
         var result = new Dictionary<Guid, DashboardOps>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            result[Guid.Parse(reader.GetString(0))] = new DashboardOps(
-                reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetString(2), reader.GetInt64(3),
-                null);
+            result[Guid.Parse(reader.GetString(0))] = new DashboardOps(reader.GetString(1), reader.GetInt64(2), null);
         return result;
     }
 

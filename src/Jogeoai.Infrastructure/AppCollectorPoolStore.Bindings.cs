@@ -45,17 +45,24 @@ public sealed partial class AppCollectorPoolStore
                 SELECT id FROM collector_app_bindings FORCE INDEX (uq_collector_app_bindings_device)
                 WHERE node_id = @node ORDER BY node_id, device_id, platform_code FOR UPDATE;
                 """, ct, ("@node", command.NodeId));
-            await ExecuteAsync(c, t, """
+            // The self-reported heartbeat interval (068) is recorded on every report: an older collector, or a value that is
+            // not a sane integer, puts the column back to NULL. Without the 068 columns the report is unchanged. The web probe
+            // interval column belongs to the web heartbeat and is not touched here. Probed after the node row is locked, so a
+            // concurrent ALTER waits for this transaction.
+            var reportedHeartbeat = await CollectorRuntimeSettingsSchema.HasNodeReportColumnsAsync(c, t, ct)
+                ? ", reported_heartbeat_seconds = @reported_heartbeat" : "";
+            await ExecuteAsync(c, t, $"""
                 UPDATE collector_app_nodes
                 SET process_started_at = CASE WHEN @missing THEN NULL WHEN @valid AND NOT (process_run_id <=> @run)
                         THEN UTC_TIMESTAMP(6) - INTERVAL @uptime SECOND ELSE process_started_at END,
                     process_run_id = CASE WHEN @missing THEN NULL WHEN @valid THEN @run ELSE process_run_id END,
                     device_detail_supported = @supports, last_seen_at = UTC_TIMESTAMP(6), last_seen_ip = @ip,
-                    collector_build_revision = @revision, updated_at = UTC_TIMESTAMP(6)
+                    collector_build_revision = @revision, updated_at = UTC_TIMESTAMP(6){reportedHeartbeat}
                 WHERE node_id = @node;
                 """, ct, ("@ip", command.RemoteIp), ("@revision", revision), ("@node", command.NodeId),
                 ("@valid", terminalAccepted), ("@missing", terminal is null), ("@run", terminalAccepted ? terminal!.RunId : null),
-                ("@uptime", terminalAccepted ? terminal!.UptimeSeconds : 0), ("@supports", command.Devices is not null));
+                ("@uptime", terminalAccepted ? terminal!.UptimeSeconds : 0), ("@supports", command.Devices is not null),
+                ("@reported_heartbeat", CollectorRuntimeSettings.ReportedInterval(terminal?.HeartbeatIntervalSeconds)));
             var time = await QuerySingleAsync(c, t, "SELECT DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_nodes WHERE node_id = @node;",
                 ct, ("@node", command.NodeId));
             var receivedAt = time![0];
@@ -72,8 +79,37 @@ public sealed partial class AppCollectorPoolStore
                 else rejected.Add(rejection!);
             }
             var ignored = await RecordDevicesAsync(c, t, command.NodeId, observations, command.Devices, receivedAt, ct);
-            return Done(new AppBindingReportResult(accepted, rejected) { TerminalAccepted = terminalAccepted, IgnoredDevices = ignored });
+            // The intervals the terminal runs on from its next cycle (068; the defaults without it). Cached for 30 seconds.
+            var runtime = (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, ct)).ToRuntime();
+            return Done(new AppBindingReportResult(accepted, rejected)
+                { TerminalAccepted = terminalAccepted, IgnoredDevices = ignored, Runtime = runtime });
         }, cancellationToken);
+    }
+
+    /// <summary>
+    /// 终端设备配额的唯一判定，App 绑定上报与网页终端的在线心跳共用：设备已在该终端登记过总是允许，新设备只在已登记的不同设备数
+    /// 还没有达到 max_devices 时允许。已登记的设备是该终端的 App 绑定与设备行（collector_app_devices，含只跑网页采集的设备）的并集，
+    /// 同一 device_id 只算一台（<see cref="RegisteredDevicesAsync"/>）。调用方必须已经持有终端行的锁。
+    /// </summary>
+    internal static async Task<bool> DeviceWithinQuotaAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId,
+        int maxDevices, CancellationToken ct)
+    {
+        var (count, registered) = await RegisteredDevicesAsync(c, t, nodeId, deviceId, ct);
+        return AppPoolRules.DeviceWithinLimit(registered, count, maxDevices);
+    }
+
+    /// <summary>
+    /// 一个终端已登记的不同设备数，以及其中是否有 <paramref name="deviceId"/> 这一台（传 null 时恒为 false）。口径只有一份
+    /// （<see cref="AppAdminSql.RegisteredDevices"/>：App 绑定的设备 ∪ 设备行），设备配额判定、调低设备上限时的下限与终端视图的设备数
+    /// 都用它；比较与去重都在 SQL 里按列的排序规则进行，与唯一键一致。要让计数在事务内不被并发登记改变，调用方必须已经持有终端行的锁。
+    /// </summary>
+    internal static async Task<(int Count, bool Registered)> RegisteredDevicesAsync(MySqlConnection c, MySqlTransaction t, string nodeId,
+        string? deviceId, CancellationToken ct)
+    {
+        var devices = (await QuerySingleAsync(c, t, $"""
+            SELECT COUNT(*), COALESCE(MAX(device_id = @device), 0) FROM ({AppAdminSql.RegisteredDevices}) registered WHERE node_id = @node;
+            """, ct, ("@node", nodeId), ("@device", deviceId)))!;
+        return (Int(devices[0]), Flag(devices[1]));
     }
 
     private static AppBindingRejection? Validate(AppBindingReport reported, out ValidBinding? binding)
@@ -112,17 +148,11 @@ public sealed partial class AppCollectorPoolStore
         Guid? existingId = existing is null ? null : Guid.Parse(existing[0]);
         var approved = existing is not null && Flag(existing[3]);
 
-        if (existing is null)
-        {
-            // Devices are compared by the column's collation, as the unique key (node, device, platform) does. An over-cap
-            // binding is refused before the account check: nothing is stored and no event is written for it.
-            var devices = (await QuerySingleAsync(c, t, """
-                SELECT COUNT(DISTINCT device_id), COALESCE(MAX(device_id = @device), 0) FROM collector_app_bindings WHERE node_id = @node;
-                """, ct, ("@node", nodeId), ("@device", binding.DeviceId)))!;
-            if (!AppPoolRules.DeviceWithinLimit(Flag(devices[1]), Int(devices[0]), maxDevices))
-                return (null, new AppBindingRejection(binding.DeviceId, binding.PlatformCode, AppPoolRules.DeviceLimitExceededCode,
-                    $"该节点可登记的设备数已达上限（{maxDevices} 台）；需要接入更多设备时，请系统管理员调高该节点的设备上限。"));
-        }
+        // Devices are compared by the column's collation, as the unique key (node, device, platform) does. An over-cap
+        // binding is refused before the account check: nothing is stored and no event is written for it.
+        if (existing is null && !await DeviceWithinQuotaAsync(c, t, nodeId, binding.DeviceId, maxDevices, ct))
+            return (null, new AppBindingRejection(binding.DeviceId, binding.PlatformCode, AppPoolRules.DeviceLimitExceededCode,
+                $"该节点可登记的设备数已达上限（{maxDevices} 台）；需要接入更多设备时，请系统管理员调高该节点的设备上限。"));
 
         async Task<AppBindingRejection?> AccountTakenAsync()
         {

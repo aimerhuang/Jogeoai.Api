@@ -6,6 +6,7 @@ using Microsoft.Extensions.Options;
 namespace Jogeoai.Worker;
 
 /// <summary>领取并处理知识库资料摄取任务。</summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class KnowledgeIngestWorker(
     IKnowledgeStore store,
     IObjectStorage objectStorage,
@@ -14,7 +15,8 @@ public sealed class KnowledgeIngestWorker(
     IVectorIndex vectorIndex,
     IConfiguration configuration,
     IOptions<KnowledgeExtractionLimits> extractionLimits,
-    ILogger<KnowledgeIngestWorker> logger) : BackgroundService
+    ILogger<KnowledgeIngestWorker> logger,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
     /// <summary>摄取租约秒数的配置键。</summary>
     public const string LeaseSecondsKey = "Knowledge:Ingest:LeaseSeconds";
@@ -25,6 +27,7 @@ public sealed class KnowledgeIngestWorker(
     /// <summary>允许配置的最长摄取租约秒数。</summary>
     public const int MaxLeaseSeconds = 3600;
 
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
     private readonly KnowledgeChunker chunker = new();
     private readonly string workerId = $"knowledge-{Environment.MachineName}-{Guid.NewGuid():N}";
     // 摄取没有心跳：一次「解析 + 分块 + 向量化 + 发布」必须在这一个租约内写回结果。
@@ -45,6 +48,9 @@ public sealed class KnowledgeIngestWorker(
         return TimeSpan.FromSeconds(seconds);
     }
 
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -53,6 +59,7 @@ public sealed class KnowledgeIngestWorker(
             // 解析超时不短于租约时，慢文件来不及在租约内记为 KNOWLEDGE_PARSE_TIMEOUT，只能靠重领上限在 3 次后失败。
             logger.LogWarning("Knowledge ingest lease ({LeaseSeconds}s) is not longer than the parse timeout ({ParseTimeoutSeconds}s); slow files will fail by the reclaim cap instead of KNOWLEDGE_PARSE_TIMEOUT.",
                 (int)lease.TotalSeconds, parseTimeoutSeconds);
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -60,9 +67,10 @@ public sealed class KnowledgeIngestWorker(
                 var job = await store.ClaimIngestJobAsync(workerId, lease, stoppingToken);
                 if (job is null)
                 {
-                    await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+                    await Task.Delay(idle.Next(), Clock, stoppingToken);
                     continue;
                 }
+                idle.Reset();
                 await ProcessAsync(job, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

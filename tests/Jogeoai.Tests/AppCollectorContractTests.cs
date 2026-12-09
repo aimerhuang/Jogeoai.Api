@@ -59,10 +59,10 @@ public sealed class AppCollectorContractTests
             + "\"stopReason\":null,\"cooldownUntil\":null,\"minIntervalSeconds\":300,\"dailyQuota\":null},"
             + "{\"deviceId\":\"AI_Apps_4KB_2\",\"platformCode\":\"kimi\",\"bindingId\":\"" + Id + "\",\"status\":\"stopped\","
             + "\"stopReason\":\"login_required\",\"cooldownUntil\":\"2026-11-17T16:00:00.000Z\",\"minIntervalSeconds\":300,\"dailyQuota\":40}],"
-            + "\"rejected\":[{\"deviceId\":\"AI_Apps_4KB\",\"platformCode\":\"qwen\",\"code\":\"APP_ACCOUNT_ALREADY_BOUND\",\"message\":\"m\"}],\"dispatchProtocol\":\"device-v1\",\"terminalAccepted\":false,\"ignoredDevices\":[]}",
+            + "\"rejected\":[{\"deviceId\":\"AI_Apps_4KB\",\"platformCode\":\"qwen\",\"code\":\"APP_ACCOUNT_ALREADY_BOUND\",\"message\":\"m\"}],\"dispatchProtocol\":\"device-v1\",\"terminalAccepted\":false,\"ignoredDevices\":[],\"runtime\":{\"heartbeatIntervalSeconds\":60,\"webProbeIntervalSeconds\":120}}",
             JsonSerializer.Serialize(new AppBindingReportResponse([active, stopped],
                 [new AppBindingRejection("AI_Apps_4KB", "qwen", "APP_ACCOUNT_ALREADY_BOUND", "m")]), Json));
-        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[]}""", JsonSerializer.Serialize(new AppBindingReportResponse([], []), Json));
+        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[],"runtime":{"heartbeatIntervalSeconds":60,"webProbeIntervalSeconds":120}}""", JsonSerializer.Serialize(new AppBindingReportResponse([], []), Json));
 
         // implement 6.0a: cooldownUntil is always written, null when the binding is not cooling down.
         Assert.Equal("""{"bindingStatus":"active","stopReason":null,"cooldownUntil":null,"taskDisposition":null,"platformPaused":false,"platformUnavailable":false}""",
@@ -210,7 +210,13 @@ public sealed class AppCollectorContractTests
         var report = Assert.IsType<OkObjectResult>((await f.Controller.ReportBindings(new AppBindingReportRequest(f.Node, "rev-1", [binding]), default)).Result);
         var command = f.Last<AppBindingReportCommand>();
         Assert.Equal(("mac-1", "rev-1", binding), (command.NodeId, command.CollectorBuildRevision, Assert.Single(command.Bindings)));
-        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[]}""", JsonSerializer.Serialize(report.Value, Json));
+        Assert.Equal("""{"bindings":[],"rejected":[],"dispatchProtocol":"device-v1","terminalAccepted":false,"ignoredDevices":[],"runtime":{"heartbeatIntervalSeconds":60,"webProbeIntervalSeconds":120}}""", JsonSerializer.Serialize(report.Value, Json));
+
+        // The runtime in the response is the store's (the configured intervals), not the default.
+        f.Reported = new AppBindingReportResult([], []) { Runtime = new(30, 90) };
+        var configured = Assert.IsType<OkObjectResult>((await f.Controller.ReportBindings(new AppBindingReportRequest(f.Node, "rev-1", [binding]), default)).Result);
+        Assert.Equal(new CollectorRuntimeIntervals(30, 90), Assert.IsType<AppBindingReportResponse>(configured.Value).Runtime);
+        f.Reported = new([], []);
 
         var sent = Assert.IsType<OkObjectResult>((await f.Controller.Sent(new(f.Node, Id.ToString(), Id.ToString(), 2, At), default)).Result);
         Assert.Equal(new AppSentCommand("mac-1", Id, Id, 2, At), f.Last<AppSentCommand>());
@@ -340,7 +346,7 @@ public sealed class AppCollectorContractTests
                         : Task.FromException<AppLeaseResult>(StoreError),
                     nameof(IAppCollectorPoolStore.HeartbeatAsync) => StoreError is null
                         ? Task.FromResult(At) : Task.FromException<DateTimeOffset>(StoreError),
-                    nameof(IAppCollectorPoolStore.ReportBindingsAsync) => Task.FromResult(new AppBindingReportResult([], [])),
+                    nameof(IAppCollectorPoolStore.ReportBindingsAsync) => Task.FromResult(Reported),
                     nameof(IAppCollectorPoolStore.ReportSentAsync) => Task.FromResult("accepted"),
                     nameof(IAppCollectorPoolStore.ReportFailureAsync) => Task.FromResult(
                         new AppFailureResult(AppBindingStatus.Active, null, null, false, false, Cooldown)),
@@ -359,6 +365,7 @@ public sealed class AppCollectorContractTests
         internal AppNodeStatus Status { get; set; } = AppNodeStatus.Active;
         internal AppLeasedTask? Leased { get; set; }
         internal CollectorStoreException? StoreError { get; set; }
+        internal AppBindingReportResult Reported { get; set; } = new([], []);
         internal DateTimeOffset? Cooldown { get; set; }
         internal CollectorResultResponse Submitted { get; set; } = new(CollectorResultDisposition.Accepted, Id);
         internal string Authorization { set => context.Request.Headers.Authorization = value; }

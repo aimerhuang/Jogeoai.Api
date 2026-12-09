@@ -36,6 +36,8 @@ builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
+// 采集端运行参数（迁移 068）：心跳间隔与网页探测间隔，推算终端失联与安卓网页新鲜度阈值；未迁移时按默认值 60 / 120 运行、管理接口返回 503。
+builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
 // 官网文章（迁移 061、065）：后台 /api/v1/admin/blog-articles、/api/v1/admin/blog-categories，首页 /api/v1/public/blog-articles，
 // 以及服务端输出的 /blog、/blog/category/{slug}、/blog/{slug}.md、/blog/rss.xml、/blog/videos/、/sitemap.xml、/robots.txt、/llms.txt。
 // 缺 061 时对外页面视同没有文章；缺 061 或 065 时管理接口返回 503。Blog 配置无效时应用不启动。

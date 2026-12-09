@@ -46,7 +46,7 @@
 
 ## 摄取重领上限与文件解析预算（2026-11-27，本机已部署）
 
-Trellis `11-07-sec-pdf-budget`（[PRD](../.trellis/tasks/11-07-sec-pdf-budget/prd.md)、[技术设计](../.trellis/tasks/11-07-sec-pdf-budget/design.md)、[验证记录](../.trellis/tasks/11-07-sec-pdf-budget/verification.md)）。适用于所有经过 `KnowledgeIngestWorker` 的资料：条目同步出的文档、仍保留的文件上传接口，以及产品识别读取来源文件。没有迁移，没有接口变化。本机 API 与 Worker 已于 2026-11-27 22:07 用新构建重启，验证范围见本节末尾的表。
+Trellis `11-07-sec-pdf-budget`（[PRD](../.trellis/tasks/archive/2026-12/11-07-sec-pdf-budget/prd.md)、[技术设计](../.trellis/tasks/archive/2026-12/11-07-sec-pdf-budget/design.md)、[验证记录](../.trellis/tasks/archive/2026-12/11-07-sec-pdf-budget/verification.md)）。适用于所有经过 `KnowledgeIngestWorker` 的资料：条目同步出的文档、仍保留的文件上传接口，以及产品识别读取来源文件。没有迁移，没有接口变化。本机 API 与 Worker 已于 2026-11-27 22:07 用新构建重启，验证范围见本节末尾的表。
 
 ### 重领上限
 

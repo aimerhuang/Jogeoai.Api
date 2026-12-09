@@ -2,6 +2,7 @@ using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
+using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Worker;
 
@@ -10,6 +11,7 @@ namespace Jogeoai.Worker;
 /// 文章创作六阶段管线（阶段 4 联网搜索继续使用 deepseek-article 研究配置）。全部模型失败时：任一模型为临时性失败则任务待重试，
 /// 否则直接失败并释放积分。
 /// </summary>
+/// <remarks>空闲时等待从 2 秒起逐次翻倍，不超过 <see cref="IdlePollingOptions.MaxDelaySeconds"/>（默认 10 秒），领到任务后回到 2 秒。</remarks>
 public sealed class ArticleGenerationWorker(
     IContentStore store,
     IResearchStore research,
@@ -17,8 +19,10 @@ public sealed class ArticleGenerationWorker(
     IArticleGenerationProvider provider,
     IArticleModelStore articleModels,
     ILogger<ArticleGenerationWorker> logger,
-    ArticleStudioPipeline? studioPipeline = null) : BackgroundService
+    ArticleStudioPipeline? studioPipeline = null,
+    IOptions<IdlePollingOptions>? idlePolling = null) : BackgroundService
 {
+    private static readonly TimeSpan IdleDelay = TimeSpan.FromSeconds(2);
     private ArticleModelFallback Fallback => new(logger);
     private readonly string workerId = $"article-generation-{Environment.MachineName}-{Guid.NewGuid():N}";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
@@ -26,9 +30,13 @@ public sealed class ArticleGenerationWorker(
         PropertyNameCaseInsensitive = true,
     };
 
+    // Idle waits use this clock; tests replace it to observe the waits without sleeping.
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
+
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        var idle = IdlePollingBackoff.Create(IdleDelay, idlePolling);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -37,7 +45,8 @@ public sealed class ArticleGenerationWorker(
                 // at the same upper bound so a long request is not reclaimed by
                 // a second worker before its result can be fenced.
                 var task = await store.ClaimGenerationTaskAsync(workerId, TimeSpan.FromMinutes(15), stoppingToken);
-                if (task is null) { await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken); continue; }
+                if (task is null) { await Task.Delay(idle.Next(), Clock, stoppingToken); continue; }
+                idle.Reset();
                 await ProcessAsync(task, stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

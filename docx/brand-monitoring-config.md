@@ -1,6 +1,6 @@
 # 品牌监控模型配置：回答模式 × 采集频率
 
-> 对应 Trellis `11-09-brand-model-modes`，迁移 [047](../db/migrations/047_answer_mode_frequency.sql)。本文按 2026-11-09 的源码、已执行的迁移和本机真实验收编写；00:05 / 09:01 真实时隙已于 2026-11-11 核对。部署状态、已验证和未验证的事项见 [README](../README.md)「品牌监控模型配置：回答模式 × 采集频率」，命令与证据见 [verification.md](../.trellis/tasks/11-09-brand-model-modes/verification.md)。
+> 对应 Trellis `11-09-brand-model-modes`，迁移 [047](../db/migrations/047_answer_mode_frequency.sql)。本文按 2026-11-09 的源码、已执行的迁移和本机真实验收编写；00:05 / 09:01 真实时隙已于 2026-11-11 核对。部署状态、已验证和未验证的事项见 [README](../README.md)「品牌监控模型配置：回答模式 × 采集频率」，命令与证据见 [verification.md](../.trellis/tasks/archive/2026-12/11-09-brand-model-modes/verification.md)。
 
 > 2026-11-30 起，品牌统一选择五档频率，含「3天1次」（`every_three_days`），所选频率也适用于手机 App。本机共享库 `jogeoai` 已执行 [055](../db/migrations/055_monitoring_every_three_days.sql)，5260 API 与 Worker 同日用新构建重启。真实 API 的 App 目录行返回 `fixedFrequency=null`。优联的 10 个提问选择 DeepSeek「3天1次」时，预估每周 23.33 次、233.3 积分。部署与回滚见 §6–7，真实时隙待验项见 §8。
 
@@ -38,7 +38,7 @@
 
 ## 2. 模型能力
 
-每个模型支持哪些模式、默认是哪种模式，由后端目录（`CollectionTargetView.supportedAnswerModes` / `defaultAnswerMode`）给出，前端不写死。下表依据 2026-11-09 的真实探测（每个组合 1 次，共 8 次，见 [answer-mode-probe.md](../.trellis/tasks/11-09-brand-model-modes/research/answer-mode-probe.md)）和 Cloro 文档查阅（见 [cloro-modes.md](../.trellis/tasks/11-09-brand-model-modes/research/cloro-modes.md)）。
+每个模型支持哪些模式、默认是哪种模式，由后端目录（`CollectionTargetView.supportedAnswerModes` / `defaultAnswerMode`）给出，前端不写死。下表依据 2026-11-09 的真实探测（每个组合 1 次，共 8 次，见 [answer-mode-probe.md](../.trellis/tasks/archive/2026-12/11-09-brand-model-modes/research/answer-mode-probe.md)）和 Cloro 文档查阅（见 [cloro-modes.md](../.trellis/tasks/archive/2026-12/11-09-brand-model-modes/research/cloro-modes.md)）。
 
 | 模型 | 快速回答 | 深度思考 | 默认模式 | 依据 |
 |---|---|---|---|---|

@@ -7,9 +7,9 @@
 发布时先执行 [054 迁移](../db/migrations/054_app_device_status.sql)，然后依次发布 API、采集端和页面。旧采集端继续用绑定健康值报告在线状态。
 
 **顺序不能反。** API 不在启动时执行迁移。新版 API 在库里缺少 054 时，`bindings/report` 对所有采集端都返回 503 `APP_CHANNEL_SCHEMA_NOT_MIGRATED`，包括不带新字段的旧采集端；终端列表、模拟器列表和返回终端视图的终端操作同样返回 503。采集端上报不成功就不领取任务，所以先发 API 后迁移会让整个 App 渠道停止派发，直到执行 054。这与 053 的做法相同（缺迁移时依赖新列的采集接口返回 503）。发布前在目标库确认 `collector_app_devices.detail_state` 列已存在。
-回退时先切换回旧 API；需要移除新列时执行 [054 回滚](../db/migrations/rollback/054_app_device_status_rollback.sql)，此前保存的详细状态与进程运行信息会随列移除。接口、错误码和隔离验证见 [契约](../.trellis/tasks/11-30-app-device-status-api/contract.md) 与 [验证记录](../.trellis/tasks/11-30-app-device-status-api/verification.md)。
+回退时先切换回旧 API；需要移除新列时执行 [054 回滚](../db/migrations/rollback/054_app_device_status_rollback.sql)，此前保存的详细状态与进程运行信息会随列移除。接口、错误码和隔离验证见 [契约](../.trellis/tasks/archive/2026-12/11-30-app-device-status-api/contract.md) 与 [验证记录](../.trellis/tasks/archive/2026-12/11-30-app-device-status-api/verification.md)。
 
-> 对应 Trellis `11-16-app-channel-monitoring-api`（总 PRD 的子任务 A），迁移 [049](../db/migrations/049_app_channel.sql)，回滚 [rollback/049](../db/migrations/rollback/049_app_channel_rollback.sql)。本文按 2026-11-17 的源码和隔离库上的测试结果编写。每一项验证的命令和结果见 [verification.md](../.trellis/tasks/11-16-app-channel-monitoring-api/verification.md)，接口约定见 [contract.md](../.trellis/tasks/11-16-app-channel-monitoring-api/contract.md)（第 9 节给采集器，第 10 节给前端），设计见同目录的 `design.md`、`results.md`。
+> 对应 Trellis `11-16-app-channel-monitoring-api`（总 PRD 的子任务 A），迁移 [049](../db/migrations/049_app_channel.sql)，回滚 [rollback/049](../db/migrations/rollback/049_app_channel_rollback.sql)。本文按 2026-11-17 的源码和隔离库上的测试结果编写。每一项验证的命令和结果见 [verification.md](../.trellis/tasks/archive/2026-12/11-16-app-channel-monitoring-api/verification.md)，接口约定见 [contract.md](../.trellis/tasks/archive/2026-12/11-16-app-channel-monitoring-api/contract.md)（第 9 节给采集器，第 10 节给前端），设计见同目录的 `design.md`、`results.md`。
 
 ## 0. 当前部署与历史记录
 
@@ -55,7 +55,7 @@
 
 **2026-11-29 前端监控配置页**。对目录返回 App 目标的租户，团队默认配置和品牌弹窗在同一矩阵分别展示 API 和 App。App 固定快速回答、每周一次，可独立勾选。团队汇总跟随品牌的分渠道预估，品牌弹窗另列各平台容量、排队与提问排除原因。品牌恢复跟随后，团队未选择的 App 会停用。页面和夹具验收范围见[监控配置页验证记录](../.trellis/tasks/archive/2026-11/11-29-monitoring-config-page-rework/verification.md)。
 
-**2026-11-28**，本机 `jogeoai` 已执行 [053](../db/migrations/053_app_node_enrollment.sql)，API / Worker 已重启。迁移时原有 1 个节点回填为已激活，回填 2 台模拟器，保留 12 条绑定。终端授权、配额与模拟器管理见第 4.1、4.2 节；本次运行证据与现场验收项见 [053 验证记录](../.trellis/tasks/11-28-collector-device-auth-api/verification.md)。以下按日期保留 049–052 阶段的部署记录。
+**2026-11-28**，本机 `jogeoai` 已执行 [053](../db/migrations/053_app_node_enrollment.sql)，API / Worker 已重启。迁移时原有 1 个节点回填为已激活，回填 2 台模拟器，保留 12 条绑定。终端授权、配额与模拟器管理见第 4.1、4.2 节；本次运行证据与现场验收项见 [053 验证记录](../.trellis/tasks/archive/2026-12/11-28-collector-device-auth-api/verification.md)。以下按日期保留 049–052 阶段的部署记录。
 
 > **2026-11-27 更新（Trellis `11-27-sec-app-node-binding-approval`，本机已部署）：绑定审批、节点设备上限、心跳总时长上限。** 依赖迁移 [052](../db/migrations/052_app_binding_approval.sql)（回滚 [rollback/052](../db/migrations/rollback/052_app_binding_approval_rollback.sql)）。本机 `jogeoai` 已于 2026-11-27 用应用账号执行 052（执行前备份 `.backups/jogeoai-db-pre-052-20261127-220615.sql.gz`），API / Worker 已于同日 22:07 用新构建重启，健康检查为 200；SQL 用例已在本机隔离测试库运行并通过（457 项）。需要系统管理员会话的接口和真实采集节点没有验证，其他库没有执行 052，见第 7 节。发布顺序：先执行 052，再同时发布 API 与 Worker。内容：
 > - 采集节点新上报的绑定登记为 `stopped` / `disabled_by_operator` 且未批准，运营调用恢复接口批准后才能领取任务（4.2 节）。
@@ -125,7 +125,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 |---|---|---|---|
 | `Collector:AppTenantIds` | API 和 Worker | 空 | 已开放 App 渠道的租户 ID 数组，写法与 `Collector:ChinaTenantIds` 相同（环境变量用 `Collector__AppTenantIds__0`、`__1` …）。无法解析为 GUID 的条目会被忽略。为空、缺失或不含某个租户时，对该租户：目录、站点目标和团队默认里都不返回 App 行；保存或预估带 App 目标时返回 400 `TARGET_NOT_ALLOWED`；App 时隙按 `skipped / APP_CHANNEL_NOT_OPEN` 跳过，不生成任务。已有的 App 行保留，不会被停用或删除。**API 和 Worker 必须配置成相同的值。** |
 | `AppChannel:AutoApproveBindings` | API | `true` | 配额内的新绑定按健康状态自动批准。设为 `false` 时，须由运营逐条恢复批准。仅影响新登记的绑定。 |
-| `AppChannel:TerminalStaleSeconds` | API | `180` | 终端在线状态的失联阈值，60–3600 秒。仍有旧节点每 5 分钟上报时设为 660 秒；确认全部改为 60 秒全量上报后恢复 180 秒。原有 15 分钟失联告警口径沿用。 |
+| `AppChannel:TerminalStaleSeconds` | API | `180` | 终端在线状态的失联阈值，60–3600 秒。仍有旧节点每 5 分钟上报时设为 660 秒；确认全部改为 60 秒全量上报后恢复 180 秒。原有 15 分钟失联告警口径沿用。2026-12-09 起这个值是下限：实际阈值 = max(配置值, 3 × 心跳间隔)，心跳间隔是后台「采集参数」里的值（见表后「采集参数」）。心跳间隔为默认 60 秒时，配置值不低于 180 的照旧，低于 180 的按 180 生效；心跳间隔调到上限 300 秒时阈值至少 900 秒。 |
 | `Collector:RateLimit:ActivationPermitPerMinute` | API | `10` | 短期授权码激活每分钟的请求上限，至少 1。可信客户端地址分别计数，无法辨认来源的请求共用一个桶。 |
 | `AppChannel:MaxLeaseTotalSeconds` | API | `1800` | 一次租约从领取起最多可以续到多少秒（2026-11-27）。心跳把新的截止时间取“现在 + 延长秒数”“领取时刻 + 这个值”“任务的截止时点”三者中最早的一个；领取已超过这个值，或任务已过截止时点时，心跳返回 409 `STALE_LEASE`，租约不再延长，按已有的截止时间自然到期。必须是 900–86400 之间的整数，否则 API 启动失败（下限 900 是单次租约的上限）。环境变量写法 `AppChannel__MaxLeaseTotalSeconds`，`deploy/compose.yml` 里没有这一项，需要改默认值时自行加到 api 服务的 `environment`。 |
 | `AppChannel:DailyReport:Enabled` | Worker | `true` | 为 `false` 时不注册每日汇报任务。 |
@@ -137,6 +137,34 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 - 重启后只补当天的汇报，不补之前漏掉的日子。
 - 首期没有任何发送配置。汇报的发送状态记为 `not_configured`，不会发出任何网络请求，也没有机器人地址之类的配置项。
 - 新终端从激活接口取得节点令牌，由采集端存入专属私有目录（0700）的凭证文件（0600）。兼容脚本使用原有登记、轮换接口和环境变量。
+
+**采集参数：心跳间隔与网页探测间隔（2026-12-09，Trellis `12-09-zero-touch-heartbeat-interval`，迁移 [068](../db/migrations/068_collector_runtime_settings.sql)）**
+
+这两个值不在配置文件里，而是存在库里（`collector_runtime_settings`，固定一行），由系统管理员在后台「设备管理」页的「采集参数」里修改。保存后不需要重启 API、Worker 或采集端。全局只有一组，不能按终端单独设置。
+
+| 参数 | 默认值 | 范围 | 作用 |
+|---|---|---|---|
+| 心跳间隔 | 60 秒 | 15–300 秒 | App 终端的全量上报、网页终端的在线心跳与读取绑定 |
+| 网页探测间隔 | 120 秒 | 60–300 秒 | 网页终端对绑定的探测，不随心跳间隔变化 |
+
+- **管理接口**：`GET / PUT /api/v1/admin/collector-runtime-settings`，只限系统管理员（未登录 401，不是系统管理员 403）。
+  - `GET` 返回两个值、各自的范围与默认值、最后修改人和时间。
+  - `PUT` 的两个值都必填，必须是范围内的整数，否则 400 `INVALID_RUNTIME_SETTINGS`。带 `expectedUpdatedAt` 且与当前最后修改时间不一致时 409 `COLLECTOR_RUNTIME_SETTINGS_CONFLICT`。值没有变化时不写入。
+  - 每次实际变更在同一事务里向 `collector_app_events` 写一条 `runtime_settings_changed`，记录操作者和两个参数的旧值、新值。
+- **生效时间**：API 与 Worker 各自在进程内缓存 30 秒。处理保存请求的那个进程立即生效，其他进程最长 30 秒。采集端从下一次响应里读到新值，最长晚一个旧周期。
+- **下发给采集端**：激活（`POST /internal/collector/app/activate`）、App 绑定上报（`bindings/report`）、网页绑定列表（`GET /internal/collector/android-web/bindings`）和网页在线心跳（`POST /internal/collector/android-web/heartbeat`，068 起新增，见[安卓网页采集 PRD 第 5.2 节](android-browser-collector-prd.md#52-节点内部契约拟新增能力)）的响应末尾多了一个成员 `runtime: { heartbeatIntervalSeconds, webProbeIntervalSeconds }`，不会为 null。原有成员和取值都没有变，旧采集端忽略它即可。
+- **终端自报间隔**：App 上报的 `terminal` 可带 `heartbeatIntervalSeconds`（正在使用的值，1–86400 的整数）；网页在线心跳的 `terminal` 可带两个间隔。服务端记在 `collector_app_nodes.reported_heartbeat_seconds`、`reported_web_probe_seconds`，`GET nodes` 的每个终端返回 `reportedHeartbeatSeconds`、`reportedWebProbeSeconds`（可空）。自报值只用于展示，不参与任何阈值；上报里不带时对应的值被清空，旧采集端一直为空。
+- **阈值随间隔联动**（都不低于 068 之前的值，所以把间隔调短不会让判定比原来更严）：
+  - 终端失联 = max(`AppChannel:TerminalStaleSeconds`, 3 × 心跳间隔)；
+  - 安卓网页侧的设备新鲜度 = max(300, 3 × 心跳间隔) 秒；
+  - 安卓网页侧的探测新鲜度：探测间隔不超过 120 秒时保持 300 秒，超过 120 秒时为 3 × 探测间隔（上限 300 秒时为 900 秒）；
+  - 15 分钟的失联告警、绑定离线和容量口径不变。
+- **设备数口径**（同一任务里统一）：设备配额的判定、`PUT nodes/{nodeId}/max-devices` 调低上限时的下限、终端视图的设备数，都按「App 绑定的设备 ∪ 设备行（`collector_app_devices`）」计数，同一终端的同一设备只算一台。只跑网页采集、没有任何 App 绑定的设备也占一个名额。
+- **页面**：设备管理页头部的「采集参数」入口只对系统管理员显示。终端头显示终端自报的间隔，与当前设置不一致时标「尚未生效」，已上报过但没有自报值的终端显示「旧版采集端，按 60 秒上报」。设备行「近期未上报此模拟器」的阈值是 max(90, 3 × 心跳间隔) 秒。
+- **发布顺序**：先在目标库执行 068（应用账号即可，`--default-character-set=utf8mb4`，依赖 049，只做加法、可重放）→ **同时**发布 API 与 Worker → 发布前端 → 最后升级采集端。采集端升级之前修改间隔只影响服务端阈值（只会放宽），终端仍按 60 秒上报。
+- **未执行 068 时**：所有读取按默认值 60 / 120 运行，采集接口照常工作并下发默认值，终端自报间隔不记录；只有上面两个管理接口返回 503 `COLLECTOR_RUNTIME_SCHEMA_NOT_MIGRATED`。
+- **回滚**：把两个值改回 60 / 120 即恢复原行为。需要移除结构时先回退采集端和前端，再回退 API / Worker，最后执行 [068 回滚](../db/migrations/rollback/068_collector_runtime_settings_rollback.sql)（删表、删两列）。
+- **验证范围**：隔离库上的定向测试、前端单测和夹具预览已通过。本机 `jogeoai` 已于 2026-12-09 执行 068 并重建 API 与 Worker 容器，用系统管理员会话在真实接口上核对了读取、保存、409、400 和审计事件，见[本机状态核对](local-state-verification.md)与[验证记录](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/verification.md)。**未验证**：真实终端。采集端尚未按[采集端说明](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/collector-brief.md)升级，没有终端自报过间隔，也没有终端调用过网页在线心跳，改间隔后的上报节奏和在线保持都没有观察过。其他运行库是否已执行 068 不能由本机推导。
 
 ## 3. 部署顺序
 
@@ -179,7 +207,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 
 系统管理员在「设备管理」签发 `POST enrollment-codes`，填写终端名称、模拟器配额（默认 4）和有效时间（10、30、120、1440 分钟，默认 30）。授权码明文只在签发响应里提供。采集电脑执行页面生成的 `pnpm --silent collector:app:activate --api <API地址> <授权码>`，通过免 Bearer 的 `POST /internal/collector/app/activate` 取得节点令牌并存入私有凭证文件，之后启动 `pnpm collector:app:serve`。激活响应丢失时，在有效期内用原安装标识和同一码重试会轮换令牌。库中保存授权码和令牌的 SHA-256 摘要。
 
-已有终端可 `PUT nodes/{nodeId}/name` 改名，`POST nodes/{nodeId}/enrollment-codes` 重新签发授权码，`POST nodes/{nodeId}/revoke-credential` 吊销凭证。签发重新授权码时原令牌仍能使用，新码激活成功时才替换它；凭证已泄露时先吊销。`GET enrollment-codes` 查看记录，`POST enrollment-codes/{id}/revoke` 撤销未使用的码。`GET devices?nodeId=&state=` 返回模拟器状态，终端不可用时为 `unknown`，`reportedOnline` 保留设备上一次报告的事实。完整字段和限制见[接口约定](../.trellis/tasks/11-28-collector-device-auth-api/contract.md)。
+已有终端可 `PUT nodes/{nodeId}/name` 改名，`POST nodes/{nodeId}/enrollment-codes` 重新签发授权码，`POST nodes/{nodeId}/revoke-credential` 吊销凭证。签发重新授权码时原令牌仍能使用，新码激活成功时才替换它；凭证已泄露时先吊销。`GET enrollment-codes` 查看记录，`POST enrollment-codes/{id}/revoke` 撤销未使用的码。`GET devices?nodeId=&state=` 返回模拟器状态，终端不可用时为 `unknown`，`reportedOnline` 保留设备上一次报告的事实。完整字段和限制见[接口约定](../.trellis/tasks/archive/2026-12/11-28-collector-device-auth-api/contract.md)。
 
 | 路由 | 作用 |
 |---|---|
@@ -333,7 +361,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 
 ## 7. 已知限制与未验证项
 
-**2026-11-28，053**。本机保留旧节点使用的 660 秒失联阈值。请按[本次验证记录](../.trellis/tasks/11-28-collector-device-auth-api/verification.md)区分隔离 SQL、HTTP、采集端模拟验证及实际设备验收。迁移从绑定回填的 2 台设备只能证明历史登记。设备现场开关机和页面刷新时间需要用变化事件与后台读数共同核对。令牌泄露时，配额限制设备数量，无法核实终端所声明的物理设备身份。要求人工复核的环境可使用 `AppChannel:AutoApproveBindings=false`。
+**2026-11-28，053**。本机保留旧节点使用的 660 秒失联阈值。请按[本次验证记录](../.trellis/tasks/archive/2026-12/11-28-collector-device-auth-api/verification.md)区分隔离 SQL、HTTP、采集端模拟验证及实际设备验收。迁移从绑定回填的 2 台设备只能证明历史登记。设备现场开关机和页面刷新时间需要用变化事件与后台读数共同核对。令牌泄露时，配额限制设备数量，无法核实终端所声明的物理设备身份。要求人工复核的环境可使用 `AppChannel:AutoApproveBindings=false`。
 
 **2026-11-30，App 全频率**。本机库已于 2026-11-30 执行 055，API / Worker 已重启为新构建，但还没有运行态证据：App 非每周频率的真实周期 Run、按平台截止、21:11 晚间时隙、低频改高频的过渡多采，以及夏令时时区下 21:11 时隙都没有在真实进程上验证。
 

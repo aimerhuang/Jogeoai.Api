@@ -22,22 +22,83 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         => ReputationSchema.ExistsAsync(database, cancellationToken);
 
     // 只登记有效回答：采集成功、回答非空、提及分析完成且配置完整；分析版本为当前已发布版本或构建中版本。
-    internal const string EligibleAnalysisSql = """
-        FROM check_analysis a
+    // 资格拆成连接与条件两段，全量登记（从 check_analysis 起扫）与增量登记（从 analysis_events 序号范围起扫）共用，只写一次。
+    // 两段都以别名 a 指代 check_analysis；EligibleAnalysisSql 拼接后与拆分前逐字节相同（ReputationWorkerTests 锁定）。
+    internal const string EligibleAnalysisJoinsSql = """
         JOIN analysis_releases r ON r.id = a.release_id AND r.site_id = a.site_id
         JOIN site_analysis_state s ON s.site_id = a.site_id
         JOIN visibility_checks c ON c.id = a.check_id AND c.tenant_id = a.tenant_id AND c.site_id = a.site_id
+        """;
+
+    internal const string EligibleAnalysisConditionsSql = """
         WHERE a.status = 'completed' AND a.configuration_missing = FALSE
           AND (r.id = s.published_release_id OR r.status = 'building')
           AND c.status = 'succeeded' AND COALESCE(c.answer_present, c.answer IS NOT NULL AND TRIM(c.answer) <> '')
           AND NOT EXISTS (SELECT 1 FROM reputation_check_work w WHERE w.release_id = a.release_id AND w.check_id = a.check_id)
         """;
 
+    internal const string EligibleAnalysisSql = $"""
+        FROM check_analysis a
+        {EligibleAnalysisJoinsSql}
+        {EligibleAnalysisConditionsSql}
+        """;
+
+    // 全量登记：扫描全部 check_analysis（completed_at 无索引），由 Worker 低频兜底执行；文本与引入增量登记前相同。
+    internal const string EnqueueRecentSql = $"""
+        INSERT IGNORE INTO reputation_check_work (release_id, check_id, tenant_id, site_id, status, created_at, updated_at)
+        SELECT a.release_id, a.check_id, a.tenant_id, a.site_id, 'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+        {EligibleAnalysisSql}
+          AND a.completed_at >= @since
+        ORDER BY a.completed_at, a.check_id
+        LIMIT @limit;
+        """;
+
+    // 增量登记：只按主键范围读取 @afterEvent 之后的提及分析完成事件，再按主键连接 check_analysis 与资格各表；
+    // 资格与全量登记相同，扫描量与历史回答总量无关。没有新事件的资格变化由 Worker 的低频全量登记兜底。
+    // STRAIGHT_JOIN 固定按书写顺序连接（e 主键范围 → a、r、s、c 主键等值）：不固定时优化器可能先读 analysis_releases，
+    // 再经 uq_analysis_events_release_check 读出该版本的全部事件，读行数又随历史增长（ReputationSqlTests 用读行计数器锁定）。
+    internal const string EnqueueAfterEventSql = $"""
+        INSERT IGNORE INTO reputation_check_work (release_id, check_id, tenant_id, site_id, status, created_at, updated_at)
+        SELECT STRAIGHT_JOIN a.release_id, a.check_id, a.tenant_id, a.site_id, 'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+        FROM analysis_events e
+        JOIN check_analysis a ON a.release_id = e.release_id AND a.check_id = e.check_id
+        {EligibleAnalysisJoinsSql}
+        {EligibleAnalysisConditionsSql}
+          AND e.id > @afterEvent AND a.completed_at >= @since
+        ORDER BY e.id
+        LIMIT @limit;
+        """;
+
     /// <inheritdoc />
-    public async Task<int> EnqueueRecentAsync(DateTimeOffset completedSince, int limit, int maxAttempts,
+    public Task<int> EnqueueRecentAsync(DateTimeOffset completedSince, int limit, int maxAttempts,
         CancellationToken cancellationToken = default)
     {
         if (limit is < 1 or > 5000) throw new ArgumentOutOfRangeException(nameof(limit));
+        return EnqueueAsync(EnqueueRecentSql, completedSince, null, limit, maxAttempts, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public Task<int> EnqueueAfterEventAsync(long afterEventId, DateTimeOffset completedSince, int limit, int maxAttempts,
+        CancellationToken cancellationToken = default)
+    {
+        if (limit is < 1 or > 5000) throw new ArgumentOutOfRangeException(nameof(limit));
+        ArgumentOutOfRangeException.ThrowIfNegative(afterEventId);
+        return EnqueueAsync(EnqueueAfterEventSql, completedSince, afterEventId, limit, maxAttempts, cancellationToken);
+    }
+
+    /// <inheritdoc />
+    public async Task<long> GetMaxAnalysisEventIdAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        // 主键上取最大值，优化器直接读索引末端，开销与表大小无关。
+        await using var command = new MySqlCommand("SELECT COALESCE(MAX(id), 0) FROM analysis_events;", connection);
+        return Convert.ToInt64(await command.ExecuteScalarAsync(cancellationToken));
+    }
+
+    private async Task<int> EnqueueAsync(string insertSql, DateTimeOffset completedSince, long? afterEventId, int limit,
+        int maxAttempts, CancellationToken cancellationToken)
+    {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         // READ COMMITTED：INSERT ... SELECT 对来源表做一致性读，不加锁，不阻塞提及分析写入。
@@ -48,16 +109,10 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
             expire.Parameters.AddWithValue("@max", maxAttempts);
             expired = await expire.ExecuteNonQueryAsync(cancellationToken);
         }
-        await using var insert = new MySqlCommand($"""
-            INSERT IGNORE INTO reputation_check_work (release_id, check_id, tenant_id, site_id, status, created_at, updated_at)
-            SELECT a.release_id, a.check_id, a.tenant_id, a.site_id, 'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
-            {EligibleAnalysisSql}
-              AND a.completed_at >= @since
-            ORDER BY a.completed_at, a.check_id
-            LIMIT @limit;
-            """, connection, transaction);
+        await using var insert = new MySqlCommand(insertSql, connection, transaction);
         insert.Parameters.AddWithValue("@since", completedSince.UtcDateTime);
         insert.Parameters.AddWithValue("@limit", limit);
+        if (afterEventId is { } after) insert.Parameters.AddWithValue("@afterEvent", after);
         var inserted = await insert.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         if (expired > 0) await new AnalysisStore(database).PublishReadyHistoryReleasesAsync(cancellationToken);
@@ -87,6 +142,42 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         return expired;
     }
 
+    // Claimable work items, written once for the unlocked probe and the locked claim. The text depends on includeMentioned,
+    // so both use the same composed value; ClaimSql is byte-identical to the claim literal before extraction
+    // (IdleClaimSqlTextTests).
+    internal static string ClaimCandidateSql(bool includeMentioned)
+    {
+        var mentionedFilter = includeMentioned ? "" : """
+              AND NOT EXISTS (SELECT 1 FROM check_subject_presence p
+                              WHERE p.release_id = w.release_id AND p.check_id = w.check_id AND p.subject_type = 'brand')
+            """;
+        return $"""
+            FROM reputation_check_work w
+            JOIN analysis_releases r ON r.id = w.release_id AND r.site_id = w.site_id
+            JOIN visibility_checks c ON c.id = w.check_id AND c.tenant_id = w.tenant_id AND c.site_id = w.site_id
+            WHERE (w.status = 'pending'
+                   OR (w.status = 'retry' AND w.attempt_count < @max AND w.updated_at < UTC_TIMESTAMP(6) - INTERVAL 30 SECOND)
+                   OR (w.status = 'processing' AND w.lease_until < UTC_TIMESTAMP(6) AND w.attempt_count < @max))
+            {mentionedFilter}
+            """;
+    }
+
+    internal static string ClaimProbeSql(bool includeMentioned) => "SELECT EXISTS (SELECT 1 " + ClaimCandidateSql(includeMentioned) + ");";
+
+    internal static string ClaimSql(bool includeMentioned) => $"""
+        SELECT BIN_TO_UUID(w.release_id), BIN_TO_UUID(w.check_id), BIN_TO_UUID(w.tenant_id), BIN_TO_UUID(w.site_id),
+               w.lease_version, w.attempt_count, r.subject_config_version, r.subject_snapshot, COALESCE(c.answer, ''),
+               EXISTS (SELECT 1 FROM check_subject_presence p
+                       WHERE p.release_id = w.release_id AND p.check_id = w.check_id AND p.subject_type = 'brand')
+        {ClaimCandidateSql(includeMentioned)}
+        ORDER BY w.created_at, w.check_id LIMIT 1 FOR UPDATE OF w SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<ReputationWorkLease?> ClaimAsync(string workerId, bool includeMentioned, TimeSpan lease,
         int maxAttempts, CancellationToken cancellationToken = default)
@@ -96,26 +187,18 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
         await using (var connection = database.CreateConnection())
         {
             await connection.OpenAsync(cancellationToken);
+            // An idle queue must not open a transaction. The unlocked probe carries no correctness: FOR UPDATE OF w SKIP LOCKED
+            // below still decides what is claimed; an item that becomes claimable after the probe is claimed on the next poll.
+            await using (var probe = new MySqlCommand(ClaimProbeSql(includeMentioned), connection))
+            {
+                probe.Parameters.AddWithValue("@max", maxAttempts);
+                if (Convert.ToInt64(await probe.ExecuteScalarAsync(cancellationToken), System.Globalization.CultureInfo.InvariantCulture) == 0)
+                    return null;
+            }
             await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-            var mentionedFilter = includeMentioned ? "" : """
-                  AND NOT EXISTS (SELECT 1 FROM check_subject_presence p
-                                  WHERE p.release_id = w.release_id AND p.check_id = w.check_id AND p.subject_type = 'brand')
-                """;
+            Interlocked.Increment(ref claimTransactionsOpened);
             // FOR UPDATE OF w：只锁口碑工作项，不锁 analysis_releases / visibility_checks，避免与提及分析领取互相跳过。
-            await using var select = new MySqlCommand($"""
-                SELECT BIN_TO_UUID(w.release_id), BIN_TO_UUID(w.check_id), BIN_TO_UUID(w.tenant_id), BIN_TO_UUID(w.site_id),
-                       w.lease_version, w.attempt_count, r.subject_config_version, r.subject_snapshot, COALESCE(c.answer, ''),
-                       EXISTS (SELECT 1 FROM check_subject_presence p
-                               WHERE p.release_id = w.release_id AND p.check_id = w.check_id AND p.subject_type = 'brand')
-                FROM reputation_check_work w
-                JOIN analysis_releases r ON r.id = w.release_id AND r.site_id = w.site_id
-                JOIN visibility_checks c ON c.id = w.check_id AND c.tenant_id = w.tenant_id AND c.site_id = w.site_id
-                WHERE (w.status = 'pending'
-                       OR (w.status = 'retry' AND w.attempt_count < @max AND w.updated_at < UTC_TIMESTAMP(6) - INTERVAL 30 SECOND)
-                       OR (w.status = 'processing' AND w.lease_until < UTC_TIMESTAMP(6) AND w.attempt_count < @max))
-                {mentionedFilter}
-                ORDER BY w.created_at, w.check_id LIMIT 1 FOR UPDATE OF w SKIP LOCKED;
-                """, connection, transaction);
+            await using var select = new MySqlCommand(ClaimSql(includeMentioned), connection, transaction);
             select.Parameters.AddWithValue("@max", maxAttempts);
             await using (var reader = await select.ExecuteReaderAsync(cancellationToken))
             {

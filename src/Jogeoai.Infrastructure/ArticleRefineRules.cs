@@ -16,9 +16,9 @@ public static class ArticleRefineRules
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     // Same shapes as the generation-side output checks (ArticleGenerationProvider): leaked credentials and role tags.
     private static readonly Regex SecretShape = new("(?:sk|rk)-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._~+/=-]{12,}",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly Regex RoleTag = new("<\\s*/?\\s*(system|user|assistant)\\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant);
+        RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
 
     /// <summary>统一换行为 \n。</summary>
     /// <param name="value">文本。</param>
@@ -118,7 +118,9 @@ public static class ArticleRefineRules
         }
         if (body.Length is 0 or > ArticleEditorLimits.BodyMaxLength || title.Length is 0 or > ArticleEditorLimits.TitleMaxLength)
             throw Invalid();
-        if (ArticleEditSafety.FindUnsafe(generated) is not null || SecretShape.IsMatch(generated) || RoleTag.IsMatch(generated)
+        // A check that times out counts as a hit (RegexGuard), so it takes the same Invalid() path.
+        if (ArticleEditSafety.FindUnsafe(generated) is not null
+            || RegexGuard.IsMatchOrTimeout(SecretShape, generated) || RegexGuard.IsMatchOrTimeout(RoleTag, generated)
             || generated.Any(character => char.IsControl(character) && character is not ('\n' or '\t')))
             throw Invalid();
         // Code fences and template braces are allowed in user-authored text, but the model may not introduce them.

@@ -96,7 +96,7 @@ MySQL 8.4 LTS 作为主数据库，使用：
 - `SELECT ... FOR UPDATE SKIP LOCKED` 实现首期任务领取
 - `DECIMAL` 保存积分和费用，不使用浮点数
 
-初始方案计划采用 SqlSugar；当前业务 Store 已使用 MySqlConnector 和显式 SQL，SqlSugarCore 仅引用包。以下是当时的候选设计：
+初始方案计划采用 SqlSugar；当前业务 Store 使用 MySqlConnector 和显式 SQL，从未用过的 SqlSugarCore 引用已于 2026-12-09 移除。以下是当时的候选设计：
 
 - `SqlSugarCore`：实体映射、普通查询、事务和仓储封装。
 - `MySqlConnector`：作为底层 ADO.NET 驱动。

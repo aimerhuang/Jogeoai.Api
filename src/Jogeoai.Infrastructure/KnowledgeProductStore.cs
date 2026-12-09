@@ -369,26 +369,47 @@ public sealed class KnowledgeProductStore(MySqlDatabase database, IKnowledgeStor
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
+    // Claimable parse jobs, written once for the unlocked probe and the locked claim; ParseClaimSql stays byte-identical to
+    // the claim literal before extraction (IdleClaimSqlTextTests).
+    internal const string ParseClaimCandidateSql = """
+        FROM knowledge_product_parse_jobs j
+        JOIN knowledge_products p ON p.tenant_id=j.tenant_id AND p.id=j.product_id
+        LEFT JOIN knowledge_document_versions v ON v.tenant_id=j.tenant_id AND v.id=j.source_version_id
+        WHERE ((j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
+            OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6)))
+          AND p.status <> 'archived'
+        """;
+
+    internal const string ParseClaimProbeSql = "SELECT EXISTS (SELECT 1 " + ParseClaimCandidateSql + ");";
+
+    internal const string ParseClaimSql = $"""
+        SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.site_id), BIN_TO_UUID(j.product_id), j.job_kind,
+               BIN_TO_UUID(j.source_document_id), BIN_TO_UUID(j.source_version_id), v.object_key, v.extension,
+               BIN_TO_UUID(j.requested_by), j.attempt_count, j.status
+        {ParseClaimCandidateSql}
+        ORDER BY j.next_attempt_at, j.created_at, j.id
+        LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
+        """;
+
+    private long claimTransactionsOpened;
+
+    // Parse claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
     /// <inheritdoc />
     public async Task<ProductParseJobLease?> ClaimParseJobAsync(string workerId, TimeSpan lease,
         CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // 空队列不开事务：不加锁的存在性检查不承担正确性，领取仍由事务内的 FOR UPDATE OF j SKIP LOCKED 决定。
+        // 过期且次数用尽的 running 任务同样满足这段筛选条件，检查为真，照旧在下面的领取事务里记为失败。
+        await using (var probe = new MySqlCommand(ParseClaimProbeSql, connection))
+            if (Convert.ToInt64(await probe.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture) == 0)
+                return null;
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(j.id), BIN_TO_UUID(j.tenant_id), BIN_TO_UUID(j.site_id), BIN_TO_UUID(j.product_id), j.job_kind,
-                   BIN_TO_UUID(j.source_document_id), BIN_TO_UUID(j.source_version_id), v.object_key, v.extension,
-                   BIN_TO_UUID(j.requested_by), j.attempt_count, j.status
-            FROM knowledge_product_parse_jobs j
-            JOIN knowledge_products p ON p.tenant_id=j.tenant_id AND p.id=j.product_id
-            LEFT JOIN knowledge_document_versions v ON v.tenant_id=j.tenant_id AND v.id=j.source_version_id
-            WHERE ((j.status='pending' AND j.next_attempt_at <= UTC_TIMESTAMP(6))
-                OR (j.status='running' AND j.lease_until < UTC_TIMESTAMP(6)))
-              AND p.status <> 'archived'
-            ORDER BY j.next_attempt_at, j.created_at, j.id
-            LIMIT 1 FOR UPDATE OF j SKIP LOCKED;
-            """, connection, transaction);
+        Interlocked.Increment(ref claimTransactionsOpened);
+        await using var command = new MySqlCommand(ParseClaimSql, connection, transaction);
         ProductParseJobLease? job = null;
         var status = string.Empty;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))

@@ -181,6 +181,20 @@ API 受理时返回 HTTP 202、`runId`、预期检查数 7 和回显的 `require
 | 记录发送意图、确认已发送或上报失败 | 按节点、设备、任务、租约版本校验；确认意图已登记后才点发送。重复回报不能让已发送状态退回未发送 |
 | 提交结果与核对回执 | 在既有网页结果字段上携带同一轮的来源证据与读取状态。服务端从所持租约确定设备及绑定，按租户与任务核对幂等键和结果摘要，返回可核实的原始处置 |
 
+**补充：采集参数、在线心跳与新鲜度阈值（2026-12-09，迁移 068；已实现于后端，采集端尚未接入）。** 以下三项是后端当前源码的行为，不是目标设计。参数的设置入口、发布顺序和未迁移时的行为见 [App 渠道说明第 2 节「采集参数」](app-channel.md#2-配置项)。
+
+- **新鲜度阈值。** 服务端原来用固定 5 分钟判断的两类新鲜度，改为由后台「采集参数」的两个间隔推算。两个间隔都是默认值（心跳 60 秒、网页探测 120 秒）或未执行 068 时，两个阈值仍是 300 秒，与此前相同。
+  - 设备新鲜度：比较设备最近一次上报时间，决定能否派单和页面上的设备状态。阈值 = max(300, 3 × 心跳间隔) 秒。
+  - 探测新鲜度：比较绑定最近一次探测时间，决定能否派单和验收的前置条件；探测时间戳也只在这个时间窗内被接受。探测间隔不超过 120 秒时保持 300 秒，超过 120 秒时为 3 × 探测间隔（上限 300 秒时为 900 秒）。
+  - 两个判定分别跟随心跳间隔和探测间隔，不能混用。第 7.2 节「设备离线达到 15 分钟」的告警口径不变。
+- **绑定列表响应。** `GET /internal/collector/android-web/bindings` 的响应末尾多了 `runtime: { heartbeatIntervalSeconds, webProbeIntervalSeconds }`，不会为 null，原有成员不变。设计意图是节点按前者读取绑定和发送心跳、按后者探测，下一个周期起生效。
+- **网页终端的在线心跳。** 新增 `POST /internal/collector/android-web/heartbeat`，用节点令牌鉴权，不依赖任何绑定，没有绑定的终端也可以发。
+  - 请求：`collectorBuildRevision`（必填，1–128 字符）；可选 `terminal`（服务端只记录其中的 `heartbeatIntervalSeconds`、`webProbeIntervalSeconds`，即终端正在使用的两个间隔）；可选 `devices`（最多 64 条，每条 `deviceId` 加 `online` 或 `state`，可带 `observedAgeSeconds`、`androidVersion`）。
+  - 行为：刷新终端的最近出现时间；在终端设备配额内登记或更新它声明的设备。配额与 App 绑定上报共用，同一设备只算一台；超出配额的新设备不登记。设备状态只接受不早于已记录时间的观察。新登记、上线 / 掉线、详细状态变化各写一条审计事件，与 App 上报一致。心跳不改任何绑定，绑定能否派单仍由探测决定。
+  - 响应：`{ serverTime, runtime, ignoredDevices: [{ deviceId, code }] }`，`code` 取 `INVALID_DEVICE`、`DUPLICATE_DEVICE`、`UNKNOWN_DEVICE_STATE`、`device_limit_exceeded`。
+  - 错误：400 `INVALID_ANDROID_WEB_REQUEST`；401 / 403（节点令牌）；404 `APP_NODE_NOT_FOUND`；缺终端或设备相关迁移时 503 `APP_CHANNEL_SCHEMA_NOT_MIGRATED`。未执行 068 时照常工作，返回默认间隔。旧 API 上这个路径是 404。
+- **尚未接入、尚未验证的部分。** 采集端还没有按[采集端说明](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/collector-brief.md)升级：节点仍按固定的一分钟读取绑定，探测间隔仍取宿主机本地配置，没有任何终端调用过心跳接口。在采集端接入心跳之前，只跑网页采集的终端不会刷新终端的最近出现时间。上述行为只有隔离库上的定向测试，以及本机 2026-12-09 对路由和无令牌 401 的核对，见[验证记录](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/verification.md)。真实终端上的心跳、间隔切换和在线保持都没有验证。
+
 ### 5.3 统计与读取口径
 
 同一个 `checkId` 在 `web` 和 `all` 视图中各计一次，`app`、`api` 视图中均不计入。停用试点后仍可读取历史回答。本期保留现有 Cloro `device=android` 筛选的含义；设备运维视图用独立的执行载体区分雷电，避免改变过往报表趋势。

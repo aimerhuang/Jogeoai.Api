@@ -98,11 +98,11 @@ public static class AppPoolRules
     }
 
     /// <summary>
-    /// 节点上报的一条新绑定是否在设备上限之内：设备已经登记过（同一设备的另一个平台）总是允许；
-    /// 新设备只在已登记的不同设备数还没有达到上限时允许。
+    /// 节点上报的一条新绑定，或网页终端在线心跳声明的一台新模拟器，是否在设备上限之内：设备已经登记过
+    /// （同一设备的另一个平台，或已有它的设备行）总是允许；新设备只在已登记的不同设备数还没有达到上限时允许。
     /// </summary>
-    /// <param name="deviceRegistered">该节点是否已有这台设备的绑定。</param>
-    /// <param name="registeredDevices">该节点已登记的不同设备数。</param>
+    /// <param name="deviceRegistered">该节点是否已登记这台设备：已有它的 App 绑定，或已有它的设备行（含只跑网页采集的设备）。</param>
+    /// <param name="registeredDevices">该节点已登记的不同设备数：App 绑定的设备与设备行的并集，同一设备只算一台。</param>
     /// <param name="maxDevices">该节点的设备上限。</param>
     public static bool DeviceWithinLimit(bool deviceRegistered, int registeredDevices, int maxDevices)
         => deviceRegistered || registeredDevices < maxDevices;
@@ -201,6 +201,8 @@ public sealed record AppBindingReportResult(IReadOnlyList<AppBindingState> Bindi
     public bool TerminalAccepted { get; init; }
     /// <summary>本次忽略的模拟器观察及原因。</summary>
     public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
+    /// <summary>当前的心跳间隔与网页探测间隔；未执行迁移 068 时为默认值 60 / 120。</summary>
+    public CollectorRuntimeIntervals Runtime { get; init; } = CollectorRuntimeIntervals.Default;
 }
 
 /// <summary>App 绑定领取任务的请求。</summary>

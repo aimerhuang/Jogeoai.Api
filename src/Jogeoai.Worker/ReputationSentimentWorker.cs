@@ -40,6 +40,22 @@ public sealed class ReputationSentimentWorkerOptions
 
     /// <summary>每轮自动登记的最大条数；默认 200。</summary>
     public int EnqueueBatchSize { get; set; } = 200;
+
+    /// <summary>
+    /// 是否启用增量登记；默认 true。启用时每轮只按提及分析完成事件序号登记新完成的回答，
+    /// 全量登记按 <see cref="FullEnqueueIntervalSeconds"/> 低频兜底。
+    /// 回滚：置 Reputation__Worker__IncrementalEnqueue=false 后重启 Worker，恢复每轮全量登记。
+    /// </summary>
+    public bool IncrementalEnqueue { get; set; } = true;
+
+    /// <summary>
+    /// 启用增量登记时全量兜底登记的间隔秒数；默认 540（加一次轮询仍在 10 分钟内），取值限制在 30–3600。
+    /// Worker 启动后先做一次全量；全量因条数上限未扫完时下一轮继续全量。
+    /// </summary>
+    public int FullEnqueueIntervalSeconds { get; set; } = 540;
+
+    /// <summary>增量登记起点相对当前时间的回看秒数；默认 120，取值限制在 10–1800，覆盖事务提交顺序与事件序号顺序不一致的情况。</summary>
+    public int EnqueueOverlapSeconds { get; set; } = 120;
 }
 
 /// <summary>单轮情感判定的汇总。</summary>
@@ -71,9 +87,17 @@ public sealed class ReputationSentimentWorker(
     private DateTimeOffset lastSchemaWarning = DateTimeOffset.MinValue;
     private DateTimeOffset lastProviderWarning = DateTimeOffset.MinValue;
     private DateTimeOffset providerRejectedUntil = DateTimeOffset.MinValue;
+    // 增量登记的调度状态，只在本实例的逐轮调用中串行读写：最近的事件序号样本（按时间递增）与上次成功全量开始时的样本。
+    private readonly List<EventSample> eventSamples = [];
+    private EventSample? lastFullEnqueueStart;
+
+    private readonly record struct EventSample(DateTimeOffset At, long EventId);
 
     /// <summary>网关拒绝凭据（401 / 403）后暂停调用分类器的时长，避免每个轮询周期都打一次网关并刷日志。</summary>
     public static readonly TimeSpan ProviderRejectedBackoff = TimeSpan.FromMinutes(10);
+
+    /// <summary>登记调度使用的时钟；默认系统时间，测试替换为可控时钟。</summary>
+    internal TimeProvider Clock { get; init; } = TimeProvider.System;
 
     /// <inheritdoc />
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -114,8 +138,7 @@ public sealed class ReputationSentimentWorker(
         // 自动登记时在同一事务内收尾耗尽的工作项；不自动登记（默认）时单独收尾，避免最后一次尝试中断的工作项永久待判定。
         var enqueued = 0;
         if (settingsValue.AutoEnqueueSinceUtc is { } since)
-            enqueued = await store.EnqueueRecentAsync(since, Math.Clamp(settingsValue.EnqueueBatchSize, 1, 5000), maxAttempts,
-                cancellationToken);
+            enqueued = await EnqueueAsync(settingsValue, since, maxAttempts, cancellationToken);
         else
             await store.ExpireExhaustedAsync(maxAttempts, cancellationToken);
         var configuration = await settings.GetAsync(cancellationToken);
@@ -206,6 +229,43 @@ public sealed class ReputationSentimentWorker(
                 enqueued, completed, notMentioned, reused, classified, retried, failed, released);
         return new ReputationPassResult(enqueued, completed, notMentioned, reused, classified, retried, failed, released,
             configuredAtStart);
+    }
+
+    /// <summary>
+    /// 选择本轮的登记方式：关闭增量时每轮全量（与引入增量前相同）；否则先记一个最大事件序号样本，
+    /// 从未成功全量或距上次成功全量已满间隔时做全量，其余轮次从「至少回看时长之前的最近样本」开始增量登记，
+    /// 还没有那么早的样本时从上次成功全量开始时的样本开始。全量登记条数小于上限才算成功，否则下一轮继续全量。
+    /// </summary>
+    private async Task<int> EnqueueAsync(ReputationSentimentWorkerOptions value, DateTimeOffset since, int maxAttempts,
+        CancellationToken cancellationToken)
+    {
+        var limit = Math.Clamp(value.EnqueueBatchSize, 1, 5000);
+        if (!value.IncrementalEnqueue)
+            return await store.EnqueueRecentAsync(since, limit, maxAttempts, cancellationToken);
+
+        var now = Clock.GetUtcNow();
+        if (eventSamples.Count > 0 && now < eventSamples[^1].At)
+        {
+            // 系统时间回拨：样本的时间顺序不再可信，清空并从全量重新开始。
+            eventSamples.Clear();
+            lastFullEnqueueStart = null;
+        }
+        var sample = new EventSample(now, await store.GetMaxAnalysisEventIdAsync(cancellationToken));
+        eventSamples.Add(sample);
+        // 只保留起点样本（至少回看时长之前的最近一个）及更新的样本。
+        var overlap = TimeSpan.FromSeconds(Math.Clamp(value.EnqueueOverlapSeconds, 10, 1800));
+        var startIndex = eventSamples.FindLastIndex(s => s.At <= now - overlap);
+        if (startIndex > 0) eventSamples.RemoveRange(0, startIndex);
+
+        var interval = TimeSpan.FromSeconds(Math.Clamp(value.FullEnqueueIntervalSeconds, 30, 3600));
+        if (lastFullEnqueueStart is not { } fullStart || now - fullStart.At >= interval)
+        {
+            var inserted = await store.EnqueueRecentAsync(since, limit, maxAttempts, cancellationToken);
+            if (inserted < limit) lastFullEnqueueStart = sample;
+            return inserted;
+        }
+        var start = startIndex >= 0 ? eventSamples[0] : fullStart;
+        return await store.EnqueueAfterEventAsync(start.EventId, since, limit, maxAttempts, cancellationToken);
     }
 
     private async Task TryAsync(Func<Task> action, ReputationWorkLease work)

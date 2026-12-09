@@ -1,62 +1,164 @@
+using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Microsoft.Extensions.Logging;
 using MySqlConnector;
 
 namespace Jogeoai.Infrastructure;
 
 /// <summary>发布版本、幂等工作项和可重试分析的 MySQL 实现。</summary>
-public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisStore
+public sealed partial class AnalysisStore(MySqlDatabase database, ILogger<AnalysisStore>? logger = null) : IAnalysisStore
 {
     private sealed record Lease(Guid ReleaseId, Guid CheckId, Guid TenantId, Guid SiteId, int Version,
         int ConfigVersion, string Snapshot, string Answer, string DetailVersion, string UrlVersion, int LeaseVersion);
 
+    // Per building release in this process: when its progress was last fully counted and whether a count was skipped since.
+    private sealed record ProgressState(Guid SiteId, long LastFullRefresh, bool Skipped);
+
+    private readonly ConcurrentDictionary<Guid, ProgressState> progress = new();
+    private long fullRefreshes;
+    private long fullRefreshRows;
+
+    // Minimum time between two full progress counts of one building release in this process; zero counts every time.
+    internal TimeSpan ProgressRefreshInterval { get; init; } = TimeSpan.FromSeconds(2);
+
     /// <inheritdoc />
+    /// <remarks>Any building release whose count the throttle skipped; the next <see cref="ProcessPendingAsync"/> redoes it.</remarks>
+    public bool HasDeferredProgressRefresh
+    {
+        get
+        {
+            foreach (var pair in progress)
+                if (pair.Value.Skipped) return true;
+            return false;
+        }
+    }
+
+    // Full progress counts of ordinary releases, and the work rows they read (the sum of each count's total).
+    internal long FullRefreshCount => Interlocked.Read(ref fullRefreshes);
+
+    internal long FullRefreshRowsScanned => Interlocked.Read(ref fullRefreshRows);
+
+    private long candidateScans;
+    private long claimTransactionsOpened;
+
+    // Unlocked candidate scans (step 1) and claim transactions (step 2) this instance has run. Tests read them to prove
+    // that an empty queue opens no transaction and how often a rebuild scans the candidates.
+    internal long CandidateScans => Interlocked.Read(ref candidateScans);
+
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
+
+    // Claim eligibility, written once for the unlocked candidate scan and the locked claim, so the two cannot drift.
+    // AnalysisClaimSqlTextTests locks it byte for byte to the condition of the single claim statement it replaced.
+    internal const string ClaimEligibilitySql = """
+        r.status IN ('published','building')
+          AND ((w.status = 'pending') OR (w.status = 'failed' AND w.attempt_count < 5
+                AND w.updated_at < UTC_TIMESTAMP(6) - INTERVAL 5 SECOND)
+               OR (w.status = 'processing' AND w.lease_until < UTC_TIMESTAMP(6)))
+        """;
+
+    // Step 1: the first @limit eligible items in claim order, read without a transaction or locks. It does not join
+    // visibility_checks (fk_analysis_work_check guarantees the row), so no answer text is read here.
+    internal const string ClaimCandidatesSql = $"""
+        SELECT BIN_TO_UUID(w.release_id), BIN_TO_UUID(w.check_id)
+        FROM analysis_check_work w JOIN analysis_releases r ON r.id = w.release_id
+        WHERE {ClaimEligibilitySql}
+        ORDER BY w.created_at, w.check_id LIMIT @limit;
+        """;
+
+    // Step 2: lock one candidate by primary key, recheck the eligibility on the latest committed row and read what
+    // processing needs. OF w leaves the release and Check rows unlocked; SKIP LOCKED returns nothing when another
+    // claim holds the item.
+    internal const string ClaimLockSql = $"""
+        SELECT BIN_TO_UUID(w.release_id), BIN_TO_UUID(w.check_id), BIN_TO_UUID(w.tenant_id),
+               BIN_TO_UUID(w.site_id), r.version, r.subject_config_version, r.subject_snapshot,
+               COALESCE(c.answer, ''), r.detail_version, r.url_normalization_version, w.lease_version
+        FROM analysis_check_work w JOIN analysis_releases r ON r.id = w.release_id
+        JOIN visibility_checks c ON c.id = w.check_id
+        WHERE w.release_id = UUID_TO_BIN(@release) AND w.check_id = UUID_TO_BIN(@check)
+          AND {ClaimEligibilitySql}
+        FOR UPDATE OF w SKIP LOCKED;
+        """;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// 两步领取（第二批 W2）：先不开事务、不加锁地取本轮的前 <paramref name="limit"/> 个候选，再按候选顺序逐个按主键加锁复核。
+    /// 原来的单条领取语句每领一项都要取出全部候选并排序（排序没有索引可用），且 FOR UPDATE 会锁住排序前扫到的每一行候选，
+    /// 直到领取事务提交；现在每轮只扫描一次候选，领取事务只锁领到的那一行工作项，不锁 release 和 Check 行。
+    /// 一轮内按候选快照的顺序领取：本轮中途才变为可领、且更早的工作项，最迟在下一轮被领取。
+    /// </remarks>
     public async Task<int> ProcessPendingAsync(string workerId, int limit = 10, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(workerId) || workerId.Length > 128 || limit is < 1 or > 100)
             throw new ArgumentException("分析 Worker 参数无效。");
+        // Redo the progress counts the throttle skipped (see ProgressDueAsync) before claiming new work. The entry is
+        // removed first: the refresh then counts in full, and a refresh that fails is not repeated on every call.
+        foreach (var (releaseId, state) in progress)
+            if (state.Skipped && Stopwatch.GetElapsedTime(state.LastFullRefresh) >= ProgressRefreshInterval
+                && progress.TryRemove(new KeyValuePair<Guid, ProgressState>(releaseId, state)))
+                await RefreshJobAsync(state.SiteId, releaseId, cancellationToken);
         var processed = 0;
-        for (var i = 0; i < limit; i++)
+        var candidates = await ScanCandidatesAsync(limit, cancellationToken);
+        for (var rescanned = false; ; rescanned = true)
         {
-            var lease = await ClaimAsync(workerId, cancellationToken);
-            if (lease is null) break;
-            try
+            var claimed = false;
+            foreach (var (releaseId, checkId) in candidates)
             {
-                var config = SubjectConfiguration.Parse(lease.SiteId, lease.ConfigVersion, lease.Snapshot);
-                var matches = MentionMatcher.Match(lease.Answer, config);
-                await CompleteAsync(lease, workerId, !config.IsComplete, matches, cancellationToken);
+                var lease = await ClaimAsync(workerId, releaseId, checkId, cancellationToken);
+                if (lease is null) continue;
+                claimed = true;
+                try
+                {
+                    var config = SubjectConfiguration.Parse(lease.SiteId, lease.ConfigVersion, lease.Snapshot);
+                    var matches = MentionMatcher.Match(lease.Answer, config);
+                    await CompleteAsync(lease, workerId, !config.IsComplete, matches, cancellationToken);
+                }
+                catch (Exception exception) when (exception is not OperationCanceledException)
+                {
+                    await FailAsync(lease, workerId, "ANALYSIS_ERROR", cancellationToken);
+                }
+                processed++;
+                await RefreshJobAsync(lease.SiteId, lease.ReleaseId, cancellationToken);
             }
-            catch (Exception exception) when (exception is not OperationCanceledException)
-            {
-                await FailAsync(lease, workerId, "ANALYSIS_ERROR", cancellationToken);
-            }
-            processed++;
-            await RefreshJobAsync(lease.SiteId, lease.ReleaseId, cancellationToken);
+            // A full page of which nothing could be claimed was taken by other workers (or became ineligible) between
+            // the two steps; those claims have committed by now, so one more scan can find the items behind them. A
+            // short page already held every eligible item, and a single rescan bounds the work of one call.
+            if (claimed || rescanned || candidates.Count < limit) return processed;
+            candidates = await ScanCandidatesAsync(limit, cancellationToken);
         }
-        return processed;
     }
 
-    private async Task<Lease?> ClaimAsync(string workerId, CancellationToken cancellationToken)
+    private async Task<IReadOnlyList<(Guid ReleaseId, Guid CheckId)>> ScanCandidatesAsync(int limit,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        Interlocked.Increment(ref candidateScans);
+        await using var command = new MySqlCommand(ClaimCandidatesSql, connection);
+        command.Parameters.AddWithValue("@limit", limit);
+        var candidates = new List<(Guid, Guid)>(limit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            candidates.Add((Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1))));
+        return candidates;
+    }
+
+    // Returns null when the candidate is locked by another claim or is no longer eligible; the transaction then rolls
+    // back on dispose.
+    private async Task<Lease?> ClaimAsync(string workerId, Guid releaseId, Guid checkId, CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-        await using var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(w.release_id), BIN_TO_UUID(w.check_id), BIN_TO_UUID(w.tenant_id),
-                   BIN_TO_UUID(w.site_id), r.version, r.subject_config_version, r.subject_snapshot,
-                   COALESCE(c.answer, ''), r.detail_version, r.url_normalization_version, w.lease_version
-            FROM analysis_check_work w JOIN analysis_releases r ON r.id = w.release_id
-            JOIN visibility_checks c ON c.id = w.check_id
-            WHERE r.status IN ('published','building')
-              AND ((w.status = 'pending') OR (w.status = 'failed' AND w.attempt_count < 5
-                    AND w.updated_at < UTC_TIMESTAMP(6) - INTERVAL 5 SECOND)
-                   OR (w.status = 'processing' AND w.lease_until < UTC_TIMESTAMP(6)))
-            ORDER BY w.created_at, w.check_id LIMIT 1 FOR UPDATE SKIP LOCKED;
-            """, connection, transaction);
+        Interlocked.Increment(ref claimTransactionsOpened);
+        await using var command = new MySqlCommand(ClaimLockSql, connection, transaction);
+        command.Parameters.AddWithValue("@release", releaseId.ToString());
+        command.Parameters.AddWithValue("@check", checkId.ToString());
         Lease? lease = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -87,12 +189,14 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        CountWriteBack(2);
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         // Snapshot creation, capture enqueueing, and analysis event allocation share this
         // row lock. An event with an ID below a snapshot watermark is therefore committed.
         await using (var fence = new MySqlCommand("SELECT site_id FROM site_analysis_state WHERE site_id = UUID_TO_BIN(@site) FOR UPDATE;", connection, transaction))
         {
             fence.Parameters.AddWithValue("@site", lease.SiteId.ToString());
+            CountWriteBack();
             if (await fence.ExecuteScalarAsync(cancellationToken) is null)
                 throw new InvalidOperationException("分析工作区不存在。");
         }
@@ -102,6 +206,7 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             """, connection, transaction);
         guard.Parameters.AddWithValue("@release", lease.ReleaseId.ToString());
         guard.Parameters.AddWithValue("@check", lease.CheckId.ToString());
+        CountWriteBack();
         await using (var reader = await guard.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken) || reader.GetInt32(0) != lease.LeaseVersion
@@ -113,6 +218,7 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             """, connection, transaction);
         eventCommand.Parameters.AddWithValue("@release", lease.ReleaseId.ToString());
         eventCommand.Parameters.AddWithValue("@check", lease.CheckId.ToString());
+        CountWriteBack();
         await eventCommand.ExecuteNonQueryAsync(cancellationToken);
         var eventId = eventCommand.LastInsertedId;
         await using var fact = new MySqlCommand("""
@@ -124,42 +230,10 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         AddIds(fact, lease);
         fact.Parameters.AddWithValue("@missing", configMissing);
         fact.Parameters.AddWithValue("@event", eventId);
+        CountWriteBack();
         await fact.ExecuteNonQueryAsync(cancellationToken);
-        foreach (var group in matches.GroupBy(m => m.SubjectId))
-        {
-            var first = group.MinBy(m => m.OffsetStart)!;
-            await using var presence = new MySqlCommand("""
-                INSERT INTO check_subject_presence (release_id, check_id, subject_id, subject_type, first_offset)
-                VALUES (UUID_TO_BIN(@release), UUID_TO_BIN(@check), UUID_TO_BIN(@subject), @type, @offset);
-                """, connection, transaction);
-            AddIds(presence, lease);
-            presence.Parameters.AddWithValue("@subject", group.Key.ToString());
-            presence.Parameters.AddWithValue("@type", first.SubjectType);
-            presence.Parameters.AddWithValue("@offset", first.OffsetStart);
-            await presence.ExecuteNonQueryAsync(cancellationToken);
-            foreach (var match in group)
-            {
-                await using var evidence = new MySqlCommand("""
-                    INSERT INTO mention_evidence (id, release_id, check_id, subject_id, subject_type,
-                        matched_text, snippet, match_basis, offset_start, offset_end, extractor_version,
-                        subject_config_version, created_at)
-                    VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@release), UUID_TO_BIN(@check), UUID_TO_BIN(@subject),
-                        @type, @text, @snippet, @basis, @start, @end, @version, @config, UTC_TIMESTAMP(6));
-                    """, connection, transaction);
-                AddIds(evidence, lease);
-                evidence.Parameters.AddWithValue("@id", Guid.NewGuid().ToString());
-                evidence.Parameters.AddWithValue("@subject", match.SubjectId.ToString());
-                evidence.Parameters.AddWithValue("@type", match.SubjectType);
-                evidence.Parameters.AddWithValue("@text", match.MatchedText.Length <= 512 ? match.MatchedText : match.MatchedText[..512]);
-                evidence.Parameters.AddWithValue("@snippet", match.Snippet.Length <= 600 ? match.Snippet : match.Snippet[..600]);
-                evidence.Parameters.AddWithValue("@basis", match.Basis);
-                evidence.Parameters.AddWithValue("@start", match.OffsetStart);
-                evidence.Parameters.AddWithValue("@end", match.OffsetEnd);
-                evidence.Parameters.AddWithValue("@version", MentionMatcher.Version);
-                evidence.Parameters.AddWithValue("@config", lease.ConfigVersion);
-                await evidence.ExecuteNonQueryAsync(cancellationToken);
-            }
-        }
+        // Presence and evidence rows: one multi-row INSERT per batch and table (AnalysisStore.WriteBack.cs).
+        await WriteMentionFactsAsync(connection, transaction, lease, matches, cancellationToken);
         if (lease.DetailVersion is "detail-v1" or "detail-v2")
         {
             await WriteDetailedFactsAsync(connection, transaction, lease, configMissing, cancellationToken);
@@ -175,6 +249,7 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             detailDone.Parameters.AddWithValue("@event", eventId);
             detailDone.Parameters.AddWithValue("@detailVersion", lease.DetailVersion);
             detailDone.Parameters.AddWithValue("@urlVersion", lease.UrlVersion);
+            CountWriteBack();
             await detailDone.ExecuteNonQueryAsync(cancellationToken);
         }
         await using var done = new MySqlCommand("""
@@ -182,7 +257,9 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
                 updated_at = UTC_TIMESTAMP(6) WHERE release_id = UUID_TO_BIN(@release) AND check_id = UUID_TO_BIN(@check);
             """, connection, transaction);
         AddIds(done, lease);
+        CountWriteBack();
         await done.ExecuteNonQueryAsync(cancellationToken);
+        CountWriteBack();
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -207,6 +284,11 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        if (await IsSettledAsync(connection, releaseId, cancellationToken))
+        {
+            progress.TryRemove(releaseId, out _);
+            return;
+        }
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
         await using var state = new MySqlCommand("SELECT published_release_id FROM site_analysis_state WHERE site_id = UUID_TO_BIN(@site) FOR UPDATE;", connection, transaction);
         state.Parameters.AddWithValue("@site", siteId.ToString());
@@ -215,6 +297,12 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
         if (await HistoryPreviousReleaseAsync(connection, transaction, releaseId, cancellationToken) is { } previousRelease)
         {
             await RefreshHistoryJobAsync(connection, transaction, siteId, releaseId, previousRelease, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            return;
+        }
+        var (due, building) = await ProgressDueAsync(connection, transaction, siteId, releaseId, cancellationToken);
+        if (!due)
+        {
             await transaction.CommitAsync(cancellationToken);
             return;
         }
@@ -231,6 +319,8 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             completed = reader.IsDBNull(1) ? 0 : reader.GetInt32(1);
             failed = reader.IsDBNull(2) ? 0 : reader.GetInt32(2);
         }
+        Interlocked.Increment(ref fullRefreshes);
+        Interlocked.Add(ref fullRefreshRows, total);
         await using var job = new MySqlCommand("""
             UPDATE analysis_jobs SET total_checks = @total, completed_checks = @completed, failed_checks = @failed,
                 status = CASE WHEN @failed > 0 THEN 'failed'
@@ -265,7 +355,58 @@ public sealed partial class AnalysisStore(MySqlDatabase database) : IAnalysisSto
             publish.Parameters.AddWithValue("@release", releaseId.ToString());
             await publish.ExecuteNonQueryAsync(cancellationToken);
         }
+        // Still under the state row lock, so refreshes of one release update their entry in lock order.
+        if (building && failed == 0 && total != completed)
+            progress[releaseId] = new ProgressState(siteId, Stopwatch.GetTimestamp(), false);
+        else
+            progress.TryRemove(releaseId, out _);
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    // Unlocked read. Published and failed are final, so refreshing such a release writes nothing: the history branch
+    // returns for a release that is not building, the job update needs a job that is neither published nor failed, and
+    // failure and publication both need 'building'. Without such a job, returning before the lock and the count is
+    // equivalent. This is the path of every ordinary ingestion into the published release.
+    private static async Task<bool> IsSettledAsync(MySqlConnection connection, Guid releaseId,
+        CancellationToken cancellationToken)
+    {
+        // j.site_id = r.site_id is implied by fk_analysis_jobs_release and lets the lookup use its (site_id, release_id) index.
+        await using var command = new MySqlCommand("""
+            SELECT r.status, EXISTS (SELECT 1 FROM analysis_jobs j
+                WHERE j.site_id = r.site_id AND j.release_id = r.id AND j.status NOT IN ('published','failed'))
+            FROM analysis_releases r WHERE r.id = UUID_TO_BIN(@release);
+            """, connection);
+        command.Parameters.AddWithValue("@release", releaseId.ToString());
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) && reader.GetString(0) is "published" or "failed"
+            && Convert.ToInt32(reader.GetValue(1)) == 0;
+    }
+
+    // Called under the state row lock for an ordinary release; returns whether to count now and whether it is building.
+    // Releases that are not building keep the old behaviour and count every time. A building release with nothing left
+    // to process (no pending or processing item, no failed item below 5 attempts) counts at once, so publication or
+    // failure is decided in this refresh; CompleteAsync and FailAsync commit before they refresh, and refreshes
+    // serialize on the lock, so the last one sees every final item. Otherwise this process counts a release at most
+    // once per ProgressRefreshInterval and marks a skipped count, which ProcessPendingAsync redoes before claiming.
+    // AnalysisWorker calls that back to back while it has work and every 3 s when idle, so with the 2 s default the
+    // job's progress lags by at most 2 s + 3 s.
+    private async Task<(bool Due, bool Building)> ProgressDueAsync(MySqlConnection connection,
+        MySqlTransaction transaction, Guid siteId, Guid releaseId, CancellationToken cancellationToken)
+    {
+        if (await ReleaseStatusAsync(connection, transaction, releaseId, cancellationToken) != "building")
+            return (true, false);
+        await using var remaining = new MySqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM analysis_check_work
+                WHERE site_id = UUID_TO_BIN(@site) AND release_id = UUID_TO_BIN(@release)
+                  AND (status IN ('pending','processing') OR (status = 'failed' AND attempt_count < 5)));
+            """, connection, transaction);
+        remaining.Parameters.AddWithValue("@site", siteId.ToString());
+        remaining.Parameters.AddWithValue("@release", releaseId.ToString());
+        if (Convert.ToInt32(await remaining.ExecuteScalarAsync(cancellationToken)) == 0) return (true, true);
+        if (!progress.TryGetValue(releaseId, out var last)
+            || Stopwatch.GetElapsedTime(last.LastFullRefresh) >= ProgressRefreshInterval) return (true, true);
+        progress[releaseId] = last with { Skipped = true };
+        return (false, true);
     }
 
     private static async Task QueueHistoryReputationAsync(MySqlConnection connection, MySqlTransaction transaction,

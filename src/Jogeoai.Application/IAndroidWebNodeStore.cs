@@ -17,7 +17,47 @@ public interface IAndroidWebNodeStore
     Task<CollectorResultResponse> ResultAsync(string node, Guid taskId, AndroidWebResult request, CancellationToken ct);
     /// <summary>收回过期租约并结算超过截止时间的任务。</summary>
     Task<int> ExpireAsync(CancellationToken ct);
+    /// <summary>当前下发给终端的心跳间隔与网页探测间隔（进程内缓存 30 秒）；未执行迁移 068 时为默认值 60 / 120。</summary>
+    Task<CollectorRuntimeIntervals> RuntimeAsync(CancellationToken ct);
+    /// <summary>
+    /// 网页终端的在线心跳，不依赖任何绑定：刷新终端的最近出现时间和自报的两个间隔，并在终端设备配额内登记或更新它声明的设备。
+    /// 配额与 App 绑定上报共用同一个 max_devices 和同一段判定，同一 device_id 只算一台；超出配额的新设备不入库，出现在返回值的 IgnoredDevices 里。
+    /// 设备行只接受观测时间不早于已记录时间的观察，与探测一致；心跳不改任何绑定，绑定能否派单仍取决于它自己的探测。
+    /// 审计事件与 App 绑定上报一致：新登记写 device_registered；已登记设备的在线状态翻转写 device_online / device_offline，
+    /// 只有详细状态变化写 device_state_changed；观察早于已记录时间、没有更新设备行的不写事件。
+    /// 缺迁移 049、052、053、054 时 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED；缺 068 时照常工作，不记录自报间隔，返回默认间隔。
+    /// </summary>
+    /// <param name="node">令牌对应的终端。</param>
+    /// <param name="heartbeat">心跳内容。</param>
+    /// <param name="remoteIp">服务器观测到的请求来源地址，无法确定时为空。</param>
+    /// <param name="ct">取消令牌。</param>
+    Task<AndroidWebHeartbeatResult> HeartbeatAsync(string node, AndroidWebHeartbeat heartbeat, string? remoteIp, CancellationToken ct);
 }
+
+/// <summary>网页终端的在线心跳。没有任何绑定的终端也要发送。</summary>
+/// <param name="CollectorBuildRevision">采集端构建版本，1–128 个字符。</param>
+/// <param name="Terminal">采集进程信息和正在使用的心跳间隔、网页探测间隔，可省略；心跳只记录两个间隔，运行标识与运行时长不记录。</param>
+/// <param name="Devices">本终端声明的模拟器及其当前状态，最多 64 条，可省略；没有出现在这里的已登记设备保持不变。</param>
+public sealed record AndroidWebHeartbeat(string? CollectorBuildRevision, AppTerminalReport? Terminal = null,
+    IReadOnlyList<AndroidWebHeartbeatDevice?>? Devices = null);
+
+/// <summary>在线心跳里的一台模拟器。online 与 state 至少提供一个。</summary>
+/// <param name="DeviceId">终端内稳定的模拟器标识，1–128 个字符，首尾不含空白，不含控制字符。</param>
+/// <param name="Online">模拟器是否在线。提供了 state 时以 state 为准（ready 为在线，其余为离线）。</param>
+/// <param name="State">详细状态，取值为 ready、booting、not_running、ambiguous 或 adb_unavailable；省略时在线记为 ready，离线记为 not_running。</param>
+/// <param name="ObservedAgeSeconds">扫描距发送请求的秒数，范围 0–86400，省略时按 0；观测时间取服务器收到心跳的时间减去它。</param>
+/// <param name="AndroidVersion">安卓版本，最多 32 个字符，可省略。</param>
+public sealed record AndroidWebHeartbeatDevice(string? DeviceId, bool? Online = null, string? State = null,
+    [property: AppReportSeconds] long? ObservedAgeSeconds = null, string? AndroidVersion = null);
+
+/// <summary>在线心跳的结果。</summary>
+/// <param name="ServerTime">服务器收到心跳的时刻（ISO 8601 UTC，毫秒，以 Z 结尾）。</param>
+/// <param name="Runtime">当前的心跳间隔与网页探测间隔，终端下一个周期起按它运行。</param>
+/// <param name="IgnoredDevices">
+/// 没有被接受的模拟器及原因，没有时为空数组：INVALID_DEVICE（字段不合规）、UNKNOWN_DEVICE_STATE（状态未知）、
+/// DUPLICATE_DEVICE（同一标识出现多次）、device_limit_exceeded（超出终端设备配额，未登记）。
+/// </param>
+public sealed record AndroidWebHeartbeatResult(string ServerTime, CollectorRuntimeIntervals Runtime, IReadOnlyList<AppIgnoredDevice> IgnoredDevices);
 
 /// <summary>节点名下的一条网页绑定。宿主机据此同步各设备要探测和领题的站点，无需手工抄录标识。</summary>
 /// <param name="BindingId">管理员批准的网页绑定标识。</param>

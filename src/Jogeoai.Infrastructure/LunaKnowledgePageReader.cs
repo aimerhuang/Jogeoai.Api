@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Jogeoai.Application;
+using Jogeoai.Domain;
 
 namespace Jogeoai.Infrastructure;
 
@@ -29,7 +30,8 @@ public sealed class LunaKnowledgePageReader(IHttpClientFactory clients) : IKnowl
     private const int MaxTitleCharacters = 500;
     private const string NotOpened = "AI 未能打开该网页。";
     private const string Unavailable = "AI 联网读取服务暂时不可用。";
-    private static readonly Regex CitationMarkdown = new(@"[ \t]*\(\[[^\]\r\n]*\]\(https?://[^\s)]*\)\)", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+    private static readonly Regex CitationMarkdown = new(@"[ \t]*\(\[[^\]\r\n]*\]\(https?://[^\s)]*\)\)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private readonly LunaGatewayClient gateway = new(clients);
 
     /// <inheritdoc />
@@ -126,7 +128,9 @@ public sealed class LunaKnowledgePageReader(IHttpClientFactory clients) : IKnowl
                 }
             }
 
-            var body = StripCitationMarkdown(text.ToString());
+            string body;
+            try { body = StripCitationMarkdown(text.ToString()); }
+            catch (RegexMatchTimeoutException) { return KnowledgePageReadResult.Failed("AI 联网读取返回的结果无法解析。"); }
             if (body.Length == 0 || !matched) return KnowledgePageReadResult.Failed(NotOpened, citationUrls: citations);
             if (body.Length > MaxBodyCharacters)
             {
@@ -140,9 +144,14 @@ public sealed class LunaKnowledgePageReader(IHttpClientFactory clients) : IKnowl
 
     /// <summary>去掉模型附加的「 ([主机](网址))」引用标记与行尾空白，保留换行。</summary>
     /// <param name="value">模型输出文本。</param>
+    /// <exception cref="RegexMatchTimeoutException">
+    /// 单次匹配超过 <see cref="RegexTimeouts.MatchTimeout"/>，或清理累计超过 <see cref="RegexTimeouts.TextProcessingBudget"/>；
+    /// <see cref="Parse"/> 把它转成「无法解析」的失败结果。
+    /// </exception>
     public static string StripCitationMarkdown(string value)
     {
-        var stripped = CitationMarkdown.Replace(value ?? string.Empty, string.Empty);
+        var deadline = new TextProcessingDeadline(RegexTimeouts.TextProcessingBudget);
+        var stripped = RegexGuard.Replace(CitationMarkdown, value ?? string.Empty, string.Empty, deadline);
         var lines = stripped.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n').Select(line => line.TrimEnd());
         return string.Join('\n', lines).Trim();
     }

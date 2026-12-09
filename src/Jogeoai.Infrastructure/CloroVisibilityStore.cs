@@ -374,20 +374,16 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         var hasDevice = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken);
         // Historical checks (NULL, or any check before 047) are collected with the provider default mode.
         var answerModeMigrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
+        // An idle queue must not open a transaction. The unlocked probe carries no correctness: FOR UPDATE SKIP LOCKED below
+        // still decides what is claimed. A task that becomes leasable after the probe waits at most one poll interval,
+        // like a task that arrives between two polls.
+        var probe = await QuerySingleAsync(connection, null, LeaseProbeSql, cancellationToken, ("@provider", definition.Provider),
+            ("@scopeRun", consumptionRunId?.ToString()), ("@scopeTenant", consumptionTenantId?.ToString()));
+        if (probe is null || !ReadBool(probe[0])) return [];
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
-        var rows = await QueryRowsAsync(connection, transaction, $"""
-            SELECT BIN_TO_UUID(t.id), BIN_TO_UUID(c.tenant_id), BIN_TO_UUID(t.run_id), BIN_TO_UUID(t.check_id),
-                   c.prompt_snapshot, c.engine, c.locale, c.country, t.state, t.external_task_id,
-                   t.attempt_count, t.lease_version, t.created_at, t.submitted_at, t.started_at,
-                   BIN_TO_UUID(t.cloro_key_id), t.credit_resubmit_count, t.pool_exhausted_since,
-                   {(answerModeMigrated ? "c.answer_mode" : "NULL")}, {(hasDevice ? "c.device" : "NULL")}
-            FROM provider_tasks t JOIN visibility_checks c ON c.id = t.check_id AND c.run_id = t.run_id
-            WHERE t.provider = @provider AND t.state IN ('pending','retryable_failed','queued','running')
-              AND t.next_attempt_at <= UTC_TIMESTAMP(6) AND t.lease_owner IS NULL AND t.lease_until IS NULL
-              AND c.status IN ('pending','running')
-              AND (@scopeRun IS NULL OR (t.run_id = UUID_TO_BIN(@scopeRun) AND c.tenant_id = UUID_TO_BIN(@scopeTenant)))
-            ORDER BY t.next_attempt_at, t.id LIMIT @limit FOR UPDATE SKIP LOCKED;
-            """, cancellationToken, ("@provider", definition.Provider), ("@limit", limit), ("@scopeRun", consumptionRunId?.ToString()),
+        Interlocked.Increment(ref claimTransactionsOpened);
+        var rows = await QueryRowsAsync(connection, transaction, LeaseClaimSql(answerModeMigrated, hasDevice), cancellationToken,
+            ("@provider", definition.Provider), ("@limit", limit), ("@scopeRun", consumptionRunId?.ToString()),
             ("@scopeTenant", consumptionTenantId?.ToString()));
         var result = new List<CloroTaskLease>();
         foreach (var row in rows)
@@ -406,6 +402,28 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
+
+    // Leasable rows, written once for both the unlocked probe and the locked claim (including the consumption scope).
+    internal const string LeaseCandidateSql = """
+        FROM provider_tasks t JOIN visibility_checks c ON c.id = t.check_id AND c.run_id = t.run_id
+        WHERE t.provider = @provider AND t.state IN ('pending','retryable_failed','queued','running')
+          AND t.next_attempt_at <= UTC_TIMESTAMP(6) AND t.lease_owner IS NULL AND t.lease_until IS NULL
+          AND c.status IN ('pending','running')
+          AND (@scopeRun IS NULL OR (t.run_id = UUID_TO_BIN(@scopeRun) AND c.tenant_id = UUID_TO_BIN(@scopeTenant)))
+        """;
+    internal const string LeaseProbeSql = "SELECT EXISTS (SELECT 1 " + LeaseCandidateSql + ");";
+    internal static string LeaseClaimSql(bool answerModeMigrated, bool hasDevice) => $"""
+        SELECT BIN_TO_UUID(t.id), BIN_TO_UUID(c.tenant_id), BIN_TO_UUID(t.run_id), BIN_TO_UUID(t.check_id),
+               c.prompt_snapshot, c.engine, c.locale, c.country, t.state, t.external_task_id,
+               t.attempt_count, t.lease_version, t.created_at, t.submitted_at, t.started_at,
+               BIN_TO_UUID(t.cloro_key_id), t.credit_resubmit_count, t.pool_exhausted_since,
+               {(answerModeMigrated ? "c.answer_mode" : "NULL")}, {(hasDevice ? "c.device" : "NULL")}
+        {LeaseCandidateSql}
+        ORDER BY t.next_attempt_at, t.id LIMIT @limit FOR UPDATE SKIP LOCKED;
+        """;
+    private long claimTransactionsOpened;
+    // Claim transactions this instance has opened; tests read it to prove an idle poll opens none.
+    internal long ClaimTransactionsOpened => Interlocked.Read(ref claimTransactionsOpened);
 
     /// <inheritdoc />
     public async Task MarkSubmittingAsync(CloroTaskLease task, string workerId, CancellationToken cancellationToken = default)

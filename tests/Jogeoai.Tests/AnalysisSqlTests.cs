@@ -157,11 +157,10 @@ public sealed class AnalysisSqlTests
             new AnalyticsFilterRequest(), before.Meta.SnapshotToken)).Versions);
     }
 
-    [Fact]
+    [Stage2UpgradeMySqlFact]
     public async Task UpgradedLegacyRevisionStaysUnknownAfterAnalysis()
     {
-        var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_STAGE2_UPGRADE_CONNECTION");
-        if (string.IsNullOrWhiteSpace(connectionString)) return;
+        var connectionString = Environment.GetEnvironmentVariable(Stage2UpgradeMySqlFactAttribute.ConnectionVariable)!;
         Assert.Equal("jogeoai_stage2_upgrade_20260926", new MySqlConnectionStringBuilder(connectionString).Database);
         var database = new MySqlDatabase(connectionString);
         var analyzer = new AnalysisStore(database);
@@ -424,6 +423,11 @@ public sealed class AnalysisSqlTests
             tenant, brand.SiteId, new AnalyticsFilterRequest(), overview.Meta.SnapshotToken));
         Assert.Equal("SNAPSHOT_EXPIRED", expired.Code);
 
+        // 免费体验版只允许 1 个品牌（迁移 024）；同租户第二个品牌需要 pro 套餐。
+        await Execute(connectionString, """
+            INSERT INTO tenant_subscriptions (id,tenant_id,plan_code,source,started_at,expires_at,created_at,updated_at)
+            VALUES (UUID_TO_BIN(@id),UUID_TO_BIN(@tenant),'pro','admin',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)+INTERVAL 1 MONTH,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+            """, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenant.ToString()));
         var other = await management.CreateBrandAsync(tenant, new BrandWrite("Other", $"{Guid.NewGuid():N}.other.test", Description: "测试品牌提供设备与服务。"));
         var unqueued = await SeedCheck(connectionString, tenant, brand.SiteId, run, target, p1.PromptId, 4,
             "Cross-site FK probe.", [], queue: false);
@@ -524,5 +528,16 @@ public sealed class AnalysisSqlTests
         await using var command = new MySqlCommand(sql, connection);
         foreach (var (name, value) in values) command.Parameters.AddWithValue(name, value);
         await command.ExecuteNonQueryAsync();
+    }
+}
+
+public sealed class Stage2UpgradeMySqlFactAttribute : FactAttribute
+{
+    public const string ConnectionVariable = "JOGEOAI_STAGE2_UPGRADE_CONNECTION";
+
+    public Stage2UpgradeMySqlFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(ConnectionVariable)))
+            Skip = $"需提供旧版数据升级后的独立测试库 {ConnectionVariable}（库名 jogeoai_stage2_upgrade_20260926）；不能使用业务库 jogeoai。";
     }
 }

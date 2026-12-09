@@ -104,6 +104,31 @@ public sealed class ArticleGenerationSubmissionSqlTests
         Assert.Equal(CreditReservationStatus.Released, Assert.Single(batch.Tasks).ReservationStatus);
     }
 
+    // 空队列不开领取事务（第二批 W3）：检查与领取共用批次状态与积分预留的连接条件；有任务时领取结果与租约字段不变，只开一次领取事务。
+    [ContentMySqlFact]
+    public async Task IdleGenerationClaimOpensNoTransactionAndOneTaskIsClaimedInOne()
+    {
+        var f = await Fixture.CreateAsync();
+        Assert.False(await f.AnyClaimableTaskAsync(), "内容测试库内留有可领取的文章生成任务（可能是中断运行的残留），空队列断言失去意义。");
+        Assert.Null(await f.Store.ClaimGenerationTaskAsync("synthetic-idle", TimeSpan.FromMinutes(10)));
+        Assert.Null(await f.Store.ClaimGenerationTaskAsync("synthetic-idle", TimeSpan.FromMinutes(10)));
+        Assert.Equal(0L, f.Store.ClaimTransactionsOpened);
+
+        var preview = await f.PreviewAsync(withRag: false);
+        var accepted = await f.Store.SubmitGenerationAsync(f.Tenant, f.Site, f.User, new(preview.PreviewId, preview.RequestHash), "idle-claim");
+        var work = await f.ClaimAsync(accepted.BatchId);
+
+        Assert.Equal(1L, f.Store.ClaimTransactionsOpened);
+        Assert.Equal((accepted.BatchId, f.Tenant, f.Site, f.User, 1, 100m),
+            (work.BatchId, work.TenantId, work.SiteId, work.UserId, work.AttemptCount, work.ReservationAmount));
+        Assert.StartsWith("synthetic-", work.LeaseOwner, StringComparison.Ordinal);
+        Assert.Equal(["running", work.LeaseOwner, "1", "1"], await f.TaskLeaseAsync(work.TaskId));
+        Assert.Equal(ArticleGenerationBatchStatus.Running, (await f.Store.GetGenerationBatchAsync(f.Tenant, f.Site, accepted.BatchId))!.Status);
+        // 结束本用例的任务并释放预留，库内不留可领任务。
+        await f.Store.FailGenerationTaskAsync(work, "ARTICLE_GENERATION_FAILED", "人工测试结束", retryable: false);
+        Assert.False(await f.AnyClaimableTaskAsync());
+    }
+
     [ContentMySqlFact]
     public async Task StaleContextAndUnavailableProviderFailBeforeReservation()
     {
@@ -210,6 +235,17 @@ public sealed class ArticleGenerationSubmissionSqlTests
             Assert.NotNull(work);
             Assert.Equal(batch, work.BatchId);
             return work;
+        }
+        internal async Task<string[]> TaskLeaseAsync(Guid task) => await RowAsync(
+            "SELECT status,lease_owner,attempt_count,lease_until>UTC_TIMESTAMP(6) FROM article_generation_tasks WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@task);",
+            ("@task", task.ToString()));
+        // Read-only, with the store's own probe text: whether any tenant's task is claimable right now.
+        internal async Task<bool> AnyClaimableTaskAsync()
+        {
+            await using var connection = new MySqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new MySqlCommand(ContentStore.GenerationClaimProbeSql, connection);
+            return Convert.ToInt64(await command.ExecuteScalarAsync(), CultureInfo.InvariantCulture) != 0;
         }
         internal async Task<string[]> AccountAsync() => await RowAsync("SELECT CAST(available_credits AS SIGNED),CAST(reserved_credits AS SIGNED),CAST(lifetime_captured AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);");
         internal async Task<int> CountAsync(string table) => int.Parse((await RowAsync($"SELECT COUNT(*) FROM {table} WHERE tenant_id=UUID_TO_BIN(@tenant);"))[0], CultureInfo.InvariantCulture);
