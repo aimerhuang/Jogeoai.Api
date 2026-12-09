@@ -27,7 +27,7 @@ depending on the UI version. It does not prove network search occurred.
 
 Provide `ERNIE_PAGE_CONTRACT_PATH` to a reviewed external JSON manifest. Its
 strict schema requires version 2, origin `https://wenxin.baidu.com`, samplingMode
-`quick_conversation`, a reviewedAt timestamp no older than seven days, and
+`quick_conversation`, a reviewedAt timestamp not in the future, and
 verifiedOnAuthorizedPage=true. These are operator assertions: synthetic tests
 are never evidence for setting that flag. The selectors have the same required
 names as the Doubao manifest; `conversationActive` must identify the reviewed

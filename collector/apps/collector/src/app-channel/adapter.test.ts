@@ -5345,11 +5345,6 @@ describe("failure classes", () => {
       "locale_mismatch",
     ],
     [
-      "the review is older than seven days",
-      { contract: (contract) => void (contract.reviewedAt = "2026-11-08T03:59:59.000Z") },
-      "review_expired",
-    ],
-    [
       "the review is dated in the future",
       { contract: (contract) => void (contract.reviewedAt = "2026-11-15T04:05:00.000Z") },
       "review_in_future",
@@ -5622,8 +5617,8 @@ describe("login probe", () => {
     ]);
     expect(drivers.opened[0]!.closed).toBe(true);
   });
-  it("reports app_contract_unverified for a stale contract without opening a session", async () => {
-    const { result, drivers } = await probe({ reviewedAt: "2026-11-01T00:00:00.000Z" });
+  it("reports app_contract_unverified for an unusable contract without opening a session", async () => {
+    const { result, drivers } = await probe({ reviewedAt: "2099-01-01T00:00:00.000Z" });
     expect(result).toBe("app_contract_unverified");
     expect(drivers.opened).toEqual([]);
   });

@@ -81,8 +81,9 @@ export async function loadPageContract(
   if (!path) return undefined;
   try {
     const contract = schema.parse(JSON.parse(await readFile(path, "utf8")));
-    const age = Date.now() - Date.parse(contract.reviewedAt);
-    if (age < -60_000 || age > 7 * 86_400_000) throw new Error();
+    // A review does not expire with time: a changed page fails the contract's own checks. Only a
+    // review dated in the future (beyond one minute of clock skew) is refused.
+    if (Date.parse(contract.reviewedAt) - Date.now() > 60_000) throw new Error();
     return contract;
   } catch {
     throw new CollectorError("page_contract_unverified");

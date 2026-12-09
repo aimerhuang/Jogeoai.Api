@@ -147,7 +147,7 @@ pnpm collector:android-web:survey 2 deepseek D:/collector-private/contracts/deep
 
 巡检打开指定官网入口，输出时间、DOM 可读性、输入框及认证提示。诊断会改变前台页面，应在设备空闲时运行。未提供已审核契约时，仅输出观察到的页面特征。登录入口和需要登录才能继续提问的弹窗分别记录。发现验证码、登录门槛或限流即停止该绑定。
 
-每份外置契约须指定平台、契约版本、reviewedAt、browserVersion，以及登录／挑战／限流状态、已登录账号、选中模式、编辑器、发送按钮、用户及回答容器、正文、生成中和完成标志。来源字段按实际页面审核，可以使用所属回答的卡片或由该回答打开的来源面板。契约审核有效期为七天，版本须与控制面登记一致。Slate 编辑器可用 composerKind=slate。每站可配 answerWaitSeconds，默认 180 秒，实际等待受服务端执行截止限制。长文可以指定回答内的 expandAnswer 按钮以及 scrollAnswer，节点展开后重新核对原题、完成标志及稳定正文。完整契约结构见[校验代码](../../apps/collector/src/android-web/contracts.ts)。
+每份外置契约须指定平台、契约版本、reviewedAt、browserVersion，以及登录／挑战／限流状态、已登录账号、选中模式、编辑器、发送按钮、用户及回答容器、正文、生成中和完成标志。来源字段按实际页面审核，可以使用所属回答的卡片或由该回答打开的来源面板。契约审核不按时间过期（2026-12-09 起取消原七天有效期），reviewedAt 不得晚于当前时间，版本须与控制面登记一致；页面改版由契约自身的页面检查拦截。Slate 编辑器可用 composerKind=slate。每站可配 answerWaitSeconds，默认 180 秒，实际等待受服务端执行截止限制。长文可以指定回答内的 expandAnswer 按钮以及 scrollAnswer，节点展开后重新核对原题、完成标志及稳定正文。完整契约结构见[校验代码](../../apps/collector/src/android-web/contracts.ts)。
 
 ## 回答、来源与恢复
 

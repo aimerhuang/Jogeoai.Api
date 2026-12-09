@@ -87,7 +87,7 @@ internal static class AndroidWebRouting
               CASE WHEN NOT b.enabled OR node.status<>'active' THEN 'paused'
                    WHEN NOT d.online OR d.last_reported_at IS NULL OR d.last_reported_at < UTC_TIMESTAMP(6)-INTERVAL @device_fresh SECOND THEN 'device_offline'
                    WHEN d.detail_state IS NOT NULL AND d.detail_state<>'ready' THEN 'device_unavailable'
-                   WHEN b.contract_reviewed_at IS NULL OR b.contract_reviewed_at <= UTC_TIMESTAMP(6)-INTERVAL 7 DAY THEN 'contract_invalid'
+                   WHEN b.contract_reviewed_at IS NULL THEN 'contract_invalid'
                    WHEN b.session_state <> 'ready' THEN b.session_state
                    WHEN b.observed_at IS NULL OR b.observed_at < UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND THEN 'probe_expired'
                    WHEN p.status NOT IN ('active','cooling') THEN p.status ELSE 'ready' END,

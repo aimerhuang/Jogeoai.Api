@@ -18,9 +18,8 @@ internal static class AndroidWebAlerts
                 )
                 SELECT 'binding' AS kind,BIN_TO_UUID(site_id) AS site,platform_code,device_id,session_state AS issue,BIN_TO_UUID(id) AS ref FROM flags
                    WHERE session_state IN ('login_required','challenge_required','contract_invalid','identity_mismatch')
-                UNION ALL SELECT 'contract',BIN_TO_UUID(site_id),platform_code,device_id,
-                   IF(contract_reviewed_at <= UTC_TIMESTAMP(6)-INTERVAL 7 DAY OR contract_reviewed_at IS NULL,'expired','expires_within_24h'),BIN_TO_UUID(id)
-                   FROM flags WHERE contract_reviewed_at IS NULL OR contract_reviewed_at<=UTC_TIMESTAMP(6)-INTERVAL 6 DAY
+                UNION ALL SELECT 'contract',BIN_TO_UUID(site_id),platform_code,device_id,'missing',BIN_TO_UUID(id)
+                   FROM flags WHERE contract_reviewed_at IS NULL
                 UNION ALL SELECT 'device',BIN_TO_UUID(site_id),platform_code,device_id,'offline_15m',BIN_TO_UUID(id) FROM flags
                    WHERE last_reported_at<=UTC_TIMESTAMP(6)-INTERVAL 15 MINUTE OR (NOT online AND status_changed_at<=UTC_TIMESTAMP(6)-INTERVAL 15 MINUTE)
                 UNION ALL SELECT 'platform',NULL,platform_code,NULL,'circuit_open',NULL FROM collector_android_web_circuits WHERE paused_at IS NOT NULL

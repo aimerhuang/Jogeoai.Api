@@ -11,7 +11,7 @@ contract outside the repository. Use owner-only file permissions. Configure
 one platform, capacity one, the intended tenant/site, and a separate encrypted
 spool. Set `QWEN_PAGE_CONTRACT_PATH` to the reviewed version-2 contract with
 origin `https://www.qianwen.com`, sampling mode `default_conversation`, and
-`verifiedOnAuthorizedPage: true`. Contracts expire after seven days.
+`verifiedOnAuthorizedPage: true`. A review does not expire with time.
 
 The 2026-10-22 page review found these behaviors:
 

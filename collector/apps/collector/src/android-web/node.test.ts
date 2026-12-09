@@ -202,7 +202,11 @@ it("checks device, scope, prompt snapshot, contract age and lease duration", () 
     expect(() => verifyLease({ ...t, ...diff }, d, b, c)).toThrow("lease_mismatch");
   }
   expect(() => verifyContract(c, b, "8")).toThrow("contract_invalid");
-  expect(() => verifyContract(c, b, "9", Date.parse(c.reviewedAt) + 8 * 86400_000)).toThrow(
+  // A review does not expire with time; one dated in the future is refused.
+  expect(() =>
+    verifyContract(c, b, "9", Date.parse(c.reviewedAt) + 365 * 86400_000),
+  ).not.toThrow();
+  expect(() => verifyContract(c, b, "9", Date.parse(c.reviewedAt) - 1)).toThrow(
     "contract_invalid",
   );
 });

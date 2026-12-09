@@ -199,7 +199,7 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
             if (await QuerySingleAsync(c, tx, """
                 SELECT 1 FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@id) AND tenant_id=UUID_TO_BIN(@tenant)
                  AND site_id=UUID_TO_BIN(@site) AND enabled AND session_state='ready' AND observed_at>=UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND
-                 AND contract_reviewed_at>UTC_TIMESTAMP(6)-INTERVAL 7 DAY FOR UPDATE
+                 AND contract_reviewed_at<=UTC_TIMESTAMP(6) FOR UPDATE
                 """, ct, [.. args, ("@probe_fresh", (await Freshness(c, tx, ct)).ProbeSeconds)]) is null)
                 throw new CollectorStoreException("WEB_ANDROID_PROBE_REQUIRED", "请先确认本品牌绑定和最新探测。");
             var evidence = await QuerySingleAsync(c, tx, """

@@ -44,8 +44,8 @@ and visible citations. Write an external JSON contract with:
 ```
 
 The selector values are intentionally operator-reviewed and are not bundled in
-the repository. Contracts expire after seven days and are rejected if their
-origin or sampling mode changes.
+the repository. A review does not expire with time; contracts are rejected if
+their origin or sampling mode changes or their reviewedAt is in the future.
 
 ## 2. Probe before leasing
 

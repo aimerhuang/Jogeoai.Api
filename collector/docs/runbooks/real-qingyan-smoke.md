@@ -22,7 +22,7 @@ Never transfer personal or in-app browser cookies into this profile.
 
 Set `QINGYAN_PAGE_CONTRACT_PATH` to an external reviewed JSON manifest with
 version 2, exact origin `https://chatglm.cn`, samplingMode `default_conversation`,
-reviewedAt within seven days and verifiedOnAuthorizedPage=true. The mode is a
+reviewedAt not in the future and verifiedOnAuthorizedPage=true. The mode is a
 sampling label, not a claim that network search was used. Set the reviewed flag
 only after authorized page inspection; no live selectors ship as defaults.
 The manifest uses the shared consumer-Web selector fields. Confirm authenticated

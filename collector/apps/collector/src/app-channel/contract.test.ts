@@ -683,10 +683,14 @@ describe("App screen contract schema", () => {
 
 // AC-A8: the installed version, the binding's reviewed version and the contract must agree.
 describe("contract verification", () => {
-  it("accepts a fresh contract for the installed version and the device language", () => {
+  it("accepts a contract for the installed version and the device language, however old", () => {
     expect(contractRejection(parsed(), binding, facts)).toBeNull();
-    // Seven days old is still fresh; one minute of clock skew into the future is tolerated.
-    for (const reviewedAt of ["2026-11-08T04:00:00.000Z", "2026-11-15T04:00:59.000Z"])
+    // A review does not expire with time; one minute of clock skew into the future is tolerated.
+    for (const reviewedAt of [
+      "2026-11-08T03:59:59.000Z",
+      "2025-01-01T00:00:00.000Z",
+      "2026-11-15T04:00:59.000Z",
+    ])
       expect(
         contractRejection(
           parsed((contract) => void (contract.reviewedAt = reviewedAt)),
@@ -700,7 +704,6 @@ describe("contract verification", () => {
     ["version_mismatch", { installedAppVersion: "15.8.0" }, undefined],
     ["version_mismatch", {}, (contract) => void (contract.appVersions = ["15.6.0"])],
     ["locale_mismatch", { deviceLocale: "en-US" }, undefined],
-    ["review_expired", {}, (contract) => void (contract.reviewedAt = "2026-11-08T03:59:59.000Z")],
     ["review_in_future", {}, (contract) => void (contract.reviewedAt = "2026-11-15T04:01:01.000Z")],
     ["package_mismatch", {}, (contract) => void (contract.package = "com.example.other")],
     ["platform_mismatch", {}, (contract) => void (contract.platformCode = "kimi")],
@@ -758,7 +761,7 @@ describe("contract files", () => {
   });
   it("turns every rejection into app_contract_unverified and logs the reason", async () => {
     const directory = await contractDirectory(created, {
-      doubao: referenceContract("2026-10-01T00:00:00.000Z"),
+      doubao: { ...referenceContract(), appVersions: ["15.6.0"] },
     });
     const logs: Record<string, unknown>[] = [];
     const source = ContractSource.fromDirectory(directory, (line) => logs.push(line));
@@ -775,7 +778,7 @@ describe("contract files", () => {
         event: "app_contract_rejected",
         device: "AI_Apps_4KB",
         platform: "doubao",
-        reason: "review_expired",
+        reason: "version_mismatch",
       },
       {
         event: "app_contract_rejected",
@@ -787,7 +790,7 @@ describe("contract files", () => {
   });
   it("reads the file again on every use, so a new review is picked up without a restart", async () => {
     const directory = await contractDirectory(created, {
-      doubao: referenceContract("2026-10-01T00:00:00.000Z"),
+      doubao: { ...referenceContract(), appVersions: ["15.6.0"] },
     });
     const source = ContractSource.fromDirectory(directory);
     await expect(source.verified(binding, facts)).rejects.toMatchObject({

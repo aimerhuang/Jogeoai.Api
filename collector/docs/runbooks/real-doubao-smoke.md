@@ -52,7 +52,7 @@ After access is resolved, an operator/developer must inspect the authorized live
 
 - `version: 2`, `origin: "https://www.doubao.com"`
 - `samplingMode: "default_conversation"`: explicit approved mode, not evidence of network use
-- `reviewedAt`: UTC ISO timestamp, not in the future and at most seven days old
+- `reviewedAt`: UTC ISO timestamp, not in the future (a review does not expire with time)
 - `verifiedOnAuthorizedPage: true`: explicit operator assertion, never inferred from fixture tests
 - `selectors`: all fields below, with no wildcard/page-wide answer fallback
 
@@ -72,7 +72,7 @@ After access is resolved, an operator/developer must inspect the authorized live
 | `answerIgnore` (optional)                                               | Elements inside `answerBody` left out of the Markdown answer (media carousels, inline source chips)         |
 | `loginRequired`, `regionRestricted`, `challengeRequired`, `rateLimited` | Visible platform state panels, not matching ordinary answer prose                                           |
 
-Do not copy selectors from `doubao-synthetic.html`: its invented local test DOM is not a production manifest. Do not choose permanently visible elements merely to satisfy a gate. The 2026-09-07 smoke used an authorized, externally stored reviewed manifest; DOM changes or a review older than seven days require reinspection. Stable text, positive completion, and absence of generation are all required.
+Do not copy selectors from `doubao-synthetic.html`: its invented local test DOM is not a production manifest. Do not choose permanently visible elements merely to satisfy a gate. The 2026-09-07 smoke used an authorized, externally stored reviewed manifest; DOM changes require reinspection. Stable text, positive completion, and absence of generation are all required.
 
 Do not identify assistant messages by Markdown-renderer presence alone: outgoing
 user messages can have the same renderer and completed marker. The reviewed local

@@ -22,8 +22,8 @@ file with `origin: "https://chat.deepseek.com"`,
 `samplingMode: "default_conversation"`, and
 `verifiedOnAuthorizedPage: true`.
 
-Set its path in `DEEPSEEK_PAGE_CONTRACT_PATH`. Contracts expire after seven
-days and are rejected when the origin or sampling mode is changed.
+Set its path in `DEEPSEEK_PAGE_CONTRACT_PATH`. A review does not expire with
+time; contracts are rejected when the origin or sampling mode is changed.
 
 ## 2. Probe before leasing
 

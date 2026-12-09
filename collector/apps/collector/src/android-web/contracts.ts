@@ -225,18 +225,18 @@ export function verifyLease(
   )
     throw new Error("lease_mismatch");
 }
+// A review does not expire with time: a browser update is caught by the version check and a
+// changed page by the contract's page checks. Only a review dated in the future is refused.
 export function verifyContract(
   c: Contract,
   b: Pick<Binding, "platformCode">,
   version: string,
   now = Date.now(),
 ) {
-  const age = now - Date.parse(c.reviewedAt);
   if (
     c.platformCode !== b.platformCode ||
     c.browserVersion !== version ||
-    age < 0 ||
-    age > 7 * 86_400_000
+    Date.parse(c.reviewedAt) > now
   )
     throw new Error("contract_invalid");
 }

@@ -500,8 +500,7 @@ export type ContractRejectionReason =
   | "package_mismatch"
   | "version_mismatch"
   | "locale_mismatch"
-  | "review_in_future"
-  | "review_expired";
+  | "review_in_future";
 // Why a contract cannot be used. Every reason ends as `app_contract_unverified` for the binding;
 // the reason and validator paths (never values) go to the log for the operator.
 export class ContractRejection extends Error {
@@ -515,7 +514,6 @@ export class ContractRejection extends Error {
 }
 
 const MAX_CONTRACT_FILE_BYTES = 256 * 1024;
-const REVIEW_MAX_AGE_MS = 7 * 86_400_000;
 const REVIEW_FUTURE_TOLERANCE_MS = 60_000;
 
 export function contractPath(directory: string, platformCode: AppPlatformCode): string {
@@ -574,7 +572,9 @@ export interface ContractFacts {
   now: Date;
 }
 // The installed version, the binding's reviewed version and the contract's reviewed versions
-// must agree, the contract's language must be the device's, and the review must be fresh.
+// must agree, the contract's language must be the device's, and the review may not be dated in
+// the future. A review does not expire with time: an App update is caught by the version check
+// and a changed screen by the contract's own checks (`app_contract_changed`).
 export function contractRejection(
   contract: AppContract,
   binding: Pick<ResolvedBinding, "platformCode" | "package" | "reviewedAppVersion">,
@@ -590,7 +590,6 @@ export function contractRejection(
   if (contract.locale !== facts.deviceLocale) return "locale_mismatch";
   const age = facts.now.getTime() - Date.parse(contract.reviewedAt);
   if (age < -REVIEW_FUTURE_TOLERANCE_MS) return "review_in_future";
-  if (age > REVIEW_MAX_AGE_MS) return "review_expired";
   return null;
 }
 
@@ -599,8 +598,7 @@ export interface ContractSourceOptions {
   log?: (line: Record<string, unknown>) => void;
 }
 // Gives the flow a contract it may act on, or fails the binding as `app_contract_unverified`.
-// The file is read again for every attempt, so a re-review is picked up without a restart and a
-// review that expires during a batch stops the binding.
+// The file is read again for every attempt, so a re-review is picked up without a restart.
 export class ContractSource {
   constructor(private readonly options: ContractSourceOptions) {}
 

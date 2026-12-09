@@ -217,9 +217,11 @@ composer, what marks a finished answer, how the answer and the sources are read,
 screens block. The schema is `apps/collector/src/app-channel/contract.ts`; the repository holds
 only synthetic fixtures.
 
-- Review on the real App with an authorized account. A contract is valid for seven days and for
-  the listed App versions only; after an App update the binding stops until the contract and
-  `reviewedAppVersion` in the bindings file are reviewed again.
+- Review on the real App with an authorized account. A contract is valid for the listed App
+  versions only and does not expire with time; after an App update the binding stops until the
+  contract and `reviewedAppVersion` in the bindings file are reviewed again. A screen that changes
+  within the same version fails as `app_contract_changed`. Until 2026-12-09 a review also expired
+  after seven days; that rule was removed.
 - Prefer resource IDs. A blocker marker that is only a text can match answer text. The same
   holds for a `panel` marker that is only a text: after a failed source read every path's
   panel marker is looked for, and one that also occurs in the answer fails the attempt.
@@ -433,7 +435,7 @@ only synthetic fixtures.
 | `login_required`, `challenge_required`     | the App asks for login or verification                           | do it by hand in the emulator                                                                                           |
 | `rate_limited`                             | the App showed a rate-limit notice                               | binding rests until the next day                                                                                        |
 | `emulator_rejected`                        | the App refuses the emulator                                     | platform is marked unavailable; do not work around it                                                                   |
-| `app_contract_unverified`                  | contract missing, stale, or for another version/language         | review the contract                                                                                                     |
+| `app_contract_unverified`                  | contract missing, dated in the future, or for another version/language | review the contract                                                                                                     |
 | `app_contract_changed`                     | the screen is not what the contract describes                    | the log line `app_attempt_failure_cause` names the check; review with `failure.png`, `ui.xml` and the video if recorded |
 | `citation_incomplete`                      | the required citations could not be submitted in full     | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
 | `collection_timeout`                       | no finished answer within the time limit                         | check `failure.png` and `ui.xml`, and the video if recorded                                                             |

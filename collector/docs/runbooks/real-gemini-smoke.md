@@ -39,8 +39,8 @@ completion, and answer-associated citations. Store the selectors outside Git:
 }
 ```
 
-No bundled selector is treated as live evidence. Contracts expire after seven
-days and fail closed when their origin or sampling mode changes. Default
+No bundled selector is treated as live evidence. A review does not expire with
+time; contracts fail closed when their origin or sampling mode changes. Default
 conversation mode does not prove that Gemini used Google Search grounding.
 
 ## 2. Check readiness

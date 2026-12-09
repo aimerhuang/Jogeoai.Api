@@ -34,7 +34,7 @@ public sealed partial class AndroidWebAdminStore
                   (d.online AND d.last_reported_at>=UTC_TIMESTAMP(6)-INTERVAL 15 MINUTE),
                   CASE WHEN NOT b.enabled OR node.status<>'active' OR cb.paused_at IS NOT NULL THEN 'paused'
                     WHEN NOT d.online OR d.last_reported_at<UTC_TIMESTAMP(6)-INTERVAL 15 MINUTE THEN 'device_offline'
-                    WHEN b.contract_reviewed_at IS NULL OR b.contract_reviewed_at<=UTC_TIMESTAMP(6)-INTERVAL 7 DAY THEN 'contract_invalid'
+                    WHEN b.contract_reviewed_at IS NULL THEN 'contract_invalid'
                     WHEN b.session_state<>'ready' THEN b.session_state
                     WHEN p.status='cooling' AND p.cooldown_until>UTC_TIMESTAMP(6) THEN 'rate_limited'
                     WHEN p.status<>'active' AND p.status<>'cooling' THEN p.status

@@ -92,7 +92,7 @@ public sealed partial class AndroidWebNodeStore(MySqlDatabase database, IOptions
                 b.contract_version,b.enabled,
                 (d.online=1 AND d.last_reported_at>=UTC_TIMESTAMP(6)-INTERVAL @device_fresh SECOND AND (d.detail_state IS NULL OR d.detail_state='ready')
                  AND b.session_state='ready' AND b.observed_at>=UTC_TIMESTAMP(6)-INTERVAL @probe_fresh SECOND
-                 AND b.contract_reviewed_at BETWEEN UTC_TIMESTAMP(6)-INTERVAL 7 DAY AND UTC_TIMESTAMP(6)
+                 AND b.contract_reviewed_at<=UTC_TIMESTAMP(6)
                  AND (b.cooldown_until IS NULL OR b.cooldown_until<=UTC_TIMESTAMP(6))) IS TRUE,b.session_state
             FROM collector_android_web_bindings b JOIN collector_app_devices d ON d.node_id=b.node_id AND d.device_id=b.device_id
             JOIN collector_app_nodes n ON n.node_id=b.node_id

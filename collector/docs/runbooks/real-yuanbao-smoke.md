@@ -23,8 +23,8 @@ file with `origin: "https://yuanbao.tencent.com"`,
 `samplingMode: "default_conversation"`, and
 `verifiedOnAuthorizedPage: true`.
 
-Set its path in `YUANBAO_PAGE_CONTRACT_PATH`. Contracts expire after seven
-days and are rejected when the origin or sampling mode is changed. Synthetic
+Set its path in `YUANBAO_PAGE_CONTRACT_PATH`. A review does not expire with
+time; contracts are rejected when the origin or sampling mode is changed. Synthetic
 fixtures in the repository are test-only and are not evidence for a live
 contract.
 
