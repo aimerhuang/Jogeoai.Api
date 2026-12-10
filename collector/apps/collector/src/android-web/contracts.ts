@@ -26,12 +26,33 @@ const id = z.string().regex(/^[A-Za-z0-9_.-]{1,128}$/u);
 export const bindingSchema = z
   .object({
     bindingId: z.uuid(),
-    tenantId: z.uuid(),
-    siteId: z.uuid(),
+    // Left out by a binding all brands share; one that has them takes only that brand's tasks.
+    tenantId: z.uuid().optional(),
+    siteId: z.uuid().optional(),
     platformCode: platform,
     contract: z.string().min(1),
   })
   .strict();
+// The web protocol this collector speaks: 2 declares each device's sites in the heartbeat and
+// reads shared bindings and the `page_unreadable` probe state.
+export const WEB_PROTOCOL = 2;
+// An account label names one real account of a platform. Two devices signed in to the same account
+// carry the same label and share its quota. `auto:` is reserved for the label the control plane
+// gives a device that declares none.
+export const accountLabelSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .max(128)
+  .refine((s) => !/\p{Cc}/u.test(s), "an account label has no control characters")
+  .refine(
+    (s) => !s.toLowerCase().startsWith("auto:"),
+    "the prefix auto: is reserved for labels the control plane assigns",
+  );
+export const siteDeclarationSchema = z
+  .object({ platform, accountLabel: accountLabelSchema.optional() })
+  .strict();
+export type SiteDeclaration = z.infer<typeof siteDeclarationSchema>;
 export const deviceSchema = z
   .object({
     deviceId: id,
@@ -40,6 +61,16 @@ export const deviceSchema = z
     browserPackage: z.literal("com.android.browser"),
     // Left out: the node takes this device's bindings from the control plane.
     bindings: z.array(bindingSchema).min(1).optional(),
+    // The sites this device declares in its heartbeat, each with the account it is signed in to.
+    // Left out: the platforms of `bindings`, or else every reviewed contract in `contractDir`.
+    sites: z
+      .array(siteDeclarationSchema)
+      .max(16)
+      .refine(
+        (list) => new Set(list.map((site) => site.platform)).size === list.length,
+        "a platform is declared once per device",
+      )
+      .optional(),
   })
   .strict();
 // A control plane a node may talk to: HTTPS, or HTTP on this computer.
@@ -54,7 +85,8 @@ export const apiOrigin = z.url().refine((s) => {
     u.pathname === "/"
   );
 });
-// Service readiness expires at five minutes. Leave room for an entire missed renewal.
+// Service readiness expires at five minutes, or three probe intervals once those are longer. The
+// control plane's `webProbeIntervalSeconds` replaces this local value as soon as it arrives.
 export const DEFAULT_PROBE_INTERVAL_SECONDS = 120;
 export const configSchema = z
   .object({
@@ -77,7 +109,7 @@ export const configSchema = z
     periodicProbes: z.boolean().default(false),
     pacedIdlePolling: z.boolean().default(false),
     cacheIdleIdentity: z.boolean().default(false),
-    probeIntervalSeconds: z.int().min(1).max(120).default(DEFAULT_PROBE_INTERVAL_SECONDS),
+    probeIntervalSeconds: z.int().min(1).max(300).default(DEFAULT_PROBE_INTERVAL_SECONDS),
     devices: z.array(deviceSchema).min(1),
   })
   .strict()
@@ -123,13 +155,15 @@ export const resolveConfig = (
     synced: d.bindings === undefined,
   })),
 });
-// Every web binding the control plane holds for this node, paused ones included.
+// Every web binding the control plane holds for this node, paused ones included. A binding all
+// brands share has no tenant and brand. `runtime`: the current heartbeat and probe intervals.
 export const nodeBindingsSchema = z.object({
+  runtime: z.unknown().optional(),
   bindings: z.array(
     z.object({
       bindingId: z.uuid(),
-      tenantId: z.uuid(),
-      siteId: z.uuid(),
+      tenantId: z.uuid().optional(),
+      siteId: z.uuid().optional(),
       deviceId: z.string(),
       platformCode: z.string(),
       enabled: z.boolean(),
@@ -214,8 +248,9 @@ export function verifyLease(
     task.bindingId !== b.bindingId ||
     task.deviceId !== device.deviceId ||
     task.browserPackage !== device.browserPackage ||
-    task.tenantId !== b.tenantId ||
-    task.siteId !== b.siteId ||
+    // A shared binding takes every brand's tasks; one with an original brand only that brand's.
+    (b.tenantId !== undefined && task.tenantId !== b.tenantId) ||
+    (b.siteId !== undefined && task.siteId !== b.siteId) ||
     task.platformCode !== b.platformCode ||
     task.entryCode !== b.platformCode + ".consumer_web" ||
     task.contractVersion !== c.version ||

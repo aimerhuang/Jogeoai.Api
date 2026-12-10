@@ -199,6 +199,7 @@ export async function activate(
           name: response.name,
           maxDevices: response.maxDevices,
           serverTime: response.serverTime,
+          runtime: response.runtime,
           switched,
         };
       } catch (error) {

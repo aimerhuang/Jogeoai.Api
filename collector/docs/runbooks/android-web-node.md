@@ -1,6 +1,6 @@
 # 雷电 9 安卓网页节点
 
-在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。节点主动向 Jogeoai .NET API 的 `/internal/collector/android-web` 领题。目标库需要迁移 066、067，API 和 Worker 均使用配套版本。管理员登记账号，为宿主机生成终端授权码，再登记品牌平台绑定。宿主机用授权码激活一次，之后节点自己从 API 读取名下的绑定，不用把 `bindingId` 抄进配置。新绑定须由节点探测通过才能开启单机验收路由。
+在 Windows 宿主机运行节点，通过雷电自带浏览器的现有 WebView 访问官方网页。节点主动向 Jogeoai .NET API 的 `/internal/collector/android-web` 领题。目标库需要迁移 066、067，API 和 Worker 均使用配套版本。宿主机用管理员生成的终端授权码激活一次，之后节点按心跳间隔向 API 发送在线心跳，在心跳里声明每台虚机上的网站和账号代号。API 已执行 070 / 071 并开启共享绑定时，服务端据此按「设备 × 网站」自动登记所有品牌共用的绑定，探测通过后自动派一道验证题，验证通过即开始接各品牌的正式任务，全程不用在后台逐格登记（见下文「心跳、网站声明与共享绑定」）。连接更早的 API 时，仍由管理员登记品牌平台绑定，节点从 API 读取名下的绑定，不用把 `bindingId` 抄进配置，新绑定须由节点探测通过才能开启单机验收路由。
 
 ## Windows 配置
 
@@ -18,13 +18,33 @@
       "deviceId": "ai03",
       "index": 2,
       "instanceUuid": "10000000-0000-4000-8000-000000000001",
-      "browserPackage": "com.android.browser"
+      "browserPackage": "com.android.browser",
+      "sites": [
+        { "platform": "doubao", "accountLabel": "豆包-01" },
+        { "platform": "deepseek", "accountLabel": "deepseek-01" },
+        { "platform": "kimi" }
+      ]
+    },
+    {
+      "deviceId": "ai04",
+      "index": 3,
+      "instanceUuid": "10000000-0000-4000-8000-000000000002",
+      "browserPackage": "com.android.browser",
+      "sites": [{ "platform": "doubao", "accountLabel": "豆包-01" }]
     }
   ]
 }
 ```
 
-配置只写这台宿主机自己的事实：工具路径、spool、每台虚机的 `deviceId`、实例序号和实例 UUID。`contractDir` 里每个平台放一份已审核的契约，文件名是平台代码，例如 `deepseek.json`。API 地址、终端 ID、令牌和各个绑定的标识都不写在配置里，前三项来自授权码激活，绑定由节点从 API 读取。
+配置只写这台宿主机自己的事实：工具路径、spool、每台虚机的 `deviceId`、实例序号、实例 UUID，以及可选的 `sites`。`contractDir` 里每个平台放一份已审核的契约，文件名是平台代码，例如 `deepseek.json`。API 地址、终端 ID、令牌和各个绑定的标识都不写在配置里，前三项来自授权码激活，绑定由服务端按心跳登记、节点从 API 读取。上例中 `ai03` 和 `ai04` 登录的是同一个豆包账号，所以两台都写 `豆包-01`。
+
+`sites` 的写法：
+
+- 每项写 `platform`（`doubao`、`ernie`、`kimi`、`qwen`、`deepseek`、`zhipu_qingyan`、`tencent_yuanbao` 之一），同一台虚机每个平台只写一次，最多 16 项。
+- `accountLabel` 是账号代号，可省，1–128 个字符，首尾空白会去掉，不能含控制字符。它只是给人看的名字，不要写手机号、邮箱等账号本身。**同一个真实账号登在两台虚机上时，两台必须写同一个代号**：服务端按「平台 + 代号」认账号，同一代号共用一份配额，也一起计入熔断。反过来，不同的账号不要写同一个代号，否则会被当作一个账号限额。节点只能判断页面「已登录」，分辨不出登的是哪个账号，代号写错不会被发现，换账号或改代号时请同时核对相关虚机的配置。
+- 代号不能以 `auto:` 开头（不分大小写，去掉首尾空白后判断）。这个前缀留给服务端：没写代号的网站会得到这台设备专属的代号 `auto:<终端>/<设备>`，不与其他设备共用。配置里写了这种代号，节点启动时直接报配置错误。
+- 不写 `sites` 时，虚机声明 `contractDir` 下所有能读出的契约对应的平台（列了 `bindings` 的旧写法虚机则声明这些绑定的平台）。读不出或不合格的契约文件对应的网站不会声明。
+- 删掉某一项，下一次心跳后服务端撤回该绑定，它不再出现在绑定列表里，也不再派单；加回来后要重新探测、重新验证。修改配置后重启节点生效。
 
 `COLLECTOR_SPOOL_KEY` 为该节点专用的 32 字节随机密钥，接受 64 位十六进制或 Base64 编码，激活和启动都要提供。同一加密目录须沿用同一节点 ID 和密钥。将目录 NTFS 权限限制到服务账号和运维人员。开发验收可使用回环 HTTP，其他主机使用 HTTPS。使用部署示例的网关时，需要允许雷电宿主机的出口 IP 访问网页采集路径；激活走的 `/internal/collector/app/activate` 不限来源 IP。节点配置会拒绝 4311 和 4312 端口。
 
@@ -40,12 +60,48 @@
    pnpm --silent collector:android-web:activate D:/collector-private/config.json --api https://collector.example.org <授权码>
    ```
 
-   成功时输出一行 `android_web_node_activated`，带 API 地址、`nodeId`、终端名称和设备配额。终端 ID 和令牌用 `COLLECTOR_SPOOL_KEY` 加密后写在 spool 的 `node-credential.enc` 里，不需要 `ANDROID_WEB_NODE_TOKEN`。本机时钟与服务器相差超过 30 秒时另有一行 `android_web_clock_skew`，只是提示。
+   成功时输出一行 `android_web_node_activated`，带 API 地址、`nodeId`、终端名称、设备配额，以及 API 当时下发的 `runtime`（心跳间隔和网页探测间隔，旧 API 没有这一项）。终端 ID 和令牌用 `COLLECTOR_SPOOL_KEY` 加密后写在 spool 的 `node-credential.enc` 里，不需要 `ANDROID_WEB_NODE_TOKEN`。本机时钟与服务器相差超过 30 秒时另有一行 `android_web_clock_skew`，只是提示。
 
-3. 管理员用上一步输出的 `nodeId` 和配置里的 `deviceId`，通过 `PUT /api/v1/sites/{siteId}/web-collection/bindings/{platform}` 登记绑定。账号、浏览器包、契约版本和审核时间仍在这一步填写。
+3. 只在 API 还没有共享绑定时（未迁移 070，或心跳响应的 `webProtocol` 为 1）：管理员用上一步输出的 `nodeId` 和配置里的 `deviceId`，通过 `PUT /api/v1/sites/{siteId}/web-collection/bindings/{platform}` 登记绑定，账号、浏览器包、契约版本和审核时间在这一步填写。共享绑定下不需要这一步，该接口返回 410。
 4. 启动节点，命令见下一节。启动时输出一行 `android_web_node_started`，带 `api`、`nodeId` 和 `credentialSource`。需要和 API 一侧核对这台宿主机连的是哪个控制面、哪个终端时，发这一行即可，里面没有令牌和密钥。
 
-节点每分钟读取一次登记在本终端名下的绑定，按 `deviceId` 分给配置里的虚机，契约取 `contractDir` 下同名文件。新登记、暂停或恢复的绑定在一分钟内生效，不用改配置，也不用重启。已暂停的绑定只在它还有未收尾的任务时才被访问。读取失败时沿用上一次的结果，15 秒后再试。
+节点启动时先发一次在线心跳，再开始各虚机的轮询；之后每个心跳间隔读取一次登记在本终端名下的绑定，按 `deviceId` 分给配置里的虚机，契约取 `contractDir` 下同名文件。新登记、暂停或恢复的绑定在一个心跳间隔内生效，不用改配置，也不用重启。已暂停的绑定只在它还有未收尾的任务时才被访问。读取失败时沿用上一次的结果，15 秒后再试。
+
+## 心跳、网站声明与共享绑定
+
+2026-12-10 实现，只在本机单元测试和合成测试中验证过，还没有在 Windows 宿主机和真实 API 上运行，联调步骤见本节末尾。
+
+- **心跳间隔**：由服务端下发（后台「设备管理 → 采集参数」，需迁移 068），默认 60 秒，范围 15–300 秒。激活、绑定列表和心跳的响应都带 `runtime`，节点从下一个周期起按新值发心跳和读绑定，不用重启。旧 API 不带 `runtime` 时沿用上一次的值，从未收到过就是 60 秒；超出范围的值被忽略并记一次 `collector_runtime_ignored`。重启后先按 60 秒，第一次心跳回来即改用服务端的值。
+- **在线心跳**：`POST /internal/collector/android-web/heartbeat`，没有任何绑定也照常发送。请求带构建版本、本次运行的标识和运行时长、正在使用的两个间隔，以及每台虚机的状态（`ready`、`booting`、`not_running`、`ambiguous`、`adb_unavailable`）和安卓版本。状态只用只读命令取得（vbox 里的实例 UUID、`ldconsole` 的 serial、`adb get-state`、启动完成标志、安卓和浏览器版本），不拿前台锁、不打开页面。后台据此显示终端在线和设备列表；超出终端设备配额的虚机记 `android_web_device_ignored`，不会登记。
+- **网站声明（网页协议 2）**：心跳顶层带 `webProtocol: 2`，每台虚机带全量 `sites`：平台、账号代号（可省）、浏览器包、浏览器版本（虚机在线时）、契约版本和契约的 `reviewedAt`。服务端按「设备 × 网站」自动登记共享绑定；本次没带的网站视为撤回。账号代号或契约版本变化时，服务端清空验证、重新派验证题；浏览器包变化时绑定进入「身份不符」，等管理员在后台确认。
+- **验证题**：探测 `ready` 之后服务端自动派一道验证题。它就是一条普通任务，节点照常领取、发题、回传；验证通过后这条绑定开始接所有品牌的正式任务，同一条绑定可能先后领到不同品牌的任务。
+- **共享绑定**：绑定列表和租约里没有 `tenantId` / `siteId` 的绑定是所有品牌共用的，节点接受任何品牌的任务；带这两个字段的存量绑定仍只接原品牌的任务。绑定、设备、浏览器包、平台、契约版本和题文摘要照常核对。
+- **探测状态**：找不到浏览器的调试套接字、CDP 连接失败、等登录标记超时（页面上既没有已登录标记，也没有登录 / 验证 / 限流提示），报 `page_unreadable`：本次读不到页面，不能派单，但不清空验证，下一轮再探测。契约文件缺失或不合格、平台或浏览器版本不符、已登录但页面不是审核过的模式、任务契约版本不符，仍报 `contract_invalid`，服务端会清空验证、重新派验证题。任务执行中的失败上报不变，读页失败仍记 `contract_invalid`。节点不会因为持续的 `page_unreadable` 自动重启浏览器；连续出现时请在虚机上手动重开浏览器。
+- **未登录的网站**：不写 `sites` 时 7 个网站都会声明。未登录的网站报 `login_required`，不发题；开启 W2 巡检（`periodicProbes` 等）时该绑定停到节点重启，不会反复打开登录页。节点不会自动登录。只想接部分网站时，用 `sites` 只列已登录的那几个。
+- **旧 API**：心跳返回 404 时，本次运行不再发心跳，探测、领取和回传不受影响。心跳响应的 `webProtocol` 小于 2 或没有时，节点下一次起不再声明网站（也不带 `webProtocol`），只使用服务端绑定列表里的绑定，`page_unreadable` 仍报成 `contract_invalid`，行为与升级前相同；之后某次响应变成 2，下一次心跳恢复声明。
+- **不支持降级**：服务端开始下发共享绑定后，旧版采集端解析不了没有租户的绑定，会停止领取。升级后不要再换回旧采集端。
+
+| 日志事件 | 含义和处理 |
+| --- | --- |
+| `android_web_protocol` | 服务端的网页协议版本，首次和变化时各一行。`2` 表示网站声明和共享绑定已启用；`1` 表示 API 未迁移 070 或关闭了共享绑定。 |
+| `android_web_site_ignored` | 某台虚机的某个网站没被登记，带 `reason`：`device_over_quota`（设备超出终端配额）、`platform_unsupported`、`invalid_site`、`duplicate_site`、`invalid_device`。同一原因只在首次出现时记一行。 |
+| `android_web_device_ignored` | 某台虚机没被登记，带 `code`，常见为 `device_limit_exceeded`（超出终端设备配额，请管理员调整配额）。 |
+| `android_web_heartbeat_unsupported` | API 没有心跳接口（404），本次运行不再发送。升级 API 后重启节点。 |
+| `android_web_heartbeat_failed` | 本次心跳失败，带 HTTP 状态，下一个间隔再发。401 时按下文重新授权。 |
+| `collector_runtime_changed` | 心跳间隔或网页探测间隔变了，带新值和来源。 |
+| `collector_runtime_ignored` | 服务端下发的间隔超出范围，已忽略，沿用原值。 |
+
+联调步骤（Windows 宿主机 + 雷电，尚未执行）：
+
+1. API / Worker 已迁移 068、070、071 并重启，后台「采集参数」能看到心跳间隔。
+2. 宿主机拉取本版本并安装依赖，按上文配置 `sites`（先只写一两个已登录的网站）。已激活的宿主机不用重新激活。
+3. 启动节点，确认日志依次出现 `android_web_node_started`、`android_web_protocol` 为 `2`、`android_web_bindings`；一个心跳间隔内后台网页采集矩阵出现这台终端、各虚机和声明的网站，不再显示「采集端未升级」。
+4. 已登录的网站探测为 `ready` 后，服务端派验证题；在矩阵里看到验证题入库、绑定变为已验证，再为两个不同品牌建单，确认同一条绑定先后接单入库。
+5. 后台把心跳改成 30 秒：两个旧周期内节点日志出现 `collector_runtime_changed`，心跳和读绑定改为约 30 秒；改成 300 秒后设备保持在线、绑定照常领题；只改心跳时探测频率不变。
+6. 从某台虚机的 `sites` 删掉一个网站并重启：下一次心跳后该绑定从绑定列表消失。
+7. 在某个网站上退出登录：节点报 `login_required`；重新登录后（W2 巡检模式需重启节点）探测恢复 `ready`，收到一道验证题后恢复接正式任务。
+8. 两台虚机登同一账号时写同一个代号，在后台账号页确认两条绑定指向同一个账号。
+9. 把 API 指到未迁移 070 或关闭共享绑定开关的环境各跑一轮，确认行为与升级前相同。
 
 | 日志事件                           | 含义和处理                                                                                                                                           |
 | ---------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -99,8 +155,8 @@ pnpm collector:android-web:serve D:/collector-private/config.json
 | `bindingIntervalMs` | `1000`   | 同一台虚机上两个绑定之间的等待，500–60000 毫秒。调小能更快发现新任务，同时每个绑定的探测和领取请求更频繁，原生 App 节点抢到前台锁的机会更少               |
 | `pageReads`         | `"auto"` | 页面读取的发送方式。`auto` 在每台虚机首次连接时对转发链路计时一次，同时发送明显更快就同时发送，否则逐个发送。可写 `"sequential"` 或 `"together"` 强制指定 |
 | `idleLeaseFirst` | `false` | 在前台锁内先领题。空领后仅在需要续期时打开浏览器。得到新任务后立即重新核对设备、已装版本、契约与页面。 |
-| `periodicProbes` | `false` | 按绑定错开完整就绪探测及上报。关闭时每轮探测，可独立恢复原上报频率。 |
-| `probeIntervalSeconds` | `120` | 续期目标间隔，接受 1–120 的整数秒。节点在绑定轮到且设备锁可用时执行，服务端就绪有效期为 5 分钟。 |
+| `periodicProbes` | `false` | 按绑定错开完整就绪探测及上报，间隔见 `probeIntervalSeconds`。关闭时每轮都在领题前检查页面并探测，这是有意的：领题前本来就要确认页面就绪，此时网页探测间隔不起作用。 |
+| `probeIntervalSeconds` | `120` | 续期目标间隔，接受 1–300 的整数秒，只在 `periodicProbes` 开启时起作用。服务端下发 `webProbeIntervalSeconds`（60–300）后以服务端为准。节点在绑定轮到且设备锁可用时执行；服务端就绪有效期为 5 分钟，间隔超过 120 秒时为 3 个间隔。 |
 | `pacedIdlePolling` | `false` | 用本机成功完成一次完整空闲巡检的实测耗时安排后续轮询，避免空领变快后增加请求密度。 |
 | `cacheIdleIdentity` | `false` | 复用空闲巡检的设备识别结果。本机 ADB transport 变化、监听中断或设备命令失败后重新识别。 |
 

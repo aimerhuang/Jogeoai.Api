@@ -3,6 +3,8 @@ import { hash } from "./contracts.ts";
 import type { Journal, State } from "./journal.ts";
 import { WebApiError, type WebApi } from "./api.ts";
 type Answer = NonNullable<State["answer"]>;
+// The web node build reported with each result and in the online heartbeat.
+export const WEB_BUILD_REVISION = "android-browser-v1";
 const acknowledged = z.enum(["accepted", "duplicate"]);
 // The API accepted the failure report and ended the attempt.
 export const endedReceipt = z.object({ disposition: acknowledged, attemptEnded: z.literal(true) });
@@ -81,7 +83,7 @@ async function submit(api: WebApi, state: State, answer: Answer) {
     raw = await api.task(state.task, "results", {
       ...body,
       idempotencyKey: state.idempotencyKey,
-      collectorBuildRevision: "android-browser-v1",
+      collectorBuildRevision: WEB_BUILD_REVISION,
     });
   } catch (error) {
     if (

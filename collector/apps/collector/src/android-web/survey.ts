@@ -91,6 +91,7 @@ export async function survey(index: number, platform: keyof typeof sites, contra
                   "challenge_required",
                   "rate_limited",
                   "contract_invalid",
+                  "page_unreadable",
                 ].includes(e.message)
               )
                 state = e.message;

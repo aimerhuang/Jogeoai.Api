@@ -142,7 +142,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             platformRows[platform.EntryCode] = (row[0], Guid.Parse(row[1]), int.Parse(row[2]));
         }
 
-        var plans = androidBrowser
+        // 定向验证题（迁移 070）只给一条绑定，不经过品牌路由和排队预估；排队截止在下方按建单时刻加排队余量写入。
+        var targeted = command.WebTargetBindingId is not null;
+        var plans = androidBrowser && !targeted
             ? await AndroidWebRouting.PlanAsync(connection, transaction, command.TenantId, command.SiteId, platforms,
                 command.PromptIds.Count, cancellationToken,
                 (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, transaction, cancellationToken)).WebFreshness,
@@ -232,6 +234,15 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                         """, cancellationToken, ("@id", taskId.ToString()), ("@devices", (object?)plan.CandidateDevicesJson ?? DBNull.Value),
                         ("@start", plan.EstimatedStartUtc), ("@finish", plan.EstimatedFinishUtc), ("@deadline", plan.QueueDeadlineUtc));
                 }
+                else if (targeted)
+                    await ExecuteAsync(connection, transaction, """
+                        UPDATE collector_tasks SET required_web_executor='android_browser',web_candidate_devices=NULL,
+                            web_target_binding_id=UUID_TO_BIN(@target),web_estimated_start_at=UTC_TIMESTAMP(6),
+                            web_estimated_finish_at=UTC_TIMESTAMP(6)+INTERVAL 180 SECOND,
+                            web_queue_deadline_at=UTC_TIMESTAMP(6)+INTERVAL @grace MINUTE
+                        WHERE id=UUID_TO_BIN(@id);
+                        """, cancellationToken, ("@id", taskId.ToString()), ("@target", command.WebTargetBindingId!.Value.ToString()),
+                        ("@grace", (queueOptions?.Value ?? new AndroidWebQueueOptions()).QueueGraceMinutes));
                 total++;
             }
         }
@@ -412,12 +423,16 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                 citation.Position > 0 ? citation : citation with { Position = index + 1 }).ToArray() };
         // 安卓结果按尝试归属判定，不看短租约：已登记意图的尝试在执行截止前不会被其他设备领取，
         // 短租约到期只说明心跳中断。尝试归属由调用方在同一事务内核对后传入，持有者、租约版本和任务状态在下方另行核对。
+        // 样本的账号：桌面取任务行的租约账号；安卓网页取本次尝试冻结的账号（迁移 070 之后领取不再写任务行的租约账号）。
         var task = await QuerySingleAsync(connection, transaction, $"""
             SELECT BIN_TO_UUID(id), BIN_TO_UUID(check_id), status, lease_owner, lease_version, lease_until, region,
-                   BIN_TO_UUID(lease_session_profile_id)
+                   {(androidBrowser
+                       ? "(SELECT BIN_TO_UUID(a.account_id) FROM collector_android_web_attempts a WHERE a.task_id = collector_tasks.id AND a.lease_version = @version)"
+                       : "BIN_TO_UUID(lease_session_profile_id)")}
             FROM collector_tasks WHERE id = UUID_TO_BIN(@id) AND tenant_id = UUID_TO_BIN(@tenant_id)
                 AND channel = 'consumer_web' AND {(androidBrowser ? "" : "NOT ")}{AndroidRunTask} FOR UPDATE;
-            """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()));
+            """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()),
+            ("@version", command.LeaseVersion));
         if (task is null) throw new CollectorStoreException("TASK_NOT_FOUND", "Collector task was not found.", 404);
         if (!string.Equals(task[6], RegionCode(command.Region), StringComparison.Ordinal))
             throw new CollectorStoreException("REGION_MISMATCH", "Collector region does not match the task.", 409);
@@ -454,7 +469,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         }
 
         var checkId = Guid.Parse(task[1]);
-        // 样本的账号取自控制面租约记录，不信任请求体；无账号租约为 NULL。
+        // 样本的账号取自控制面租约记录（安卓网页为尝试记录），不信任请求体；无账号租约为 NULL。
         var sessionProfileId = task[7] == "" ? null : task[7];
         // 未提交关键词（旧 Collector 或解析失败）时两列保持原值（默认 unknown）；提交了才写 available / empty。
         var queries = command.SearchQueries;
@@ -679,6 +694,8 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             throw new CollectorStoreException("INVALID_WEB_EXECUTOR", "不支持指定的网页执行方式。", 400);
         if (command.Platforms.Any(p => p is null))
             throw new CollectorStoreException("INVALID_PLATFORM_SELECTION", "平台入口不能为空。", 400);
+        if (command.WebTargetBindingId is { } target && (target == Guid.Empty || command.RequiredWebExecutor is null))
+            throw new CollectorStoreException("INVALID_RUN", "定向验证题必须指定安卓网页执行方式和有效的绑定。", 400);
         if (command.RequiredWebExecutor is not null && command.Platforms.Any(p => p.EntryCode != p.PlatformCode + ".consumer_web"))
             throw new CollectorStoreException("INVALID_PLATFORM_SELECTION", "安卓网页任务必须使用所选平台的国内网页入口。", 400);
         if (command.PromptIds.Count > MaxRunPrompts || command.Platforms.Count > MaxRunPlatforms)
@@ -830,6 +847,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             command.RequestedBy,
         });
         if (command.RequiredWebExecutor is not null) payload += "\nrequiredWebExecutor=" + command.RequiredWebExecutor;
+        if (command.WebTargetBindingId is { } target) payload += "\nwebTargetBindingId=" + target.ToString("D");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 

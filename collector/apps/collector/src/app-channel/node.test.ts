@@ -1110,7 +1110,11 @@ describe("App collector node (serve)", () => {
       vi.setSystemTime(Date.now() + 67_000);
       state = "booting";
       await vi.advanceTimersByTimeAsync(20_000);
-      expect(reports()[1]?.terminal).toEqual({ runId, uptimeSeconds: 20 });
+      expect(reports()[1]?.terminal).toEqual({
+        runId,
+        uptimeSeconds: 20,
+        heartbeatIntervalSeconds: 20,
+      });
       expect(reports()[1]?.devices).toEqual([
         { deviceId: DEVICE_A, state: "ready", observedAgeSeconds: 20 },
       ]);
@@ -1120,7 +1124,11 @@ describe("App collector node (serve)", () => {
       expect(reports()[2]?.devices).toEqual([
         { deviceId: DEVICE_A, state: "ambiguous", observedAgeSeconds: 0 },
       ]);
-      expect(reports()[2]?.terminal).toEqual({ runId, uptimeSeconds: 30 });
+      expect(reports()[2]?.terminal).toEqual({
+        runId,
+        uptimeSeconds: 30,
+        heartbeatIntervalSeconds: 20,
+      });
       ignored = false;
       state = "booting";
       await vi.advanceTimersByTimeAsync(30_000);
@@ -1151,6 +1159,92 @@ describe("App collector node (serve)", () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(reports().at(-1)?.terminal?.runId).not.toBe(runId);
       expect(reports().at(-1)?.terminal?.uptimeSeconds).toBe(0);
+    } finally {
+      stop.abort();
+      await running;
+      vi.useRealTimers();
+    }
+  });
+  it("reports at the heartbeat interval the control plane hands out, from the next cycle on", async () => {
+    vi.useFakeTimers();
+    type Report = Parameters<AppControlPlane["reportBindings"]>[0];
+    const cp = new FakeControlPlane([]);
+    const reports = () => cp.routes<Report>("bindings/report");
+    let runtime: unknown;
+    const originalReport = cp.reportBindings;
+    cp.reportBindings = async (body, signal) => ({
+      ...(await originalReport(body, signal)),
+      ...(runtime === undefined ? {} : { runtime }),
+    });
+    const log: Record<string, unknown>[] = [];
+    const stop = new AbortController();
+    const running = runNode({
+      nodeId: NODE,
+      revision: "test",
+      stop: stop.signal,
+      bindings: [],
+      controlPlane: cp,
+      inspector: {
+        scanDevices: async () => new Map([[DEVICE_A, "ready" as const]]),
+        onlineDevices: async () => new Map(),
+      },
+      store: memoryStore(),
+      attempt: async () => {
+        throw new Error("unexpected attempt");
+      },
+      log: (entry) => log.push(entry),
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reports()).toHaveLength(1);
+      expect(reports()[0]?.terminal?.heartbeatIntervalSeconds).toBe(60);
+      // An API without `runtime`: the default 60 seconds.
+      await vi.advanceTimersByTimeAsync(59_999);
+      expect(reports()).toHaveLength(1);
+      runtime = { heartbeatIntervalSeconds: 30, webProbeIntervalSeconds: 120 };
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reports()).toHaveLength(2);
+      // The report that brought 30 seconds is followed 30 seconds later, without a restart.
+      await vi.advanceTimersByTimeAsync(29_999);
+      expect(reports()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reports()).toHaveLength(3);
+      expect(reports()[2]?.terminal?.heartbeatIntervalSeconds).toBe(30);
+      // Out of range: ignored and logged once, 30 seconds stay in force.
+      runtime = { heartbeatIntervalSeconds: 5, webProbeIntervalSeconds: 120 };
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reports()).toHaveLength(5);
+      // Left out again: the last value stays.
+      runtime = undefined;
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(reports()).toHaveLength(6);
+      expect(reports()[5]?.terminal?.heartbeatIntervalSeconds).toBe(30);
+      runtime = { heartbeatIntervalSeconds: 300, webProbeIntervalSeconds: 120 };
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.advanceTimersByTimeAsync(299_999);
+      expect(reports()).toHaveLength(7);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reports()).toHaveLength(8);
+      expect(log.filter((x) => String(x.event).startsWith("collector_runtime_"))).toEqual([
+        {
+          event: "collector_runtime_changed",
+          field: "heartbeatIntervalSeconds",
+          seconds: 30,
+          source: "bindings_report",
+        },
+        {
+          event: "collector_runtime_ignored",
+          field: "heartbeatIntervalSeconds",
+          source: "bindings_report",
+          value: 5,
+        },
+        {
+          event: "collector_runtime_changed",
+          field: "heartbeatIntervalSeconds",
+          seconds: 300,
+          source: "bindings_report",
+        },
+      ]);
     } finally {
       stop.abort();
       await running;

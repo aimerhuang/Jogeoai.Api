@@ -7,13 +7,13 @@ using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 
 namespace Jogeoai.Tests;
 
-/// <summary>已迁移至 067 的隔离库测试，包含实际 MySQL 事务与原生设备互斥。</summary>
+/// <summary>已迁移至 071 的隔离库测试（070 起账号在全局账号表），包含实际 MySQL 事务与原生设备互斥。</summary>
 public sealed class AndroidWebNodeSqlFactAttribute : FactAttribute
 {
     internal const string Variable = "JOGEOAI_ANDROID_WEB_NODE_TEST_CONNECTION";
     public AndroidWebNodeSqlFactAttribute()
     {
-        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Variable))) Skip = "需要显式提供已迁移至 067 的临时测试库。";
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Variable))) Skip = "需要显式提供已迁移至 071 的临时测试库。";
     }
 }
 
@@ -40,12 +40,12 @@ public class AndroidWebNodeSqlTests
             var site = await SeedBrandAsync(cs, tenant, "android-node-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
             var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "单份真实快照？", 1);
             await ExecAsync(cs, """
-                INSERT INTO collector_session_profiles (id,tenant_id,platform_code,region,label,status,created_at,updated_at)
-                VALUES(UUID_TO_BIN(@profile),UUID_TO_BIN(@tenant),'qwen','cn',@node,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_accounts (id,platform_code,label,status,status_changed_at,created_by,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@profile),'qwen',@node,'active',UTC_TIMESTAMP(6),'test',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
-                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at,approved_at)
                 VALUES(UUID_TO_BIN(@b),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@node,@dev,'qwen','com.android.browser',
-                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6));
+                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
                 VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'qwen','qualification',JSON_ARRAY(@dev),UTC_TIMESTAMP(6));
                 """, ("@profile", profile.ToString()), ("@b", binding.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@node", node), ("@dev", device));
@@ -120,7 +120,7 @@ public class AndroidWebNodeSqlTests
             // Advance the device and quota clocks between synthetic runs instead of sleeping.
             const string resetClocks = """
                 UPDATE collector_android_web_attempts SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 2 MINUTE WHERE binding_id=UUID_TO_BIN(@b);
-                UPDATE collector_session_profiles SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
+                UPDATE collector_android_web_accounts SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
                 UPDATE collector_platform_dispatch_states SET last_dispatched_at=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
                 """;
             await pool.ExecAsync(resetClocks, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
@@ -164,12 +164,12 @@ public class AndroidWebNodeSqlTests
             await pool.ExecAsync("""
                 UPDATE collector_android_web_bindings SET qualified_at=UTC_TIMESTAMP(6) WHERE id=UUID_TO_BIN(@b);
                 INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
-                  browser_package,account_id,enabled,session_state,contract_version,contract_reviewed_at,observed_at,qualified_at)
+                  browser_package,account_id,enabled,session_state,contract_version,contract_reviewed_at,observed_at,qualified_at,approved_at)
                 SELECT UUID_TO_BIN(@idle),tenant_id,site_id,node_id,@dev,platform_code,browser_package,account_id,
-                  enabled,session_state,contract_version,contract_reviewed_at,observed_at,qualified_at
+                  enabled,session_state,contract_version,contract_reviewed_at,observed_at,qualified_at,approved_at
                 FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@b);
                 UPDATE collector_android_web_routes SET mode='pilot',candidate_devices=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
-                UPDATE collector_session_profiles SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
+                UPDATE collector_android_web_accounts SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
                 UPDATE collector_platform_dispatch_states SET last_dispatched_at=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
                 UPDATE collector_android_web_attempts SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 2 MINUTE WHERE binding_id=UUID_TO_BIN(@b);
                 """, ("@b", binding.ToString()), ("@idle", idleBinding.ToString()), ("@dev", idleDevice),
@@ -189,37 +189,50 @@ public class AndroidWebNodeSqlTests
 
             await pool.ExecAsync("UPDATE collector_android_web_bindings SET enabled=0 WHERE id=UUID_TO_BIN(@b);", ("@b", binding.ToString()));
             Assert.Equal("paused", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow, State = "challenge_required" }, ct));
-            Assert.Equal("active", await pool.RowAsync("SELECT status FROM collector_session_profiles WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString())));
+            Assert.Equal("active", await pool.RowAsync("SELECT status FROM collector_android_web_accounts WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString())));
             await pool.ExecAsync("UPDATE collector_android_web_bindings SET enabled=1 WHERE id=UUID_TO_BIN(@b);", ("@b", binding.ToString()));
             Assert.Equal("accepted", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow, State = "identity_mismatch" }, ct));
             Assert.Equal("operator_required", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow }, ct));
             await pool.ExecAsync("UPDATE collector_android_web_bindings SET session_state='unverified' WHERE id=UUID_TO_BIN(@b);", ("@b", binding.ToString()));
             Assert.Equal("accepted", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow, State = "rate_limited" }, ct));
-            Assert.Equal("cooling", await pool.RowAsync("SELECT status FROM collector_session_profiles WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString())));
-            await pool.ExecAsync("UPDATE collector_session_profiles SET cooldown_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString()));
+            Assert.Equal("cooling", await pool.RowAsync("SELECT status FROM collector_android_web_accounts WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString())));
+            await pool.ExecAsync("UPDATE collector_android_web_accounts SET cooldown_until=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString()));
             Assert.Equal("accepted", await web.ProbeAsync(node, probe with { ObservedAt = DateTimeOffset.UtcNow, State = "rate_limited" }, ct));
-            var seconds = await pool.CountAsync("SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(6),cooldown_until) FROM collector_session_profiles WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString()));
+            var seconds = await pool.CountAsync("SELECT TIMESTAMPDIFF(SECOND,UTC_TIMESTAMP(6),cooldown_until) FROM collector_android_web_accounts WHERE id=UUID_TO_BIN(@p);", ("@p", profile.ToString()));
             Assert.InRange(seconds, 3590, 3600);
 
-            // Two tenant/brand bindings on one physical device are distinct. A repeated probe from one binding counts once.
+            // Two bindings of another brand are distinct. A repeated probe from one binding counts once.
+            // 070 起一台设备的一个网站只有一条绑定，第二条绑定放在另一台设备上，用另一个账号。
             var otherSite = await SeedBrandAsync(cs, tenant, "android-circuit-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
             var otherBinding = Guid.NewGuid();
+            var otherAccount = Guid.NewGuid();
+            const string otherDevice = "emulator-fixture-c";
+            await pool.BindAsync(node, otherDevice, "qwen");
             await pool.ExecAsync("""
+                INSERT INTO collector_android_web_accounts (id,platform_code,label,status,status_changed_at,created_by,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@account),'qwen',CONCAT(@dev,'-',BIN_TO_UUID(UUID_TO_BIN(@account))),'active',UTC_TIMESTAMP(6),'test',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
-                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
-                SELECT UUID_TO_BIN(@other),tenant_id,UUID_TO_BIN(@site),node_id,device_id,platform_code,
-                    browser_package,account_id,enabled,contract_version,contract_reviewed_at
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at,approved_at)
+                SELECT UUID_TO_BIN(@other),tenant_id,UUID_TO_BIN(@site),node_id,@dev,platform_code,
+                    browser_package,UUID_TO_BIN(@account),enabled,contract_version,contract_reviewed_at,approved_at
                 FROM collector_android_web_bindings WHERE id=UUID_TO_BIN(@first);
-                """, ("@other", otherBinding.ToString()), ("@site", otherSite.ToString()), ("@first", binding.ToString()));
+                """, ("@other", otherBinding.ToString()), ("@site", otherSite.ToString()), ("@first", binding.ToString()),
+                ("@account", otherAccount.ToString()), ("@dev", otherDevice));
             const string circuitPaused = "SELECT COUNT(*) FROM collector_android_web_circuits WHERE platform_code='qwen' AND paused_at IS NOT NULL;";
             Assert.Equal(0, await pool.CountAsync(circuitPaused));
+            // 070 起熔断只计已验证绑定的会话掉线，并按账号去重：两条绑定都先标为已验证，各用一个账号。
+            // 统计窗口从这里开始，不受本库里其他用例早先的掉线影响。
+            await pool.ExecAsync("""
+                UPDATE collector_android_web_bindings SET qualified_at=UTC_TIMESTAMP(6) WHERE id IN (UUID_TO_BIN(@a),UUID_TO_BIN(@b));
+                UPDATE collector_android_web_circuits SET last_reset_at=UTC_TIMESTAMP(6) WHERE platform_code='qwen';
+                """, ("@a", binding.ToString()), ("@b", otherBinding.ToString()));
             var loginProbe = probe with { State = "login_required" };
             await web.ProbeAsync(node, loginProbe with { ObservedAt = DateTimeOffset.UtcNow }, ct);
             await web.ProbeAsync(node, loginProbe with { ObservedAt = DateTimeOffset.UtcNow }, ct);
             Assert.Equal(0, await pool.CountAsync(circuitPaused));
             try
             {
-                await web.ProbeAsync(node, loginProbe with { BindingId = otherBinding, ObservedAt = DateTimeOffset.UtcNow }, ct);
+                await web.ProbeAsync(node, loginProbe with { BindingId = otherBinding, DeviceId = otherDevice, ObservedAt = DateTimeOffset.UtcNow }, ct);
                 Assert.Equal(1, await pool.CountAsync(circuitPaused));
             }
             finally
@@ -232,6 +245,7 @@ public class AndroidWebNodeSqlTests
             await ExecAsync(cs, """
                 DELETE FROM collector_android_web_attempts WHERE node_id=@n;
                 DELETE FROM collector_android_web_bindings WHERE node_id=@n;
+                DELETE FROM collector_android_web_accounts WHERE label LIKE CONCAT(@n,'%') OR label LIKE CONCAT('emulator-fixture-c-%');
                 DELETE FROM collector_app_events WHERE node_id=@n;
                 DELETE FROM collector_app_bindings WHERE node_id=@n;
                 DELETE FROM collector_app_devices WHERE node_id=@n;
@@ -265,12 +279,12 @@ public class AndroidWebNodeSqlTests
             var site = await SeedBrandAsync(cs, tenant, "android-list-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
             var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "运行列表筛选？", 1);
             await ExecAsync(cs, """
-                INSERT INTO collector_session_profiles (id,tenant_id,platform_code,region,label,status,created_at,updated_at)
-                VALUES(UUID_TO_BIN(@profile),UUID_TO_BIN(@tenant),'qwen','cn',@node,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_accounts (id,platform_code,label,status,status_changed_at,created_by,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@profile),'qwen',@node,'active',UTC_TIMESTAMP(6),'test',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
-                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at,approved_at)
                 VALUES(UUID_TO_BIN(@b),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@node,@dev,'qwen','com.android.browser',
-                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6));
+                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
                 VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'qwen','qualification',JSON_ARRAY(@dev),UTC_TIMESTAMP(6));
                 """, ("@profile", profile.ToString()), ("@b", binding.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@node", node), ("@dev", device));
@@ -308,6 +322,7 @@ public class AndroidWebNodeSqlTests
             await ExecAsync(cs, """
                 DELETE FROM collector_android_web_attempts WHERE node_id=@n;
                 DELETE FROM collector_android_web_bindings WHERE node_id=@n;
+                DELETE FROM collector_android_web_accounts WHERE label LIKE CONCAT(@n,'%') OR label LIKE CONCAT('emulator-fixture-c-%');
                 DELETE FROM collector_app_events WHERE node_id=@n;
                 DELETE FROM collector_app_bindings WHERE node_id=@n;
                 DELETE FROM collector_app_devices WHERE node_id=@n;
@@ -339,12 +354,12 @@ public class AndroidWebNodeSqlTests
             var site = await SeedBrandAsync(cs, tenant, "android-fault-" + Guid.NewGuid().ToString("N"), null, "zh-CN", "2026-01-01");
             var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "故障复验题？", 1);
             await ExecAsync(cs, """
-                INSERT INTO collector_session_profiles (id,tenant_id,platform_code,region,label,status,created_at,updated_at)
-                VALUES(UUID_TO_BIN(@profile),UUID_TO_BIN(@tenant),'qwen','cn',@node,'active',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
+                INSERT INTO collector_android_web_accounts (id,platform_code,label,status,status_changed_at,created_by,created_at,updated_at)
+                VALUES(UUID_TO_BIN(@profile),'qwen',@node,'active',UTC_TIMESTAMP(6),'test',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_bindings(id,tenant_id,site_id,node_id,device_id,platform_code,
-                  browser_package,account_id,enabled,contract_version,contract_reviewed_at)
+                  browser_package,account_id,enabled,contract_version,contract_reviewed_at,approved_at)
                 VALUES(UUID_TO_BIN(@b),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@node,@dev,'qwen','com.android.browser',
-                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6));
+                  UUID_TO_BIN(@profile),1,'2026-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
                 VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'qwen','qualification',JSON_ARRAY(@dev),UTC_TIMESTAMP(6));
                 """, ("@profile", profile.ToString()), ("@b", binding.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@node", node), ("@dev", device));
@@ -370,7 +385,7 @@ public class AndroidWebNodeSqlTests
                 // Advance the device and quota clocks between synthetic runs instead of sleeping.
                 await pool.ExecAsync("""
                     UPDATE collector_android_web_attempts SET ended_at=UTC_TIMESTAMP(6)-INTERVAL 2 MINUTE WHERE binding_id=UUID_TO_BIN(@b) AND ended_at IS NOT NULL;
-                    UPDATE collector_session_profiles SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
+                    UPDATE collector_android_web_accounts SET last_leased_at=NULL WHERE id=UUID_TO_BIN(@account);
                     UPDATE collector_platform_dispatch_states SET last_dispatched_at=NULL WHERE tenant_id=UUID_TO_BIN(@tenant);
                     """, ("@b", binding.ToString()), ("@account", profile.ToString()), ("@tenant", tenant.ToString()));
                 await source.CreateRunAsync(new(tenant, site, [prompt], [new("qwen", "qwen.consumer_web")], Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
@@ -458,6 +473,7 @@ public class AndroidWebNodeSqlTests
             await ExecAsync(cs, """
                 DELETE FROM collector_android_web_attempts WHERE node_id=@n;
                 DELETE FROM collector_android_web_bindings WHERE node_id=@n;
+                DELETE FROM collector_android_web_accounts WHERE label LIKE CONCAT(@n,'%') OR label LIKE CONCAT('emulator-fixture-c-%');
                 DELETE FROM collector_app_events WHERE node_id=@n;
                 DELETE FROM collector_app_bindings WHERE node_id=@n;
                 DELETE FROM collector_app_devices WHERE node_id=@n;

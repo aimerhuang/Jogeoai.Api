@@ -42,9 +42,10 @@ public sealed class ArticleLinkMonitoringStore(
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         var rows = await RowsAsync(connection, null, """
             SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(id) FROM sites
-            WHERE status='active' AND tenant_id<>UUID_TO_BIN(@freeCheckTenant)
+            WHERE status='active' AND tenant_id<>UUID_TO_BIN(@freeCheckTenant) AND tenant_id<>UUID_TO_BIN(@verificationTenant)
             ORDER BY created_at, id;
-            """, cancellationToken, ("@freeCheckTenant", FreeCheckDefinition.TenantId.ToString()));
+            """, cancellationToken, ("@freeCheckTenant", FreeCheckDefinition.TenantId.ToString()),
+            ("@verificationTenant", CollectorVerificationDefinition.TenantId.ToString()));
         return rows.Select(row => (Guid.Parse(row[0]), Guid.Parse(row[1]))).ToArray();
     }
 

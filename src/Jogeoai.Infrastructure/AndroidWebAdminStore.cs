@@ -10,8 +10,12 @@ using static Jogeoai.Infrastructure.AndroidWebRouting;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>管理员查看安卓网页容量并配置品牌路由、绑定和验收证据。</summary>
-public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<AndroidWebQueueOptions> config)
+/// <summary>
+/// 管理员查看安卓网页容量并配置品牌路由、绑定和验收证据。迁移 070 且共享绑定开关开启时，绑定由终端上报管理：
+/// 按品牌的登记和验收接口返回 410，路由只有开启 / 关闭；全局的绑定矩阵、账号与实绩见 AndroidWebAdminStore.Global.cs。
+/// </summary>
+public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<AndroidWebQueueOptions> config,
+    IOptions<AppChannelOptions>? appChannel = null)
 {
     private readonly AndroidWebQueueOptions options = config.Value;
 
@@ -51,12 +55,12 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                 WHERE e.region='cn' AND e.channel='consumer_web' AND e.enabled AND p.enabled
                   AND e.entry_code=CONCAT(e.platform_code,'.consumer_web')
                 """, ct)).Select(row => row[0]).ToHashSet();
-            var selected = selection is not { Length: > 0 } ? Codes.Where(p => f.Routes.GetValueOrDefault((site, p), Off).Mode != "off").ToArray() : selection;
+            var selected = selection is not { Length: > 0 } ? Codes.Where(p => f.Route(site, p).Mode != "off").ToArray() : selection;
             if (count < 1 || count > 4000 || selected.Distinct().Count() != selected.Length || selected.Except(Codes).Any())
                 throw Invalid("平台选择或提问数量无效。");
             var rows = Codes.Select(code =>
             {
-                var route = f.Routes.GetValueOrDefault((site, code), Off);
+                var route = f.Route(site, code);
                 var slots = f.Eligible(site, code, route, route.Candidates).ToList();
                 var unavailable = hidden.Contains(code) || !enabledEntries.Contains(code);
                 var available = route.Mode == "off" || unavailable ? 0 : slots.Count(s => f.NextStart(s) <= f.Now);
@@ -88,11 +92,18 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                 canSubmit, rejection, start, finish, rows);
         });
 
-    /// <summary>启停指定平台的路由，试点要求至少两台设备已通过双题验收。</summary>
-    public Task<bool> ConfigureRoute(Guid tenant, Guid site, string platform, AndroidWebRouteRequest request, CancellationToken ct)
+    /// <summary>
+    /// 设置品牌 × 平台的路由。共享口径（迁移 070 且开关开启）：只有开启 / 关闭，旧前端传来的 pilot、qualification 视为 on，
+    /// 写入时清空候选设备集；生效值变化时写 web_route_changed（actor 为 operator:{操作人}）。
+    /// 上线前的口径：试点要求至少两台设备已通过双题验收（与迁移 070 之前相同）。
+    /// </summary>
+    public Task<bool> ConfigureRoute(Guid tenant, Guid site, string platform, AndroidWebRouteRequest request, CancellationToken ct,
+        Guid? operatorId = null)
         => WithSite(tenant, site, true, ct, async (c, tx) =>
         {
             CheckPlatform(platform);
+            if (await AndroidWebSharedSchema.SharedModeAsync(options, c, tx, ct))
+                return await SharedRoute(c, tx, tenant, site, platform, request, operatorId, ct);
             var candidates = request.CandidateDevices;
             if (request.Mode is not ("off" or "qualification" or "pilot") ||
                 candidates is { Length: 0 or > 100 } || candidates?.Any(s => !ValidId(s)) == true ||
@@ -118,10 +129,13 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
             return true;
         });
 
-    /// <summary>验证账号和设备归属并保存绑定，身份或版本变更需重新探测和验收。</summary>
+    /// <summary>
+    /// 验证账号和设备归属并保存绑定，身份或版本变更需重新探测和验收。共享口径下绑定由终端上报管理，返回 410 WEB_BINDING_MANAGED_BY_NODE。
+    /// </summary>
     public Task<AndroidWebBindingSaved> SaveBinding(Guid tenant, Guid site, string platform, AndroidWebBindingRequest request, CancellationToken ct)
         => WithSite(tenant, site, true, ct, async (c, tx) =>
         {
+            await RejectWhenManagedByNode(c, tx, ct);
             CheckPlatform(platform);
             if (!ValidId(request.DeviceId) || !ValidId(request.NodeId) || !ValidId(request.ContractVersion) ||
                 request.BrowserPackage is null || !Regex.IsMatch(request.BrowserPackage, @"\A[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+\z") ||
@@ -144,6 +158,29 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                 """, ct, args);
             var device = await QuerySingleAsync(c, tx, "SELECT device_id FROM collector_app_devices WHERE node_id=@node AND device_id=@device FOR UPDATE", ct, args);
             if (device?[0] != request.DeviceId) throw Invalid("设备标识与已登记的稳定标识不一致。");
+            var migrated070 = await AndroidWebSharedSchema.IsMigratedAsync(c, tx, ct);
+            if (migrated070)
+            {
+                // 迁移 070 之后一台设备的一个网站只有一条绑定，账号外键指向全局账号表：
+                // 别的品牌或终端已登记的设备 × 网站不能再登记；所选桌面账号按原 id 复制进全局账号表（已有则不动）。
+                if (await QuerySingleAsync(c, tx, """
+                    SELECT 1 FROM collector_android_web_bindings WHERE node_id=@node AND device_id=@device AND platform_code=@platform
+                      AND NOT (tenant_id <=> UUID_TO_BIN(@tenant) AND site_id <=> UUID_TO_BIN(@site)) FOR UPDATE
+                    """, ct, args) is not null)
+                    throw new CollectorStoreException("WEB_ANDROID_BINDING_EXISTS", "该设备的这个网站已有其他品牌或终端上报的绑定，不能重复登记。", 409);
+                await ExecuteAsync(c, tx, """
+                    INSERT INTO collector_android_web_accounts(id,platform_code,label,status,status_changed_at,hourly_quota,daily_quota,
+                        min_interval_seconds,cooldown_until,last_leased_at,created_by,created_at,updated_at)
+                    SELECT p.id,p.platform_code,
+                        IF(EXISTS(SELECT 1 FROM collector_android_web_accounts x WHERE x.platform_code=p.platform_code AND x.label=p.label),
+                           CONCAT(LEFT(p.label,119),'#',LOWER(LEFT(HEX(p.id),8))),p.label),
+                        CASE p.status WHEN 'expired' THEN 'needs_verification' ELSE p.status END,UTC_TIMESTAMP(6),
+                        p.hourly_quota,p.daily_quota,p.min_interval_seconds,IF(p.status='cooling',p.cooldown_until,NULL),p.last_leased_at,
+                        'operator',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)
+                    FROM collector_session_profiles p WHERE p.id=UUID_TO_BIN(@account)
+                      AND NOT EXISTS (SELECT 1 FROM collector_android_web_accounts w WHERE w.id=p.id)
+                    """, ct, args);
+            }
             var prior = await QuerySingleAsync(c, tx, """
                 SELECT BIN_TO_UUID(id),browser_package,BIN_TO_UUID(account_id),contract_version,enabled
                 FROM collector_android_web_bindings WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site)
@@ -166,13 +203,21 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
                     last_success_at=IF(@changed,NULL,last_success_at),browser_version=IF(@changed,NULL,browser_version),
                     browser_package=@package,account_id=UUID_TO_BIN(@account),contract_version=@version,contract_reviewed_at=@reviewed,enabled=@enabled
                 """, ct, values);
+            // 管理员登记即批准（迁移 070 的 approved_at；为空表示待批准，共享口径下不派单）。
+            if (migrated070)
+                await ExecuteAsync(c, tx, "UPDATE collector_android_web_bindings SET approved_at=COALESCE(approved_at,UTC_TIMESTAMP(6)) WHERE id=UUID_TO_BIN(@id)",
+                    ct, values);
             return new AndroidWebBindingSaved(id);
         });
 
-    /// <summary>暂停或恢复单个网页绑定，已暂停的设备可在宿主离线时管理。</summary>
+    /// <summary>
+    /// 暂停或恢复单个网页绑定（旧流程），已暂停的设备可在宿主离线时管理。共享口径下绑定可能为所有品牌共用，暂停 / 恢复改由全局接口
+    /// （保留身份不符、写审计），本接口返回 410 WEB_BINDING_MANAGED_BY_NODE。
+    /// </summary>
     public Task<bool> SetEnabled(Guid tenant, Guid site, Guid id, bool enabled, CancellationToken ct)
         => WithSite(tenant, site, true, ct, async (c, tx) =>
         {
+            await RejectWhenManagedByNode(c, tx, ct);
             object[] args = [("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@id", id.ToString()), ("@enabled", enabled)];
             var row = await QuerySingleAsync(c, tx, """
                 SELECT enabled FROM collector_android_web_bindings WHERE tenant_id=UUID_TO_BIN(@tenant)
@@ -187,10 +232,11 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
             return true;
         });
 
-    /// <summary>用当前绑定两条不同提问的入库记录完成验收。</summary>
+    /// <summary>用当前绑定两条不同提问的入库记录完成验收。共享口径下由自动验证取代，返回 410 WEB_BINDING_MANAGED_BY_NODE。</summary>
     public Task<bool> Qualify(Guid tenant, Guid site, Guid id, AndroidWebQualificationRequest input, CancellationToken ct)
         => WithSite(tenant, site, true, ct, async (c, tx) =>
         {
+            await RejectWhenManagedByNode(c, tx, ct);
             if (input.ShortCheckId == input.BusinessCheckId || input.ShortCheckId == Guid.Empty || input.BusinessCheckId == Guid.Empty)
                 throw Invalid("验收需要两个不同的检查标识。");
             object[] args = [("@id",id.ToString()),("@tenant",tenant.ToString()),("@site",site.ToString()),
@@ -231,6 +277,43 @@ public sealed partial class AndroidWebAdminStore(MySqlDatabase db, IOptions<Andr
     }
 
     internal static CollectorStoreException Invalid(string message) => new("INVALID_WEB_ANDROID_CONFIG", message, 400);
+
+    // 共享口径下绑定由终端上报、验证由系统自动完成，按品牌的登记和验收接口停用。
+    private async Task RejectWhenManagedByNode(MySqlConnection c, MySqlTransaction tx, CancellationToken ct)
+    {
+        if (await AndroidWebSharedSchema.SharedModeAsync(options, c, tx, ct))
+            throw new CollectorStoreException("WEB_BINDING_MANAGED_BY_NODE", "网页绑定已改由采集终端上报并自动验证，不再在后台登记或提交验收。", 410);
+    }
+
+    private static async Task<bool> SharedRoute(MySqlConnection c, MySqlTransaction tx, Guid tenant, Guid site, string platform,
+        AndroidWebRouteRequest request, Guid? operatorId, CancellationToken ct)
+    {
+        var mode = request.Mode switch
+        {
+            "on" or "pilot" or "qualification" => "on",
+            "off" => "off",
+            _ => throw Invalid("路由只能是 on（开启）或 off（关闭）。"),
+        };
+        object[] args = [("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@platform", platform), ("@mode", mode)];
+        var prior = await QuerySingleAsync(c, tx, """
+            SELECT mode,candidate_devices IS NOT NULL FROM collector_android_web_routes
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND platform_code=@platform FOR UPDATE
+            """, ct, args);
+        // 没有路由行等同开启；存量的 pilot / qualification 也视为开启，但带着候选设备集时仍算一次变化（写入会清空它）。
+        var before = prior is null || prior[0] != "off" ? "on" : "off";
+        var changed = before != mode || prior is not null && Flag(prior[1]);
+        await ExecuteAsync(c, tx, """
+            INSERT INTO collector_android_web_routes(tenant_id,site_id,platform_code,mode,candidate_devices,updated_at)
+            VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@platform,@mode,NULL,UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE mode=@mode,candidate_devices=NULL,updated_at=UTC_TIMESTAMP(6)
+            """, ct, args);
+        if (changed)
+            await AppCollectorPoolStore.InsertEventAsync(c, tx, new AppCollectorPoolStore.AppEvent("web_route_changed", OperatorActor(operatorId),
+                PlatformCode: platform, Detail: new { siteId = site, fromMode = prior?[0], toMode = mode }), ct);
+        return true;
+    }
+
+    internal static string OperatorActor(Guid? operatorId) => operatorId is { } id ? $"operator:{id:N}" : "operator";
     private static bool ValidId(string? s) => s is { Length: > 0 and <= 128 } && s.Trim() == s && !s.Any(char.IsControl);
     private static void CheckPlatform(string platform) { if (!Codes.Contains(platform)) throw Invalid("不支持该网页平台。"); }
 }

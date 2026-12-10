@@ -33,6 +33,8 @@ public sealed partial class AndroidWebNodeStore
         var revision = heartbeat?.CollectorBuildRevision?.Trim();
         if (revision is not { Length: >= 1 and <= 128 } || heartbeat!.Devices is { Count: > MaxHeartbeatDevices })
             throw Invalid($"collectorBuildRevision 必须为 1–128 个字符，devices 最多 {MaxHeartbeatDevices} 条。");
+        if (heartbeat.WebProtocol is < 1 or > 99 || heartbeat.Devices?.Any(device => device?.Sites is { Count: > MaxSitesPerDevice }) == true)
+            throw Invalid($"webProtocol 必须为 1–99，每台模拟器的 sites 最多 {MaxSitesPerDevice} 条。");
         var devices = heartbeat.Devices ?? [];
         var terminal = heartbeat.Terminal;
         return Transaction(async (c, t, token) =>
@@ -60,8 +62,14 @@ public sealed partial class AndroidWebNodeStore
                 SELECT DATE_FORMAT(last_seen_at,'%Y-%m-%d %H:%i:%s.%f'),{AppAdminSql.Iso("last_seen_at")} FROM collector_app_nodes WHERE node_id=@n;
                 """, token, ("@n", node)))!;
             var ignored = await RecordHeartbeatDevices(c, t, node, maxDevices, devices, time[0], token);
+            // 网站声明（迁移 070 且开关开启时）：协议 2 及以上的心跳是该终端的全量声明。其余情况忽略 sites，响应协议 1。
+            var shared = await AndroidWebSharedSchema.SharedModeAsync(options.Value, c, t, token);
+            IReadOnlyList<AndroidWebIgnoredSite> ignoredSites = shared && heartbeat.WebProtocol >= WebProtocol
+                ? await DeclareSitesAsync(c, t, node, devices, ignored, token)
+                : [];
+            if (shared) await RecordWebReportAsync(c, t, node, heartbeat.WebProtocol, ignored, ignoredSites, token);
             var runtime = (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, token)).ToRuntime();
-            return new AndroidWebHeartbeatResult(time[1], runtime, ignored);
+            return new AndroidWebHeartbeatResult(time[1], runtime, ignored) { WebProtocol = shared ? WebProtocol : 1, IgnoredSites = ignoredSites };
         }, ct);
     }
 

@@ -188,6 +188,7 @@ export async function activateNode(options: ActivationOptions) {
       name: response.name,
       maxDevices: response.maxDevices,
       serverTime: response.serverTime,
+      runtime: response.runtime,
       switched,
     };
   }

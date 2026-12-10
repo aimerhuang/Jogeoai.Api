@@ -38,6 +38,8 @@ import { endedReceipt, upload } from "./receipt.ts";
 import { LocalDiagnostics } from "./diagnostics.ts";
 import { choosePageReads } from "../concurrent-reads.ts";
 import { watchAdbTransports, type TransportWatch } from "./transport-watch.ts";
+import { RuntimeIntervals } from "../runtime-intervals.ts";
+import { webHeartbeat, WebRuntime } from "./heartbeat.ts";
 
 const expectedCodes = [
   "login_required",
@@ -45,6 +47,7 @@ const expectedCodes = [
   "rate_limited",
   "identity_mismatch",
   "contract_invalid",
+  "page_unreadable",
   "device_offline",
   "browser_unavailable",
   "receipt_unverified",
@@ -75,12 +78,31 @@ const failureReceipt = z.object({
   attemptEnded: z.boolean().nullish(),
 });
 const disposition = (v: unknown) => receipt.parse(v).disposition;
+// Failures that describe the binding rather than one task; reported as a probe when no task is held.
+const PROBED = [
+  "identity_mismatch",
+  "device_offline",
+  "contract_invalid",
+  "page_unreadable",
+  "login_required",
+  "rate_limited",
+  "challenge_required",
+];
+// A page that could not be read is `page_unreadable` only to an API of web protocol 2; to an older
+// one it is the `contract_invalid` it always was.
+export const probeState = (failure: string, runtime?: WebRuntime) =>
+  failure === "page_unreadable" && !runtime?.shared ? "contract_invalid" : failure;
+// Task failure reports keep their codes: an unreadable page there is still `contract_invalid`.
+const taskCode = (failure: string) =>
+  failure === "page_unreadable" ? "contract_invalid" : failure;
 type Services = {
   api: WebApi;
   journal: Journal;
   config: Config;
   diagnostics?: LocalDiagnostics;
   poll?: DevicePoll;
+  // Absent in a node without a heartbeat (tests): local intervals, web protocol 1.
+  runtime?: WebRuntime;
 };
 type Session = Awaited<ReturnType<typeof connectDevice>>;
 // Only a new conversation-specific path can identify the same conversation after a WebView restart.
@@ -365,7 +387,9 @@ export async function runLease(
                 ? "send_unknown"
                 : "contract_invalid",
           );
-    const reason = failure === "browser_unavailable" && state?.intent ? "send_unknown" : failure;
+    const reason = taskCode(
+      failure === "browser_unavailable" && state?.intent ? "send_unknown" : failure,
+    );
     const failureAck = failureReceipt.parse(
       await api.task(task, "fail", {
         code: reason,
@@ -436,7 +460,17 @@ export class DevicePoll {
   private readonly idleDurations = new Map<string, number>();
   private lastIdleMs = 0;
 
-  constructor(private readonly watch?: TransportWatch) {}
+  constructor(
+    private readonly watch?: TransportWatch,
+    private readonly runtime?: WebRuntime,
+  ) {}
+  // The control plane's probe interval once it has sent one, before that the configured one.
+  private period(config: Config) {
+    return (
+      this.runtime?.intervals.webProbeMs ??
+      (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000
+    );
+  }
 
   reconcile(config: Config, bindings: Binding[]) {
     const enabled = new Set(bindings.filter((b) => b.enabled !== false).map((b) => b.bindingId));
@@ -446,7 +480,7 @@ export class DevicePoll {
     for (const key of this.idleDurations.keys())
       if (!enabled.has(key)) this.idleDurations.delete(key);
     if (!config.periodicProbes) return;
-    const period = (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000;
+    const period = this.period(config);
     const slot = (config.bindingIntervalMs ?? BINDING_INTERVAL_MS) + this.lastIdleMs;
     const now = Date.now();
     // Newly registered or explicitly resumed groups acquire their own staggered schedule.
@@ -503,7 +537,7 @@ export class DevicePoll {
   renewalResult(config: Config, b: Binding, accepted: boolean) {
     const due = this.renewals.get(b.bindingId);
     if (due === undefined) return;
-    const period = (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000;
+    const period = this.period(config);
     if (!accepted) {
       this.retryAfter.set(b.bindingId, Date.now() + Math.min(period, BINDING_SYNC_RETRY_MS));
       return;
@@ -663,7 +697,7 @@ async function visitBinding(
     if (task && acceptedScope && !executing) {
       if (!saved && !task.recoveryOnly) await journal.recordTimes(task, { leasedAt });
       const ack = await api.task(task, "fail", {
-        code: failure,
+        code: taskCode(failure),
         phase: "open",
         sendState: saved?.sent
           ? "sent"
@@ -680,24 +714,14 @@ async function visitBinding(
         if (!result.success) throw new Error("receipt_unverified");
         if (saved && result.data.attemptEnded === true) await journal.clear(saved.task);
       }
-    } else if (
-      !task &&
-      [
-        "identity_mismatch",
-        "device_offline",
-        "contract_invalid",
-        "login_required",
-        "rate_limited",
-        "challenge_required",
-      ].includes(failure)
-    ) {
+    } else if (!task && PROBED.includes(failure)) {
       c ??= await readContract(b).catch(() => undefined);
       await api.probe(
         d,
         b,
         id?.version ?? "unknown",
         c?.platformCode === b.platformCode ? c.version : "unreviewed",
-        failure,
+        probeState(failure, sv.runtime),
       );
     }
     throw error;
@@ -767,16 +791,7 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
     } else await runLease(sv, d, b, id, session, c, task, saved, stop, leasedAt);
   } catch (e) {
     const failure = code(e, "node_request_failed");
-    if (
-      [
-        "identity_mismatch",
-        "device_offline",
-        "contract_invalid",
-        "login_required",
-        "rate_limited",
-        "challenge_required",
-      ].includes(failure)
-    )
+    if (PROBED.includes(failure))
       await api.probe(
         d,
         b,
@@ -784,7 +799,7 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
         c?.platformCode === b.platformCode
           ? c.version
           : (saved?.task.contractVersion ?? "unreviewed"),
-        failure,
+        probeState(failure, sv.runtime),
       );
     throw new Error(failure);
   } finally {
@@ -798,15 +813,19 @@ export async function bindingStep(sv: Services, d: Device, b: Binding, stop: Abo
 // The native App node retries the same foreground lock once a second. Keep this pause
 // between bindings even when an optimized idle visit releases the device sooner.
 const BINDING_INTERVAL_MS = 1000;
-// How often a device that declares no bindings re-reads them, and how soon after a failed read.
-const BINDING_SYNC_MS = 60_000;
+// How soon a device that declares no bindings re-reads them after a failed read. A successful read
+// is repeated after one heartbeat interval.
 const BINDING_SYNC_RETRY_MS = 15_000;
 // A device with nothing to visit looks again after this long.
 const IDLE_MS = 15_000;
 // Devices that declare no bindings take them from the control plane, so a binding an
 // administrator registers, pauses or resumes reaches the host without editing its configuration.
 // A failed read keeps the bindings of the last successful one.
-export function bindingSync(config: Config, api: Pick<WebApi, "bindings">) {
+export function bindingSync(
+  config: Config,
+  api: Pick<WebApi, "bindings">,
+  runtime = new WebRuntime(new RuntimeIntervals(() => {})),
+) {
   const devices = config.devices.filter((d) => d.synced);
   const reported = new Map<string, string>();
   const report = (key: string, value: string, line: Record<string, unknown>) => {
@@ -821,7 +840,9 @@ export function bindingSync(config: Config, api: Pick<WebApi, "bindings">) {
     if (!devices.length || Date.now() < next) return Promise.resolve();
     return (running = (async () => {
       try {
-        const all = await api.bindings(signal);
+        const listed = await api.bindings(signal);
+        runtime.intervals.update(listed.runtime, "bindings");
+        const all = listed.bindings;
         const declared = new Set(config.devices.map((d) => d.deviceId));
         for (const b of all)
           if (!declared.has(b.deviceId))
@@ -843,8 +864,9 @@ export function bindingSync(config: Config, api: Pick<WebApi, "bindings">) {
             const platformCode = b.platformCode as Binding["platformCode"];
             bindings.push({
               bindingId: b.bindingId,
-              tenantId: b.tenantId,
-              siteId: b.siteId,
+              // A binding all brands share has neither.
+              ...(b.tenantId ? { tenantId: b.tenantId } : {}),
+              ...(b.siteId ? { siteId: b.siteId } : {}),
               platformCode,
               contract: join(config.contractDir ?? "", platformCode + ".json"),
               enabled: b.enabled,
@@ -862,7 +884,7 @@ export function bindingSync(config: Config, api: Pick<WebApi, "bindings">) {
             },
           );
         }
-        next = Date.now() + BINDING_SYNC_MS;
+        next = Date.now() + runtime.intervals.heartbeatMs;
       } catch (e) {
         next = Date.now() + BINDING_SYNC_RETRY_MS;
         if (signal?.aborted) return;
@@ -917,17 +939,26 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
     journal: new Journal(config.spool, key, config.nodeId),
     diagnostics,
   };
-  const sync = bindingSync(config, sv.api);
+  const runtime = new WebRuntime(
+    new RuntimeIntervals((line) => console.log(JSON.stringify(line)), {
+      webProbeMs: (config.probeIntervalSeconds ?? DEFAULT_PROBE_INTERVAL_SECONDS) * 1000,
+    }),
+  );
+  const sync = bindingSync(config, sv.api, runtime);
+  const heartbeat = webHeartbeat(config, sv.api, runtime);
   const watch =
     config.idleLeaseFirst || config.cacheIdleIdentity ? watchAdbTransports(signal) : undefined;
   try {
-    await Promise.all(
-      config.devices.map(async (device) => {
+    // The first heartbeat declares this node's sites before any device reads its bindings.
+    await heartbeat.beat(signal);
+    await Promise.all([
+      heartbeat.loop(signal),
+      ...config.devices.map(async (device) => {
         const poll =
           config.idleLeaseFirst || config.periodicProbes || config.cacheIdleIdentity
-            ? new DevicePoll(watch)
+            ? new DevicePoll(watch, runtime)
             : undefined;
-        const loopServices = { ...sv, poll };
+        const loopServices = { ...sv, poll, runtime };
         while (!signal.aborted) {
           await sync(signal);
           poll?.reconcile(config, device.bindings);
@@ -958,7 +989,7 @@ export async function serve(config: Config, token: string, key: Buffer, signal: 
           }
         }
       }),
-    );
+    ]);
   } finally {
     watch?.close();
     clearInterval(sweep);

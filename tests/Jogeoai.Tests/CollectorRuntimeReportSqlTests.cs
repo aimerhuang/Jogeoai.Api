@@ -563,7 +563,8 @@ public sealed class CollectorRuntimeReportSqlTests
         var management = new ManagementStore(database);
         var runs = new DomesticCollectorStore(database, queue);
         var web = new AndroidWebNodeStore(database, queue);
-        var admin = new AndroidWebAdminStore(database, queue);
+        // 迁移 070 之后按品牌登记绑定和配置单机验收路由只在旧口径（共享绑定开关关闭）下可用；本用例用旧口径布置存量绑定。
+        var admin = new AndroidWebAdminStore(database, Options.Create(new AndroidWebQueueOptions { SharedBindings = new() { Enabled = false } }));
         var app = pool.Store();
         var tenant = await SeedTenantAsync(cs);
         var (node, _) = await pool.NodeAsync("runtime-heartbeat-web");

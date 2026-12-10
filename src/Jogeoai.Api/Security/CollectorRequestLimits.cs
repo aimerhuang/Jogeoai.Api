@@ -9,6 +9,9 @@ public static class CollectorRequestLimits
     /// <summary>领取、续租、发题确认、失败上报、预检、账号事件等小请求的上限：16 KiB。</summary>
     public const long SmallBody = 16 * 1024;
 
+    /// <summary>网页终端在线心跳（<c>android-web/heartbeat</c>，最多 64 台模拟器、每台最多 16 个网站声明）的上限：256 KiB。</summary>
+    public const long WebHeartbeat = 256 * 1024;
+
     /// <summary>App 节点绑定上报（<c>bindings/report</c>，最多 200 条绑定）的上限：1 MiB。</summary>
     public const long AppBindingReport = 1024 * 1024;
 

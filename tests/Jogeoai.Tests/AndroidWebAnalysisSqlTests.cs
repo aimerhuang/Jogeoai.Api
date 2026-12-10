@@ -21,6 +21,8 @@ public sealed class AndroidWebAnalysisSqlTests
         var runs = new DomesticCollectorStore(database, queue);
         var nodeStore = new AndroidWebNodeStore(database, queue);
         var admin = new AndroidWebAdminStore(database, queue);
+        // 迁移 070 之后按品牌登记绑定、配置单机验收路由和提交验收只在旧口径（共享绑定开关关闭）下可用；本用例用旧口径布置存量绑定。
+        var legacyAdmin = new AndroidWebAdminStore(database, Options.Create(new AndroidWebQueueOptions { SharedBindings = new() { Enabled = false } }));
         var ct = CancellationToken.None;
         var tenant = await SeedTenantAsync(cs);
         var site = (await management.CreateBrandAsync(tenant, new BrandWrite("安卓网页验收",
@@ -35,11 +37,11 @@ public sealed class AndroidWebAnalysisSqlTests
             VALUES(UUID_TO_BIN(@account),UUID_TO_BIN(@tenant),'ernie','cn','qa-analysis',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
             """, ("@node", node), ("@tenant", tenant.ToString()), ("@account", account.ToString()));
         const string device = "web-test-device";
-        var binding = await admin.SaveBinding(tenant, site, "ernie", new(node, device, "com.android.browser", account,
+        var binding = await legacyAdmin.SaveBinding(tenant, site, "ernie", new(node, device, "com.android.browser", account,
             "test-v1", DateTimeOffset.UtcNow.AddMinutes(-1), true), ct);
         Assert.Equal("accepted", await nodeStore.ProbeAsync(node, new(binding.BindingId, device, "com.android.browser", "9",
             "ernie", "test-v1", DateTimeOffset.UtcNow, "ready"), ct));
-        await admin.ConfigureRoute(tenant, site, "ernie", new("qualification", [device]), ct);
+        await legacyAdmin.ConfigureRoute(tenant, site, "ernie", new("qualification", [device]), ct);
         var created = await runs.CreateRunAsync(new(tenant, site, [prompt.PromptId], [new("ernie", "ernie.consumer_web")],
             Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
         var fixedDevice = Assert.Single(await admin.Metrics(tenant, site, ct, node, device), m => m.PlatformCode == "ernie");
@@ -68,7 +70,7 @@ public sealed class AndroidWebAnalysisSqlTests
         Assert.Equal((1, 1, 1, 1, 1), (deviceResult.PlannedChecks, deviceResult.ClickedChecks, deviceResult.SentChecks,
             deviceResult.ReturnedChecks, deviceResult.AcceptedChecks));
         const string other = "unused-test-device";
-        await admin.SaveBinding(tenant, site, "ernie", new(node, other, "com.android.browser", account,
+        await legacyAdmin.SaveBinding(tenant, site, "ernie", new(node, other, "com.android.browser", account,
             "test-v1", DateTimeOffset.UtcNow.AddMinutes(-1), false), ct);
         Assert.Equal(0, Assert.Single(await admin.Metrics(tenant, site, ct, node, other), m => m.PlatformCode == "ernie").PlannedChecks);
         var progress = Assert.Single((await runs.GetChecksAsync(tenant, created.RunId, null, 10, null, ct)).Items).WebProgress!;

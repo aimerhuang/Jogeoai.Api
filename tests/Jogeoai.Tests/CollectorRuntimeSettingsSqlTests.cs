@@ -375,6 +375,8 @@ public sealed class CollectorRuntimeSettingsSqlTests
         var runs = new DomesticCollectorStore(database, queue);
         var nodeStore = new AndroidWebNodeStore(database, queue);
         var admin = new AndroidWebAdminStore(database, queue);
+        // 迁移 070 之后按品牌登记绑定、配置单机验收路由和提交验收只在旧口径（共享绑定开关关闭）下可用；本用例用旧口径布置存量绑定。
+        var legacyAdmin = new AndroidWebAdminStore(database, Options.Create(new AndroidWebQueueOptions { SharedBindings = new() { Enabled = false } }));
         var ct = CancellationToken.None;
         var pool = new AppLeaseSqlTests.Pool(cs);
         var tenant = await SeedTenantAsync(cs);
@@ -392,12 +394,12 @@ public sealed class CollectorRuntimeSettingsSqlTests
                 INSERT INTO collector_session_profiles(id,tenant_id,platform_code,region,label,created_at,updated_at)
                 VALUES(UUID_TO_BIN(@account),UUID_TO_BIN(@tenant),@platform,'cn','qa-runtime',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 """, ("@node", node), ("@tenant", tenant.ToString()), ("@account", account.ToString()), ("@platform", platform));
-            var binding = (await admin.SaveBinding(tenant, site, platform, new(node, device, "com.android.browser", account,
+            var binding = (await legacyAdmin.SaveBinding(tenant, site, platform, new(node, device, "com.android.browser", account,
                 "test-v1", DateTimeOffset.UtcNow.AddMinutes(-1), true), ct)).BindingId;
             AndroidWebProbe Probe(int secondsAgo) => new(binding, device, "com.android.browser", "9", platform, "test-v1",
                 DateTimeOffset.UtcNow.AddSeconds(-secondsAgo), "ready");
             Assert.Equal("accepted", await nodeStore.ProbeAsync(node, Probe(0), ct));
-            await admin.ConfigureRoute(tenant, site, platform, new("qualification", [device]), ct);
+            await legacyAdmin.ConfigureRoute(tenant, site, platform, new("qualification", [device]), ct);
             var run = await runs.CreateRunAsync(new(tenant, site, [prompt.PromptId], [new(platform, $"{platform}.consumer_web")],
                 Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
             // The admin list reports 'ready' only for a qualified binding; qualification itself is not what this case is about.
@@ -426,7 +428,7 @@ public sealed class CollectorRuntimeSettingsSqlTests
                 var wait = Assert.Single((await runs.GetChecksAsync(tenant, run.RunId, null, 10, null, ct)).Items).WebProgress!.WaitReason;
                 var state = Assert.Single(await admin.Bindings(tenant, site, ct), b => b.BindingId == binding).State;
                 var qualify = (await Assert.ThrowsAsync<CollectorStoreException>(() =>
-                    admin.Qualify(tenant, site, binding, new(Guid.NewGuid(), Guid.NewGuid()), ct))).Code;
+                    legacyAdmin.Qualify(tenant, site, binding, new(Guid.NewGuid(), Guid.NewGuid()), ct))).Code;
                 return (slot, availability.AvailableBindings, availability.QueueReason, wait, state, qualify);
             }
             Task<AndroidWebLease?> LeaseAsync() => nodeStore.LeaseAsync(node, new(binding, device), ct);

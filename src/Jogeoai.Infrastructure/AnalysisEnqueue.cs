@@ -26,6 +26,8 @@ public static class AnalysisEnqueue
             tenantId = Guid.Parse(reader.GetString(1));
             hasState = !reader.IsDBNull(2);
         }
+        // 安卓网页自动验证题（系统租户，迁移 071）不进任何分析与统计：不登记到达、不建工作项。
+        if (tenantId == CollectorVerificationDefinition.TenantId) return;
         if (!hasState) await EnsureSiteStateAsync(connection, transaction, tenantId, siteId, cancellationToken);
         await using var command = new MySqlCommand("""
             INSERT IGNORE INTO analytics_check_arrivals (check_id, tenant_id, site_id, captured_at, arrived_at)

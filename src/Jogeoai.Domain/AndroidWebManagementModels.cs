@@ -1,14 +1,19 @@
 namespace Jogeoai.Domain;
 
-/// <summary>安卓网页采集的待处理事项，只对系统管理员显示。</summary>
-/// <param name="Kind">告警粒度。</param>
-/// <param name="SiteId">品牌标识，全平台熔断时为空。</param>
+/// <summary>
+/// 安卓网页采集的待处理事项，只对系统管理员显示。绑定、契约、设备类告警以终端 / 设备 / 平台标识，不带品牌（绑定可能为所有品牌共用）；
+/// 只有检查类告警（排队到期未开始）带品牌。契约不按时间过期（D13），没有契约到期类告警。
+/// </summary>
+/// <param name="Kind">告警粒度：binding（绑定会话需处理）、contract（缺少契约复核时间）、device（设备掉线）、platform（平台熔断）、check（检查排队到期）。</param>
+/// <param name="SiteId">品牌标识，只有 check 类告警有值，其余为空。</param>
 /// <param name="PlatformCode">平台代码。</param>
-/// <param name="DeviceId">涉及的设备标识。</param>
-/// <param name="Reason">稳定原因码。</param>
+/// <param name="DeviceId">涉及的设备标识，平台和检查类告警为空。</param>
+/// <param name="Reason">稳定原因码：login_required、challenge_required、contract_invalid、identity_mismatch、missing、offline_15m、circuit_open、queue_expired。</param>
 /// <param name="ReferenceId">涉及的绑定或检查。</param>
 /// <param name="Action">运营处理步骤。</param>
-public sealed record AndroidWebAlert(string Kind, Guid? SiteId, string PlatformCode, string? DeviceId, string Reason, Guid? ReferenceId, string Action);
+/// <param name="NodeId">涉及的终端标识，平台和检查类告警为空。</param>
+public sealed record AndroidWebAlert(string Kind, Guid? SiteId, string PlatformCode, string? DeviceId, string Reason, Guid? ReferenceId, string Action,
+    string? NodeId = null);
 
 /// <summary>品牌网页执行能力和本次选择的预计用时。</summary>
 /// <param name="SupportedExecutors">API 支持的网页执行方式。</param>
@@ -37,7 +42,7 @@ public sealed record AndroidWebAvailability(
 
 /// <summary>单个平台的实时可用性。</summary>
 /// <param name="PlatformCode">国内网页平台代码。</param>
-/// <param name="Mode">路由模式。</param>
+/// <param name="Mode">路由模式；迁移 070 之后没有路由行时为 on。</param>
 /// <param name="CandidateDevices">候选服务端设备标识。</param>
 /// <param name="AvailableBindings">目前可立即领取的健康绑定数。</param>
 /// <param name="QueuedChecks">该品牌等待执行的检查数。</param>
@@ -57,8 +62,8 @@ public sealed record AndroidWebPlatformAvailability(
     DateTime? EstimatedFinishUtc);
 
 /// <summary>管理员设置品牌平台的网页路由。</summary>
-/// <param name="Mode">off 关闭、qualification 单机验收、pilot 试点。</param>
-/// <param name="CandidateDevices">许可的设备标识，空值表示全部。</param>
+/// <param name="Mode">迁移 070 之后为 on（开启）或 off（关闭），pilot、qualification 当作 on；之前为 off 关闭、qualification 单机验收、pilot 试点。</param>
+/// <param name="CandidateDevices">许可的设备标识，空值表示全部；迁移 070 之后忽略。</param>
 public sealed record AndroidWebRouteRequest(
     string Mode,
     string[]? CandidateDevices);

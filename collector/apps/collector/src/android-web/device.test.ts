@@ -2,7 +2,7 @@ import type * as ChildProcess from "node:child_process";
 import type * as Fs from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { configSchema, resolveConfig } from "./contracts.ts";
-import { connectReadyDevice, IdleDeviceIdentity } from "./device.ts";
+import { connectReadyDevice, IdleDeviceIdentity, observeDevice } from "./device.ts";
 
 const commands = vi.hoisted(() =>
   vi.fn<(file: string, args: string[]) => Promise<{ stdout: string }>>(),
@@ -20,9 +20,12 @@ vi.mock("node:child_process", async (original) => ({
     },
   ),
 }));
+const vbox = vi.hoisted(() =>
+  vi.fn(async () => '<Machine uuid="{10000000-0000-4000-8000-000000000001}"/>'),
+);
 vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof Fs>()),
-  readFile: vi.fn(async () => '<Machine uuid="{10000000-0000-4000-8000-000000000001}"/>'),
+  readFile: vbox,
 }));
 
 const file = {
@@ -116,13 +119,14 @@ describe("opening the reviewed browser for a renewal", () => {
   });
 
   it("rejects another process's socket and removes its own forward on a CDP failure", async () => {
+    // Neither is a contract that no longer fits: the page could not be read this time.
     adb.mockResolvedValueOnce("456");
-    await expect(connectReadyDevice(identity, device)).rejects.toThrow("contract_invalid");
+    await expect(connectReadyDevice(identity, device)).rejects.toThrow("page_unreadable");
     expect(adb.mock.calls).toEqual([pid, sockets]);
     expect(connect).not.toHaveBeenCalled();
     adb.mockClear();
     connect.mockRejectedValueOnce(new Error("fixture disconnected"));
-    await expect(connectReadyDevice(identity, device)).rejects.toThrow("contract_invalid");
+    await expect(connectReadyDevice(identity, device)).rejects.toThrow("page_unreadable");
     expect(adb.mock.calls).toEqual([pid, sockets, forward, remove]);
   });
 });
@@ -136,9 +140,9 @@ it("defaults to the old behaviour and validates independent idle options", () =>
     for (const other of settings) expect(enabled[other]).toBe(other === setting);
     expect(configSchema.safeParse({ ...file, [setting]: "on" }).success).toBe(false);
   }
-  for (const interval of [0, 1.5, 121])
+  for (const interval of [0, 1.5, 301])
     expect(configSchema.safeParse({ ...file, probeIntervalSeconds: interval }).success).toBe(false);
-  for (const interval of [1, 120])
+  for (const interval of [1, 120, 300])
     expect(
       configSchema.parse({ ...file, probeIntervalSeconds: interval }).probeIntervalSeconds,
     ).toBe(interval);
@@ -241,5 +245,97 @@ describe("idle VM identity observations", () => {
     expect(cache.peek()).toBeUndefined();
     await cache.forIdle(config, device);
     expect(consoleCalls()).toBe(2);
+  });
+});
+
+describe("observing a device for the online heartbeat", () => {
+  const device = resolveConfig(configSchema.parse(file), {
+    api: "http://localhost/",
+    nodeId: "fixture",
+  }).devices[0]!;
+  // Answers by command; `undefined` makes the command fail.
+  const answer = (replies: Record<string, string | undefined>) =>
+    commands.mockImplementation(async (_file, args) => {
+      const key = args.slice(args[0] === "-s" ? 2 : 0).join(" ");
+      const reply = Object.hasOwn(replies, key) ? replies[key] : "";
+      if (reply === undefined) throw new Error("command failed");
+      return { stdout: reply };
+    });
+  const serial = "adb --index 2 --command get-serialno";
+  afterEach(() => {
+    commands.mockReset();
+    vbox.mockClear();
+  });
+
+  it("reads a ready device's Android and browser versions without touching its pages", async () => {
+    answer({
+      [serial]: "emulator-5556",
+      "get-state": "device",
+      "shell getprop sys.boot_completed": "1",
+      "shell getprop ro.build.version.release": "9",
+      "shell dumpsys package com.android.browser": "  versionName=120.0.6099\n",
+    });
+    expect(await observeDevice(file, device)).toEqual({
+      state: "ready",
+      androidVersion: "9",
+      browserVersion: "120.0.6099",
+    });
+    const run = commands.mock.calls.map(([, args]) => args.join(" "));
+    expect(run.every((line) => !/\b(?:am|input|forward)\b/u.test(line))).toBe(true);
+  });
+
+  it.each([
+    ["no emulator at the index", { [serial]: "" }, "not_running"],
+    ["a console that does not answer", { [serial]: undefined }, "adb_unavailable"],
+    [
+      "adb that does not answer",
+      { [serial]: "emulator-5556", "get-state": undefined },
+      "adb_unavailable",
+    ],
+    [
+      "Android still starting",
+      { [serial]: "emulator-5556", "get-state": "device", "shell getprop sys.boot_completed": "" },
+      "booting",
+    ],
+  ] as const)("reports %s", async (_name, replies, state) => {
+    answer(replies);
+    expect(await observeDevice(file, device)).toEqual({ state });
+  });
+
+  it("tells a missing VM from another VM at the same index", async () => {
+    vbox.mockRejectedValueOnce(new Error("ENOENT"));
+    expect(await observeDevice(file, device)).toEqual({ state: "not_running" });
+    vbox.mockResolvedValueOnce('<Machine uuid="{20000000-0000-4000-8000-000000000009}"/>');
+    expect(await observeDevice(file, device)).toEqual({ state: "ambiguous" });
+    expect(commands).not.toHaveBeenCalled();
+  });
+});
+
+describe("declaring sites in the configuration", () => {
+  const withSites = (sites: unknown) =>
+    configSchema.safeParse({ ...file, devices: [{ ...file.devices[0], sites }] });
+
+  it("accepts an account label per site, trimmed, and a device that declares none", () => {
+    const parsed = withSites([
+      { platform: "doubao", accountLabel: "  豆包-01 " },
+      { platform: "kimi" },
+    ]);
+    expect(parsed.success && parsed.data.devices[0]!.sites).toEqual([
+      { platform: "doubao", accountLabel: "豆包-01" },
+      { platform: "kimi" },
+    ]);
+    expect(withSites([]).success).toBe(true);
+  });
+
+  it.each([
+    ["the reserved auto: prefix", [{ platform: "doubao", accountLabel: " AUTO:node/ai01" }]],
+    ["a control character", [{ platform: "doubao", accountLabel: "a\u0007b" }]],
+    ["a blank label", [{ platform: "doubao", accountLabel: "   " }]],
+    ["a label over 128 characters", [{ platform: "doubao", accountLabel: "x".repeat(129) }]],
+    ["an unknown platform", [{ platform: "chatgpt" }]],
+    ["a platform declared twice", [{ platform: "kimi" }, { platform: "kimi", accountLabel: "k" }]],
+    ["an unknown member", [{ platform: "kimi", account: "k" }]],
+  ])("refuses %s", (_name, sites) => {
+    expect(withSites(sites).success).toBe(false);
   });
 });

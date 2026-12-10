@@ -10,7 +10,8 @@ public sealed class AndroidWebNodeController(IAndroidWebNodeStore store) : Contr
         catch (CollectorStoreException ex) { return AppCollectorController.ErrorResult(ex); }
     }
     /// <summary>
-    /// 列出管理员为当前节点登记的全部网页绑定，含已暂停的绑定。节点按设备标识同步，无需在宿主机手工抄录绑定、租户和品牌标识。
+    /// 列出当前节点的网页绑定，含已暂停和待批准的绑定，不含已撤回声明的绑定。节点按设备标识同步，无需在宿主机手工抄录绑定、租户和品牌标识。
+    /// 所有品牌共用的共享绑定没有 tenantId / siteId；带这两个字段的存量绑定只接原品牌的任务。
     /// 响应里的 runtime 是当前的心跳间隔与网页探测间隔，节点下一个周期起按它读取绑定和探测。
     /// </summary>
     [HttpGet("bindings"), ProducesResponseType<AndroidWebNodeBindingList>(200)]
@@ -21,10 +22,14 @@ public sealed class AndroidWebNodeController(IAndroidWebNodeStore store) : Contr
     /// 并在终端设备配额内登记或更新它声明的模拟器（配额与 App 绑定上报共用，同一设备只算一台）；超出配额的新模拟器不登记，
     /// 出现在 ignoredDevices 里，code 为 device_limit_exceeded。模拟器的在线状态只接受不早于已记录时间的观察；
     /// 心跳不改任何绑定，绑定能否派单仍由探测决定。响应带服务器时间和当前的两个间隔。
-    /// collectorBuildRevision 缺失或超过 128 个字符、devices 超过 64 条时 400 INVALID_ANDROID_WEB_REQUEST；
-    /// 缺终端或设备相关迁移时 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED；未执行迁移 068 时照常工作并返回默认间隔 60 / 120。
+    /// webProtocol 为 2 及以上时，各模拟器的 sites 是该终端网站声明的全量：服务端按设备 × 网站自动登记所有品牌共用的绑定
+    /// （账号代号、契约版本变化时清空验证；浏览器包变化时进入身份不符，等管理员确认），本次没有声明的绑定视为撤回、不再派单；
+    /// 不会改变已有绑定的暂停和批准状态。被拒绝的网站出现在 ignoredSites 里。服务端未执行迁移 070 或关闭共享绑定时忽略 sites，
+    /// 响应 webProtocol 为 1。请求体上限 256 KiB。
+    /// collectorBuildRevision 缺失或超过 128 个字符、devices 超过 64 条、某台模拟器的 sites 超过 16 条、webProtocol 不在 1–99 时
+    /// 400 INVALID_ANDROID_WEB_REQUEST；缺终端或设备相关迁移时 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED；未执行迁移 068 时照常工作并返回默认间隔 60 / 120。
     /// </summary>
-    [HttpPost("heartbeat"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AndroidWebHeartbeatResult>(200)]
+    [HttpPost("heartbeat"), RequestSizeLimit(CollectorRequestLimits.WebHeartbeat), ProducesResponseType<AndroidWebHeartbeatResult>(200)]
     public Task<IActionResult> NodeHeartbeat(AndroidWebHeartbeat request, CancellationToken ct)
         => WithNode(async node => await store.HeartbeatAsync(node, request, HttpContext.Connection.RemoteIpAddress?.ToString(), ct));
     /// <summary>提交设备和已授权站点的会话探测。</summary>

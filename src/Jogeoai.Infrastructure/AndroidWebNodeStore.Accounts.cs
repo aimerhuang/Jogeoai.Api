@@ -5,6 +5,7 @@ namespace Jogeoai.Infrastructure;
 
 public sealed partial class AndroidWebNodeStore
 {
+    // 上线前的口径（缺 070 或开关关闭）：账号在桌面账号池里。共享口径见 AndroidWebAccounts.ApplyHealthAsync。
     // Only update the affected account. The desktop and native platform circuit state are separate.
     private static async Task<DateTimeOffset?> ApplyAccountHealth(MySqlConnection c, MySqlTransaction t, Binding b, string state, CancellationToken ct)
     {

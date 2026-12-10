@@ -14,7 +14,10 @@ const shown = async (l: Locator) => await l.first().isVisible();
 const text = (l: Locator) => l.innerText({ timeout: 3000 });
 // Three blockers, then the two markers of a signed-in page in the reviewed mode. They are
 // judged in this order whether the link sends them one by one or together (`choosePageReads`).
+// A missing signed-in marker with no blocker is a page not read yet (`page_unreadable`); a
+// signed-in page without the reviewed mode no longer fits its contract.
 const BLOCKERS = ["challenge_required", "login_required", "rate_limited"];
+const MISSING_MARKER = ["page_unreadable", "contract_invalid"];
 export async function checkPage(page: Page, c: Contract) {
   if (new URL(page.url()).origin !== new URL(sites[c.platformCode]).origin)
     throw new Error("identity_mismatch");
@@ -27,7 +30,8 @@ export async function checkPage(page: Page, c: Contract) {
   );
   for (const [index, read] of reads.entries()) {
     const blocker = BLOCKERS[index];
-    if ((await read()) === (blocker !== undefined)) throw new Error(blocker ?? "contract_invalid");
+    if ((await read()) === (blocker !== undefined))
+      throw new Error(blocker ?? MISSING_MARKER[index - BLOCKERS.length]!);
   }
 }
 export async function waitForReadyPage(page: Page, c: Contract, timeout = 8000) {
@@ -41,7 +45,7 @@ export async function waitForReadyPage(page: Page, c: Contract, timeout = 8000) 
       // several seconds before its authenticated account controls finish hydrating.
       if (
         !(error instanceof Error) ||
-        error.message !== "contract_invalid" ||
+        !MISSING_MARKER.includes(error.message) ||
         Date.now() >= deadline
       )
         throw error;

@@ -315,7 +315,7 @@ public static class AppDailyReportRules
         {
             text.AppendLine().AppendLine("十、安卓网页采集待办");
             foreach (var item in alerts.AndroidWebAlerts)
-                text.Append("  - ").Append(item.PlatformCode).Append(" / ").Append(item.DeviceId ?? item.Kind)
+                text.Append("  - ").Append(item.PlatformCode).Append(" / ").Append(item.NodeId is null ? "" : item.NodeId + " / ").Append(item.DeviceId ?? item.Kind)
                     .Append(" / ").Append(item.Reason).Append("　").AppendLine(item.Action);
         }
         var body = text.ToString();

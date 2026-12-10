@@ -5,6 +5,8 @@ import { WebApi, WebApiError } from "./api.ts";
 import { configSchema, resolveConfig, type NodeBinding } from "./contracts.ts";
 import type { State } from "./journal.ts";
 import { bindingSync, dueBindings } from "./node.ts";
+import { RuntimeIntervals } from "../runtime-intervals.ts";
+import { WebRuntime } from "./heartbeat.ts";
 
 const declared = {
   bindingId: randomUUID(),
@@ -44,6 +46,14 @@ const remote = (deviceId: string, platformCode: string, enabled = true): NodeBin
   platformCode,
   enabled,
 });
+
+// A binding all brands share: no tenant and brand.
+const sharedRemote = (deviceId: string, platformCode: string): NodeBinding => {
+  const binding = remote(deviceId, platformCode);
+  delete binding.tenantId;
+  delete binding.siteId;
+  return binding;
+};
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -87,13 +97,15 @@ it("gives a device without declared bindings the ones registered for it", async 
   const kimi = remote("ai03", "kimi"),
     paused = remote("ai03", "qwen", false);
   const bindings = vi.fn(() =>
-    Promise.resolve([
-      kimi,
-      paused,
-      remote("ai03", "future_platform"),
-      remote("ai04", "kimi"),
-      remote("ai09", "kimi"),
-    ]),
+    Promise.resolve({
+      bindings: [
+        kimi,
+        paused,
+        remote("ai03", "future_platform"),
+        remote("ai04", "kimi"),
+        remote("ai09", "kimi"),
+      ],
+    }),
   );
   const sync = bindingSync(config, { bindings });
   await Promise.all([sync(), sync()]);
@@ -133,10 +145,10 @@ it("keeps the last bindings while the control plane cannot be read, and asks aga
   const config = resolveConfig(configSchema.parse(fileConfig), identity);
   const kimi = remote("ai03", "kimi");
   const bindings = vi
-    .fn<() => Promise<NodeBinding[]>>()
-    .mockResolvedValueOnce([kimi])
+    .fn<() => Promise<{ bindings: NodeBinding[] }>>()
+    .mockResolvedValueOnce({ bindings: [kimi] })
     .mockRejectedValueOnce(new WebApiError(401))
-    .mockResolvedValueOnce([]);
+    .mockResolvedValueOnce({ bindings: [] });
   const sync = bindingSync(config, { bindings });
   await sync();
   vi.advanceTimersByTime(60_000);
@@ -158,7 +170,7 @@ it("never asks when every device declares its bindings", async () => {
     configSchema.parse({ ...fileConfig, devices: [fileConfig.devices[1]] }),
     identity,
   );
-  const bindings = vi.fn(() => Promise.resolve([]));
+  const bindings = vi.fn(() => Promise.resolve({ bindings: [] }));
   await bindingSync(config, { bindings })();
   expect(bindings).not.toHaveBeenCalled();
 });
@@ -198,7 +210,7 @@ it("reads the node's bindings with its token and reports an API without the rout
     .mockRejectedValueOnce(new Error("offline"));
   vi.stubGlobal("fetch", request);
   const api = new WebApi(config, "synthetic-token");
-  expect(await api.bindings()).toEqual([kimi]);
+  expect(await api.bindings()).toEqual({ bindings: [kimi] });
   const [url, init] = request.mock.calls[0]!;
   expect(String(url)).toBe("https://collector.example.org/internal/collector/android-web/bindings");
   expect(init).toMatchObject({
@@ -208,4 +220,63 @@ it("reads the node's bindings with its token and reports an API without the rout
   expect(init!.method).toBeUndefined();
   await expect(api.bindings()).rejects.toMatchObject({ status: 404, retryable: false });
   await expect(api.bindings()).rejects.toMatchObject({ status: undefined, retryable: true });
+});
+
+it("takes a shared binding without a brand and re-reads at the heartbeat interval it is handed", async () => {
+  const config = resolveConfig(configSchema.parse(fileConfig), identity);
+  const shared = sharedRemote("ai03", "doubao");
+  const log: Record<string, unknown>[] = [];
+  const runtime = new WebRuntime(new RuntimeIntervals((line) => log.push(line)));
+  const bindings = vi
+    .fn<() => Promise<{ bindings: NodeBinding[]; runtime?: unknown }>>()
+    .mockResolvedValue({
+      bindings: [shared],
+      runtime: { heartbeatIntervalSeconds: 30, webProbeIntervalSeconds: 240 },
+    });
+  const sync = bindingSync(config, { bindings }, runtime);
+  await sync();
+  expect(config.devices[0]!.bindings).toEqual([
+    {
+      bindingId: shared.bindingId,
+      platformCode: "doubao",
+      contract: join("contracts", "doubao.json"),
+      enabled: true,
+    },
+  ]);
+  expect([runtime.intervals.heartbeatMs, runtime.intervals.webProbeMs]).toEqual([30_000, 240_000]);
+  vi.advanceTimersByTime(29_999);
+  await sync();
+  expect(bindings).toHaveBeenCalledTimes(1);
+  vi.advanceTimersByTime(1);
+  await sync();
+  expect(bindings).toHaveBeenCalledTimes(2);
+  // An API that leaves runtime out keeps the interval last handed out.
+  bindings.mockResolvedValue({ bindings: [shared] });
+  vi.advanceTimersByTime(30_000);
+  await sync();
+  vi.advanceTimersByTime(30_000);
+  await sync();
+  expect(bindings).toHaveBeenCalledTimes(4);
+  expect(log.filter((line) => line.event === "collector_runtime_changed")).toHaveLength(2);
+});
+
+it("reads a binding list without tenant and brand and with the intervals", async () => {
+  const config = resolveConfig(configSchema.parse(fileConfig), identity);
+  const shared = sharedRemote("ai03", "kimi");
+  const runtime = { heartbeatIntervalSeconds: 45, webProbeIntervalSeconds: 120 };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn<typeof fetch>().mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          bindings: [{ ...shared, browserPackage: "com.android.browser", contractVersion: "k" }],
+          runtime,
+        }),
+      ),
+    ),
+  );
+  expect(await new WebApi(config, "synthetic-token").bindings()).toEqual({
+    bindings: [shared],
+    runtime,
+  });
 });

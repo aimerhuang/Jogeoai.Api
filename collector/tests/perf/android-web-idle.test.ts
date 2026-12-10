@@ -1,9 +1,12 @@
-// Per-VM idle cost through serve(), including its normal poll interval and cleanup.
+// Per-VM idle cost through serve(), including its normal poll interval and cleanup. The fake
+// control plane predates the online heartbeat (404), so serve() behaves as before that route
+// existed; the heartbeat itself is covered by apps/collector/src/android-web/heartbeat.test.ts.
 // node node_modules/vitest/vitest.mjs run tests/perf/android-web-idle.test.ts
 import type * as ChildProcess from "node:child_process";
 import type * as Fs from "node:fs/promises";
 import { basename } from "node:path";
 import type * as Timers from "node:timers/promises";
+import type * as Devices from "../../apps/collector/src/android-web/device.ts";
 import { afterEach, expect, it, vi } from "vitest";
 import { hash, sites, type Config } from "../../apps/collector/src/android-web/contracts.ts";
 import { LocalDiagnostics } from "../../apps/collector/src/android-web/diagnostics.ts";
@@ -17,6 +20,7 @@ const fake = vi.hoisted(() => ({
   connect: vi.fn(),
   lock: vi.fn<(name: string) => Promise<() => Promise<void>>>(),
   watch: vi.fn(),
+  observe: vi.fn(),
 }));
 vi.mock("node:child_process", async (original) => ({
   ...(await original<typeof ChildProcess>()),
@@ -38,6 +42,11 @@ vi.mock("node:timers/promises", async (original) => ({
   setTimeout: fake.wait,
 }));
 vi.mock("playwright", () => ({ chromium: { connectOverCDP: fake.connect } }));
+// The heartbeat's device observation is not part of a binding visit.
+vi.mock("../../apps/collector/src/android-web/device.ts", async (original) => ({
+  ...(await original<typeof Devices>()),
+  observeDevice: fake.observe,
+}));
 vi.mock("../../apps/collector/src/device-foreground.ts", () => ({ lockDevice: fake.lock }));
 vi.mock("../../apps/collector/src/android-web/transport-watch.ts", () => ({
   watchAdbTransports: fake.watch,
@@ -167,6 +176,8 @@ async function simulate({
   vi.spyOn(LocalDiagnostics.prototype, "expire").mockResolvedValue(undefined);
   vi.spyOn(Journal.prototype, "recordTimes").mockResolvedValue(undefined);
   const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fake.observe.mockResolvedValue({ state: "ready" });
+  let heartbeats = 0;
   fake.read.mockImplementation(async (path) => {
     if (basename(path) === "leidian.vbox") return `<Machine uuid="{${instanceUuid}}"/>`;
     const binding = bindings.find((b) => b.contract === basename(path));
@@ -281,6 +292,10 @@ async function simulate({
   vi.stubGlobal("fetch", async (url: URL, init: RequestInit) => {
     const route = url.pathname.split("/").at(-1);
     let response;
+    if (route === "heartbeat") {
+      heartbeats++;
+      return new Response("", { status: 404 });
+    }
     if (route === "bindings") {
       count("bindingSyncs");
       response = {
@@ -348,6 +363,8 @@ async function simulate({
     return Response.json(response);
   });
   await serve(config, "synthetic", Buffer.alloc(32), stop.signal);
+  // Tried once at start; an API without the route is not asked again before a restart.
+  expect(heartbeats).toBe(1);
   if (queued) {
     expect(claimed).toBeDefined();
     expect(finished).toBe(true);

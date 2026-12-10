@@ -18,6 +18,7 @@ import {
 import { checkBindings, type LoginProbe } from "./app-channel/check.ts";
 import { systemCommandRunner, type CommandRunner } from "./app-channel/command.ts";
 import { ContractSource } from "./app-channel/contract.ts";
+import { activationRuntime } from "./runtime-intervals.ts";
 import { AppControlPlaneClient } from "./app-channel/control-plane.ts";
 import { DeviceInspector } from "./app-channel/devices.ts";
 import type { DriverProvider } from "./app-channel/driver.ts";
@@ -120,6 +121,7 @@ export async function runAppCollect(options: AppCollectOptions): Promise<number>
           name: response.name,
           maxDevices: response.maxDevices,
           ...(response.switched ? { switchedTerminal: true } : {}),
+          runtime: activationRuntime(response.runtime, log),
         });
         if (identityOverrideSet(env)) log(environmentOverride);
         const skew = (options.now?.() ?? new Date()).getTime() - Date.parse(response.serverTime);

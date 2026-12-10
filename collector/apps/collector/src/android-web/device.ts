@@ -59,6 +59,54 @@ export async function identify(c: Pick<Config, "vmRoot" | "ldconsole" | "adb">, 
 }
 export type Identity = Awaited<ReturnType<typeof identify>>;
 
+// The online heartbeat's view of a device, in the App channel's states. Read-only: it never takes
+// the foreground lock, starts an app or touches a page, so it runs beside the device's own loop.
+export type DeviceObservation = {
+  state: "ready" | "booting" | "not_running" | "ambiguous" | "adb_unavailable";
+  androidVersion?: string;
+  browserVersion?: string;
+};
+export async function observeDevice(
+  c: Pick<Config, "vmRoot" | "ldconsole" | "adb">,
+  d: Pick<Device, "index" | "instanceUuid" | "browserPackage">,
+): Promise<DeviceObservation> {
+  const idx = String(d.index);
+  let uuid: string | undefined;
+  try {
+    const xml = await readFile(join(c.vmRoot, "leidian" + idx, "leidian.vbox"), "utf8");
+    uuid = xml.match(/<Machine\b[^>]*>/u)?.[0].match(/\buuid="\{([a-f0-9-]+)\}"/iu)?.[1];
+  } catch {
+    return { state: "not_running" };
+  }
+  // Another VM now sits at this index: the declared device cannot be told apart.
+  if (uuid?.toLowerCase() !== d.instanceUuid.toLowerCase()) return { state: "ambiguous" };
+  let serial: string;
+  try {
+    serial = await run(c.ldconsole, ["adb", "--index", idx, "--command", "get-serialno"]);
+  } catch {
+    return { state: "adb_unavailable" };
+  }
+  if (!/^emulator-\d{4,5}$/u.test(serial)) return { state: "not_running" };
+  const adb = (...args: string[]) => run(c.adb, ["-s", serial, ...args]);
+  const state = await adb("get-state").catch(() => undefined);
+  if (state === undefined) return { state: "adb_unavailable" };
+  if (
+    state !== "device" ||
+    (await adb("shell", "getprop", "sys.boot_completed").catch(() => "")) !== "1"
+  )
+    return { state: "booting" };
+  const [android, pkg] = await Promise.all([
+    adb("shell", "getprop", "ro.build.version.release").catch(() => ""),
+    adb("shell", "dumpsys", "package", d.browserPackage).catch(() => ""),
+  ]);
+  const browserVersion = pkg.match(/^\s*versionName=(\S+)\s*$/mu)?.[1];
+  return {
+    state: "ready",
+    ...(android && android.length <= 32 ? { androidVersion: android } : {}),
+    ...(browserVersion && browserVersion.length <= 128 ? { browserVersion } : {}),
+  };
+}
+
 // Owned by one device loop. Idle polling needs only a previously observed transport for its
 // lock. Renewals and claimed tasks call fresh() to verify the VM, serial and installed browser.
 export class IdleDeviceIdentity {
@@ -161,7 +209,8 @@ async function connectBrowserProcess(id: Identity, pid: string) {
       .split(/\r?\n/u)
       .some((l) => l.endsWith(" @" + socket))
   )
-    throw new Error("contract_invalid");
+    // The page could not be read this time; that is not a contract that no longer fits.
+    throw new Error("page_unreadable");
   const port = await id.adb("forward", "tcp:0", "localabstract:" + socket);
   if (!/^\d{1,5}$/u.test(port)) throw new Error("device_offline");
   let browser: Browser | undefined;
@@ -178,11 +227,11 @@ async function connectBrowserProcess(id: Identity, pid: string) {
       timeout: 5000,
     });
     const context = browser.contexts()[0];
-    if (!context) throw new Error("contract_invalid");
+    if (!context) throw new Error("page_unreadable");
     return { context, close };
   } catch {
     await close();
-    throw new Error("contract_invalid");
+    throw new Error("page_unreadable");
   }
 }
 export async function ownedTarget(page: Page) {

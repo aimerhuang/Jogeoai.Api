@@ -70,6 +70,38 @@ public sealed class AndroidWebForecastTests
             AndroidWebRouting.Plan(f, s, ["ernie"], 1, new())).Code);
     }
 
+    /// <summary>
+    /// 共享口径（迁移 070）：没有路由行视为开启、只有 off 拒绝；共享槽位服务所有品牌，存量槽位只服务原品牌；
+    /// 正式任务只派给已验证的槽位，存量槽位在单机验收路由下未验收也可用（与上线前相同）。
+    /// </summary>
+    [Fact]
+    public void SharedSlotsServeEveryBrandAndMissingRouteIsOn()
+    {
+        var f = new AndroidWebForecast(Now, new()) { DefaultRoute = AndroidWebRouting.On };
+        var (own, other) = (Guid.NewGuid(), Guid.NewGuid());
+        var account = Guid.NewGuid();
+        f.Accounts[account] = new(0, 100, 100, false);
+        foreach (var code in AndroidWebRouting.Codes) f.Gates[code] = new(0, int.MaxValue, 100, true);
+        foreach (var device in new[] { "shared", "legacy", "legacy-new", "shared-new" }) f.Devices[("node", device)] = Now;
+        f.Slots.Add(new(null, "kimi", "node", "shared", account, true, true, "ready", Shared: true));
+        f.Slots.Add(new(own, "kimi", "node", "legacy", account, true, true, "ready"));
+        f.Slots.Add(new(own, "kimi", "node", "legacy-new", account, false, true, "ready"));
+        f.Slots.Add(new(null, "kimi", "node", "shared-new", account, false, true, "ready", Shared: true));
+
+        Assert.Equal("on", f.Route(other, "kimi").Mode);
+        string[] Devices(Guid site, AndroidWebPilot route) => f.Eligible(site, "kimi", route, null).Select(s => s.Device).Order().ToArray();
+        Assert.Equal(["legacy", "shared"], Devices(own, f.Route(own, "kimi")));
+        Assert.Equal(["shared"], Devices(other, f.Route(other, "kimi")));
+        Assert.Equal(["legacy", "legacy-new", "shared"], Devices(own, new("qualification", null, null)));
+        Assert.Single(AndroidWebRouting.Plan(f, other, ["kimi"], 1, new())["kimi"]);
+
+        f.Routes[(other, "kimi")] = AndroidWebRouting.Off;
+        Assert.Equal("WEB_ANDROID_ROUTE_UNAVAILABLE", Assert.Throws<CollectorStoreException>(() =>
+            AndroidWebRouting.Plan(f, other, ["kimi"], 1, new())).Code);
+        Assert.Equal("route_off", f.WaitReason(other, "kimi", null));
+        Assert.Single(AndroidWebRouting.Plan(f, own, ["kimi"], 1, new())["kimi"]);
+    }
+
     private static (AndroidWebForecast, Guid) Pool(int n)
     {
         var site = Guid.NewGuid();

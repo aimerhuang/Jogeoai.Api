@@ -4,10 +4,12 @@ import { readFile } from "node:fs/promises";
 import type * as Fs from "node:fs/promises";
 import { WebApi } from "./api.ts";
 import type { Binding, Config, Device, Lease } from "./contracts.ts";
-import { identify } from "./device.ts";
+import { connectDevice, identify } from "./device.ts";
 import type * as Devices from "./device.ts";
 import { Journal } from "./journal.ts";
 import { bindingStep } from "./node.ts";
+import { RuntimeIntervals } from "../runtime-intervals.ts";
+import { WebRuntime } from "./heartbeat.ts";
 
 vi.mock("node:fs/promises", async (original) => ({
   ...(await original<typeof Fs>()),
@@ -16,6 +18,8 @@ vi.mock("node:fs/promises", async (original) => ({
 vi.mock("./device.ts", async (original) => ({
   ...(await original<typeof Devices>()),
   identify: vi.fn(),
+  startBrowserIfStopped: vi.fn(),
+  connectDevice: vi.fn(),
 }));
 
 const binding: Binding = {
@@ -118,8 +122,8 @@ describe("binding failure probes", () => {
       runId: randomUUID(),
       promptId: randomUUID(),
       promptVersionId: randomUUID(),
-      tenantId: binding.tenantId,
-      siteId: binding.siteId,
+      tenantId: binding.tenantId!,
+      siteId: binding.siteId!,
       bindingId: binding.bindingId,
       deviceId: device.deviceId,
       browserPackage: device.browserPackage,
@@ -165,6 +169,34 @@ describe("binding failure probes", () => {
       "contract_invalid",
     );
   });
+
+  it.each([
+    [undefined, "contract_invalid"],
+    [1, "contract_invalid"],
+    [2, "page_unreadable"],
+  ])(
+    "reports a page it could not read to an API of web protocol %s as %s",
+    async (protocol, state) => {
+      const runtime = new WebRuntime(new RuntimeIntervals(() => {}));
+      runtime.protocol = protocol;
+      vi.mocked(identify).mockResolvedValue({
+        serial: "emulator-" + (40000 + Math.floor(Math.random() * 9999)),
+        version: "9",
+        adb: vi.fn(),
+      });
+      vi.mocked(readFile).mockResolvedValue(contract);
+      vi.mocked(connectDevice).mockRejectedValue(new Error("page_unreadable"));
+      await expect(
+        bindingStep(
+          { api, journal, config, runtime },
+          device,
+          binding,
+          new AbortController().signal,
+        ),
+      ).rejects.toThrow("page_unreadable");
+      expect(api.probe).toHaveBeenCalledExactlyOnceWith(device, binding, "9", revision, state);
+    },
+  );
 
   it("preserves an unclassified local error without reporting physical or binding health", async () => {
     vi.mocked(identify).mockRejectedValue(new Error("local file permission error"));

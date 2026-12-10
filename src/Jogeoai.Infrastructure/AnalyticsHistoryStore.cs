@@ -41,6 +41,7 @@ public sealed class AnalyticsHistoryStore(MySqlDatabase database)
 
     /// <summary>
     /// 流式盘点指定的左闭右开 UTC 窗口。采集时间缺失的记录按创建时间定位，归日标记为空。
+    /// 不带租户时盘点全部租户，但不含安卓网页验证题的系统租户（<see cref="CollectorVerificationDefinition.TenantId"/>）；显式指定该租户时照常盘点。
     /// 按 (COALESCE(captured_at, created_at), id) 键集分段读取，每段一条带 LIMIT 的语句，避免大窗口单语句超时。
     /// </summary>
     public async IAsyncEnumerable<AnalyticsHistoryRow> AuditAsync(Guid? tenantId, Guid? siteId, DateTimeOffset from,
@@ -109,7 +110,9 @@ public sealed class AnalyticsHistoryStore(MySqlDatabase database)
             {CollectorEvidenceRecovery.AcceptedJoin}
             WHERE c.status='succeeded' AND ((c.captured_at>=@from AND c.captured_at<@to)
                     OR (c.captured_at IS NULL AND c.created_at>=@from AND c.created_at<@to))
-              {(tenantId.HasValue ? "AND c.tenant_id=UUID_TO_BIN(@tenant)" : "")}
+              {(tenantId.HasValue ? "AND c.tenant_id=UUID_TO_BIN(@tenant)"
+                  // 不带租户的全局盘点不扫描安卓网页验证题的系统租户（迁移 071）：验证题按设计不登记到达和分析，计入会被误报为缺到达。
+                  : "AND c.tenant_id<>UUID_TO_BIN(@verificationTenant)")}
               {(siteId.HasValue ? "AND c.site_id=UUID_TO_BIN(@site)" : "")}
               {(cursor is null ? "" : """
                 AND (COALESCE(c.captured_at, c.created_at) > @cursorAt
@@ -128,6 +131,7 @@ public sealed class AnalyticsHistoryStore(MySqlDatabase database)
             command.Parameters.AddWithValue("@cursorId", cursor.CheckId.ToString());
         }
         if (tenantId.HasValue) command.Parameters.AddWithValue("@tenant", tenantId.Value.ToString());
+        else command.Parameters.AddWithValue("@verificationTenant", CollectorVerificationDefinition.TenantId.ToString());
         if (siteId.HasValue) command.Parameters.AddWithValue("@site", siteId.Value.ToString());
         command.CommandTimeout = 300;
         var rows = new List<SegmentRow>();

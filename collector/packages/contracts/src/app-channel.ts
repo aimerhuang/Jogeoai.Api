@@ -45,6 +45,11 @@ export const appBindingHealthSchema = z.enum([
 ]);
 export type AppBindingHealth = z.infer<typeof appBindingHealthSchema>;
 
+// The control plane's current heartbeat and web-probe intervals, last member of the activation,
+// binding-report and web responses. Its values are checked by the collector, which ignores one out
+// of range instead of refusing the whole response.
+export const collectorRuntimeSchema = z.unknown().optional();
+
 // Terminal activation is anonymous. The installation identity is retained across retries.
 export const appActivationRequestSchema = z
   .object({
@@ -60,6 +65,7 @@ export const appActivationResponseSchema = z.object({
   token: z.string().regex(/^[A-Za-z0-9_-]{43}$/u),
   maxDevices: z.number().int().nonnegative(),
   serverTime: instant,
+  runtime: collectorRuntimeSchema,
 });
 
 // ---- §9.2 POST bindings/report
@@ -99,6 +105,8 @@ export const appBindingReportRequestSchema = z
       .object({
         runId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u),
         uptimeSeconds: z.number().int().min(0).max(31_536_000),
+        // The heartbeat interval this node uses (`runtime.heartbeatIntervalSeconds`).
+        heartbeatIntervalSeconds: z.number().int().min(1).max(86_400).optional(),
       })
       .strict()
       .optional(),
@@ -141,6 +149,7 @@ export const appBindingReportResponseSchema = z.object({
   ignoredDevices: z
     .array(z.object({ deviceId: z.string().nullable(), code: z.string() }))
     .optional(),
+  runtime: collectorRuntimeSchema,
 });
 
 // ---- §9.3 POST leases

@@ -210,6 +210,23 @@ it("checks device, scope, prompt snapshot, contract age and lease duration", () 
     "contract_invalid",
   );
 });
+it("lets a binding all brands share take any brand's task, and checks everything else as before", () => {
+  const shared = { bindingId: b.bindingId, platformCode: b.platformCode, contract: b.contract };
+  const t = task();
+  for (const brand of [{}, { tenantId: randomUUID(), siteId: randomUUID() }])
+    verifyLease({ ...t, ...brand }, d, shared, c);
+  for (const diff of [
+    { bindingId: randomUUID() },
+    { deviceId: "another" },
+    { browserPackage: "com.example.other" },
+    { platformCode: "qwen" as const },
+    { promptText: "changed" },
+    { contractVersion: "another-review" },
+  ])
+    expect(() => verifyLease({ ...t, ...diff }, d, shared, c)).toThrow("lease_mismatch");
+  // A binding that still names its brand keeps taking only that brand's tasks.
+  expect(() => verifyLease({ ...t, tenantId: randomUUID() }, d, b, c)).toThrow("lease_mismatch");
+});
 it("retains pending evidence on transport failure, then archives the same ciphertext after confirmed review", async () => {
   const s = state();
   s.answer = testAnswer;

@@ -39,8 +39,12 @@ internal sealed class AndroidWebQuota(int minimumInterval, int hourlyCap, int da
     }
 }
 
-internal sealed record AndroidWebSlot(Guid SiteId, string Platform, string Node, string Device, Guid Account, bool Qualified,
-    bool Healthy, string Reason);
+/// <summary>
+/// 一条绑定的派单槽位。<paramref name="SiteId"/> 是绑定的原品牌，终端上报的共享绑定为空；
+/// <paramref name="Shared"/> 为真时所有品牌可用（迁移 070），为假时只服务原品牌。
+/// </summary>
+internal sealed record AndroidWebSlot(Guid? SiteId, string Platform, string Node, string Device, Guid Account, bool Qualified,
+    bool Healthy, string Reason, bool Shared = false);
 internal sealed record AndroidWebPilot(string Mode, string? CandidatesJson, IReadOnlySet<string>? Candidates);
 internal sealed record AndroidWebQueued(Guid Site, string Platform, IReadOnlySet<string>? Candidates, DateTime Deadline);
 internal sealed class AndroidWebForecast(DateTime now, AndroidWebQueueOptions options)
@@ -55,14 +59,27 @@ internal sealed class AndroidWebForecast(DateTime now, AndroidWebQueueOptions op
     internal List<AndroidWebQueued> Queue { get; } = [];
     internal HashSet<string> Paused { get; } = [];
 
+    /// <summary>
+    /// 没有路由行时使用的路由。共享口径（迁移 070）为开启，上线前的口径为关闭；内存中构造的快照默认关闭。
+    /// </summary>
+    internal AndroidWebPilot DefaultRoute { get; set; } = AndroidWebRouting.Off;
+
+    /// <summary>品牌 × 平台的路由；没有路由行时取 <see cref="DefaultRoute"/>。</summary>
+    internal AndroidWebPilot Route(Guid site, string code) => Routes.GetValueOrDefault((site, code), DefaultRoute);
+
+    /// <summary>
+    /// 可为该品牌派单的槽位。已验收的槽位都可用；存量（非共享）槽位在单机验收路由下未验收也可用，与上线前相同。
+    /// 非共享槽位只服务原品牌，共享槽位服务所有品牌。
+    /// </summary>
     internal IEnumerable<AndroidWebSlot> Eligible(Guid site, string code, AndroidWebPilot route, IReadOnlySet<string>? candidates)
-        => Slots.Where(s => s.SiteId == site && s.Platform == code && s.Healthy && !Paused.Contains(code) &&
-            (route.Mode == "qualification" || s.Qualified) && (route.Candidates?.Contains(s.Device) ?? true)
+        => Slots.Where(s => (s.Shared || s.SiteId == site) && s.Platform == code && s.Healthy && !Paused.Contains(code) &&
+            (s.Qualified || !s.Shared && route.Mode == "qualification") && (route.Candidates?.Contains(s.Device) ?? true)
             && (candidates?.Contains(s.Device) ?? true));
 
     internal string WaitReason(Guid site, string code, IReadOnlySet<string>? candidates)
     {
-        if (!Routes.TryGetValue((site, code), out var route) || route.Mode == "off") return "route_off";
+        var route = Route(site, code);
+        if (route.Mode == "off") return "route_off";
         if (Paused.Contains(code)) return "platform_paused";
         var slots = Eligible(site, code, route, candidates).ToArray();
         if (slots.Length == 0) return "binding_unavailable";

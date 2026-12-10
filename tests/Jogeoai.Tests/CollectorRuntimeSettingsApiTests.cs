@@ -158,7 +158,8 @@ public sealed class CollectorRuntimeSettingsApiTests
         var beat = Assert.IsType<OkObjectResult>(await controller.NodeHeartbeat(request, default));
         Assert.Equal(("mac-1", request, "192.0.2.68"), proxy.LastHeartbeat);
         Assert.Equal("""{"serverTime":"2026-12-09T01:02:03.456Z","runtime":""" + RuntimeJson
-            + ""","ignoredDevices":[{"deviceId":"emulator-5558","code":"device_limit_exceeded"}]}""", JsonSerializer.Serialize(beat.Value, Json));
+            + ""","ignoredDevices":[{"deviceId":"emulator-5558","code":"device_limit_exceeded"}],"webProtocol":1,"ignoredSites":[]}""",
+            JsonSerializer.Serialize(beat.Value, Json));
         var list = Assert.IsType<OkObjectResult>(await controller.Bindings(default));
         Assert.Equal("""{"bindings":[],"runtime":""" + RuntimeJson + "}", JsonSerializer.Serialize(list.Value, Json));
 
@@ -172,7 +173,8 @@ public sealed class CollectorRuntimeSettingsApiTests
         // Same authentication, rate limit and body limit as the other node actions of the controller.
         var action = typeof(AndroidWebNodeController).GetMethod(nameof(AndroidWebNodeController.NodeHeartbeat))!;
         Assert.Equal("heartbeat", action.GetCustomAttribute<HttpPostAttribute>()!.Template);
-        Assert.Equal(CollectorRequestLimits.SmallBody,
+        // 网站声明（迁移 070）让心跳最多带 64 台 × 16 个网站，上限是 256 KiB。
+        Assert.Equal(CollectorRequestLimits.WebHeartbeat,
             ((Microsoft.AspNetCore.Http.Metadata.IRequestSizeLimitMetadata)Assert.Single(action.GetCustomAttributes<RequestSizeLimitAttribute>())).MaxRequestBodySize);
         // The token filter and the rate limit are declared on the controller, so the action cannot opt out of either;
         // [AllowAnonymous] there only exempts it from the user-session policy.
@@ -287,6 +289,12 @@ public sealed class CollectorRuntimeSettingsApiTests
                 ("AndroidWebHeartbeatDevice", "deviceId"), ("AndroidWebHeartbeatDevice", "online"), ("AndroidWebHeartbeatDevice", "state"),
                 ("AndroidWebHeartbeatDevice", "observedAgeSeconds"), ("AndroidWebHeartbeatDevice", "androidVersion"),
                 ("AndroidWebHeartbeatResult", "serverTime"), ("AndroidWebHeartbeatResult", "runtime"), ("AndroidWebHeartbeatResult", "ignoredDevices"),
+                ("AndroidWebHeartbeat", "webProtocol"), ("AndroidWebHeartbeatDevice", "sites"),
+                ("AndroidWebHeartbeatResult", "webProtocol"), ("AndroidWebHeartbeatResult", "ignoredSites"),
+                ("AndroidWebSiteDeclaration", "platformCode"), ("AndroidWebSiteDeclaration", "accountLabel"),
+                ("AndroidWebSiteDeclaration", "browserPackage"), ("AndroidWebSiteDeclaration", "browserVersion"),
+                ("AndroidWebSiteDeclaration", "contractVersion"), ("AndroidWebSiteDeclaration", "contractReviewedAt"),
+                ("AndroidWebIgnoredSite", "deviceId"), ("AndroidWebIgnoredSite", "platformCode"), ("AndroidWebIgnoredSite", "reason"),
                 ("AppNodeView", "reportedHeartbeatSeconds"), ("AppNodeView", "reportedWebProbeSeconds"),
             })
             {
@@ -295,7 +303,8 @@ public sealed class CollectorRuntimeSettingsApiTests
                 Assert.True(HasChinese(FindDescription(description)), $"{schema}.{property} 缺少中文说明");
             }
             foreach (var schema in new[] { "CollectorRuntimeSettingsResponse", "CollectorRuntimeIntervalRange", "CollectorRuntimeSettingsUpdateRequest",
-                "CollectorRuntimeIntervals", "AndroidWebHeartbeat", "AndroidWebHeartbeatDevice", "AndroidWebHeartbeatResult" })
+                "CollectorRuntimeIntervals", "AndroidWebHeartbeat", "AndroidWebHeartbeatDevice", "AndroidWebHeartbeatResult",
+                "AndroidWebSiteDeclaration", "AndroidWebIgnoredSite" })
                 Assert.True(HasChinese(schemas.GetProperty(schema).GetProperty("description").GetString()), $"{schema} 缺少中文说明");
         }
         finally { await app.StopAsync(); }

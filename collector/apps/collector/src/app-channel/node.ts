@@ -30,6 +30,7 @@ import {
 } from "./evidence.ts";
 import { AppChannelError, AppSetupError, type AppFailureCode } from "./failure.ts";
 import { realSleep, shanghaiDay, type Sleep } from "./time.ts";
+import { RuntimeIntervals } from "../runtime-intervals.ts";
 
 // Control-plane mode (`serve`, task 11-16-app-collector-control-plane design §4–§7): a resident
 // node that reports its bindings, leases App-channel tasks from the Jogeoai control plane, runs
@@ -63,7 +64,11 @@ export interface NodeOptions {
   // Stop request: no new lease; the attempt in flight finishes, or is aborted after `graceMs`.
   stop: AbortSignal;
   leaseSeconds?: number;
+  // Outbox polling, and the pause after a 401 or a 429 without Retry-After. Until the control
+  // plane hands out a heartbeat interval it is also the binding-report interval.
   reportIntervalMs?: number;
+  // The binding-report interval, kept current from each report's `runtime`.
+  runtime?: RuntimeIntervals;
   devicePollIntervalMs?: number;
   unavailableBackoffMs?: number;
   graceMs?: number;
@@ -220,6 +225,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const log = options.log ?? (() => undefined);
   const newAnswerId = options.newAnswerId ?? randomUUID;
   const result: NodeResult = { leases: 0, submitted: 0, failuresReported: 0 };
+  const intervals =
+    options.runtime ?? new RuntimeIntervals(log, { heartbeatMs: settings.reportIntervalMs });
 
   // Only App platforms the control plane knows; the bindings file schema is wider.
   const enabled = options.bindings.filter(
@@ -402,7 +409,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           nodeId,
           collectorBuildRevision: options.revision,
           bindings: items,
-          terminal: { runId, uptimeSeconds: elapsedSeconds(startedAt, sentAt, 31_536_000) },
+          terminal: {
+            runId,
+            uptimeSeconds: elapsedSeconds(startedAt, sentAt, 31_536_000),
+            heartbeatIntervalSeconds: intervals.heartbeatSeconds,
+          },
           devices: [...samples].map(([deviceId, { state, observedAt }]) => ({
             deviceId,
             state,
@@ -412,6 +423,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         requestSignal,
       );
       if (authBlocked || generation !== disableGeneration) return;
+      intervals.update(response.runtime, "bindings_report");
       if (response.dispatchProtocol !== "device-v1") {
         reported = false;
         log({ event: "app_dispatch_protocol_mismatch" });
@@ -1176,8 +1188,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         continue;
       }
       sentRevision = healthRevision;
-      nextReportAt = tick + settings.reportIntervalMs;
       await reportBindings();
+      // Read after the report: an interval it changed applies to the very next cycle.
+      nextReportAt = tick + intervals.heartbeatMs;
       if (blockedUntil > tick) nextReportAt = blockedUntil;
       if (reported && requestsAllowed()) {
         reportsForOutbox++;

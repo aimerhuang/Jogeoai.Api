@@ -8,6 +8,29 @@ import {
   type Lease,
 } from "./contracts.ts";
 
+// The online heartbeat's answer. Not strict: a newer API may add members. `webProtocol` is left
+// out by an API that predates site declarations (treated as 1).
+export const heartbeatResultSchema = z.object({
+  serverTime: z.string().optional(),
+  runtime: z.unknown().optional(),
+  ignoredDevices: z
+    .array(z.object({ deviceId: z.string().nullish(), code: z.string() }))
+    .optional()
+    .catch([]),
+  webProtocol: z.number().int().optional().catch(undefined),
+  ignoredSites: z
+    .array(
+      z.object({
+        deviceId: z.string().nullish(),
+        platformCode: z.string().nullish(),
+        reason: z.string(),
+      }),
+    )
+    .optional()
+    .catch([]),
+});
+export type HeartbeatResult = z.infer<typeof heartbeatResultSchema>;
+
 export class WebApiError extends Error {
   readonly retryable: boolean;
 
@@ -67,8 +90,8 @@ export class WebApi {
       throw new WebApiError();
     }
   }
-  // The node's own bindings as registered by an administrator. An API older than this route
-  // answers 404.
+  // The node's own bindings, registered from its heartbeat or by an administrator, and the
+  // current intervals. An API older than this route answers 404.
   async bindings(signal?: AbortSignal) {
     const timeout = AbortSignal.timeout(12000);
     try {
@@ -78,12 +101,16 @@ export class WebApi {
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       if (!r.ok) throw new WebApiError(r.status);
-      return nodeBindingsSchema.parse(await r.json()).bindings;
+      return nodeBindingsSchema.parse(await r.json());
     } catch (error) {
       signal?.throwIfAborted();
       if (error instanceof WebApiError) throw error;
       throw new WebApiError();
     }
+  }
+  // The online heartbeat: sent with or without bindings. An older API answers 404.
+  async heartbeat(body: Record<string, unknown>, signal?: AbortSignal) {
+    return heartbeatResultSchema.parse(await this.post("heartbeat", body, signal));
   }
   async probe(d: Device, b: Binding, version: string, revision: string, state: string) {
     return await this.post("probe", {

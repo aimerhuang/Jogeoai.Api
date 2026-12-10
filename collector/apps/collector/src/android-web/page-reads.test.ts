@@ -227,10 +227,14 @@ describe.skipIf(!existsSync(executablePath)).each(["sequential", "together"] as 
 
     it("accepts a ready page and rejects one without its signed-in or mode marker", async () => {
       await expect(checkPage(await open(shell), contract())).resolves.toBeUndefined();
-      for (const missing of ["<span class=account>account</span>", "<span class=mode>mode</span>"])
-        await expect(checkPage(await open(shell.replace(missing, "")), contract())).rejects.toThrow(
-          "contract_invalid",
-        );
+      // No signed-in marker and no blocker: the page was not read. No mode: the contract no longer fits.
+      for (const [missing, code] of [
+        ["<span class=account>account</span>", "page_unreadable"],
+        ["<span class=mode>mode</span>", "contract_invalid"],
+      ])
+        await expect(
+          checkPage(await open(shell.replace(missing!, "")), contract()),
+        ).rejects.toThrow(code);
     });
 
     it("lets a visible blocker win over a later marker that cannot be read", async () => {

@@ -12,9 +12,20 @@ public sealed partial class AndroidWebNodeStore
     private sealed record Attempt(Guid Tenant, Guid Check, string State, bool Intent, bool Current, bool LeaseLive,
         bool Ended, bool BeforeQueueDeadline, string Phase, string Failure);
 
+    // 上线前的口径要求任务在绑定的原租户和原品牌内、尝试的账号等于绑定当前账号；
+    // 共享口径（迁移 070，design 第 6.2 节）改为「任务当前租给这条绑定」：只按尝试记录的绑定、终端和设备判断，任务可以属于任何品牌。
     private static async Task<Attempt> OwnedAttempt(MySqlConnection c, MySqlTransaction t, Binding b, Guid task, int version, CancellationToken ct)
     {
-        var r = await QuerySingleAsync(c, t, """
+        var r = await QuerySingleAsync(c, t, b.SharedMode ? """
+            SELECT BIN_TO_UUID(q.tenant_id),BIN_TO_UUID(q.check_id),a.send_state,a.intent_at IS NOT NULL,
+              (q.lease_version=a.lease_version AND q.lease_owner=@n AND q.status IN ('leased','collecting') AND
+               a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6)) IS TRUE,
+              (q.lease_until>UTC_TIMESTAMP(6)) IS TRUE,a.ended_at IS NOT NULL,q.web_queue_deadline_at>UTC_TIMESTAMP(6),
+              a.failure_phase,a.failure_code
+            FROM collector_tasks q JOIN collector_android_web_attempts a ON a.task_id=q.id AND a.lease_version=@v
+            WHERE q.id=UUID_TO_BIN(@id) AND q.required_web_executor='android_browser'
+             AND a.binding_id=UUID_TO_BIN(@b) AND a.node_id=@n AND a.device_id=@d FOR UPDATE;
+            """ : """
             SELECT BIN_TO_UUID(q.tenant_id),BIN_TO_UUID(q.check_id),a.send_state,a.intent_at IS NOT NULL,
               (q.lease_version=a.lease_version AND q.lease_owner=@n AND q.status IN ('leased','collecting') AND
                a.ended_at IS NULL AND a.execution_deadline_at>UTC_TIMESTAMP(6)) IS TRUE,
@@ -96,7 +107,8 @@ public sealed partial class AndroidWebNodeStore
             throw Invalid("失败阶段、原因或发送状态有误。");
         if (a.Intent && req.SendState == "not_sent" || !a.Intent && req.SendState != "not_sent" || a.State == "sent" && req.SendState != "sent")
             throw Invalid("发送状态与持久化意图不一致。");
-        if (Health.Contains(req.Code) && req.Code != "ready") await ReportHealth(c, t, b, req.Code, ct);
+        // 任务执行中报来的会话失败按 design 4.3 计入熔断（不论绑定此前是否已验证）。
+        if (Health.Contains(req.Code) && req.Code != "ready") await ReportHealth(c, t, b, req.Code, true, ct);
         if (req.Code == "result_rejected" && (req.Phase != "upload" || req.SendState != "sent"))
             throw Invalid("结果拒收必须属于已发送尝试的回传阶段。");
         // A transient control-plane failure is no evidence about the page. The original device keeps the attempt until its execution limit.
@@ -112,7 +124,7 @@ public sealed partial class AndroidWebNodeStore
         else if (!a.Intent && req.Code is ("device_offline" or "device_busy" or "browser_unavailable") && a.BeforeQueueDeadline)
             await Requeue(c, t, task, true, ct);
         else
-            await Terminal(c, t, task, b.Tenant, a.Check, "WEB_ANDROID_FAILED", ct);
+            await Terminal(c, t, task, a.Tenant, a.Check, "WEB_ANDROID_FAILED", ct);
         return new("accepted", AttemptEnded: !recover);
     }
     private static Task<int> Requeue(MySqlConnection c, MySqlTransaction t, Guid id, bool notSent, CancellationToken ct)
@@ -181,6 +193,10 @@ public sealed partial class AndroidWebNodeStore
                     WHERE task_id=UUID_TO_BIN(@id) AND lease_version=@v;
                     """, token, args);
                 await ExecuteAsync(c, t, "UPDATE collector_android_web_bindings SET last_success_at=UTC_TIMESTAMP(6) WHERE id=UUID_TO_BIN(@b);", token, args);
+                if (b.Migrated) await AndroidWebAccounts.AcceptedAsync(c, t, task, req.LeaseVersion, token);
+                // 定向到本绑定的验证题：入库即判定是否通过（design 5.3）。
+                if (b.SharedMode)
+                    await AndroidWebVerificationStore.JudgeAsync(c, t, node, b.Id, b.Platform, task, req.LeaseVersion, req.SourceStatus, token);
             }
             return result with { OriginalDisposition = result.OriginalDisposition ?? result.Disposition };
         }, ct);

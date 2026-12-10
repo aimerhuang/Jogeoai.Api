@@ -6,6 +6,7 @@ import {
   spoolKey,
 } from "./android-web/activation.ts";
 import { configSchema } from "./android-web/contracts.ts";
+import { activationRuntime } from "./runtime-intervals.ts";
 
 async function main() {
   const switchTerminal = process.argv.includes("--switch-terminal");
@@ -43,6 +44,7 @@ async function main() {
       name: result.name,
       maxDevices: result.maxDevices,
       ...(result.switched ? { switchedTerminal: true } : {}),
+      runtime: activationRuntime(result.runtime, (line) => console.log(JSON.stringify(line))),
     }),
   );
   const skew = Date.now() - Date.parse(result.serverTime);

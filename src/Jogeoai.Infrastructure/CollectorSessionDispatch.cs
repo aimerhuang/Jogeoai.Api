@@ -179,7 +179,27 @@ internal static class CollectorSessionDispatch
         if (applyFairness && candidates.Any(row => row.Id != self.Id && row.Eligible && row.Online && Older(row, self)))
             return new Evaluation(profile, new Blocker(BlockerKind.Fairness));
 
-        if (platform.Paused) return new Evaluation(profile, new Blocker(BlockerKind.PlatformPaused));
+        if (await PlatformGateBlockerAsync(c, t, tenantId, profile.Region, profile.PlatformCode, platform, ct) is { } gateBlocker)
+            return new Evaluation(profile, gateBlocker);
+        // Desktop eligibility and lease hold the same profile row lock as Android dispatch.
+        if (await AndroidWebNodeStore.Installed(c, t, ct) &&
+            await QuerySingleAsync(c, t, """
+                SELECT 1 FROM collector_android_web_attempts
+                WHERE account_id=UUID_TO_BIN(@id) AND ended_at IS NULL AND execution_deadline_at>UTC_TIMESTAMP(6)
+                LIMIT 1 FOR SHARE;
+                """, ct, ("@id", profile.Id.ToString())) is not null)
+            return new Evaluation(profile, new Blocker(BlockerKind.Profile));
+        return new Evaluation(profile, null);
+    }
+
+    /// <summary>
+    /// 租户平台闸门（collector_platform_dispatch_states）：暂停、最小间隔与北京时间自然日上限。账号派发与安卓网页领取共用这一份规则；
+    /// 安卓网页按候选任务所属的租户判断（迁移 070 之后）。返回 null 表示放行。
+    /// </summary>
+    internal static async Task<Blocker?> PlatformGateBlockerAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, string region,
+        string platformCode, PlatformState platform, CancellationToken ct)
+    {
+        if (platform.Paused) return new Blocker(BlockerKind.PlatformPaused);
         var gate = await QuerySingleAsync(c, t, $"""
             SELECT COALESCE(GREATEST(0, TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6),
                        (SELECT s.last_dispatched_at FROM collector_platform_dispatch_states s
@@ -190,23 +210,27 @@ internal static class CollectorSessionDispatch
                     WHERE a.tenant_id = UUID_TO_BIN(@tenant_id) AND a.region = @region AND a.event_kind = 'leased'
                       AND task.platform_code = @platform AND task.channel = 'consumer_web' AND a.created_at >= {ShanghaiDayStartSql}),
                    TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), {ShanghaiDayStartSql} + INTERVAL 1 DAY) / 1000000;
-            """, ct, ("@tenant_id", tenantId.ToString()), ("@region", profile.Region), ("@platform", profile.PlatformCode),
+            """, ct, ("@tenant_id", tenantId.ToString()), ("@region", region), ("@platform", platformCode),
             ("@min_interval", platform.MinIntervalSeconds))
             ?? throw new CollectorStoreException("PLATFORM_DISPATCH_STATE_MISSING", "Platform dispatch state was not found.", 500);
         var intervalRemaining = ParseDouble(gate[0]);
         var capReached = long.Parse(gate[1], CultureInfo.InvariantCulture) >= platform.DailyCap;
-        if (intervalRemaining > 0 || capReached)
-            return new Evaluation(profile, new Blocker(BlockerKind.PlatformGate, null, intervalRemaining,
-                capReached ? ParseDouble(gate[2]) : null));
-        // Desktop eligibility and lease hold the same profile row lock as Android dispatch.
-        if (await AndroidWebNodeStore.Installed(c, t, ct) &&
-            await QuerySingleAsync(c, t, """
-                SELECT 1 FROM collector_android_web_attempts
-                WHERE account_id=UUID_TO_BIN(@id) AND ended_at IS NULL AND execution_deadline_at>UTC_TIMESTAMP(6)
-                LIMIT 1 FOR SHARE;
-                """, ct, ("@id", profile.Id.ToString())) is not null)
-            return new Evaluation(profile, new Blocker(BlockerKind.Profile));
-        return new Evaluation(profile, null);
+        return intervalRemaining > 0 || capReached
+            ? new Blocker(BlockerKind.PlatformGate, null, intervalRemaining, capReached ? ParseDouble(gate[2]) : null)
+            : null;
+    }
+
+    /// <summary>
+    /// 按租户判断平台闸门。<paramref name="lockRow"/> 为 true 时按领取口径建行并加锁（与账号派发的第二把锁相同），
+    /// 为 false 时只读、不建行，缺行按迁移默认值判断。
+    /// </summary>
+    internal static async Task<Blocker?> TenantPlatformGateAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, string region,
+        string platformCode, bool lockRow, CancellationToken ct)
+    {
+        var platform = lockRow
+            ? await LockPlatformAsync(c, t, tenantId, region, platformCode, ct)
+            : await ReadPlatformAsync(c, t, tenantId, region, platformCode, ct);
+        return await PlatformGateBlockerAsync(c, t, tenantId, region, platformCode, platform, ct);
     }
 
     /// <summary>某账号此刻可领取的任务条件；租约选取与预检共用。</summary>

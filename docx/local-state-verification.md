@@ -2,6 +2,19 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-10 网页采集免登记与跨品牌共享：执行 070 / 071，重建 API 与 Worker
+
+- **部署**：Trellis `12-09-zero-touch-web-onboarding`，经用户确认。
+  - 执行前只读预检：`collector_android_web_bindings` 0 行、`collector_android_web_routes` 0 行、`collector_app_nodes` 2 行，没有需要合并的重复绑定。
+  - 00:09 用 root 全库备份到 `.backups/jogeoai-db-pre-070-20261210-000951.sql.gz`（68 MB，权限 600）。
+  - 改动前镜像另打标签 `jogeoai-api:pre-070-20261210`（`de59d25547b0`）、`jogeoai-worker:pre-070-20261210`（`4b901dd97183`）。
+  - 用应用账号、utf8mb4 对 `jogeoai` 执行 [070](../db/migrations/070_android_web_shared_bindings.sql)、[071](../db/migrations/071_android_web_verification_tenant.sql)，无报错。绑定表新增的 5 个标志列都在；`collector_android_web_accounts` 0 行；验证租户存在；验证提问读回为「最近一周国内有哪些值得关注的科技新闻？请列出来源。」（不是乱码）；定向任务 0 条。
+  - 重建并同时重启两个容器：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`。`jogeoai-api:local` = `9fcb504267ca`，`jogeoai-worker:local` = `6d9157ad8c6e`。构建取的是当时的整个工作树。
+- **核对**：`/health/live`、`/health/ready` 200；两个容器启动后 5 分钟内日志没有错误或异常；`/openapi/v1.json` 共 281 个路径，含 `/api/v1/admin/web-collection/` 下的 `bindings`、`bindings/{bindingId}/enabled`、`bindings/{bindingId}/reverify`、`accounts`、`accounts/{accountId}`、`metrics`；不带会话 `GET /api/v1/admin/web-collection/bindings` 返回 401。
+- **真实接口核对**（00:5x，用户已在 3001 真实接口预览登录系统管理员；只读，没有点任何写操作）：`GET /api/v1/admin/web-collection/bindings`、`accounts`、`metrics` 都是 200。矩阵只列出 1 个终端 `mac-local`（另一个终端凭证已吊销，按设计不列），状态 active、失联 7 天、`webProtocol` 为空，两台模拟器 `AI_Apps_4KB`、`AI_Apps_4KB_2` 的 7 个格子都是「未上报 · 终端离线」；没有告警和熔断；网页账号与 14 天实绩为空；优联科技 7 个平台路由都显示「开启」（没有路由行视为开启），首个等待原因「绑定不可用」。浏览器控制台没有错误。
+- **未验证**：本机没有网页绑定，采集端尚未升级，心跳登记、自动验证和共享领取都没有真实终端证据。
+- **回滚**：把 `pre-070-20261210` 镜像重新标为 `:local` 后 `up -d --no-build`；回退代码前先执行 `db/migrations/rollback/070_android_web_shared_bindings_rollback_data.sql`。结构回滚脚本见 README 迁移清单。
+
 ## 2026-12-09 采集参数（心跳间隔与网页探测间隔）：执行 068，重建 API 与 Worker
 
 - **部署**：Trellis `12-09-zero-touch-heartbeat-interval`，经用户确认。
