@@ -10,12 +10,13 @@ using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 需要显式提供的隔离库：默认使用安卓网页测试库（库名以 jogeoai_android_web_test 开头，已执行 001–068）。
+/// 需要显式提供的隔离库：沿用原安卓网页测试库的环境变量与库名（库名以 jogeoai_android_web_test 开头，已执行 001–068），
+/// 安卓网页采集下线后不改名，避免本机已有的测试配置失效。
 /// <paramref name="unmigrated"/> 的用例改用一个不含 collector_runtime_settings 表的库（库名含 _test）。未提供时跳过，跳过不算通过。
 /// </summary>
 public sealed class CollectorRuntimeSqlFactAttribute : FactAttribute
 {
-    internal const string Variable = AndroidWebNodeSqlFactAttribute.Variable;
+    internal const string Variable = "JOGEOAI_ANDROID_WEB_NODE_TEST_CONNECTION";
     internal const string UnmigratedVariable = "JOGEOAI_COLLECTOR_RUNTIME_UNMIGRATED_TEST_CONNECTION";
 
     public CollectorRuntimeSqlFactAttribute(bool unmigrated = false)
@@ -30,8 +31,8 @@ public sealed class CollectorRuntimeSqlFactAttribute : FactAttribute
 
 /// <summary>
 /// 采集端运行参数（迁移 068）在隔离库上的行为：迁移的建表、种子、CHECK、重放与回滚；参数的读写、并发保护、审计事件与缓存；
-/// 未迁移时的退化；终端失联阈值与安卓网页新鲜度随参数变化：默认值下网页侧仍是 300 秒，终端失联是 max(配置值, 180)。
-/// collector_runtime_settings 是全局单行表、迁移用例会执行 DDL，所以与其他 App / 安卓网页隔离库用例同一个集合（不并行），
+/// 未迁移时的退化；终端失联阈值随心跳变化：终端失联是 max(配置值, 180)。
+/// collector_runtime_settings 是全局单行表、迁移用例会执行 DDL，所以与其他 App 隔离库用例同一个集合（不并行），
 /// 每个用例结束时把参数恢复为默认值并删除自己写入的审计事件。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
@@ -252,6 +253,10 @@ public sealed class CollectorRuntimeSettingsSqlTests
             }
             CollectorRuntimeSettingsStore.Invalidate(database);
             Assert.Equal(new CollectorRuntimeSettings(200, 300), await settings.GetAsync());
+
+            // 省略网页探测间隔（安卓网页采集下线后前端不再提交）：只改心跳，网页探测间隔保持库内的 300。
+            Assert.Equal(new CollectorRuntimeSettings(45, 300), (await settings.SaveAsync(45, null, null, actor)).Settings);
+            Assert.Equal(3, await EventsAsync(cs, actor));
         }
         finally { await RestoreAsync(cs, store, actor); }
         Assert.Equal(0, await EventsAsync(cs, actor));
@@ -273,8 +278,7 @@ public sealed class CollectorRuntimeSettingsSqlTests
         {
             await connection.OpenAsync();
             Assert.Equal(CollectorRuntimeSettings.Default, await CollectorRuntimeSettingsStore.ReadAsync(connection, null, default));
-            Assert.Equal(AndroidWebFreshness.Default,
-                (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, null, default)).WebFreshness);
+            Assert.Equal(CollectorRuntimeSettings.Default, await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, null, default));
         }
         Assert.Equal((CollectorRuntimeSettings.SchemaNotMigratedCode, 503),
             Code(await Assert.ThrowsAsync<CollectorStoreException>(() => settings.GetViewAsync())));
@@ -359,150 +363,6 @@ public sealed class CollectorRuntimeSettingsSqlTests
                 DELETE FROM collector_app_devices WHERE node_id=@n;
                 DELETE FROM collector_app_nodes WHERE node_id=@n;
                 """, ("@n", node));
-        }
-    }
-
-    [CollectorRuntimeSqlFact]
-    public async Task AndroidWebFreshnessFollowsTheIntervalsAndKeepsDeviceAndProbeApart()
-    {
-        var cs = ConnectionString();
-        var database = new MySqlDatabase(cs);
-        var settings = new CollectorRuntimeSettingsStore(database);
-        var actor = Guid.NewGuid();
-        await RestoreAsync(cs, settings, actor);
-        var queue = Options.Create(new AndroidWebQueueOptions());
-        var management = new ManagementStore(database);
-        var runs = new DomesticCollectorStore(database, queue);
-        var nodeStore = new AndroidWebNodeStore(database, queue);
-        var admin = new AndroidWebAdminStore(database, queue);
-        // 迁移 070 之后按品牌登记绑定、配置单机验收路由和提交验收只在旧口径（共享绑定开关关闭）下可用；本用例用旧口径布置存量绑定。
-        var legacyAdmin = new AndroidWebAdminStore(database, Options.Create(new AndroidWebQueueOptions { SharedBindings = new() { Enabled = false } }));
-        var ct = CancellationToken.None;
-        var pool = new AppLeaseSqlTests.Pool(cs);
-        var tenant = await SeedTenantAsync(cs);
-        var (node, _) = await pool.NodeAsync("runtime-web");
-        const string device = "runtime-web-device";
-        const string platform = "ernie";
-        try
-        {
-            var site = (await management.CreateBrandAsync(tenant, new BrandWrite("运行参数新鲜度",
-                $"{Guid.NewGuid():N}.example", Description: "测试安卓网页新鲜度阈值。"))).SiteId;
-            var prompt = await management.CreatePromptAsync(tenant, site, new PromptWrite("请说明这个测试品牌的服务。", "zh-CN"));
-            var account = Guid.NewGuid();
-            await ExecAsync(cs, """
-                UPDATE collector_app_nodes SET activated_at=UTC_TIMESTAMP(6) WHERE node_id=@node;
-                INSERT INTO collector_session_profiles(id,tenant_id,platform_code,region,label,created_at,updated_at)
-                VALUES(UUID_TO_BIN(@account),UUID_TO_BIN(@tenant),@platform,'cn','qa-runtime',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
-                """, ("@node", node), ("@tenant", tenant.ToString()), ("@account", account.ToString()), ("@platform", platform));
-            var binding = (await legacyAdmin.SaveBinding(tenant, site, platform, new(node, device, "com.android.browser", account,
-                "test-v1", DateTimeOffset.UtcNow.AddMinutes(-1), true), ct)).BindingId;
-            AndroidWebProbe Probe(int secondsAgo) => new(binding, device, "com.android.browser", "9", platform, "test-v1",
-                DateTimeOffset.UtcNow.AddSeconds(-secondsAgo), "ready");
-            Assert.Equal("accepted", await nodeStore.ProbeAsync(node, Probe(0), ct));
-            await legacyAdmin.ConfigureRoute(tenant, site, platform, new("qualification", [device]), ct);
-            var run = await runs.CreateRunAsync(new(tenant, site, [prompt.PromptId], [new(platform, $"{platform}.consumer_web")],
-                Guid.NewGuid().ToString(), RequiredWebExecutor: "android_browser"), ct);
-            // The admin list reports 'ready' only for a qualified binding; qualification itself is not what this case is about.
-            await ExecAsync(cs, "UPDATE collector_android_web_bindings SET qualified_at=UTC_TIMESTAMP(6) WHERE id=UUID_TO_BIN(@b);", ("@b", binding.ToString()));
-
-            // Time moves by rewriting the two timestamps the freshness rules read.
-            Task AgeAsync(int deviceSeconds, int probeSeconds) => ExecAsync(cs, """
-                UPDATE collector_app_devices SET last_reported_at=UTC_TIMESTAMP(6)-INTERVAL @device SECOND WHERE node_id=@node AND device_id=@dev;
-                UPDATE collector_android_web_bindings SET observed_at=UTC_TIMESTAMP(6)-INTERVAL @probe SECOND WHERE id=UUID_TO_BIN(@b);
-                """, ("@device", deviceSeconds), ("@probe", probeSeconds), ("@node", node), ("@dev", device), ("@b", binding.ToString()));
-
-            // Every reader of the two thresholds, without consuming the queued task:
-            // capacity snapshot reason, management availability, check wait reason, binding list state, qualification precondition.
-            async Task<(string Slot, int Available, string? Queue, string? Wait, string State, string Qualify)> ReadAsync()
-            {
-                string slot;
-                await using (var connection = new MySqlConnection(cs))
-                {
-                    await connection.OpenAsync();
-                    await using var tx = await connection.BeginTransactionAsync();
-                    var fresh = (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, tx, ct)).WebFreshness;
-                    var forecast = await AndroidWebRouting.Load(connection, tx, tenant, ct, fresh, includeQueuedForecast: false);
-                    slot = Assert.Single(forecast.Slots, s => s.SiteId == site && s.Platform == platform).Reason;
-                }
-                var availability = Assert.Single((await admin.Availability(tenant, site, [platform], 1, ct)).Platforms, p => p.PlatformCode == platform);
-                var wait = Assert.Single((await runs.GetChecksAsync(tenant, run.RunId, null, 10, null, ct)).Items).WebProgress!.WaitReason;
-                var state = Assert.Single(await admin.Bindings(tenant, site, ct), b => b.BindingId == binding).State;
-                var qualify = (await Assert.ThrowsAsync<CollectorStoreException>(() =>
-                    legacyAdmin.Qualify(tenant, site, binding, new(Guid.NewGuid(), Guid.NewGuid()), ct))).Code;
-                return (slot, availability.AvailableBindings, availability.QueueReason, wait, state, qualify);
-            }
-            Task<AndroidWebLease?> LeaseAsync() => nodeStore.LeaseAsync(node, new(binding, device), ct);
-
-            // The qualification precondition reads the probe only: it never depended on the device row.
-            var ready = ("ready", 1, (string?)null, (string?)"queued", "ready", "WEB_ANDROID_EVIDENCE_REQUIRED");
-            var deviceStale = ("device_offline", 0, (string?)"binding_unavailable", (string?)"binding_unavailable", "unverified", "WEB_ANDROID_EVIDENCE_REQUIRED");
-            var probeStale = ("probe_expired", 0, (string?)"binding_unavailable", (string?)"binding_unavailable", "unverified", "WEB_ANDROID_PROBE_REQUIRED");
-
-            // 60 / 120 (defaults): both windows are the former 5 minutes.
-            await AgeAsync(240, 240);
-            Assert.Equal(ready, await ReadAsync());
-            await AgeAsync(360, 240);
-            Assert.Equal(deviceStale, await ReadAsync());
-            Assert.Null(await LeaseAsync());
-            await AgeAsync(240, 360);
-            Assert.Equal(probeStale, await ReadAsync());
-            Assert.Null(await LeaseAsync());
-            await AgeAsync(600, 600);
-            Assert.Null(await LeaseAsync());
-            // A probe observed 10 minutes ago is outside the acceptance window.
-            await AgeAsync(240, 1200);
-            Assert.Equal("stale", await nodeStore.ProbeAsync(node, Probe(600), ct));
-
-            // Heartbeat 300 s only: the device window grows to 15 minutes, the probe window stays at 5.
-            await settings.SaveAsync(300, 120, null, actor);
-            await AgeAsync(600, 240);
-            Assert.Equal(ready, await ReadAsync());
-            await AgeAsync(240, 600);
-            Assert.Equal(probeStale, await ReadAsync());
-            Assert.Null(await LeaseAsync());
-            await AgeAsync(240, 1200);
-            Assert.Equal("stale", await nodeStore.ProbeAsync(node, Probe(600), ct));
-
-            // Web probe 300 s only: the probe window grows to 15 minutes, the device window stays at 5.
-            await settings.SaveAsync(60, 300, null, actor);
-            await AgeAsync(240, 600);
-            Assert.Equal(ready, await ReadAsync());
-            await AgeAsync(600, 240);
-            Assert.Equal(deviceStale, await ReadAsync());
-            Assert.Null(await LeaseAsync());
-            // The probe acceptance window follows the probe interval: the same 10-minute-old observation is now accepted,
-            // a 16-minute-old one is not.
-            await AgeAsync(240, 1200);
-            Assert.Equal("stale", await nodeStore.ProbeAsync(node, Probe(960), ct));
-            Assert.Equal("accepted", await nodeStore.ProbeAsync(node, Probe(600), ct));
-
-            // Both 300 s: a probe between 5 and 15 minutes old is still dispatchable; past 15 minutes it is not.
-            await settings.SaveAsync(300, 300, null, actor);
-            await AgeAsync(960, 600);
-            Assert.Equal("device_offline", (await ReadAsync()).Slot);
-            Assert.Null(await LeaseAsync());
-            await AgeAsync(600, 960);
-            Assert.Equal(probeStale, await ReadAsync());
-            Assert.Null(await LeaseAsync());
-            await AgeAsync(600, 600);
-            Assert.Equal(ready, await ReadAsync());
-            var lease = Assert.IsType<AndroidWebLease>(await LeaseAsync());
-            Assert.Equal((binding, device, platform), (lease.BindingId, lease.DeviceId, lease.PlatformCode));
-        }
-        finally
-        {
-            await RestoreAsync(cs, settings, actor);
-            await ExecAsync(cs, """
-                DELETE FROM collector_android_web_attempts WHERE node_id=@n;
-                DELETE FROM collector_android_web_bindings WHERE node_id=@n;
-                DELETE FROM collector_app_events WHERE node_id=@n;
-                DELETE FROM collector_app_bindings WHERE node_id=@n;
-                DELETE FROM collector_app_devices WHERE node_id=@n;
-                DELETE FROM collector_app_nodes WHERE node_id=@n;
-                """, ("@n", node));
-            // collector_session_health_events is append-only: a tenant that wrote one cannot be removed.
-            if (await pool.CountAsync("SELECT COUNT(*) FROM collector_session_health_events WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString())) == 0)
-                await AppSiteTargetsSqlTests.DeleteTenantAsync(cs, tenant);
         }
     }
 }

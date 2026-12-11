@@ -24,10 +24,10 @@ public interface ICollectorRuntimeSettings
     /// <see cref="CollectorRuntimeSettings.ChangedEventKind"/>（操作人、两个参数的旧值与新值）。
     /// </summary>
     /// <param name="heartbeatIntervalSeconds">心跳间隔（秒），15–300。</param>
-    /// <param name="webProbeIntervalSeconds">网页探测间隔（秒），60–300。</param>
+    /// <param name="webProbeIntervalSeconds">网页探测间隔（秒），60–300；为空时保留库内原值（安卓网页采集下线后只为兼容保留）。</param>
     /// <param name="expectedUpdatedAt">可选的预期最后修改时间。</param>
     /// <param name="actor">操作的系统管理员用户标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<CollectorRuntimeSettingsView> SaveAsync(int heartbeatIntervalSeconds, int webProbeIntervalSeconds, DateTimeOffset? expectedUpdatedAt,
+    Task<CollectorRuntimeSettingsView> SaveAsync(int heartbeatIntervalSeconds, int? webProbeIntervalSeconds, DateTimeOffset? expectedUpdatedAt,
         Guid actor, CancellationToken cancellationToken = default);
 }

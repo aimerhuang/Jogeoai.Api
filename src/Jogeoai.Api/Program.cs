@@ -5,9 +5,6 @@ var database = new MySqlDatabase(builder.Configuration.GetConnectionString("Defa
     ?? throw new InvalidOperationException("Missing ConnectionStrings:Default. Run ./scripts/setup-local.sh first."));
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton<IVisibilityCollectorStore, DomesticCollectorStore>();
-builder.Services.AddOptions<AndroidWebQueueOptions>().Bind(builder.Configuration.GetSection("AndroidWeb"))
-    .Validate(o => o.IsValid(), "AndroidWeb 排队或执行配置超出允许范围。").ValidateOnStart();
-builder.Services.AddSingleton<AndroidWebAdminStore>();
 // 采集器账号池（迁移 035）；缺表时运维接口返回 503，Collector 领取 / 结果接口返回 500，发布顺序为先迁移再发 API。
 builder.Services.AddSingleton<ICollectorSessionPoolStore, CollectorSessionPoolStore>();
 builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
@@ -36,7 +33,7 @@ builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
-// 采集端运行参数（迁移 068）：心跳间隔与网页探测间隔，推算终端失联与安卓网页新鲜度阈值；未迁移时按默认值 60 / 120 运行、管理接口返回 503。
+// 采集端运行参数（迁移 068）：心跳间隔推算终端失联阈值；网页探测间隔只为兼容保留、不再参与任何逻辑。未迁移时按默认值 60 / 120 运行、管理接口返回 503。
 builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
 // 官网文章（迁移 061、065）：后台 /api/v1/admin/blog-articles、/api/v1/admin/blog-categories，首页 /api/v1/public/blog-articles，
 // 以及服务端输出的 /blog、/blog/category/{slug}、/blog/{slug}.md、/blog/rss.xml、/blog/videos/、/sitemap.xml、/robots.txt、/llms.txt。
@@ -50,7 +47,6 @@ builder.Services.AddSingleton<IBlogCategoryStore, BlogCategoryStore>();
 // 采集计划参数：Collection:Schedules:MaxCustomPerSite（每个站点的自定义计划数量上限，默认 20）。
 builder.Services.Configure<CollectionScheduleOptions>(builder.Configuration.GetSection(CollectionScheduleOptions.SectionName));
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
-builder.Services.AddSingleton<IAndroidWebNodeStore, AndroidWebNodeStore>();
 builder.Services.AddSingleton<IAppCollectionStore, AppCollectionStore>();
 // App 全局账号池（迁移 049）：节点令牌鉴权、绑定登记、领取、续租与失败上报；未迁移时这些接口返回 503。
 builder.Services.AddSingleton<IAppCollectorPoolStore, AppCollectorPoolStore>();

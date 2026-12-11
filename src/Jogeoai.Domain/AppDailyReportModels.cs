@@ -118,9 +118,6 @@ public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnl
 
     /// <summary>持续掉线超过 15 分钟的模拟器；失联终端下的设备不重复列出，旧汇报读作空数组。</summary>
     public IReadOnlyList<AppOfflineDeviceAlert> OfflineDevices { get; init; } = [];
-
-    /// <summary>安卓网页绑定、契约、设备离线、平台熔断和排队截止的运营待办。</summary>
-    public IReadOnlyList<AndroidWebAlert> AndroidWebAlerts { get; init; } = [];
 }
 
 /// <summary>每日告警汇报的历史列表中的一项（不含内容）。</summary>
@@ -233,7 +230,6 @@ public static class AppDailyReportRules
         else
         {
             var parts = new List<string>();
-            if (alerts.AndroidWebAlerts.Count > 0) parts.Add($"安卓网页待办 {alerts.AndroidWebAlerts.Count} 条");
             if (alerts.OfflineNodes.Count > 0) parts.Add($"失联节点 {alerts.OfflineNodes.Count} 个");
             if (alerts.StoppedBindings.Count > 0) parts.Add($"停止的绑定 {alerts.StoppedBindings.Count} 条");
             if (alerts.Platforms.Count > 0) parts.Add($"暂停或不可用的平台 {alerts.Platforms.Count} 个");
@@ -311,13 +307,6 @@ public static class AppDailyReportRules
             text.Append("  - ").Append(device.NodeName ?? device.NodeId).Append(" / ").Append(device.DeviceId)
                 .Append("，自 ").Append(Utc(device.OfflineSince)).Append(" 起掉线 ").Append(device.OfflineSeconds).AppendLine(" 秒");
 
-        if (alerts.AndroidWebAlerts.Count > 0)
-        {
-            text.AppendLine().AppendLine("十、安卓网页采集待办");
-            foreach (var item in alerts.AndroidWebAlerts)
-                text.Append("  - ").Append(item.PlatformCode).Append(" / ").Append(item.NodeId is null ? "" : item.NodeId + " / ").Append(item.DeviceId ?? item.Kind)
-                    .Append(" / ").Append(item.Reason).Append("　").AppendLine(item.Action);
-        }
         var body = text.ToString();
         const string truncated = "\n……（正文过长，已截断；完整内容见汇报的告警信息）";
         return body.Length <= MaxBodyCharacters ? body : body[..(MaxBodyCharacters - truncated.Length)] + truncated;

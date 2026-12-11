@@ -1,5 +1,7 @@
 # 采集端瘦身、提速与降内存
 
+> **注（2026-12-11）**：文中安卓网页部分（`android-web-serve`、`bindingIntervalMs`、`pageReads` 等）已随安卓网页采集下线一并删除，仅作历史留档。见[下线 PRD](remove-android-web-collection-prd.md)。
+
 产品需求文档 · 2026-12-07 · 已在工作区实施，未提交、未部署，状态见第 9 节，用户决定见第 10 节
 
 范围是 `collector/apps/collector`（桌面网页、App 渠道、安卓网页三条采集线）。本文第 2–4 节是改动前的实测与分析，第 5 节是需求。实施结果和前后对比数据单独记在[实测报告](../tests/perf/collector-slim-perf-20261207.md)，本文不重复数字。

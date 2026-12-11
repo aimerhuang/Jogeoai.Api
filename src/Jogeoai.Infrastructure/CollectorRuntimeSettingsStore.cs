@@ -88,14 +88,15 @@ public sealed class CollectorRuntimeSettingsStore(MySqlDatabase database) : ICol
     }
 
     /// <inheritdoc />
-    public async Task<CollectorRuntimeSettingsView> SaveAsync(int heartbeatIntervalSeconds, int webProbeIntervalSeconds,
+    public async Task<CollectorRuntimeSettingsView> SaveAsync(int heartbeatIntervalSeconds, int? webProbeIntervalSeconds,
         DateTimeOffset? expectedUpdatedAt, Guid actor, CancellationToken cancellationToken = default)
     {
-        if (!CollectorRuntimeSettings.InRange(heartbeatIntervalSeconds, webProbeIntervalSeconds))
+        // 网页探测间隔省略时保留库内原值（安卓网页采集下线后前端不再提交它）；给出时仍按原范围校验。
+        if (!CollectorRuntimeSettings.InRange(heartbeatIntervalSeconds,
+                webProbeIntervalSeconds ?? CollectorRuntimeSettings.DefaultWebProbeIntervalSeconds))
             throw new CollectorStoreException(CollectorRuntimeSettings.InvalidCode,
                 $"心跳间隔须为 {CollectorRuntimeSettings.MinHeartbeatIntervalSeconds}–{CollectorRuntimeSettings.MaxHeartbeatIntervalSeconds} 秒的整数，"
-                + $"网页探测间隔须为 {CollectorRuntimeSettings.MinWebProbeIntervalSeconds}–{CollectorRuntimeSettings.MaxWebProbeIntervalSeconds} 秒的整数。", 400);
-        var requested = new CollectorRuntimeSettings(heartbeatIntervalSeconds, webProbeIntervalSeconds);
+                + $"网页探测间隔可省略，给出时须为 {CollectorRuntimeSettings.MinWebProbeIntervalSeconds}–{CollectorRuntimeSettings.MaxWebProbeIntervalSeconds} 秒的整数。", 400);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await CollectorRuntimeSettingsSchema.RequireAsync(connection, null, cancellationToken);
@@ -116,6 +117,7 @@ public sealed class CollectorRuntimeSettingsStore(MySqlDatabase database) : ICol
                 }
             if (expectedUpdatedAt is { } expected && (currentAt is null || Microseconds(currentAt.Value) != Microseconds(expected)))
                 throw new CollectorStoreException(CollectorRuntimeSettings.VersionConflictCode, "采集参数已被其他管理员修改，请刷新后重试。", 409);
+            var requested = new CollectorRuntimeSettings(heartbeatIntervalSeconds, webProbeIntervalSeconds ?? current.WebProbeIntervalSeconds);
             // Re-sending the current values changes nothing: no new audit stamp and no event.
             if (current != requested)
             {

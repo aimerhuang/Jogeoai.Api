@@ -7,7 +7,8 @@ This repository runs a control plane and regional collectors for monitoring ques
 | Mock Web    | The default Compose stack schedules synthetic questions across ten platforms. Two regional collectors exercise leases, recovery and idempotent submission without opening a browser.                                                                                             |
 | Real Web    | An operator uses a dedicated browser profile and a reviewed page contract. The task guard admits eight platforms. Gemini supports login and readiness probes only. Claude has no native Web adapter. The optional account pool manages several authorized profiles per platform. |
 | Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                |
-| Android Web | `collector:android-web:serve:built` (or `collector:android-web:serve` from source) runs on the LDPlayer 9 Windows host. It leases explicitly routed Android browser tasks from the Jogeoai .NET API and returns answers under the same lease version.                            |
+
+The Android browser mode (`collector:android-web:*`) was removed on 2026-12-11; the LDPlayer emulators now serve the Android App channel only.
 
 Real accounts require an explicitly authorized run. A login, CAPTCHA or device-verification screen requires an operator.
 
@@ -32,7 +33,6 @@ when inspecting those conversations. Retrieve the exact historical text with
 
 ## Runbooks
 
-- [LDPlayer 9 Android browser node](docs/runbooks/android-web-node.md) covers Windows configuration, enrolling the host with an administrator code (`collector:android-web:activate`), submitting a run from the management API, checking send and delivery receipts, and recovering interrupted tasks.
 - [Local development](docs/runbooks/local-development.md): regions and service tokens, resetting fixture data, the collector spool.
 - Native Web setup and page review: [Doubao](docs/runbooks/real-doubao-smoke.md), [Ernie](docs/runbooks/real-ernie-smoke.md), [Qingyan](docs/runbooks/real-qingyan-smoke.md), [Qwen](docs/runbooks/real-qwen-smoke.md), [DeepSeek](docs/runbooks/real-deepseek-smoke.md), [Tencent Yuanbao](docs/runbooks/real-yuanbao-smoke.md), [ChatGPT](docs/runbooks/real-chatgpt-smoke.md), [Gemini](docs/runbooks/real-gemini-smoke.md). Kimi uses the shared Web flow and has no separate runbook.
 - [Account pool and challenge cooldown](docs/runbooks/account-pool.md): several accounts per platform, quotas, breaker, the pool supervisor.

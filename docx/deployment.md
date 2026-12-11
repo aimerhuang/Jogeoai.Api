@@ -107,12 +107,11 @@ API 使用 Production 配置，由网关终止 TLS；Swagger 关闭。Worker 运
 
 ### 2.4 网关（必须）
 
-API 只监听 `127.0.0.1`，需要在宿主机上放一个 TLS 网关转发到它。三组路径的放行方式不同（2026-11-27 确定）：
+API 只监听 `127.0.0.1`，需要在宿主机上放一个 TLS 网关转发到它。三组路径的放行方式不同（2026-11-27 确定；原雷电 9 网页节点的 `/internal/collector/android-web/*` 已于 2026-12-11 删除，网关上的对应放行可一并撤掉）：
 
 | 路径 | 网关放行 | 应用层鉴权 |
 |---|---|---|
 | `/internal/collector/app/*`（App 采集节点） | **不限来源 IP**。采集电脑多、出口 IP 不固定，不做白名单 | `activate` 凭短期授权码激活，其他六个端点使用节点自己的令牌，可单独吊销或停用（见 3.1 节） |
-| `/internal/collector/android-web/*`（雷电 9 网页节点） | 只放行网页采集电脑的出口 IP | 使用该终端已登记或激活的节点令牌，每次另核对设备与网站绑定。Windows 节点用授权码激活后从本机 spool 读取令牌（激活请求走上一行的 `activate`），也可沿用 `ANDROID_WEB_NODE_TOKEN` |
 | `/internal/collector/*` 的其余路径（桌面网页采集端） | 只放行网页采集电脑的出口 IP | 桌面网页采集端共用 `COLLECTOR_CHINA_SERVICE_TOKEN`，单台令牌不能独立吊销。`GET /internal/collector/health` 可匿名访问 |
 | `/api/*`、`/health/*` | 只放行前端服务器的 IP | 受保护的 API 要求用户会话；健康探针和显式匿名的 API 入口可匿名访问 |
 

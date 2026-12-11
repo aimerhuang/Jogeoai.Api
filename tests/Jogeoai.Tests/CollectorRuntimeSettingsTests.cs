@@ -4,7 +4,7 @@ using Jogeoai.Domain;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 采集端运行参数（迁移 068）的纯逻辑：范围、阈值公式、默认值下的阈值（网页侧仍是 300 秒，终端失联是 max(配置值, 180)）；
+/// 采集端运行参数（迁移 068）的纯逻辑：范围、阈值公式、默认值下的终端失联阈值 max(配置值, 180)；
 /// 以及迁移与回滚脚本的文本约束、两个进程的注册。
 /// 不连接数据库。
 /// </summary>
@@ -20,7 +20,7 @@ public sealed class CollectorRuntimeSettingsTests
     private static string Code(string sql) => Regex.Replace(sql, @"--[^\r\n]*", "");
 
     [Fact]
-    public void DefaultsKeepTheWebThresholdsAndRaiseTerminalStaleOnlyWhenConfiguredBelowThreeHeartbeats()
+    public void DefaultsRaiseTerminalStaleOnlyWhenConfiguredBelowThreeHeartbeats()
     {
         var settings = CollectorRuntimeSettings.Default;
         Assert.Equal((60, 120), (settings.HeartbeatIntervalSeconds, settings.WebProbeIntervalSeconds));
@@ -29,9 +29,6 @@ public sealed class CollectorRuntimeSettingsTests
         // Below 180 the threshold is three default heartbeats, not the configured value.
         Assert.Equal(180, settings.TerminalStaleSeconds(60));
         Assert.Equal([180, 180, 180], new[] { 1, 120, 179 }.Select(settings.TerminalStaleSeconds));
-        // Android web: both freshness windows were the literal "INTERVAL 5 MINUTE".
-        Assert.Equal(new AndroidWebFreshness(300, 300), settings.WebFreshness);
-        Assert.Equal(new AndroidWebFreshness(300, 300), AndroidWebFreshness.Default);
     }
 
     [Theory]
@@ -47,42 +44,19 @@ public sealed class CollectorRuntimeSettingsTests
         => Assert.Equal(expected, CollectorRuntimeSettings.Freshness(current, interval));
 
     [Theory]
-    // heartbeat, terminal stale (configured 180), web device freshness
-    [InlineData(15, 180, 300)]
-    [InlineData(30, 180, 300)]
-    [InlineData(60, 180, 300)]
-    [InlineData(100, 300, 300)]
-    [InlineData(120, 360, 360)]
-    [InlineData(300, 900, 900)]
-    public void HeartbeatDrivesTerminalStaleAndWebDeviceFreshnessOnly(int heartbeat, int terminalStale, int deviceFreshness)
+    // heartbeat, terminal stale (configured 180)
+    [InlineData(15, 180)]
+    [InlineData(30, 180)]
+    [InlineData(60, 180)]
+    [InlineData(100, 300)]
+    [InlineData(120, 360)]
+    [InlineData(300, 900)]
+    public void HeartbeatDrivesTerminalStaleAndTheWebProbeIntervalDoesNot(int heartbeat, int terminalStale)
     {
         foreach (var probe in new[] { 60, 120, 300 })
-        {
-            var settings = new CollectorRuntimeSettings(heartbeat, probe);
-            Assert.Equal(terminalStale, settings.TerminalStaleSeconds(180));
-            Assert.Equal(deviceFreshness, settings.WebDeviceFreshnessSeconds);
-            Assert.Equal(deviceFreshness, settings.WebFreshness.DeviceSeconds);
-        }
+            Assert.Equal(terminalStale, new CollectorRuntimeSettings(heartbeat, probe).TerminalStaleSeconds(180));
         // A shorter interval never brings the threshold below the configured value.
         Assert.Equal(Math.Max(660, 3 * heartbeat), new CollectorRuntimeSettings(heartbeat, 120).TerminalStaleSeconds(660));
-    }
-
-    [Theory]
-    // web probe interval, probe freshness
-    [InlineData(60, 300)]
-    [InlineData(100, 300)]
-    [InlineData(120, 300)]
-    [InlineData(121, 363)]
-    [InlineData(200, 600)]
-    [InlineData(300, 900)]
-    public void WebProbeIntervalDrivesProbeFreshnessOnly(int probe, int probeFreshness)
-    {
-        foreach (var heartbeat in new[] { 15, 60, 300 })
-        {
-            var settings = new CollectorRuntimeSettings(heartbeat, probe);
-            Assert.Equal(probeFreshness, settings.WebProbeFreshnessSeconds);
-            Assert.Equal(probeFreshness, settings.WebFreshness.ProbeSeconds);
-        }
     }
 
     [Theory]

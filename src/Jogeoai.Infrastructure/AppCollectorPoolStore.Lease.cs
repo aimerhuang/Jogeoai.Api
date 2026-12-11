@@ -123,14 +123,13 @@ public sealed partial class AppCollectorPoolStore
             }
             if (!binding.CooldownDue && binding.CooldownRemaining > 0) return Empty(AppLeaseEmptyReason.BindingCooldown, binding.CooldownRemaining);
 
-            // 067 enables a common physical device lock across native App and browser leases.
-            if (await AndroidWebNodeStore.Installed(c, t, ct))
-            {
-                if (await AndroidWebNodeStore.LockDevice(c, t, binding.NodeId, binding.DeviceId, ct) is null)
-                    return Empty(AppLeaseEmptyReason.DeviceBusy, null);
-                var blocked = await AndroidWebNodeStore.BrowserBusySeconds(c, t, binding.NodeId, binding.DeviceId, ct);
-                if (blocked > 0) return Empty(AppLeaseEmptyReason.DeviceBusy, blocked);
-            }
+            // 设备行锁：同一台模拟器上不同绑定的领题在这里串行，下面「一台设备一次一单」的无锁读才成立。
+            // 安卓网页采集下线（2026-12-11）后不再检查浏览器占用，但这把锁必须保留。设备表由 053 建立（067 依赖它），
+            // 所以凡是原来会加锁的库现在仍加锁；只到 051 / 052 的库没有设备表，与下线前一样不加。
+            if (await AppChannelSchema.HasEnrollmentAsync(c, t, ct) && await QuerySingleAsync(c, t, """
+                SELECT device_id FROM collector_app_devices WHERE node_id = @node AND device_id = @device FOR UPDATE;
+                """, ct, ("@node", binding.NodeId), ("@device", binding.DeviceId)) is null)
+                return Empty(AppLeaseEmptyReason.DeviceBusy, null);
 
             // 4. One task per device at a time: an unexpired lease held by any binding of the device.
             var busy = await QuerySingleAsync(c, t, $"""

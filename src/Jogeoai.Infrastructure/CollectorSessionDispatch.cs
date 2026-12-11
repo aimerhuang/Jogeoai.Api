@@ -181,20 +181,11 @@ internal static class CollectorSessionDispatch
 
         if (await PlatformGateBlockerAsync(c, t, tenantId, profile.Region, profile.PlatformCode, platform, ct) is { } gateBlocker)
             return new Evaluation(profile, gateBlocker);
-        // Desktop eligibility and lease hold the same profile row lock as Android dispatch.
-        if (await AndroidWebNodeStore.Installed(c, t, ct) &&
-            await QuerySingleAsync(c, t, """
-                SELECT 1 FROM collector_android_web_attempts
-                WHERE account_id=UUID_TO_BIN(@id) AND ended_at IS NULL AND execution_deadline_at>UTC_TIMESTAMP(6)
-                LIMIT 1 FOR SHARE;
-                """, ct, ("@id", profile.Id.ToString())) is not null)
-            return new Evaluation(profile, new Blocker(BlockerKind.Profile));
         return new Evaluation(profile, null);
     }
 
     /// <summary>
-    /// 租户平台闸门（collector_platform_dispatch_states）：暂停、最小间隔与北京时间自然日上限。账号派发与安卓网页领取共用这一份规则；
-    /// 安卓网页按候选任务所属的租户判断（迁移 070 之后）。返回 null 表示放行。
+    /// 租户平台闸门（collector_platform_dispatch_states）：暂停、最小间隔与北京时间自然日上限。返回 null 表示放行。
     /// </summary>
     internal static async Task<Blocker?> PlatformGateBlockerAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, string region,
         string platformCode, PlatformState platform, CancellationToken ct)

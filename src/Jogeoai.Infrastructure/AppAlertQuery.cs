@@ -159,10 +159,9 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
                 ORDER BY COALESCE(n.display_name, n.node_id), n.node_id, d.device_id;
                 """, ct, now)).Select(row => new AppOfflineDeviceAlert(row[0], Text(row[1]), row[2], ParseIso(row[3]), Long(row[4]))).ToArray();
 
-        var webAlerts = await AndroidWebAlerts.Read(c,ct);
-        return new AppAlertsView(ParseIso(clock[1]), webAlerts.Count > 0 || AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending, offlineDevices),
+        return new AppAlertsView(ParseIso(clock[1]), AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending, offlineDevices),
             offline, stopped, platforms, notCollected, activity, usage)
-        { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices, AndroidWebAlerts = webAlerts };
+        { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices };
     }
 
     private static int IndexOf(IReadOnlyList<string> values, string value)

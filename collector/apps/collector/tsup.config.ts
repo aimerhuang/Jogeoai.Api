@@ -7,9 +7,6 @@ export default defineConfig({
     "src/pool.ts",
     "src/app-collect.ts",
     "src/login.ts",
-    "src/android-web-activate.ts",
-    "src/android-web-serve.ts",
-    "src/android-web-survey.ts",
   ],
   format: ["esm"],
   // The App node loads the host's installed client when it creates an Appium session.

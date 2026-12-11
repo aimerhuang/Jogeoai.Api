@@ -2,8 +2,8 @@ import { createServer } from "node:net";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-// The OS releases the named pipe on process exit on Windows. The Android App and browser
-// processes must name the lock by the presently resolved transport, not by an account.
+// The OS releases the named pipe on process exit on Windows. App node processes must name the
+// lock by the presently resolved transport, not by an account, so two of them never drive one device.
 export async function lockDevice(serial: string): Promise<(() => Promise<void>) | undefined> {
   const key = createHash("sha256").update(serial).digest("hex").slice(0, 24);
   const name =

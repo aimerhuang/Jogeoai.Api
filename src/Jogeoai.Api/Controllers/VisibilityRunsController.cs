@@ -45,16 +45,14 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         catch (CollectorStoreException exception) { return Error(exception); }
         // The legacy web-collector shape spends shared collector accounts and is not charged: outside Development only a
         // system administrator may use it. Checked before the replay lookup and before either run store is called.
-        if (request.RequiredWebExecutor is not null && (request.RequiredWebExecutor != "android_browser"
-            || !IsPlatformsShape(request) || request.Platforms is not { Count: > 0 }))
-            return Invalid("INVALID_WEB_EXECUTOR", "requiredWebExecutor 只接受 android_browser，且仅适用于国内网页 platforms 建单。");
-        if (IsPlatformsShape(request) && (!environment.IsDevelopment() || request.RequiredWebExecutor is not null)
+        // 安卓网页采集已于 2026-12-11 下线：字段保留，任何值都拒收，避免旧前端的安卓建单被静默当成桌面网页单。
+        if (request.RequiredWebExecutor is not null)
+            return Invalid("INVALID_WEB_EXECUTOR", "安卓网页采集已下线，不再接受 requiredWebExecutor。");
+        if (IsPlatformsShape(request) && !environment.IsDevelopment()
             && await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } adminFailure)
             return adminFailure;
         if (request.Platforms?.Any(platform => platform is null) == true)
             return Invalid("INVALID_PLATFORM_SELECTION", "平台入口不能为空。");
-        if (request.RequiredWebExecutor == "android_browser" && request.SampleCount is not (null or 1))
-            return Invalid("INVALID_RUN", "安卓网页每个提问和平台生成一条检查，sampleCount 只能为 1。");
         var key = Request.Headers["Idempotency-Key"].FirstOrDefault();
         if (string.IsNullOrWhiteSpace(key))
             return Invalid("IDEMPOTENCY_KEY_REQUIRED", "Idempotency-Key is required.");
@@ -113,7 +111,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             if ((request.SampleCount ?? 1) != 1)
                 return Invalid("SAMPLE_COUNT_UNSUPPORTED", "国内 Collector 兼容请求仅支持单样本。");
             return AcceptedRun(await store.CreateRunAsync(new CreateVisibilityRunCommand(tenantId, request.SiteId, request.PromptIds ?? [],
-                Platforms(request), key, requestedBy, httpRequestHash, request.RequiredWebExecutor), cancellationToken));
+                Platforms(request), key, requestedBy, httpRequestHash), cancellationToken));
         }
         catch (CollectorStoreException exception)
         {
@@ -176,7 +174,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             else if (request.Targets is not { Count: > 0 } && (request.SampleCount ?? 1) == 1)
             {
                 var command = new CreateVisibilityRunCommand(tenantId, request.SiteId, request.PromptIds ?? [],
-                    Platforms(request), key, requestedBy, RequiredWebExecutor: request.RequiredWebExecutor);
+                    Platforms(request), key, requestedBy);
                 if (await store.GetExistingRunByKeyAsync(command, cancellationToken) == existing.Run.RunId)
                     return existing.Run;
             }
@@ -251,7 +249,6 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             // Hashed only: the value is never stored or passed to a store (see ServerRequestedBy).
             request.RequestedBy,
         });
-        if (request.RequiredWebExecutor is not null) payload += "\nrequiredWebExecutor=" + request.RequiredWebExecutor;
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 
@@ -290,7 +287,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="to">可选创建时间上界，含端点。</param>
     /// <param name="cursor">上页返回的筛选绑定游标。</param>
     /// <param name="limit">每页数量，范围 1 到 100。</param>
-    /// <param name="requiredWebExecutor">可选，只接受 android_browser，仅返回显式要求安卓浏览器执行的国内网页运行。</param>
+    /// <param name="requiredWebExecutor">可选，只接受 android_browser，仅返回历史上显式要求安卓浏览器执行的国内网页运行（安卓网页采集已于 2026-12-11 下线，只读）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("/api/v1/sites/{siteId:guid}/visibility-runs"), ProducesResponseType<CursorPage<VisibilityRunSummary>>(200)]
     public async Task<ActionResult<CursorPage<VisibilityRunSummary>>> ListSiteRuns(Guid siteId, [FromQuery] string? status,
@@ -412,7 +409,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
 /// <param name="TargetIds">站点已启用 Target 标识。</param>
 /// <param name="SampleCount">每个 Prompt 和 Target 的回答样本数，范围 1–10。</param>
 /// <param name="PreviewId">可选的固定采集预览标识。</param>
-/// <param name="RequiredWebExecutor">显式要求用 android_browser 执行；省略时国内网页运行沿用桌面采集。</param>
+/// <param name="RequiredWebExecutor">已下线（2026-12-11）：仅为兼容旧客户端保留，必须省略；给出任何值都返回 400 INVALID_WEB_EXECUTOR。</param>
 public sealed record CreateVisibilityRunRequest(Guid SiteId, IReadOnlyList<Guid>? PromptIds,
     IReadOnlyList<PlatformSelectionRequest>? Platforms, string? RequestedBy = null, IReadOnlyList<CloroTargetRequest>? Targets = null,
     IReadOnlyList<Guid>? TagIds = null, IReadOnlyList<Guid>? TargetIds = null, int? SampleCount = null, Guid? PreviewId = null,

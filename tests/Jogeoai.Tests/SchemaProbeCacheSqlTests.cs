@@ -128,67 +128,6 @@ public sealed class SchemaProbeCacheSqlTests
         }
     }
 
-    [SchemaProbeMySqlFact]
-    public async Task AndroidWebNodeStoreInstalledCachesOnlyAMigratedDatabase()
-    {
-        string[] tables = ["collector_android_web_attempts"];
-        var ct = CancellationToken.None;
-        await using var connection = await OpenAsync();
-        try
-        {
-            await DropAsync(connection, tables);
-            Assert.False(await AndroidWebNodeStore.Installed(connection, null, ct));
-            Assert.False(await AndroidWebNodeStore.Installed(connection, null, ct));
-
-            await ExecAsync(connection, "CREATE TABLE collector_android_web_attempts (id INT NOT NULL PRIMARY KEY);");
-            Assert.True(await AndroidWebNodeStore.Installed(connection, null, ct));
-
-            await DropAsync(connection, tables);
-            Assert.True(await AndroidWebNodeStore.Installed(connection, null, ct));
-        }
-        finally
-        {
-            await DropAsync(connection, tables);
-        }
-    }
-
-    /// <summary>
-    /// 迁移 070（安卓网页共享绑定）的探测：五个标志列缺一个都算未迁移（不缓存）；全部建出后通过，删掉后仍通过（已缓存）。
-    /// </summary>
-    [SchemaProbeMySqlFact]
-    public async Task AndroidWebSharedSchemaCachesOnlyACompleteMigration()
-    {
-        string[] tables = ["collector_android_web_accounts", "collector_android_web_bindings", "collector_tasks",
-            "collector_android_web_circuits", "collector_app_nodes"];
-        var ct = CancellationToken.None;
-        await using var connection = await OpenAsync();
-        try
-        {
-            await DropAsync(connection, tables);
-            Assert.False(await AndroidWebSharedSchema.IsMigratedAsync(connection, null, ct));
-            await ExecAsync(connection, "CREATE TABLE collector_android_web_accounts (id INT NOT NULL PRIMARY KEY, rate_limit_streak INT NOT NULL);");
-            await ExecAsync(connection, "CREATE TABLE collector_android_web_bindings (id INT NOT NULL PRIMARY KEY, shared BOOLEAN NOT NULL);");
-            await ExecAsync(connection, "CREATE TABLE collector_tasks (id INT NOT NULL PRIMARY KEY, web_target_binding_id BINARY(16) NULL);");
-            await ExecAsync(connection, "CREATE TABLE collector_android_web_circuits (id INT NOT NULL PRIMARY KEY, rate_limit_cooldown_base_seconds INT NOT NULL);");
-            // 最后一步（终端两列）缺失：中途失败的 070 不算已迁移，也不缓存。
-            Assert.False(await AndroidWebSharedSchema.IsMigratedAsync(connection, null, ct));
-            Assert.False(await AndroidWebSharedSchema.SharedModeAsync(null, connection, null, ct));
-            await ExecAsync(connection, "CREATE TABLE collector_app_nodes (id INT NOT NULL PRIMARY KEY, web_report_summary JSON NULL);");
-            // 开关关闭时不论结构如何都走旧口径。
-            Assert.False(await AndroidWebSharedSchema.SharedModeAsync(
-                new() { SharedBindings = new() { Enabled = false } }, connection, null, ct));
-            Assert.True(await AndroidWebSharedSchema.IsMigratedAsync(connection, null, ct));
-            Assert.True(await AndroidWebSharedSchema.SharedModeAsync(null, connection, null, ct));
-
-            await DropAsync(connection, tables);
-            Assert.True(await AndroidWebSharedSchema.IsMigratedAsync(connection, null, ct));
-        }
-        finally
-        {
-            await DropAsync(connection, tables);
-        }
-    }
-
     // Only the dedicated empty database may receive this class's DDL.
     private static async Task<MySqlConnection> OpenAsync()
     {

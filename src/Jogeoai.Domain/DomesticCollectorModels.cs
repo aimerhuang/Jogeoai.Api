@@ -69,11 +69,6 @@ public sealed record CollectorPlatformSelection(
 /// <param name="IdempotencyKey">租户范围内的幂等键。</param>
 /// <param name="RequestedBy">发起人标识。</param>
 /// <param name="HttpRequestHash">HTTP 规范化请求的身份摘要；内部调用为空。</param>
-/// <param name="RequiredWebExecutor">必须使用的网页执行方式；省略沿用桌面队列。</param>
-/// <param name="WebTargetBindingId">
-/// 安卓网页验证题定向到的绑定（迁移 070）：任务只能被这一条绑定领取，不经过路由和排队预估，排队截止为建单时刻加排队余量。
-/// 只由系统的自动验证使用，必须同时指定 android_browser；省略时为正式任务。
-/// </param>
 public sealed record CreateVisibilityRunCommand(
     Guid TenantId,
     Guid SiteId,
@@ -81,7 +76,7 @@ public sealed record CreateVisibilityRunCommand(
     IReadOnlyList<CollectorPlatformSelection> Platforms,
     string IdempotencyKey,
     string? RequestedBy = null,
-    string? HttpRequestHash = null, string? RequiredWebExecutor = null, Guid? WebTargetBindingId = null);
+    string? HttpRequestHash = null);
 
 /// <summary>创建运行后的安全响应。</summary>
 /// <param name="RunId">运行标识。</param>

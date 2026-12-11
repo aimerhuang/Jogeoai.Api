@@ -3,16 +3,16 @@ using System.Text;
 using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
-using Microsoft.Extensions.Options;
 using MySqlConnector;
 
 namespace Jogeoai.Infrastructure;
 
 /// <summary>国内 Collector 控制面和可见性结果的 MySQL 实现。</summary>
-public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<AndroidWebQueueOptions>? queueOptions = null) : IVisibilityCollectorStore
+public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibilityCollectorStore
 {
     // The immutable run target snapshot works on both sides of the executor migration.
     // All desktop entry points, including old heartbeats and failure reports, exclude Android runs.
+    // 安卓网页采集已于 2026-12-11 下线，不再产生这类运行；这道排除条件保留，确保历史安卓任务永远不会被桌面采集器领走。
     internal const string AndroidRunTask = """
         EXISTS (SELECT 1 FROM run_engines web_engine WHERE web_engine.run_id = collector_tasks.run_id
             AND web_engine.provider = 'domestic_collector'
@@ -51,10 +51,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         ValidateCreateCommand(command);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        var androidBrowser = command.RequiredWebExecutor is not null;
-        await using var transaction = androidBrowser
-            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted, cancellationToken)
-            : await connection.BeginTransactionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         // Serialize tenant-scoped idempotency across domestic and Cloro Run
         // creators. Without the tenant lock, concurrent providers could both
@@ -85,7 +82,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                 throw new CollectorStoreException("RUN_IDEMPOTENCY_CONFLICT", "The idempotency key is already used by a different run request.", 409);
             await transaction.CommitAsync(cancellationToken);
             return new VisibilityRunCreated(
-                Guid.Parse(existing[0]), existing[1], int.Parse(existing[2]), ToUtc(existing[3]), RequiredWebExecutor: command.RequiredWebExecutor);
+                Guid.Parse(existing[0]), existing[1], int.Parse(existing[2]), ToUtc(existing[3]));
         }
 
         // 057: platforms of models disabled system-wide are not collected (uncached read in this transaction); a request that only
@@ -95,10 +92,6 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         if (platforms.Count == 0)
             throw new CollectorStoreException(ModelVisibilityRules.DisabledCode,
                 $"所选平台（{ModelVisibilityRules.DisplayNames(command.Platforms.Select(p => p.PlatformCode))}）已在全系统停用，未创建运行。", 400);
-
-        if (androidBrowser && platforms.Count != command.Platforms.Count)
-            throw new CollectorStoreException(ModelVisibilityRules.DisabledCode,
-                $"所选安卓网页平台包含已停用的模型：{ModelVisibilityRules.DisplayNames(command.Platforms.Where(p => disabled.Contains(p.PlatformCode)).Select(p => p.PlatformCode))}。未创建运行。", 400);
 
         var promptParameters = new List<object>
         {
@@ -115,9 +108,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             JOIN prompt_versions v ON v.id = p.current_version_id AND v.prompt_id = p.id
             JOIN site_brand_settings b ON b.site_id = s.id AND b.tenant_id = s.tenant_id
             WHERE p.site_id = UUID_TO_BIN(@site_id)
-              {(androidBrowser ? "AND p.enabled = TRUE AND p.archived_at IS NULL" : "")}
-              AND p.id IN ({string.Join(",", command.PromptIds.Select((_, i) => $"UUID_TO_BIN(@prompt{i})"))})
-              {(androidBrowser ? "ORDER BY p.id" : "")};
+              AND p.id IN ({string.Join(",", command.PromptIds.Select((_, i) => $"UUID_TO_BIN(@prompt{i})"))});
             """, cancellationToken, promptParameters.ToArray());
         if (promptRows.Count != command.PromptIds.Count)
             throw new CollectorStoreException("PROMPT_NOT_FOUND", "One or more prompts do not belong to the site.", 404);
@@ -142,14 +133,6 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             platformRows[platform.EntryCode] = (row[0], Guid.Parse(row[1]), int.Parse(row[2]));
         }
 
-        // 定向验证题（迁移 070）只给一条绑定，不经过品牌路由和排队预估；排队截止在下方按建单时刻加排队余量写入。
-        var targeted = command.WebTargetBindingId is not null;
-        var plans = androidBrowser && !targeted
-            ? await AndroidWebRouting.PlanAsync(connection, transaction, command.TenantId, command.SiteId, platforms,
-                command.PromptIds.Count, cancellationToken,
-                (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, transaction, cancellationToken)).WebFreshness,
-                queueOptions?.Value)
-            : null;
         var runId = Guid.NewGuid();
         await ExecuteAsync(connection, transaction, """
             INSERT INTO visibility_runs
@@ -174,11 +157,11 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO run_engines (id, run_id, engine, provider, request_options, sort_order, target_key,
                     capture_mode, country, locale, created_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run_id), @engine, 'domestic_collector', IF(@web_executor IS NULL, JSON_OBJECT(), JSON_OBJECT('requiredWebExecutor', @web_executor)), @sort_order,
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run_id), @engine, 'domestic_collector', JSON_OBJECT(), @sort_order,
                     @target_key, @capture_mode, 'CN', @locale, UTC_TIMESTAMP(6));
                 """, cancellationToken,
                 ("@id", targetId.ToString()), ("@run_id", runId.ToString()), ("@engine", platform.PlatformCode),
-                ("@web_executor", (object?)command.RequiredWebExecutor ?? DBNull.Value), ("@sort_order", runTargets.Count), ("@target_key", targetKey),
+                ("@sort_order", runTargets.Count), ("@target_key", targetKey),
                 ("@capture_mode", platform.Channel), ("@locale", platform.Language));
             runTargets[platform.EntryCode] = targetId;
         }
@@ -224,25 +207,6 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                     ("@run_id", runId.ToString()), ("@check_id", checkId.ToString()),
                     ("@entry_id", entry.EntryId.ToString()), ("@platform_code", platform.PlatformCode),
                     ("@language", platform.Language), ("@channel", platform.Channel), ("@question", prompt[1]));
-                if (plans is not null)
-                {
-                    var plan = plans[platform.PlatformCode][promptIndex];
-                    await ExecuteAsync(connection, transaction, """
-                        UPDATE collector_tasks SET required_web_executor='android_browser', web_candidate_devices=@devices,
-                            web_estimated_start_at=@start, web_estimated_finish_at=@finish, web_queue_deadline_at=@deadline
-                        WHERE id=UUID_TO_BIN(@id);
-                        """, cancellationToken, ("@id", taskId.ToString()), ("@devices", (object?)plan.CandidateDevicesJson ?? DBNull.Value),
-                        ("@start", plan.EstimatedStartUtc), ("@finish", plan.EstimatedFinishUtc), ("@deadline", plan.QueueDeadlineUtc));
-                }
-                else if (targeted)
-                    await ExecuteAsync(connection, transaction, """
-                        UPDATE collector_tasks SET required_web_executor='android_browser',web_candidate_devices=NULL,
-                            web_target_binding_id=UUID_TO_BIN(@target),web_estimated_start_at=UTC_TIMESTAMP(6),
-                            web_estimated_finish_at=UTC_TIMESTAMP(6)+INTERVAL 180 SECOND,
-                            web_queue_deadline_at=UTC_TIMESTAMP(6)+INTERVAL @grace MINUTE
-                        WHERE id=UUID_TO_BIN(@id);
-                        """, cancellationToken, ("@id", taskId.ToString()), ("@target", command.WebTargetBindingId!.Value.ToString()),
-                        ("@grace", (queueOptions?.Value ?? new AndroidWebQueueOptions()).QueueGraceMinutes));
                 total++;
             }
         }
@@ -258,7 +222,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             ("@id", Guid.NewGuid().ToString()), ("@tenant_id", command.TenantId.ToString()),
             ("@run_id", runId.ToString()), ("@dedupe_key", $"collector-run:{runId}"));
         await transaction.CommitAsync(cancellationToken);
-        return new VisibilityRunCreated(runId, "queued", total, DateTimeOffset.UtcNow, RequiredWebExecutor: command.RequiredWebExecutor);
+        return new VisibilityRunCreated(runId, "queued", total, DateTimeOffset.UtcNow);
     }
 
     /// <inheritdoc />
@@ -405,34 +369,23 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        var result = await SubmitWebResultAsync(connection, transaction, command, null, cancellationToken);
+        var result = await SubmitWebResultAsync(connection, transaction, command, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return result;
     }
 
-    /// <summary>在调用方事务内按执行方式核对租约、幂等写入回答，并登记分析到达。</summary>
+    /// <summary>在调用方事务内核对桌面租约、幂等写入回答，并登记分析到达。</summary>
     internal static async Task<CollectorResultResponse> SubmitWebResultAsync(MySqlConnection connection, MySqlTransaction transaction,
-        CollectorResultCommand command, bool? androidAttemptCurrent, CancellationToken cancellationToken)
+        CollectorResultCommand command, CancellationToken cancellationToken)
     {
-        bool androidBrowser = androidAttemptCurrent.HasValue;
-        command = ValidateResultCommand(command, androidBrowser);
-        if (androidBrowser && command.SourceStatus is not ("complete" or "empty" or "not_exposed" or "partial" or "unreadable"))
-            throw new CollectorStoreException("INVALID_RESULT", "安卓网页结果必须标明来源读取状态。", 400);
-        if (androidBrowser)
-            command = command with { Citations = command.Citations.Select((citation, index) =>
-                citation.Position > 0 ? citation : citation with { Position = index + 1 }).ToArray() };
-        // 安卓结果按尝试归属判定，不看短租约：已登记意图的尝试在执行截止前不会被其他设备领取，
-        // 短租约到期只说明心跳中断。尝试归属由调用方在同一事务内核对后传入，持有者、租约版本和任务状态在下方另行核对。
-        // 样本的账号：桌面取任务行的租约账号；安卓网页取本次尝试冻结的账号（迁移 070 之后领取不再写任务行的租约账号）。
+        command = ValidateResultCommand(command);
+        // 样本的账号取任务行的租约账号；历史安卓网页任务由 AndroidRunTask 排除，桌面采集器提交不到。
         var task = await QuerySingleAsync(connection, transaction, $"""
             SELECT BIN_TO_UUID(id), BIN_TO_UUID(check_id), status, lease_owner, lease_version, lease_until, region,
-                   {(androidBrowser
-                       ? "(SELECT BIN_TO_UUID(a.account_id) FROM collector_android_web_attempts a WHERE a.task_id = collector_tasks.id AND a.lease_version = @version)"
-                       : "BIN_TO_UUID(lease_session_profile_id)")}
+                   BIN_TO_UUID(lease_session_profile_id)
             FROM collector_tasks WHERE id = UUID_TO_BIN(@id) AND tenant_id = UUID_TO_BIN(@tenant_id)
-                AND channel = 'consumer_web' AND {(androidBrowser ? "" : "NOT ")}{AndroidRunTask} FOR UPDATE;
-            """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()),
-            ("@version", command.LeaseVersion));
+                AND channel = 'consumer_web' AND NOT {AndroidRunTask} FOR UPDATE;
+            """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()));
         if (task is null) throw new CollectorStoreException("TASK_NOT_FOUND", "Collector task was not found.", 404);
         if (!string.Equals(task[6], RegionCode(command.Region), StringComparison.Ordinal))
             throw new CollectorStoreException("REGION_MISMATCH", "Collector region does not match the task.", 409);
@@ -441,14 +394,10 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
                 lease_version, node_id
             FROM collector_result_submissions WHERE collector_task_id = UUID_TO_BIN(@task_id) AND idempotency_key = @key LIMIT 1;
             """, cancellationToken, ("@task_id", command.TaskId.ToString()), ("@key", command.IdempotencyKey));
-        var payloadHash = androidBrowser
-            ? AndroidResultHash(command)
-            : ComputePayloadHash(command.AnswerText, command.Citations);
+        var payloadHash = ComputePayloadHash(command.AnswerText, command.Citations);
         if (prior is not null)
         {
-            if (androidBrowser && (int.Parse(prior[3]) != command.LeaseVersion || prior[4] != command.NodeId))
-                throw new CollectorStoreException("RESULT_IDEMPOTENCY_CONFLICT", "该幂等键属于其他采集尝试。", 409);
-            var replay = ReplayReceipt(prior[0], Guid.Parse(prior[1]), prior[2], payloadHash, androidBrowser ? command.IdempotencyKey : null);
+            var replay = ReplayReceipt(Guid.Parse(prior[1]), prior[2], payloadHash);
             await InsertAttemptAsync(connection, transaction, command, "duplicate", null, cancellationToken);
             return replay;
         }
@@ -456,20 +405,18 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         var stale = !string.Equals(task[3], command.NodeId, StringComparison.Ordinal)
             || int.Parse(task[4]) != command.LeaseVersion
             // MySQL 返回的 lease_until 是不带时区的 UTC 字符串；不能用 ToUniversalTime()（会按本机时区再减 8 小时，把有效租约误判为过期）。
-            || (androidAttemptCurrent is bool current ? !current
-                : DateTime.SpecifyKind(DateTime.Parse(task[5], System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc) <= DateTime.UtcNow)
+            || DateTime.SpecifyKind(DateTime.Parse(task[5], System.Globalization.CultureInfo.InvariantCulture), DateTimeKind.Utc) <= DateTime.UtcNow
             || !string.Equals(task[2], "leased", StringComparison.OrdinalIgnoreCase)
                 && !string.Equals(task[2], "collecting", StringComparison.OrdinalIgnoreCase);
         await InsertSubmissionAsync(connection, transaction, command, payloadHash, stale ? "stale" : "accepted", cancellationToken);
         if (stale)
         {
             await InsertAttemptAsync(connection, transaction, command, "stale", payloadHash, cancellationToken);
-            return new CollectorResultResponse(CollectorResultDisposition.Stale, null)
-            { ResultHash = androidBrowser ? payloadHash : null, IdempotencyKey = androidBrowser ? command.IdempotencyKey : null };
+            return new CollectorResultResponse(CollectorResultDisposition.Stale, null);
         }
 
         var checkId = Guid.Parse(task[1]);
-        // 样本的账号取自控制面租约记录（安卓网页为尝试记录），不信任请求体；无账号租约为 NULL。
+        // 样本的账号取自控制面租约记录，不信任请求体；无账号租约为 NULL。
         var sessionProfileId = task[7] == "" ? null : task[7];
         // 未提交关键词（旧 Collector 或解析失败）时两列保持原值（默认 unknown）；提交了才写 available / empty。
         var queries = command.SearchQueries;
@@ -490,10 +437,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             ("@queries", queries is null ? null : SerializeSearchQueries(queries)),
             ("@query_availability", command.QueryAvailability == "unreadable" ? "unknown"
                 : command.QueryAvailability ?? (queries is null ? null : queries.Count > 0 ? "available" : "empty")),
-            ("@web_evidence", androidBrowser ? JsonSerializer.Serialize(new { queryAvailability = command.QueryAvailability,
-                reportedCitationCount = command.ReportedCitationCount, sourceStatus = command.SourceStatus,
-                answerFormat = "plain_text", requiredWebExecutor = "android_browser" })
-                : command.QueryAvailability is null && command.ReportedCitationCount is null ? null
+            ("@web_evidence", command.QueryAvailability is null && command.ReportedCitationCount is null ? null
                 : JsonSerializer.Serialize(new { queryAvailability = command.QueryAvailability, reportedCitationCount = command.ReportedCitationCount })),
             ("@node_id", command.NodeId), ("@region", RegionCode(command.Region)), ("@egress", command.EgressCountry),
             ("@revision", command.CollectorBuildRevision), ("@completed_at", command.CompletedAt.UtcDateTime),
@@ -518,10 +462,9 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             WHERE id = UUID_TO_BIN(@id) AND tenant_id = UUID_TO_BIN(@tenant_id);
             """, cancellationToken, ("@id", command.TaskId.ToString()), ("@tenant_id", command.TenantId.ToString()));
         await InsertAttemptAsync(connection, transaction, command, "accepted", payloadHash, cancellationToken, sessionProfileId);
-        await UpdateRunStatusAsync(connection, transaction, command.TenantId, Guid.Parse(task[0]), cancellationToken, androidBrowser);
+        await UpdateRunStatusAsync(connection, transaction, command.TenantId, Guid.Parse(task[0]), cancellationToken);
         await AnalysisEnqueue.QueueAsync(connection, transaction, checkId, cancellationToken);
-        return new CollectorResultResponse(CollectorResultDisposition.Accepted, checkId)
-        { ResultHash = androidBrowser ? payloadHash : null, IdempotencyKey = androidBrowser ? command.IdempotencyKey : null };
+        return new CollectorResultResponse(CollectorResultDisposition.Accepted, checkId);
     }
 
     /// <inheritdoc />
@@ -595,11 +538,6 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             ("@status", (object?)status ?? DBNull.Value), ("@limit", limit + 1));
         var hasNext = rows.Count > limit;
         if (hasNext) rows.RemoveAt(rows.Count - 1);
-        var availability = snapshot is not null && rows.Any(r => r[20] is "pending" or "retryable_failed")
-            ? await AndroidWebRouting.Load(connection, snapshot, tenantId, cancellationToken,
-                (await CollectorRuntimeSettingsStore.CurrentAsync(database, connection, snapshot, cancellationToken)).WebFreshness,
-                queueOptions?.Value, includeQueuedForecast: false)
-            : null;
         var items = new List<VisibilityCheckView>();
         foreach (var row in rows)
         {
@@ -617,7 +555,8 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             {
                 WebProgress = androidRun ? new WebCheckProgress(row[20], NullIfEmpty(row[21]), NullableUtc(row[22]), NullableUtc(row[23]),
                     NullableUtc(row[24]), NullableUtc(row[25]), NullIfEmpty(row[26]), NullIfEmpty(row[27]), NullIfEmpty(row[28]),
-                    row[20] is "pending" or "retryable_failed" ? availability?.WaitReason(Guid.Parse(androidSite![0]), row[31], AndroidWebRouting.Devices(row[32])) : null,
+                    // 安卓网页采集已下线（2026-12-11），发布前已排空在途任务，历史详情不再计算排队等待原因。
+                    null,
                     NullIfEmpty(row[29]), NullIfEmpty(row[30]), NullableUtc(row[33]), NullableUtc(row[34]),
                     NullIfEmpty(row[35]), int.TryParse(row[36], out var reported) ? reported : null,
                     NullIfEmpty(row[37]), row[38].Length > 0 ? JsonSerializer.Deserialize<string[]>(row[38]) : null) : null,
@@ -690,14 +629,8 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
         if (command.TenantId == Guid.Empty || command.SiteId == Guid.Empty || command.PromptIds is null || command.Platforms is null
             || command.PromptIds.Count == 0 || command.Platforms.Count == 0)
             throw new CollectorStoreException("INVALID_RUN", "Tenant, site, prompt and platform selections are required.", 400);
-        if (command.RequiredWebExecutor is not (null or "android_browser"))
-            throw new CollectorStoreException("INVALID_WEB_EXECUTOR", "不支持指定的网页执行方式。", 400);
         if (command.Platforms.Any(p => p is null))
             throw new CollectorStoreException("INVALID_PLATFORM_SELECTION", "平台入口不能为空。", 400);
-        if (command.WebTargetBindingId is { } target && (target == Guid.Empty || command.RequiredWebExecutor is null))
-            throw new CollectorStoreException("INVALID_RUN", "定向验证题必须指定安卓网页执行方式和有效的绑定。", 400);
-        if (command.RequiredWebExecutor is not null && command.Platforms.Any(p => p.EntryCode != p.PlatformCode + ".consumer_web"))
-            throw new CollectorStoreException("INVALID_PLATFORM_SELECTION", "安卓网页任务必须使用所选平台的国内网页入口。", 400);
         if (command.PromptIds.Count > MaxRunPrompts || command.Platforms.Count > MaxRunPlatforms)
             throw new CollectorStoreException("INVALID_RUN",
                 $"A run accepts at most {MaxRunPrompts} prompts and {MaxRunPlatforms} platform entries.", 400);
@@ -724,7 +657,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
     }
 
     /// <summary>校验结果提交并返回规范化后的命令：标题去除首尾空白、空白标题视为 null，关键词去除首尾空白。</summary>
-    internal static CollectorResultCommand ValidateResultCommand(CollectorResultCommand command, bool androidBrowser = false)
+    internal static CollectorResultCommand ValidateResultCommand(CollectorResultCommand command)
     {
         if (command.TaskId == Guid.Empty || string.IsNullOrWhiteSpace(command.NodeId) || string.IsNullOrWhiteSpace(command.AnswerText)
             || command.Citations is null)
@@ -760,9 +693,7 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             || (status == "available") != (queries is { Length: > 0 }) || (status == "empty" && queries is null)))
             throw new CollectorStoreException("INVALID_RESULT", "Query availability must match the reported search queries.", 400);
         // 页面显示的来源数只需覆盖最终会入库的链接：无效、内网或超长链接在写入时被丢弃，不计入下限，避免整条样本被拒。
-        // 安卓页面只读到部分来源时，声明数和可保存的链接数分别保留。
-        var partialSources = androidBrowser && command.SourceStatus is ("partial" or "unreadable");
-        if (command.ReportedCitationCount is { } count && (count < 0 || !partialSources && count < citations
+        if (command.ReportedCitationCount is { } count && (count < 0 || count < citations
                 .Select(c => NormalizeUrl(c.Url)?.Url).OfType<string>().Distinct(StringComparer.Ordinal).Count()))
             throw new CollectorStoreException("INVALID_RESULT", "The reported citation count must cover the submitted sources.", 400);
         return command with { Citations = citations, SearchQueries = queries };
@@ -789,52 +720,17 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
 
     private static string SerializeSearchQueries(IReadOnlyList<string> queries) => JsonSerializer.Serialize(queries, SearchQueriesJson);
 
-    internal static CollectorResultResponse ReplayReceipt(string original, Guid check, string storedHash, string submittedHash, string? androidKey)
+    internal static CollectorResultResponse ReplayReceipt(Guid check, string storedHash, string submittedHash)
     {
         if (!string.Equals(storedHash, submittedHash, StringComparison.Ordinal))
             throw new CollectorStoreException("RESULT_IDEMPOTENCY_CONFLICT", "The idempotency key was already used for a different result.", 409);
-        if (androidKey is null) return new(CollectorResultDisposition.Duplicate, check);
-        var accepted = original == "accepted";
-        return new(CollectorResultDisposition.Duplicate, accepted ? check : null)
-        {
-            OriginalDisposition = accepted ? CollectorResultDisposition.Accepted : CollectorResultDisposition.Stale,
-            ResultHash = storedHash,
-            IdempotencyKey = androidKey,
-        };
+        return new(CollectorResultDisposition.Duplicate, check);
     }
 
     private static string ComputePayloadHash(string answer, IReadOnlyList<CollectorCitationInput> citations)
     {
         var payload = JsonSerializer.Serialize(new { answerText = answer, citations = citations.Select(c => c.Url).Order(StringComparer.Ordinal) });
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
-    }
-
-    // Each field has an ASCII UTF-8 byte length prefix; null (-1:) differs from an empty string (0:).
-    // Both Windows and the API compute this receipt independently from the normalized observations.
-    internal static string AndroidResultHash(CollectorResultCommand command)
-    {
-        var payload = new StringBuilder();
-        void Add(string? text)
-        {
-            var length = text is null ? -1 : Encoding.UTF8.GetByteCount(text);
-            payload.Append(length.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append(':').Append(text);
-        }
-        static string? Number(int? value) => value?.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        Add(command.AnswerText);
-        Add(command.SourceStatus);
-        Add(Number(command.ReportedCitationCount));
-        Add(command.QueryAvailability);
-        Add(Number(command.Citations.Count));
-        foreach (var citation in command.Citations)
-        {
-            Add(citation.Url);
-            Add(citation.Title);
-            Add(Number(citation.Position));
-        }
-        Add(Number(command.SearchQueries?.Count));
-        if (command.SearchQueries is not null)
-            foreach (var query in command.SearchQueries) Add(query);
-        return Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(payload.ToString())));
     }
 
     private static string ComputeRunRequestHash(CreateVisibilityRunCommand command)
@@ -846,8 +742,6 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
             Platforms = command.Platforms,
             command.RequestedBy,
         });
-        if (command.RequiredWebExecutor is not null) payload += "\nrequiredWebExecutor=" + command.RequiredWebExecutor;
-        if (command.WebTargetBindingId is { } target) payload += "\nwebTargetBindingId=" + target.ToString("D");
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 
@@ -889,16 +783,16 @@ public sealed class DomesticCollectorStore(MySqlDatabase database, IOptions<Andr
 
     // 汇总只扫描本任务所属运行的任务：多表 UPDATE 会对读取到的 collector_tasks 行加锁，扫描全表会让不同运行（甚至不同租户）
     // 的结果提交与失败上报互相死锁（账号池测试并发时复现）。结果与按全表分组后再 JOIN 完全相同。
-    internal static async Task UpdateRunStatusAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid taskId, CancellationToken ct, bool androidBrowser = false)
-        => await ExecuteAsync(c, t, $"""
+    internal static async Task UpdateRunStatusAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid taskId, CancellationToken ct)
+        => await ExecuteAsync(c, t, """
             UPDATE visibility_runs r
             JOIN collector_tasks ct ON ct.run_id = r.id
-            JOIN (SELECT run_id, COUNT(*) total, SUM(status = 'succeeded') succeeded, SUM({(androidBrowser ? "status = 'terminal_failed'" : "status IN ('retryable_failed','terminal_failed')")}) failed
+            JOIN (SELECT run_id, COUNT(*) total, SUM(status = 'succeeded') succeeded, SUM(status IN ('retryable_failed','terminal_failed')) failed
                   FROM collector_tasks
                   WHERE run_id = (SELECT owner.run_id FROM collector_tasks owner WHERE owner.id = UUID_TO_BIN(@task_id))
                   GROUP BY run_id) x ON x.run_id = r.id
             SET r.status = CASE WHEN x.succeeded = x.total THEN 'succeeded'
-                WHEN x.failed > 0 AND x.succeeded > 0 {(androidBrowser ? "AND x.succeeded + x.failed = x.total" : "")}
+                WHEN x.failed > 0 AND x.succeeded > 0
                 THEN 'partial_failed' WHEN x.failed = x.total THEN 'failed' ELSE 'running' END,
                 r.succeeded_checks = x.succeeded, r.failed_checks = x.failed, r.started_at = COALESCE(r.started_at, UTC_TIMESTAMP(6)),
                 r.completed_at = CASE WHEN x.succeeded + x.failed = x.total THEN UTC_TIMESTAMP(6) ELSE r.completed_at END, r.updated_at = UTC_TIMESTAMP(6)

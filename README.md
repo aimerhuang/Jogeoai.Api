@@ -8,7 +8,7 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 采集上层的需求见 [Elmo 级管理与分析接口 PRD](.trellis/tasks/archive/2026-12/09-26-elmo-collection-upper-api/prd.md)。品牌管理、多样本采集、提及证据、Overview/Visibility/Share of Voice、Fan-Out 与引用细分已实现；Opportunities 属第二期。
 
-[安卓虚拟机网页采集 PRD](docx/android-browser-collector-prd.md) 覆盖 AI-01 至 AI-04 四台虚机，以及豆包、文心、DeepSeek、千问、智谱清言、Kimi、腾讯元宝七个国内网页平台。2026-12-10 起绑定由采集端心跳自动上报、各品牌共用，探测通过后系统自动验证，不再逐个品牌登记和人工验收（见下文「填码即用」）。
+安卓网页采集（雷电模拟器自带浏览器）已于 2026-12-11 从代码中移除，见下文「安卓网页采集下线」；原 [安卓虚拟机网页采集 PRD](docx/android-browser-collector-prd.md) 仅作归档。
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
@@ -34,48 +34,23 @@ Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v
 需求与用户决定见[采集端瘦身提速 PRD](docx/collector-slim-perf-prd.md)，数字与方法见[实测报告](tests/perf/collector-slim-perf-20261207.md)。范围是 `collector/apps/collector`，与 API 的协议、账本格式、环境变量都没有变。已有的 1,151 项单元测试全部通过且未被修改，新增 23 项。
 
 - **内存**：`session-profile.ts` 改为打开浏览器时才加载 Playwright。App 渠道命令（`app-collect.ts`）启动后 199.9 → 121.6 MB，账号池监督进程 189.8 → 104.4 MB，启动耗时减半。
-- **安卓网页节点的启动方式**：常驻推荐 `pnpm collector:android-web:serve:built`，每次先构建再运行，沙箱实测 196.6 → 138.6 MB。它没有在 Windows 宿主机上启动过；从源码运行的 `pnpm collector:android-web:serve` 保留作回退，见[节点运行手册](collector/docs/runbooks/android-web-node.md)。
-- **安卓网页的两项节奏调整**（节点配置可选项，旧配置不用改）：
-  - `bindingIntervalMs`：同一台虚机两个绑定之间的等待，原来固定 3 秒，现在默认 1 秒。按每个空闲绑定探测约 1.5 秒估算，七个绑定轮一圈约 32 → 18 秒。
-  - `pageReads`：页面读取的发送方式，默认 `auto`。每台虚机首次连接时对转发链路计时一次，同时发送明显更快才同时发送。合成环境里直通链路上每轮检查 58.8 → 13.3 ms，会合并小包的链路上保持逐个发送、耗时不变。
+- **安卓网页节点**：这一轮对安卓网页节点的启动方式与节奏调整已随 2026-12-11 安卓网页采集下线一并移除。
 - **桌面网页**：互不依赖的页面读取同时发出，合成页面上一次带 30 个引用的采集快 22%–41%。
 - **没有动的部分**：模型生成时间、回答稳定窗口、平台间隔和 API 一侧每台虚机 100 秒的冷却都没有改，单条任务从发题到拿到回答的耗时预计没有明显变化。
 - **代码量**：目标未达成，已决定不再继续。源码 16,841 → 16,906 行（+0.39%）。采集端重复度只有 1.5%–2.5%，也没有死代码。
 
-## 安卓网页节点用授权码接入（2026-12-07，工作区源码与沙箱实测；未提交、未部署，Windows 宿主机与真实 API 未验证）
+## 安卓网页采集下线（2026-12-11，工作区源码与沙箱验证；未提交、未部署）
 
-雷电宿主机不再手抄 API 地址、终端 ID、令牌和各个绑定的标识。步骤、日志事件和失败原因见[节点运行手册](collector/docs/runbooks/android-web-node.md#用授权码接入)。
+需求、修正与发布顺序见[下线 PRD](docx/remove-android-web-collection-prd.md) 与[审计意见](docx/remove-android-web-collection-prd-audit.md)。管理前端 `Jogeoai.web` 尚未同步，见下方「前端待办」。
 
-- **授权码**：沿用原生 App 终端的授权码和 `POST /internal/collector/app/activate`，没有新增授权码类型，也没有数据库迁移。宿主机执行 `pnpm --silent collector:android-web:activate <配置> --api <地址> <授权码>`，终端 ID 和令牌用 `COLLECTOR_SPOOL_KEY` 加密后存在 spool 里。
-- **绑定**：新增只读接口 `GET /internal/collector/android-web/bindings`，用节点令牌鉴权，只返回该节点名下的网页绑定（含已暂停的）。节点每分钟读取一次，按 `deviceId` 分给本机虚机；登记、暂停、恢复在一分钟内生效，不用改宿主机配置。
-- **宿主机配置**：只剩工具路径、spool、契约目录 `contractDir` 和每台虚机的 `deviceId`、实例序号、实例 UUID。启动时输出一行 `android_web_node_started`，带 `api`、`nodeId` 和凭证来源，供两边核对。
-- **兼容**：原来的 `ANDROID_WEB_NODE_TOKEN` 加配置里的 `api`、`nodeId`、`bindings` 仍然有效。发布顺序是先 API、后采集端；旧 API 没有新接口时，节点读不到绑定，需暂时沿用旧配置。
-- **没有变的部分**：账号、契约版本和审核时间仍由管理员在登记绑定时填写，探测和双题验收照旧，`COLLECTOR_SPOOL_KEY` 仍由宿主机自己保管。
-- **验证范围**：采集端安卓网页目录 100 项测试通过（新增 14 项），并在沙箱里对本机模拟的 API 跑通激活、启动和读取绑定。.NET 解决方案可编译，匿名白名单测试通过。`AndroidWebNodeSqlTests` 里新增的接口断言需要隔离 MySQL，未执行。
-
-## 手动安卓网页采集（2026-12-04，开发与隔离联调）
-
-真机逐站结果、可读证据及正式发布前的待验收项见[安卓网页采集开发验收](docx/android-browser-collector-validation.md)。Windows 常驻采集端配置和启动命令见[节点运行手册](collector/docs/runbooks/android-web-node.md)。
-
-管理前端（`Jogeoai.web`，2026-12-09 接入，仅内存夹具走查，未连真实 API 验证）：系统管理员在提问管理页批量选择提问后「发起网页采集」，运行列表与详情在 `/prompts/web-runs`；设备管理页「网页采集」标签（2026-12-10 起）是全局只读矩阵加干预：暂停 / 恢复 / 批准、确认身份并重新验证、立即重试验证、网页账号配额、按品牌的路由开关、全局与本品牌实绩、告警与熔断恢复；登记绑定和提交验收的入口已删除。运行列表 `GET /api/v1/sites/{siteId}/visibility-runs` 新增可选查询参数 `requiredWebExecutor`（只接受 `android_browser`，其他值 400 `INVALID_WEB_EXECUTOR`），参与游标校验；无迁移，仅需发布 API。
-
-Windows 程序调用可使用 [PowerShell 派单脚本](scripts/submit-android-web-run.ps1)。在进程环境变量 `JOGEOAI_ADMIN_SESSION` 中配置当前系统管理员会话，传入品牌和已启用提问的 UUID。多租户管理员可显式传 `-TenantId`。以下示例用 `-EstimateOnly` 查看预计时间、检查数及本次是否可提交。移除该参数后会建单，返回运行编号、详情地址与检查列表地址。重试同一提交时复用同一幂等键。
-
-```powershell
-$models = 'doubao', 'ernie', 'deepseek', 'qwen', 'zhipu_qingyan', 'kimi', 'tencent_yuanbao'
-$requestKey = [guid]::NewGuid().ToString()
-./scripts/submit-android-web-run.ps1 -ApiBase $apiBase -SiteId $siteId -PromptIds $promptIds -Platforms $models -IdempotencyKey $requestKey -EstimateOnly
-```
-
-1. 在目标库按顺序执行 `066_android_web_routing.sql`、`067_android_web_nodes.sql`、`068_collector_runtime_settings.sql`，再执行 `070_android_web_shared_bindings.sql`、`071_android_web_verification_tenant.sql`（071 必须 `--default-character-set=utf8mb4`），**同时**发布 API 和 Worker，再发布管理前端，最后升级采集端。
-2. **填码即用、各品牌共用（Trellis `12-09-zero-touch-web-onboarding`，迁移 070 / 071）。** 采集端在网页在线心跳 `POST /internal/collector/android-web/heartbeat` 里带 `webProtocol: 2` 和每台设备的 `sites[]`（平台、账号代号可省、浏览器包与版本、契约版本与复核时间），服务端在设备配额内自动建账号（全局表 `collector_android_web_accounts`，配额按账号本身计）和绑定（设备 × 网站一条，`shared=TRUE`，所有品牌可用）。自动批准沿用 `AppChannel:AutoApproveBindings`。不声明代号时使用设备专属代号 `auto:{终端}/{设备}`，`auto:` 前缀保留给系统。本次心跳没有声明的网站视为撤回、不再派单；浏览器包变化置为身份不符，只能由管理员「确认身份并重新验证」解除；管理员暂停不会被上报解除。密码、Cookie 和完整会话 URL 不作为配置项。
-3. **自动验证代替人工验收。** 已批准且探测通过的共享绑定，由 Worker 每 30 秒自动派一道验证题（系统验证租户 `e01a0710-0000-4000-8000-000000000071` 下的固定提问「最近一周国内有哪些值得关注的科技新闻？请列出来源。」，只能被目标绑定领取），回答入库即验证通过，开始接正式任务；失败按 5 / 15 / 60 分钟退避重试。验证题不计费、不进分析、不进品牌统计。账号或契约版本变化、已验证绑定掉登录或需人工验证后，都要重新验证一次。配置 `AndroidWeb:Verification:Enabled`（默认开启）停止自动验证，`AndroidWeb:SharedBindings:Enabled=false` 回到上线前的按品牌逻辑。品牌 × 平台的路由只有开 / 关，没有路由行视为开启；按品牌的 `PUT bindings/{platform}`、`POST bindings/{id}/qualify`、`PUT bindings/{id}/enabled` 在共享模式下返回 410 `WEB_BINDING_MANAGED_BY_NODE`，干预改用全局 `/api/v1/admin/web-collection/`（`bindings`、`bindings/{id}/enabled`、`bindings/{id}/reverify`、`accounts`、`metrics`）。安卓网页熔断只统计已验证绑定的会话掉线和执行中的失败，按账号去重（60 分钟 2 个账号），恢复仍由管理员操作。旧采集端名下的存量绑定（`shared=FALSE`）只接原品牌任务，与上线前相同。
-4. 管理页或持系统管理员会话的程序先请求 `GET /api/v1/sites/{siteId}/web-collection/availability?promptCount=1&platformCodes=ernie&platformCodes=kimi`。检查 `supportedExecutors`、`canSubmit`、`expectedChecks`、逐平台队列和全单预计时间。404 表示旧 API，调用方应停止本次安卓派单。随后按 PRD 第 3.1 节示例，用唯一的 `Idempotency-Key` 调用 `POST /api/v1/visibility-runs`。该 `platforms` 通道不计费。仅显式传入 `requiredWebExecutor=android_browser` 才派至安卓，202 与运行详情均回显执行方式。
-5. 租户成员可按原有运行与检查接口读取回答、引用、来源读取状态、排队和执行进度。管理员可从全局前缀 `/api/v1/admin/web-collection/` 查询矩阵、账号和全局十四天实绩（验证题单列），从品牌前缀查询本品牌的 `metrics` 和 `checks/{checkId}/attempts`。已有运营告警接口 `GET /api/v1/admin/collector-app/alerts` 增加 `androidWebAlerts`；系统管理员核对绑定后可用 `POST /api/v1/admin/web-collection/circuits/{platform}/reset` 恢复该平台的安卓路由。
-
-API 和 Worker 的 `AndroidWeb` 节统一配置 `QueueGraceMinutes=30`、`ExecutionMinutes=15`、`MaxChecks=100`、`MaxForecastHours=4`。默认单条用时 180 秒，有历史后取最近七天平台成功耗时中位数。调度按共享设备、账号配额与平台间隔预估，设备之间的站点绑定不能相加当作前台并发数。在单台设备串行执行 14 条、每条 180 秒且每次释放后冷却 100 秒的假设下，末条约在 63 分 40 秒完成。离线时仍可按已开启路由排队，截止固定在建单时。
-
-2026-12-07 故障复验后的 API 侧修复（源码与隔离库定向测试已通过，未迁移、未重启本机 API / Worker，不需要新迁移）：安卓结果与失败上报按尝试归属判定，已登记意图、未结束且未过执行截止即可提交，不再要求短租约未到期；心跳、意图和 `sent` 仍要求短租约有效。已登记意图后上报 `node_request_failed` 按可恢复处理，等原设备恢复领取。来源读取状态为 `partial` 或 `unreadable` 时，页面声明数和链接数按观测值保存，不再要求前者不小于后者。浏览器版本为占位值 `unknown` 的探测只能把设备写为离线，不能写为在线，也不覆盖已记录的版本。节点提供的 `completedAt` 在本次领取到服务器当前时间（含 5 秒容差）之内时作为采集时间，否则改用接收时间，并在 `result_metadata.webEvidence` 写入 `capturedAtSource` 与 `rejectedCompletedAt`。回传被拒的失败原因码 `result_rejected` 使用现有 `code` 字段，检查以 `WEB_ANDROID_FAILED` 收尾。API 与 Worker 共用这部分 Infrastructure，应同时发布。
+- **已删除**：API 的 `/internal/collector/android-web/*`、`/api/v1/admin/web-collection/*`、`/api/v1/sites/{siteId}/web-collection/*` 全部安卓网页接口；Worker 的自动验证题（`AndroidWebVerificationWorker`）与 `AppDeadlineWorker` 里的安卓截止扫描；App 告警与每日汇报里的 `androidWebAlerts`；配置节 `AndroidWeb`（留在配置里也不再读取）；采集端 `collector:android-web:*` 命令、`android-web/` 目录与跨系统前台锁脚本；`scripts/submit-android-web-run.ps1`。
+- **建单**：`POST /api/v1/visibility-runs` 仍接受 `requiredWebExecutor` 字段，但任何值都返回 400 `INVALID_WEB_EXECUTOR`，不会被当成桌面网页单。
+- **保留**：066 / 067 / 070 / 071 的表与历史数据不回滚；历史安卓运行的回答、引用、来源读取状态和执行进度照常可读（不再计算排队等待原因）；`GET /api/v1/sites/{siteId}/visibility-runs?requiredWebExecutor=android_browser` 仍可筛出历史安卓运行；验证租户 `e01a0710-0000-4000-8000-000000000071` 继续被分析入队、全渠道统计和文章监控排除；桌面入口继续用 `AndroidRunTask` 排除历史安卓任务。
+- **App 领题**：同一模拟器的设备行锁（`collector_app_devices … FOR UPDATE`）保留，前提从「067 已安装」改为「053 已安装」（原来加锁的库现在仍加锁），只去掉了对浏览器占用的检查。
+- **采集参数**：`PUT /api/v1/admin/collector-runtime-settings` 的 `webProbeIntervalSeconds` 改为可省略，省略时保留库内原值；读取接口、068 表和下发给采集端的 `runtime` 形状不变，网页探测间隔不再参与任何判定。
+- **发布顺序**：先停所有宿主机的 `collector:android-web:serve` 进程和计划任务；旧版 Worker 设置 `AndroidWeb:Verification:Enabled=false` 并重启，不再手动发起安卓建单，等旧版 Worker 把在途安卓任务收尾（最多约 45 分钟）；用下线 PRD 第 4 节的只读查询确认没有在途任务后，**同时**发布 API 与 Worker，最后发布前端。新版代码没有任何路径能收尾残留的安卓任务，这一步不能跳过。
+- **验证范围**：`dotnet build Jogeoai.slnx` 0 错误；定向测试 219 项通过、48 项需隔离 MySQL 而跳过（含 App 领题与采集参数的 SQL 用例）。采集端 `tsc`、`eslint`、构建通过，单元测试 1232 项中 1231 项通过；未通过的 `tests/perf/app-read-budget.test.ts` 由工作区里此前未提交的 `app-channel/` 改动引起，与本次无关。真实 API、Worker、宿主机未验证。
+- **前端待办**（`Jogeoai.web`）：删除设备管理页「网页采集」标签及组件；「采集参数」只保留心跳间隔，保存时不再提交 `webProbeIntervalSeconds`；删除提问管理页「发起网页采集」与 `web-collection/availability` 预检；`/prompts/web-runs` 和回答详情保留历史安卓样本的只读展示；按新的 OpenAPI 重新生成类型并同步 README。
 
 ## App、API 与网页全渠道统计（2026-12-03）
 
@@ -670,6 +645,7 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 - `068_collector_runtime_settings.sql`（采集参数：心跳间隔与网页探测间隔，Trellis `12-09-zero-touch-heartbeat-interval`；2026-12-09 本机 `jogeoai` 已用应用账号执行并重建 API 与 Worker 容器，其他运行库是否执行不能由本机推导）依赖 049，只做加法、可重放：新增全局单行表 `collector_runtime_settings`（心跳间隔默认 60 秒、范围 15–300；网页探测间隔默认 120 秒、范围 60–300），给 `collector_app_nodes` 增加可空列 `reported_heartbeat_seconds`、`reported_web_probe_seconds`（终端自报正在使用的间隔）。应用账号即可执行，须加 `--default-character-set=utf8mb4`。
   - 系统管理员在后台「设备管理」页的「采集参数」里修改，接口为 `GET / PUT /api/v1/admin/collector-runtime-settings`（`expectedUpdatedAt` 不一致 409 `COLLECTOR_RUNTIME_SETTINGS_CONFLICT`，越界或非整数 400 `INVALID_RUNTIME_SETTINGS`）。保存后不需要重启，API 与 Worker 最长 30 秒内生效；每次实际变更写一条 `runtime_settings_changed` 审计事件。
   - 激活、App 绑定上报、网页绑定列表的响应末尾多了 `runtime { heartbeatIntervalSeconds, webProbeIntervalSeconds }`；新增网页终端的在线心跳 `POST /internal/collector/android-web/heartbeat`。终端失联阈值变为 max(`AppChannel:TerminalStaleSeconds`, 3 × 心跳间隔)，安卓网页侧的设备与探测新鲜度随两个间隔推算，默认值下与此前相同（只有 `TerminalStaleSeconds` 配置低于 180 的环境会按 180 生效）。
+  - 2026-12-11 安卓网页采集下线后：网页绑定列表与网页在线心跳已删除；网页探测间隔只为兼容保留，`PUT` 时可省略（保留原值），不再参与任何判定。见上文「安卓网页采集下线」。
   - 发布顺序：先迁移，再**同时**发布 API 与 Worker，然后发布前端，最后升级采集端。未执行时所有读取按默认值 60 / 120 运行，采集接口照常工作，只有上述两个管理接口返回 503 `COLLECTOR_RUNTIME_SCHEMA_NOT_MIGRATED`。回滚见 `db/migrations/rollback/068_collector_runtime_settings_rollback.sql`。
   - 已验证：隔离库定向测试、前端单测与夹具预览；本机用系统管理员会话在真实接口上核对了读取、保存、409、400 和审计事件。未验证：真实终端（采集端尚未升级，没有终端自报间隔，也没有终端调用过网页心跳）。
   - 契约、阈值公式和设备数口径见 [App 渠道说明第 2 节「采集参数」](docx/app-channel.md#2-配置项)，网页心跳见[安卓网页采集 PRD 第 5.2 节](docx/android-browser-collector-prd.md#52-节点内部契约拟新增能力)，本机记录见[本机状态核对](docx/local-state-verification.md)。
@@ -678,6 +654,7 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
   - 071 建系统验证租户、品牌、品牌设置与验证提问（含中文，必须 utf8mb4），不建积分账户。
   - 缺 070 时采集接口照常走上线前逻辑，心跳响应 `webProtocol: 1`，新的全局接口返回 503 `ANDROID_WEB_SHARED_SCHEMA_NOT_MIGRATED`。
   - 回滚：先执行 `rollback/070_android_web_shared_bindings_rollback_data.sql`（路由 `on` → `pilot`）再部署旧版 API 与 Worker；结构回滚 `rollback/070_android_web_shared_bindings_rollback.sql`、`rollback/071_android_web_verification_tenant_rollback.sql` 先检查没有终端上报的绑定、定向任务和验证运行再动手。
+  - 2026-12-11 安卓网页采集下线后：使用这两份迁移的代码已删除，表与历史数据保留，不执行上述回滚；071 的验证租户继续被统计排除。见上文「安卓网页采集下线」。
 - `008_auth_brand_onboarding.sql` 新增邮箱密码用户、可撤销会话、租户成员、品牌引导进度、全局研究 Provider 配置和异步品牌研究任务，并为站点增加报告标题与子域名开关。`009_system_admin_provider_access.sql` 再增加默认关闭的系统管理员标记，`010_research_provider_plaintext_credential.sql` 将 Provider 凭据切换为明文列并写入默认 OpenAI 配置；三份 migration 均需手动执行，只有数据库显式授权的系统管理员可以修改全局 Provider。
 
 ## 品牌概览首位 / 前三提及率（2026-11-02）

@@ -11,12 +11,10 @@ const probe = fileURLToPath(new URL("./exit-probe.mjs", import.meta.url));
 const source = (name) => ["--import", "tsx", "--import", probe, `apps/collector/src/${name}.ts`];
 const built = (name) => ["--import", probe, `apps/collector/dist/${name}.js`];
 const entries = [
-  ["android-web-serve (tsx)", source("android-web-serve")],
   ["app-collect (tsx)", source("app-collect")],
   ["main (tsx)", source("main")],
   ["pool (tsx)", source("pool")],
   ["login (tsx)", source("login")],
-  ["android-web-serve (built)", built("android-web-serve")],
   ["main (built)", built("main")],
 ];
 const median = (values) => values.sort((a, b) => a - b)[Math.floor(values.length / 2)];

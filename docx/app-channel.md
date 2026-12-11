@@ -144,22 +144,21 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 
 | 参数 | 默认值 | 范围 | 作用 |
 |---|---|---|---|
-| 心跳间隔 | 60 秒 | 15–300 秒 | App 终端的全量上报、网页终端的在线心跳与读取绑定 |
-| 网页探测间隔 | 120 秒 | 60–300 秒 | 网页终端对绑定的探测，不随心跳间隔变化 |
+| 心跳间隔 | 60 秒 | 15–300 秒 | App 终端的全量上报 |
+| 网页探测间隔 | 120 秒 | 60–300 秒 | 安卓网页采集已于 2026-12-11 下线，只为兼容保留，不参与任何判定 |
 
 - **管理接口**：`GET / PUT /api/v1/admin/collector-runtime-settings`，只限系统管理员（未登录 401，不是系统管理员 403）。
   - `GET` 返回两个值、各自的范围与默认值、最后修改人和时间。
-  - `PUT` 的两个值都必填，必须是范围内的整数，否则 400 `INVALID_RUNTIME_SETTINGS`。带 `expectedUpdatedAt` 且与当前最后修改时间不一致时 409 `COLLECTOR_RUNTIME_SETTINGS_CONFLICT`。值没有变化时不写入。
+  - `PUT` 的心跳间隔必填；网页探测间隔可省略（保留库内原值，2026-12-11 起），给出时仍须在范围内。不合规时 400 `INVALID_RUNTIME_SETTINGS`。带 `expectedUpdatedAt` 且与当前最后修改时间不一致时 409 `COLLECTOR_RUNTIME_SETTINGS_CONFLICT`。值没有变化时不写入。
   - 每次实际变更在同一事务里向 `collector_app_events` 写一条 `runtime_settings_changed`，记录操作者和两个参数的旧值、新值。
 - **生效时间**：API 与 Worker 各自在进程内缓存 30 秒。处理保存请求的那个进程立即生效，其他进程最长 30 秒。采集端从下一次响应里读到新值，最长晚一个旧周期。
-- **下发给采集端**：激活（`POST /internal/collector/app/activate`）、App 绑定上报（`bindings/report`）、网页绑定列表（`GET /internal/collector/android-web/bindings`）和网页在线心跳（`POST /internal/collector/android-web/heartbeat`，068 起新增，见[安卓网页采集 PRD 第 5.2 节](android-browser-collector-prd.md#52-节点内部契约拟新增能力)）的响应末尾多了一个成员 `runtime: { heartbeatIntervalSeconds, webProbeIntervalSeconds }`，不会为 null。原有成员和取值都没有变，旧采集端忽略它即可。
-- **终端自报间隔**：App 上报的 `terminal` 可带 `heartbeatIntervalSeconds`（正在使用的值，1–86400 的整数）；网页在线心跳的 `terminal` 可带两个间隔。服务端记在 `collector_app_nodes.reported_heartbeat_seconds`、`reported_web_probe_seconds`，`GET nodes` 的每个终端返回 `reportedHeartbeatSeconds`、`reportedWebProbeSeconds`（可空）。自报值只用于展示，不参与任何阈值；上报里不带时对应的值被清空，旧采集端一直为空。
+- **下发给采集端**：激活（`POST /internal/collector/app/activate`）和 App 绑定上报（`bindings/report`）的响应末尾多了一个成员（原先的网页绑定列表与网页在线心跳已随安卓网页采集于 2026-12-11 删除） `runtime: { heartbeatIntervalSeconds, webProbeIntervalSeconds }`，不会为 null。原有成员和取值都没有变，旧采集端忽略它即可。
+- **终端自报间隔**：App 上报的 `terminal` 可带 `heartbeatIntervalSeconds`（正在使用的值，1–86400 的整数）；网页探测间隔只有已删除的网页在线心跳会记录，现存值为历史数据。服务端记在 `collector_app_nodes.reported_heartbeat_seconds`、`reported_web_probe_seconds`，`GET nodes` 的每个终端返回 `reportedHeartbeatSeconds`、`reportedWebProbeSeconds`（可空）。自报值只用于展示，不参与任何阈值；上报里不带时对应的值被清空，旧采集端一直为空。
 - **阈值随间隔联动**（都不低于 068 之前的值，所以把间隔调短不会让判定比原来更严）：
   - 终端失联 = max(`AppChannel:TerminalStaleSeconds`, 3 × 心跳间隔)；
-  - 安卓网页侧的设备新鲜度 = max(300, 3 × 心跳间隔) 秒；
-  - 安卓网页侧的探测新鲜度：探测间隔不超过 120 秒时保持 300 秒，超过 120 秒时为 3 × 探测间隔（上限 300 秒时为 900 秒）；
+  - （安卓网页侧的设备与探测新鲜度已随安卓网页采集于 2026-12-11 删除）；
   - 15 分钟的失联告警、绑定离线和容量口径不变。
-- **设备数口径**（同一任务里统一）：设备配额的判定、`PUT nodes/{nodeId}/max-devices` 调低上限时的下限、终端视图的设备数，都按「App 绑定的设备 ∪ 设备行（`collector_app_devices`）」计数，同一终端的同一设备只算一台。只跑网页采集、没有任何 App 绑定的设备也占一个名额。
+- **设备数口径**（同一任务里统一）：设备配额的判定、`PUT nodes/{nodeId}/max-devices` 调低上限时的下限、终端视图的设备数，都按「App 绑定的设备 ∪ 设备行（`collector_app_devices`）」计数，同一终端的同一设备只算一台。历史上由网页采集登记、没有任何 App 绑定的设备行也占一个名额。
 - **页面**：设备管理页头部的「采集参数」入口只对系统管理员显示。终端头显示终端自报的间隔，与当前设置不一致时标「尚未生效」，已上报过但没有自报值的终端显示「旧版采集端，按 60 秒上报」。设备行「近期未上报此模拟器」的阈值是 max(90, 3 × 心跳间隔) 秒。
 - **发布顺序**：先在目标库执行 068（应用账号即可，`--default-character-set=utf8mb4`，依赖 049，只做加法、可重放）→ **同时**发布 API 与 Worker → 发布前端 → 最后升级采集端。采集端升级之前修改间隔只影响服务端阈值（只会放宽），终端仍按 60 秒上报。
 - **未执行 068 时**：所有读取按默认值 60 / 120 运行，采集接口照常工作并下发默认值，终端自报间隔不记录；只有上面两个管理接口返回 503 `COLLECTOR_RUNTIME_SCHEMA_NOT_MIGRATED`。
