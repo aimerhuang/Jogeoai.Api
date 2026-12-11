@@ -217,6 +217,8 @@ async function sourcePopupUrl(
     for (const popup of popups) void popup.close().catch(() => undefined);
   };
   signal.addEventListener("abort", abort, { once: true });
+  let url: string;
+  let tabsClosed: boolean;
   try {
     signal.throwIfAborted();
     const pending = new Promise<Page>((resolve, reject) => {
@@ -236,14 +238,23 @@ async function sourcePopupUrl(
     }
     if ((await ownedPages()).length !== 1 || popups.length !== 1 || (await popup.opener()) !== page)
       throw new CollectorError("page_contract_changed");
-    const url = initialUrls.get(popup);
-    if (!url) throw new CollectorError("page_contract_changed");
-    return url;
+    const observed = initialUrls.get(popup);
+    if (!observed) throw new CollectorError("page_contract_changed");
+    url = observed;
   } finally {
     if (timer) clearTimeout(timer);
     signal.removeEventListener("abort", abort);
     page.removeListener("popup", onPopup);
     context.removeListener("request", recordRequest);
-    await Promise.all((await ownedPages()).map((popup) => popup.close().catch(() => undefined)));
+    const owned = await ownedPages();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const open = owned.filter((popup) => !popup.isClosed());
+      if (!open.length) break;
+      await Promise.allSettled(open.map((popup) => popup.close()));
+    }
+    tabsClosed = owned.every((popup) => popup.isClosed());
   }
+  signal.throwIfAborted();
+  if (!tabsClosed) throw new CollectorError("browser_failed");
+  return url;
 }

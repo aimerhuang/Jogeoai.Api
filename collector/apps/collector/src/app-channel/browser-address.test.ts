@@ -54,6 +54,106 @@ async function run(
   return { address, tapped };
 }
 describe("reading a source through Android's browser address field", () => {
+  async function readWithDialog({
+    title = "连接问题",
+    message = "net::ERR_EMPTY_RESPONSE",
+    extra = "",
+    persists = false,
+    showing = true,
+    owner = "com.android.browser",
+  } = {}) {
+    const pkg = "com.android.browser";
+    const okId = "android:id/button1",
+      titleId = "android:id/alertTitle";
+    const view = (id: string, text: string, cls = "android.widget.TextView") =>
+      `<${cls} resource-id="${id}" text="${text}" package="${owner}" />`;
+    const xml =
+      "<hierarchy>" +
+      view(titleId, title) +
+      view("android:id/message", message) +
+      view(okId, "确定", "android.widget.Button") +
+      extra +
+      "</hierarchy>";
+    const tapped: string[] = [];
+    let polls = 0,
+      titleReads = 0,
+      timedOutInBrowser = false;
+    const address = await browserAddress({
+      rule: { ...rule, package: pkg, open: undefined },
+      app,
+      find: async (s) => {
+        if (s.id === titleId) ++titleReads;
+        if ((s.id === "url" && !showing) || (showing && (s.id === okId || s.id === titleId)))
+          return {
+            ref: s.id,
+            text: s.id === titleId ? title : s.id === okId ? "确定" : "",
+          } as UiElement;
+        return undefined;
+      },
+      driver: {
+        foregroundPackage: async () => pkg,
+        readText: async () => destination,
+        hierarchy: async () => xml,
+        tap: async (e) => {
+          tapped.push(e.ref);
+          if (e.ref === okId && !persists) showing = false;
+        },
+      },
+      healthy: async (allowed) => allowed === pkg,
+      expired: () => polls >= 6,
+      onBrowserTimeout: () => {
+        timedOutInBrowser = true;
+      },
+      pause: async () => {
+        polls++;
+      },
+    });
+    return { address, tapped, titleReads, timedOutInBrowser };
+  }
+  it("acknowledges the reviewed empty-response notification once and reads the failed URL", async () => {
+    expect(await readWithDialog()).toMatchObject({
+      address: destination,
+      tapped: ["android:id/button1", "url"],
+    });
+    expect(await readWithDialog({ showing: false })).toMatchObject({
+      address: destination,
+      titleReads: 0,
+    });
+  });
+  it.each([
+    "ERR_NAME_NOT_RESOLVED",
+    "ERR_CONNECTION_REFUSED",
+    "ERR_CONNECTION_TIMED_OUT",
+    "ERR_INTERNET_DISCONNECTED",
+  ])("accepts the exact browser network error %s", async (code) => {
+    expect(await readWithDialog({ message: "net::" + code })).toMatchObject({
+      address: destination,
+      tapped: ["android:id/button1", "url"],
+    });
+  });
+  it.each([
+    { title: "安全警告" },
+    { message: "net::ERR_CERT_AUTHORITY_INVALID" },
+    { message: "需要授权" },
+    { owner: "com.example.app" },
+    { message: "net::ERR_CONNECTION_REFUSED 仍要继续吗？" },
+    { extra: '<android.widget.Button resource-id="android:id/button2" text="取消"/>' },
+    { extra: '<android.widget.Button resource-id="android:id/button3" text="详情"/>' },
+    { extra: '<android.widget.TextView resource-id="android:id/alertTitle" text="连接问题" />' },
+  ])("preserves unknown, certificate, permission and multi-control dialogs (%o)", async (opts) => {
+    expect(await readWithDialog(opts)).toMatchObject({
+      address: undefined,
+      tapped: [],
+      timedOutInBrowser: false,
+    });
+  });
+  it("never taps a persistent network dialog twice or treats it as a closable error page", async () => {
+    expect(await readWithDialog({ persists: true })).toMatchObject({
+      address: undefined,
+      tapped: ["android:id/button1"],
+      timedOutInBrowser: false,
+    });
+  });
   it.each([
     [app, true, true, ["取消"]],
     [app, false, true, []],
@@ -121,11 +221,23 @@ describe("reading a source through Android's browser address field", () => {
     });
   });
   it.each([
-    "example.test/a",
-    "about:blank",
     "https://example.test/login",
-    "https://user:pw@example.test/private",
-  ])("discards an incomplete or non-source address", async (value) => {
-    expect((await run(browser, value)).address).toBeUndefined();
-  });
+    "https://example.test/sign-in",
+    "https://example.test/captcha",
+    "https://example.test/rate_limited",
+  ])(
+    "reads the external address without touching the landing page controls (%s)",
+    async (value) => {
+      expect(await run(browser, value, true, false, false, true)).toEqual({
+        address: value,
+        tapped: ["url"],
+      });
+    },
+  );
+  it.each(["example.test/a", "about:blank", "https://user:pw@example.test/private"])(
+    "discards an incomplete or non-source address",
+    async (value) => {
+      expect((await run(browser, value)).address).toBeUndefined();
+    },
+  );
 });

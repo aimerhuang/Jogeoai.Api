@@ -1,27 +1,62 @@
 import type { DeviceDriver, Selector, UiElement } from "./driver.ts";
+import { descendants, parseHierarchy } from "./hierarchy.ts";
 
 export interface BrowserAddressRule {
   open?: Selector;
   package: string;
   address: Selector;
-  chooserOption: Selector;
+  chooserOption?: Selector;
   chooserSelected?: Selector;
   externalPrompt?: Selector;
 }
 
 interface BrowserRead {
-  driver: Pick<DeviceDriver, "foregroundPackage" | "tap" | "readText">;
+  driver: Pick<DeviceDriver, "foregroundPackage" | "tap" | "readText"> &
+    Partial<Pick<DeviceDriver, "hierarchy">>;
   app: string;
   rule: BrowserAddressRule;
   find: (selector: Selector) => Promise<UiElement | undefined>;
   healthy: (allowed: string) => Promise<boolean>;
   expired: () => boolean;
+  onBrowserTimeout?: () => void;
   pause: () => Promise<void>;
 }
 
 // The "just once" button belongs to Android's resolver. Its identity is fixed: an App contract
 // cannot select the persistent default, a system permission or another package in its place.
 const once = { id: "android:id/button_once", text: "仅此一次" };
+const connectionTitle = { id: "android:id/alertTitle", text: "连接问题" };
+const connectionOk = { id: "android:id/button1", text: "确定" };
+const connectionErrors = new Set([
+  "net::ERR_EMPTY_RESPONSE",
+  "net::ERR_NAME_NOT_RESOLVED",
+  "net::ERR_CONNECTION_REFUSED",
+  "net::ERR_CONNECTION_TIMED_OUT",
+  "net::ERR_INTERNET_DISCONNECTED",
+]);
+
+// LDPlayer's standard one-button notification for this network error. Check the full dialog
+// in one snapshot: the same positive button is also used for certificate and permission prompts.
+function connectionErrorDialog(xml: string): boolean {
+  const nodes = [...descendants(parseHierarchy(xml))];
+  const uniqueText = (id: string) => {
+    const matches = nodes.filter((node) => node.resourceId === id);
+    return matches.length === 1 && matches[0]!.packageName === "com.android.browser"
+      ? matches[0]!.text
+      : "";
+  };
+  if (
+    uniqueText(connectionTitle.id) !== connectionTitle.text ||
+    uniqueText(connectionOk.id) !== connectionOk.text ||
+    !connectionErrors.has(uniqueText("android:id/message"))
+  )
+    return false;
+  return !nodes.some(
+    (node) =>
+      /^android:id\/button[23]$/u.test(node.resourceId) ||
+      (node.className === "android.widget.Button" && node.resourceId !== connectionOk.id),
+  );
+}
 
 export async function dismissExternalPrompt(
   read: Pick<BrowserRead, "rule" | "driver" | "healthy" | "app" | "find">,
@@ -57,10 +92,13 @@ export async function browserAddress(read: BrowserRead): Promise<string | undefi
   let chose = false;
   let confirmed = false;
   let focused = false;
+  let acknowledgedConnectionError = false;
   let last: string | undefined;
   for (;;) {
     const pkg = await driver.foregroundPackage();
+    let nativeDialog = false;
     if (pkg === "android" && !confirmed) {
+      if (!rule.chooserOption) return undefined;
       if (!(await on(pkg))) return undefined;
       if (!chose) {
         // Check the one-time button before choosing anything on this system screen.
@@ -80,21 +118,36 @@ export async function browserAddress(read: BrowserRead): Promise<string | undefi
           // abbreviated display, a transition, or a URL suggestion below the field.
           if (value === last && /^https?:\/\/\S+$/iu.test(value) && URL.canParse(value)) {
             const destination = new URL(value);
-            if (
-              destination.username ||
-              destination.password ||
-              /(?:^|\/)(?:login|signin|passport|captcha|challenge)(?:\/|$)/iu.test(
-                destination.pathname,
-              )
-            )
-              return undefined;
+            if (destination.username || destination.password) return undefined;
             return value;
           }
           last = value;
         }
+      } else if (pkg === "com.android.browser" && driver.hierarchy) {
+        const title = await read.find({ id: connectionTitle.id });
+        if (title) {
+          nativeDialog = true;
+          if (title.text !== connectionTitle.text) return undefined;
+          if (!acknowledgedConnectionError) {
+            const ok = await read.find(connectionOk);
+            if (
+              !ok ||
+              !(await on(pkg)) ||
+              !connectionErrorDialog(await driver.hierarchy()) ||
+              (await driver.foregroundPackage()) !== pkg ||
+              read.expired()
+            )
+              return undefined;
+            acknowledgedConnectionError = true;
+            await driver.tap(ok);
+          }
+        }
       }
     } else if (pkg !== null && pkg !== read.app && pkg !== "android") return undefined;
-    if (read.expired()) return undefined;
+    if (read.expired()) {
+      if (pkg === rule.package && !nativeDialog) read.onBrowserTimeout?.();
+      return undefined;
+    }
     await read.pause();
   }
 }

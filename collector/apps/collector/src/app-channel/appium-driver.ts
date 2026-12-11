@@ -8,6 +8,7 @@ import {
   isUnlabeled,
   type SELECTOR_CONDITIONS,
   type DeviceDriver,
+  type ExternalTabObservation,
   type DriverProvider,
   type DriverTools,
   type Selector,
@@ -24,6 +25,7 @@ import {
   type UiNode,
 } from "./hierarchy.ts";
 import { realSleep, type Sleep } from "./time.ts";
+import { observeExternalTab } from "./external-tab.ts";
 
 // The real driver: a thin translation of `DeviceDriver` to Appium's UiAutomator2 driver through
 // WebdriverIO protocol commands. All flow logic lives behind the interface (adapter.ts).
@@ -209,12 +211,16 @@ export class AppiumDriver implements DeviceDriver {
   // the same reference names a neighbour, the icon next to the one that was found. `tap`
   // therefore looks at such an element once more.
   private readonly foundByPlace = new WeakSet<UiElement>();
+  readonly beginExternalTab?: DeviceDriver["beginExternalTab"];
 
   constructor(
     private readonly client: AppiumClient,
     private readonly sleep: Sleep = realSleep,
     private readonly targetedReads = false,
-  ) {}
+    holdsForegroundLock = false,
+  ) {
+    if (holdsForegroundLock) this.beginExternalTab = (pkg) => this.observeSourceTab(pkg);
+  }
 
   // Raw driver errors may quote App text; only the kind leaves this class.
   private async call<T>(name: string, command: () => Promise<T>): Promise<T> {
@@ -237,6 +243,41 @@ export class AppiumDriver implements DeviceDriver {
   async foregroundPackage(): Promise<string | null> {
     const name = await this.mobile("getCurrentPackage");
     return typeof name === "string" && name !== "" ? name : null;
+  }
+
+  private async observeSourceTab(browserPackage: string) {
+    return observeExternalTab(
+      {
+        contexts: () => this.mobile("getContexts", { waitForWebviewMs: 0 }),
+        foreground: () => this.foregroundPackage(),
+        hierarchy: () => this.hierarchy(),
+        addressField: async (requireFocus) => {
+          const refs = await this.references({ id: browserPackage + ":id/url" });
+          if (refs.length !== 1) return;
+          const attr = (name: string) =>
+            this.call("getElementAttribute", () => this.client.getElementAttribute(refs[0]!, name));
+          if (requireFocus && (await attr("focused")) !== "true") return;
+          return (await attr("text")) ?? undefined;
+        },
+        leaveAddressEditor: () => this.back(),
+        tap: async (node, guard) => {
+          if (!node.parent) throw new DriverError("stale_element");
+          const controls = this.inSnapshot(
+            node.parent,
+            { id: node.resourceId, clickable: true },
+            true,
+          ).filter(
+            (view) => view.className === node.className && sameBounds(view.bounds, node.bounds),
+          );
+          if (controls.length !== 1) throw new DriverError("stale_element");
+          await this.tap(controls[0]!, async () => {
+            if (!(await guard())) throw new DriverError("stale_element");
+          });
+        },
+        sleep: this.sleep,
+      },
+      browserPackage,
+    );
   }
 
   private async references(selector: Selector): Promise<string[]> {
@@ -646,7 +687,7 @@ interface CachedSession {
 function taskDriver(
   driver: AppiumDriver,
   release: (invalid: boolean) => Promise<void>,
-  restart: () => Promise<DeviceDriver>,
+  restart?: () => Promise<DeviceDriver>,
 ): DeviceDriver {
   let active = true;
   let invalid = false;
@@ -659,7 +700,7 @@ function taskDriver(
   };
   return new Proxy<DeviceDriver>(driver, {
     get(target, key: keyof DeviceDriver) {
-      if (key === "sessionInvalid") return invalid;
+      if (key === "sessionInvalid") return restart ? invalid : undefined;
       if (key === "inSnapshot")
         return (root: UiNode, selector: Selector, byPlace?: boolean) => {
           if (!active || invalid) throw new DriverError("stale_element");
@@ -671,13 +712,15 @@ function taskDriver(
           active = false;
           return (closing = Promise.allSettled(pending).then(() => release(invalid)));
         };
-      if (key === "restartSession")
+      if (key === "restartSession") {
+        if (!restart) return undefined;
         return async () => {
           if (!active || !invalid) throw new DriverError("unreachable");
           const replacement = await restart();
           active = false;
           return replacement;
         };
+      }
       const command = target[key];
       if (typeof command !== "function") return command;
       return async (...args: unknown[]) => {
@@ -692,6 +735,22 @@ function taskDriver(
         pending.add(work);
         try {
           const result = await work;
+          if (key === "beginExternalTab" && result) {
+            const observation = result as ExternalTabObservation;
+            return {
+              dispose: () => observation.dispose(),
+              closeOwned: async (address?: string) => {
+                if (!active || invalid) return;
+                const close = observation.closeOwned(address);
+                pending.add(close);
+                try {
+                  return await close;
+                } finally {
+                  pending.delete(close);
+                }
+              },
+            } satisfies ExternalTabObservation;
+          }
           if (key === "find" || key === "findControls") remember(result as UiControl[]);
           if (key === "findAt" && result) elements.add(result as UiElement);
           return result;
@@ -736,15 +795,34 @@ export class AppiumDrivers implements DriverProvider {
         throw new DriverError("unreachable");
       }
     };
-    const driver = (client: AppiumClient) =>
-      new AppiumDriver(client, this.options.sleep, this.options.targetedReads);
-    if (!this.options.reuseSession) return driver(await connect());
     if (target.lockedSerial !== undefined && target.lockedSerial !== target.serial)
       throw new DriverError("unreachable");
     // A resident node owns the lock from before leasing. An attended trial takes it here.
     const unlock = target.lockedSerial === undefined ? await lockDevice(target.serial) : undefined;
     if (target.lockedSerial === undefined && !unlock) throw new DriverError("unreachable");
+    const driver = (client: AppiumClient) =>
+      new AppiumDriver(client, this.options.sleep, this.options.targetedReads, true);
     try {
+      if (!this.options.reuseSession) {
+        const client = await connect();
+        const native = driver(client);
+        const entry: CachedSession = {
+          deviceId: target.deviceId,
+          serial: target.serial,
+          client,
+          retired: true,
+        };
+        entry.handle = taskDriver(native, async () => {
+          try {
+            await native.close();
+          } finally {
+            this.sessions.delete(entry.serial);
+            await unlock?.();
+          }
+        });
+        this.sessions.set(entry.serial, entry);
+        return entry.handle;
+      }
       for (const old of this.sessions.values()) {
         if (old.deviceId === target.deviceId && old.serial !== target.serial) {
           old.retired = true;

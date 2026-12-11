@@ -497,10 +497,9 @@ export type ContractRejectionReason =
   | "unreadable"
   | "invalid"
   | "platform_mismatch"
-  | "package_mismatch"
-  | "version_mismatch"
-  | "locale_mismatch"
-  | "review_in_future";
+  | "package_mismatch";
+// Logged only; see `contractDrift`.
+export type ContractDriftReason = "version_mismatch" | "locale_mismatch" | "review_in_future";
 // Why a contract cannot be used. Every reason ends as `app_contract_unverified` for the binding;
 // the reason and validator paths (never values) go to the log for the operator.
 export class ContractRejection extends Error {
@@ -566,31 +565,41 @@ export async function loadContractFile(
 }
 
 export interface ContractFacts {
-  // Version installed on the device, already equal to the binding's reviewed version.
+  // Version installed on the device; it may differ from the binding's reviewed version.
   installedAppVersion: string;
   deviceLocale: string;
   now: Date;
 }
-// The installed version, the binding's reviewed version and the contract's reviewed versions
-// must agree, the contract's language must be the device's, and the review may not be dated in
-// the future. A review does not expire with time: an App update is caught by the version check
-// and a changed screen by the contract's own checks (`app_contract_changed`).
+// Only a contract written for another platform or package is refused: its screens describe a
+// different App. Everything else is left to the screens themselves (2026-12-11, the collector
+// judges as little as possible): a changed screen fails as `app_contract_changed` when a declared
+// control is not found, not beforehand.
 export function contractRejection(
   contract: AppContract,
-  binding: Pick<ResolvedBinding, "platformCode" | "package" | "reviewedAppVersion">,
-  facts: ContractFacts,
+  binding: Pick<ResolvedBinding, "platformCode" | "package">,
 ): ContractRejectionReason | null {
   if (contract.platformCode !== binding.platformCode) return "platform_mismatch";
   if (contract.package !== binding.package) return "package_mismatch";
+  return null;
+}
+
+// Differences from the reviewed state that used to refuse the contract. They are only logged
+// (`app_contract_drift`) and the attempt goes on; an empty list means none.
+export function contractDrift(
+  contract: AppContract,
+  binding: Pick<ResolvedBinding, "reviewedAppVersion">,
+  facts: ContractFacts,
+): ContractDriftReason[] {
+  const drift: ContractDriftReason[] = [];
   if (
     facts.installedAppVersion !== binding.reviewedAppVersion ||
     !contract.appVersions.includes(facts.installedAppVersion)
   )
-    return "version_mismatch";
-  if (contract.locale !== facts.deviceLocale) return "locale_mismatch";
+    drift.push("version_mismatch");
+  if (contract.locale !== facts.deviceLocale) drift.push("locale_mismatch");
   const age = facts.now.getTime() - Date.parse(contract.reviewedAt);
-  if (age < -REVIEW_FUTURE_TOLERANCE_MS) return "review_in_future";
-  return null;
+  if (age < -REVIEW_FUTURE_TOLERANCE_MS) drift.push("review_in_future");
+  return drift;
 }
 
 export interface ContractSourceOptions {
@@ -622,8 +631,20 @@ export class ContractSource {
     let rejection: ContractRejection;
     try {
       const contract = await this.options.load(binding.platformCode);
-      const reason = contractRejection(contract, binding, facts);
-      if (reason === null) return contract;
+      const reason = contractRejection(contract, binding);
+      if (reason === null) {
+        const drift = contractDrift(contract, binding, facts);
+        if (drift.length > 0)
+          this.options.log?.({
+            event: "app_contract_drift",
+            device: binding.device.id,
+            platform: binding.platformCode,
+            reasons: drift,
+            reviewedAppVersion: binding.reviewedAppVersion,
+            installedAppVersion: facts.installedAppVersion,
+          });
+        return contract;
+      }
       rejection = new ContractRejection(reason);
     } catch (error) {
       if (!(error instanceof ContractRejection)) throw error;

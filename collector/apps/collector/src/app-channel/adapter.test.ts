@@ -3640,10 +3640,231 @@ describe("links of the sources", () => {
                 ],
               },
       });
+      const open = h.drivers.open.bind(h.drivers);
+      let observations = 0;
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        // This driver provides LDPlayer cleanup, but not for this other reviewed browser.
+        driver.beginExternalTab = async () => {
+          ++observations;
+          return undefined;
+        };
+        return driver;
+      };
       const outcome = await h.collect();
       expect(outcome, JSON.stringify(h.logs)).toMatchObject({ status: "valid" });
       expect((await h.records())[0]!.citations[0]).toMatchObject({ url: destination });
       expect(focused).toBe(true);
+      expect(observations).toBe(0);
+    },
+  );
+
+  it.each(["miss", "existing", "timeout", "blocked", "capture failed", "close failed"] as const)(
+    "scopes optional browser tab cleanup to its citation (%s)",
+    async (mode) => {
+      const browser = "com.android.browser";
+      const field = { id: "browser.address" };
+      const url = "https://source.example/article";
+      const value =
+        mode === "blocked"
+          ? "https://person:secret@source.example/"
+          : mode === "timeout"
+            ? "unreadable"
+            : url;
+      let generation = 0;
+      const requests: { generation: number; address?: string }[] = [];
+      const disposed: number[] = [];
+      const h = await linked(
+        {
+          citations: [
+            { title: "合成来源", opensApp: "returns", deadTaps: mode === "miss" ? 1 : 0 },
+          ],
+        },
+        {
+          openWith: {
+            marker: { id: "android:id/title" },
+            browser: { package: browser, address: field, chooserOption: { text: "浏览器" } },
+          },
+        },
+        {
+          screen: (screen) =>
+            screen.foreground === MOCK_FOREIGN_PACKAGE
+              ? { foreground: browser, nodes: [{ ...field, text: value, onTap: () => {} }] }
+              : screen,
+        },
+      );
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        driver.beginExternalTab = async (pkg) => {
+          expect(pkg).toBe(browser);
+          expect(await driver.foregroundPackage()).toBe(MOCK_PACKAGE);
+          const current = ++generation;
+          if (mode === "capture failed") throw new Error("unavailable");
+          return {
+            closeOwned: async (address) => {
+              requests.push({ generation: current, address });
+              expect(await driver.foregroundPackage()).toBe(browser);
+              expect(disposed).not.toContain(current);
+              if (mode === "close failed") throw new Error("unavailable");
+              // The real driver leaves reused tabs in place; successful dismissal can also
+              // reveal another browser tab, so the adapter must restore the App in either case.
+            },
+            dispose: async () => {
+              disposed.push(current);
+            },
+          };
+        };
+        const back = driver.back.bind(driver);
+        driver.back = async () => {
+          expect(await driver.foregroundPackage()).not.toBe(browser);
+          await back();
+        };
+        const activate = driver.activateApp.bind(driver);
+        driver.activateApp = async (pkg) => {
+          if ((await driver.foregroundPackage()) === browser && pkg === MOCK_PACKAGE) h.app.back();
+          await activate(pkg);
+        };
+        return driver;
+      };
+      const outcome = await h.collect();
+      expect(generation).toBeGreaterThan(0);
+      expect(disposed.length).toBe(mode === "capture failed" ? 0 : generation);
+      if (mode === "blocked" || mode === "timeout") {
+        expect((await h.records())[0]!.citations[0]!.url).toBeNull();
+        if (mode === "blocked") expect(requests).toEqual([]);
+        else {
+          expect(requests.length).toBeGreaterThan(0);
+          expect(requests.every((r) => r.address === undefined)).toBe(true);
+        }
+      } else {
+        expect(outcome).toMatchObject({ status: "valid" });
+        expect((await h.records())[0]!.citations[0]!.url).toBe(url);
+        if (mode === "miss") expect(generation).toBe(3);
+        expect(requests).toEqual(mode === "capture failed" ? [] : [{ generation, address: url }]);
+      }
+    },
+  );
+
+  it("retains a single external URL as partial when a three-source list entry opens a browser", async () => {
+    const browser = "com.android.browser";
+    const address = "https://source.example/first";
+    let external = false;
+    let closes = 0;
+    const h = await harness({
+      recording: "off",
+      app: { citations: [{ title: "First" }, { title: "Second" }, { title: "Third" }] },
+      contract: ({ citations }) => {
+        citations.entry = { id: "com.larus.nova:id/tv_reference_title" };
+        citations.count = { from: "entry", pattern: "([0-9]+)" };
+      },
+      screen: (screen) => {
+        if (external)
+          return {
+            foreground: browser,
+            nodes: [{ id: browser + ":id/url", text: address, onTap: () => {} }],
+          };
+        const entry = (node: MockNode): MockNode =>
+          node.id?.endsWith("/tv_reference_title")
+            ? {
+                ...node,
+                onTap: () => {
+                  expect(node.text).toContain("3");
+                  external = true;
+                },
+              }
+            : { ...node, children: node.children?.map(entry) };
+        return { ...screen, nodes: screen.nodes.map(entry) };
+      },
+    });
+    const open = h.drivers.open.bind(h.drivers);
+    h.drivers.open = async (target) => {
+      const driver = await open(target);
+      driver.beginExternalTab = async () => ({
+        closeOwned: async (value) => {
+          expect(value).toBe(address);
+          ++closes;
+          return true;
+        },
+        dispose: async () => {},
+      });
+      const activate = driver.activateApp.bind(driver);
+      driver.activateApp = async (pkg) => {
+        external = false;
+        await activate(pkg);
+      };
+      return driver;
+    };
+    const result = await h.collect();
+    expect(closes).toBe(1);
+    expect(result).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
+    expect((await h.records())[0]).toMatchObject({
+      citationsPartial: true,
+      citationsStatus: "unreadable",
+      citations: [{ title: null, site: null, url: address }],
+    });
+  });
+  it.each(["owned", "existing", "close failed"] as const)(
+    "restores the App when a share-based citation opens a browser directly (%s)",
+    async (mode) => {
+      const browser = "com.android.browser";
+      const url = "https://source.example/login";
+      const closes: string[] = [];
+      const h = await linked(
+        {
+          citations: [
+            { title: "First", opensApp: "returns" },
+            { title: "Second", opensApp: "returns" },
+          ],
+        },
+        {},
+        {
+          screen: (screen) =>
+            screen.foreground === MOCK_FOREIGN_PACKAGE
+              ? {
+                  foreground: browser,
+                  nodes: [
+                    { id: browser + ":id/url", text: url, onTap: () => {} },
+                    {
+                      id: "com.larus.nova:id/mock_login_wall",
+                      text: "Login",
+                      onTap: () => {
+                        throw new Error("login_tapped");
+                      },
+                    },
+                  ],
+                }
+              : screen,
+        },
+      );
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        driver.beginExternalTab = async () => ({
+          closeOwned: async (address) => {
+            if (address) closes.push(address);
+            return mode === "existing" ? undefined : mode === "owned";
+          },
+          dispose: async () => {},
+        });
+        const activate = driver.activateApp.bind(driver);
+        driver.activateApp = async (pkg) => {
+          if ((await driver.foregroundPackage()) === browser && pkg === MOCK_PACKAGE) h.app.back();
+          await activate(pkg);
+        };
+        const back = driver.back.bind(driver);
+        driver.back = async () => {
+          expect(await driver.foregroundPackage()).not.toBe(browser);
+          await back();
+        };
+        return driver;
+      };
+      await h.collect();
+      const record = (await h.records())[0]!;
+      expect(record.citations.map((c) => c.url)).toEqual(
+        mode === "existing" ? [null, null] : mode === "owned" ? [url, url] : [url, null],
+      );
+      expect(closes.length).toBe(mode === "close failed" ? 1 : mode === "existing" ? 4 : 2);
     },
   );
 
@@ -5253,8 +5474,8 @@ describe("failure classes", () => {
     ["an undeclared dialog covers the App", { app: { undeclaredDialog: "launch" } }, "pre_send"],
     ["the send control never appears", { app: { missing: "send" } }, "pre_send"],
     [
-      "the composer keeps a different text",
-      { question: "合成问题\n\n合成补充", app: { composerDropsBlankLines: true } },
+      "the composer keeps different characters",
+      { question: "合成问题，合成补充", app: { composerTruncates: true } },
       "pre_send",
     ],
     ["the answer is the question", { app: { echo: true } }, "post_send"],
@@ -5306,6 +5527,16 @@ describe("failure classes", () => {
     },
   );
 
+  // 2026-12-11: whitespace is not compared on read-back, so a re-spacing composer still sends.
+  it("sends when the composer keeps the question with different whitespace", async () => {
+    const h = await harness({
+      question: "合成问题\n\n合成补充",
+      app: { composerDropsBlankLines: true },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+    expect(await h.store.readLedger()).toHaveLength(1);
+  });
+
   it("app_contract_changed: several matches are not resolved by guessing", async () => {
     // Several text views match the second step; without an explicit `pick` it refuses to choose.
     const ambiguous = await harness({
@@ -5327,51 +5558,66 @@ describe("failure classes", () => {
     await expectNothingSent(ambiguous);
   });
 
-  // AC-A8 and the contract rules: versions, language and review age must all agree.
+  // AC-A8 as changed on 2026-12-11: versions, language and review date that do not agree with
+  // the review are logged as drift and the question is still asked. A changed screen fails on
+  // the screen itself (`app_contract_changed`).
   it.each([
     [
       "the installed version is not the reviewed one",
       { emulators: [emulatorA({ packages: { "com.larus.nova": "15.8.0" } }), emulatorB()] },
-      undefined,
+      ["version_mismatch"],
     ],
     [
       "the contract was reviewed for another version",
       { contract: (contract) => void (contract.appVersions = ["15.6.0"]) },
-      "version_mismatch",
+      ["version_mismatch"],
     ],
     [
       "the contract was reviewed in another language",
       { contract: (contract) => void (contract.locale = "en-US") },
-      "locale_mismatch",
+      ["locale_mismatch"],
     ],
     [
       "the review is dated in the future",
       { contract: (contract) => void (contract.reviewedAt = "2026-11-15T04:05:00.000Z") },
-      "review_in_future",
+      ["review_in_future"],
     ],
-  ] satisfies [string, HarnessOptions, string | undefined][])(
-    "app_contract_unverified: %s",
-    async (_name, options, reason) => {
+  ] satisfies [string, HarnessOptions, string[]][])(
+    "contract drift is logged, not refused: %s",
+    async (_name, options, reasons) => {
       const h = await harness(options);
-      expect(await h.collect()).toEqual({
-        answerId: null,
-        status: "failed",
-        failureCode: "app_contract_unverified",
-        phase: "pre_send",
-      });
-      expect(await h.records()).toEqual([]);
-      expect(h.recorderDevice.started).toEqual([]);
-      expect(h.drivers.opened).toEqual([]);
-      await expectNothingSent(h);
-      if (reason)
-        expect(h.logs).toContainEqual({
-          event: "app_contract_rejected",
+      expect(await h.collect()).toMatchObject({ status: "valid", failureCode: null });
+      expect(await h.store.readLedger()).toHaveLength(1);
+      expect(h.logs).toContainEqual(
+        expect.objectContaining({
+          event: "app_contract_drift",
           device: DEVICE_A,
           platform: "deepseek",
-          reason,
-        });
+          reasons,
+        }),
+      );
+      expect(h.logs.some((line) => line.event === "app_contract_rejected")).toBe(false);
     },
   );
+
+  it("app_contract_unverified: a contract written for another package is still refused", async () => {
+    const h = await harness({ contract: (contract) => void (contract.package = "com.other.app") });
+    expect(await h.collect()).toEqual({
+      answerId: null,
+      status: "failed",
+      failureCode: "app_contract_unverified",
+      phase: "pre_send",
+    });
+    expect(await h.records()).toEqual([]);
+    expect(h.drivers.opened).toEqual([]);
+    await expectNothingSent(h);
+    expect(h.logs).toContainEqual({
+      event: "app_contract_rejected",
+      device: DEVICE_A,
+      platform: "deepseek",
+      reason: "package_mismatch",
+    });
+  });
 
   it("collection_timeout: an answer that never completes keeps its partial text but is not valid", async () => {
     const h = await harness({ app: { neverCompletes: true } });
@@ -5396,39 +5642,39 @@ describe("failure classes", () => {
     expect(await h.collect()).toMatchObject({ failureCode: "collection_timeout" });
   });
 
-  // AC-A14: no recording, no question.
-  it("recording_failed: nothing is typed, sent or counted when the recorder does not start", async () => {
+  // AC-A14 as changed on 2026-12-11: a recorder problem no longer holds the question back; the
+  // sample is taken without a complete video and ends as evidence_incomplete.
+  it("asks without a video when the recorder does not start", async () => {
     const h = await harness({ recorder: { process: "never_appears" } });
     expect(await h.collect()).toEqual({
       answerId: ANSWER_IDS[0],
-      status: "failed",
-      failureCode: "recording_failed",
-      phase: "pre_send",
+      status: "evidence_incomplete",
+      failureCode: null,
+      phase: "post_send",
+      evidenceIssue: "recorder_exited",
     });
-    await expectNothingSent(h);
-    // The App was brought up first (a cold start is never recorded), but nothing was done in it.
-    expect(h.driverCalls()[0]).toBe("activateApp");
-    expect(h.driverCalls().at(-1)).toBe("close");
-    expect(h.driverCalls().filter((call) => call === "tap" || call === "setText")).toEqual([]);
+    expect(await h.store.readLedger()).toHaveLength(1);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({ event: "app_recording_unavailable", device: DEVICE_A }),
+    );
     expect(await h.records()).toMatchObject([
-      { status: "failed", failureCode: "recording_failed", sentAt: null, video: null },
+      { status: "evidence_incomplete", failureCode: null, video: null },
     ]);
-    expect(await h.recordFiles()).toEqual(["record.json"]);
   });
 
-  it("recording_failed: a recorder dying before the send stops the attempt unsent", async () => {
+  it("still sends when the recorder dies before the send", async () => {
     const h = await harness();
     // The recorder process ends on its own while the question is being typed.
     h.hooks.intercept = (method) => {
       if (method === "setText") h.recorderDevice.crash();
     };
     expect(await h.collect()).toMatchObject({
-      status: "failed",
-      failureCode: "recording_failed",
-      phase: "pre_send",
+      status: "evidence_incomplete",
+      failureCode: null,
+      phase: "post_send",
       evidenceIssue: "recorder_exited",
     });
-    await expectNothingSent(h);
+    expect(await h.store.readLedger()).toHaveLength(1);
   });
 });
 
@@ -5542,7 +5788,12 @@ describe("evidence of a sent question", () => {
 
 describe("login probe", () => {
   async function probe(
-    options: { app?: Omit<MockChatOptions, "now">; reviewedAt?: string; popup?: boolean } = {},
+    options: {
+      app?: Omit<MockChatOptions, "now">;
+      reviewedAt?: string;
+      package?: string;
+      popup?: boolean;
+    } = {},
   ) {
     const clock = steppingClock();
     const app = new MockChatApp({ now: clock.now, ...options.app });
@@ -5552,7 +5803,11 @@ describe("login probe", () => {
     const logs: Record<string, unknown>[] = [];
     const login = createLoginProbe({
       contracts: new ContractSource({
-        load: async () => appContractSchema.parse(referenceContract(options.reviewedAt)),
+        load: async () =>
+          appContractSchema.parse({
+            ...referenceContract(options.reviewedAt),
+            ...(options.package ? { package: options.package } : {}),
+          }),
       }),
       drivers,
       now: clock.now,
@@ -5618,7 +5873,8 @@ describe("login probe", () => {
     expect(drivers.opened[0]!.closed).toBe(true);
   });
   it("reports app_contract_unverified for an unusable contract without opening a session", async () => {
-    const { result, drivers } = await probe({ reviewedAt: "2099-01-01T00:00:00.000Z" });
+    // A review dated in the future is only drift since 2026-12-11; another package still refuses.
+    const { result, drivers } = await probe({ package: "com.example.other" });
     expect(result).toBe("app_contract_unverified");
     expect(drivers.opened).toEqual([]);
   });

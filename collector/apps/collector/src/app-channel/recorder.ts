@@ -30,8 +30,9 @@ export interface RecordingOutcome {
 export interface ActiveRecording {
   readonly answerId: string;
   readonly startedAt: string;
-  // false once the recorder process ended on its own. Check it right before sending: a
-  // question is never sent without a running recording.
+  // false once the recorder process ended on its own. Since 2026-12-11 it no longer holds a send
+  // back; an ended recorder shows up as the outcome's issue and the record as
+  // `evidence_incomplete`.
   isRecording(): boolean;
   // `sentAt` / `completedAt` (UTC ISO) are the span the video has to cover; leave them null when
   // nothing was sent.
@@ -91,7 +92,7 @@ export class ScreenRecorder {
   // Starts recording the device screen (no audio) into `directory/<answerId>.mp4`. `serial`
   // comes from `DeviceInspector`, `directory` from `EvidenceStore.recordDirectory`. Throws
   // `recording_failed` (pre_send) when the recorder is not confirmed running: the caller then
-  // sends nothing and writes no ledger line.
+  // asks without a video (adapter.ts, since 2026-12-11).
   async start(target: {
     serial: string;
     answerId: string;

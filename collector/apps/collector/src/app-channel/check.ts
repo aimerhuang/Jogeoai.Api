@@ -97,9 +97,8 @@ async function checkBinding(
   }
   const facts = { ...online, installedAppVersion };
   if (installedAppVersion === null) return fail("app_not_installed", facts);
-  // The reviewed screens are only known for the reviewed version.
-  if (installedAppVersion !== binding.reviewedAppVersion)
-    return fail("app_contract_unverified", facts);
+  // A version other than the reviewed one is not a failure (2026-12-11): the result still shows
+  // both versions, and a screen that really changed fails during collection.
 
   if (!options.probeLogin) return { ...base, ...facts, status: "pass" };
   let login: Awaited<ReturnType<LoginProbe>>;

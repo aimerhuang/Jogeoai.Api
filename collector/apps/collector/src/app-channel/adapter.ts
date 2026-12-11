@@ -23,6 +23,7 @@ import type { DeviceActual, DeviceInspector } from "./devices.ts";
 import {
   DriverError,
   type DeviceDriver,
+  type ExternalTabObservation,
   type DriverProvider,
   type Selector,
   type UiControl,
@@ -54,7 +55,11 @@ import {
   layoutSignature,
   mergeWindows,
 } from "./hierarchy.ts";
-import { browserAddress, dismissExternalPrompt } from "./browser-address.ts";
+import {
+  browserAddress,
+  dismissExternalPrompt,
+  type BrowserAddressRule,
+} from "./browser-address.ts";
 import { restoreLink } from "./links.ts";
 import { decodeFootnoteScreen, footnoteCenters } from "./footnotes.ts";
 import type { RateGate } from "./rate-gate.ts";
@@ -492,6 +497,7 @@ class Screen {
   lastLink: string | undefined;
   // A delayed clipboard write may outlive its source panel, including into the next source list.
   private sourceCopyUnconfirmed = false;
+  private sourceTabUnclosed = false;
   // The attempt's record directory, once it exists: where the screen at a stop of the link read
   // is kept (design of task 11-24, §12.2). Set by the attempt, not by the contract.
   recordDirectory: string | undefined;
@@ -892,6 +898,7 @@ class Screen {
     sentText: string,
     sheetRows: Citation[] = [],
   ): Promise<Sources> {
+    if (this.sourceTabUnclosed) throw changed("source_tab_not_closed");
     this.observedQueries = null;
     this.queryStates = [];
     const none = { citations: [], searchQueries: null };
@@ -919,10 +926,17 @@ class Screen {
     const entryText = shown(entry);
     if (contract.inlineFootnotes)
       return this.readInlineFootnotes(contract, contract.inlineFootnotes, sheetRows);
-    await this.driver.tap(entry);
+    const opened = await this.openSourcePanel(contract, contract.via?.panel ?? contract.panel, () =>
+      this.driver.tap(entry!),
+    );
+    // A target opened by a panel entry does not establish the list's stated count. Keep
+    // the observed URL as partial evidence, then use the usual missing-panel recovery.
+    if (opened.address && !contract.via) {
+      this.sourceRowSeen = true;
+      sheetRows.push({ title: null, site: null, url: opened.address });
+    }
+    if (!opened.ready) throw changed("source_panel_not_opened");
     if (contract.via) return this.readThrough(contract, contract.via, entryText);
-    if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
-      throw changed("source_panel_not_opened");
     const reopen =
       contract.links && "reopenFromAnswer" in contract.links
         ? contract.links.reopenFromAnswer
@@ -966,10 +980,9 @@ class Screen {
       } else if (await this.visible(this.contract.completion.marker)) {
         const entry = await this.citationEntry(contract, sentText);
         if (entry && shown(entry) === entryText) {
-          await this.driver.tap(entry);
           return (
-            (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined
-          );
+            await this.openSourcePanel(contract, contract.panel, () => this.driver.tap(entry))
+          ).ready;
         }
       }
       if (this.stopping?.aborted || this.now().getTime() >= deadline) return false;
@@ -1040,9 +1053,16 @@ class Screen {
         const point = visible.find((badge) => !opened.has(badge.key));
         if (!point) break;
         opened.add(point.key);
-        await this.driver.tapPoint(point.x, point.y);
-        if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
-          throw changed("source_panel_not_opened");
+        const openedSheet = await this.openSourcePanel(contract, contract.panel, () =>
+          this.driver.tapPoint!(point.x, point.y),
+        );
+        if (openedSheet.address) {
+          const item = { title: null, site: null, url: openedSheet.address };
+          if (!citations.some((kept) => sameCitation(kept, item))) citations.push(item);
+          // A badge can open a sheet containing several rows; a direct jump cannot
+          // establish its completeness. The caller retains these observed rows.
+        }
+        if (!openedSheet.ready) throw changed("source_panel_not_opened");
         const restorePanel = async () => {
           // On Qwen 7.7.6 closing an article returns directly to this answer. Reopen only
           // the badge on the same text span, after checking the conversation and its pixels.
@@ -1054,10 +1074,11 @@ class Screen {
             return false;
           const matches = (await badges())?.filter((badge) => badge.key === point.key);
           if (matches?.length !== 1) return false;
-          await this.driver.tapPoint!(matches[0]!.x, matches[0]!.y);
           return (
-            (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined
-          );
+            await this.openSourcePanel(contract, contract.panel, () =>
+              this.driver.tapPoint!(matches[0]!.x, matches[0]!.y),
+            )
+          ).ready;
         };
         const sheetSources = await this.readPanelSources(contract, "", restorePanel);
         for (const item of sheetSources.citations)
@@ -1321,10 +1342,18 @@ class Screen {
               view.all.map(({ node }) => node),
               clipboard,
               verifyCopy,
-              requireUrls ? onObserved : undefined,
+              (url, copied) => {
+                if (requireUrls || !copied) onObserved(url, copied);
+              },
             );
             if (got.issue === "clipboard_unchanged" || got.copyUnconfirmed) copyUnconfirmed = true;
-            if (!got.closed && restorePanel && !halt() && (await restorePanel())) {
+            if (
+              !got.closed &&
+              !this.sourceTabUnclosed &&
+              restorePanel &&
+              !halt() &&
+              (await restorePanel())
+            ) {
               if (!("reopenFromAnswer" in links && links.reopenFromAnswer))
                 return { ...got, closed: true };
               const acquired =
@@ -1346,7 +1375,8 @@ class Screen {
               if (!copied) observe(url, false);
             });
             if (first.issue || first.address || !isWebLink(first.clipboard)) return first;
-            if (!first.closed || halt()) return { ...first, issue: "clipboard_unchanged" as const };
+            if (!first.closed || this.sourceTabUnclosed || halt())
+              return { ...first, issue: "clipboard_unchanged" as const };
             const again = await openRow(first.clipboard, true, (url, copied) => {
               if (!copied || url === first.clipboard) observe(url, copied);
             });
@@ -1355,7 +1385,13 @@ class Screen {
             return again;
           };
           let got = await readRow(previous);
-          if (requireUrls && got.closed && !isStorableCitationUrl(result[index]!.url) && !halt()) {
+          if (
+            requireUrls &&
+            !this.sourceTabUnclosed &&
+            got.closed &&
+            !isStorableCitationUrl(result[index]!.url) &&
+            !halt()
+          ) {
             // The source list is back in the foreground. Rebind the row and try once more on
             // its own page, using the latest clipboard so stale text cannot become its URL.
             got = await readRow(got.clipboard, got.issue === "clipboard_unchanged");
@@ -1368,7 +1404,7 @@ class Screen {
           if (!("browserAddress" in links)) this.lastLink = previous;
           next = index + 1;
           if (got.address !== undefined) result[index] = { ...result[index]!, url: got.address };
-          if (!got.closed) {
+          if (!got.closed || this.sourceTabUnclosed) {
             // Nothing more is opened over a page that stayed or without the panel it leads back to.
             if (!requireUrls || !isStorableCitationUrl(result[index]!.url))
               outcome[index] ??= { issue: "page_not_closed" };
@@ -1463,6 +1499,108 @@ class Screen {
       bounds: unionBounds(all.map(({ node }) => node)),
     };
   }
+  private beginSourceTab(stack: AsyncDisposableStack) {
+    return this.driver
+      .beginExternalTab?.("com.android.browser")
+      .then((tab) => {
+        if (tab) stack.adopt(tab, (observation) => observation.dispose().catch(() => {}));
+        return tab;
+      })
+      .catch(() => undefined);
+  }
+
+  private browserRead(rule: BrowserAddressRule) {
+    return {
+      driver: this.driver,
+      app: this.contract.package,
+      rule,
+      find: (selector: Selector) => this.waitFor(selector, 0),
+      healthy: (allowed: string) => this.linkHealth(allowed),
+    };
+  }
+
+  private async readSourceAddress(
+    rule: BrowserAddressRule,
+    tab?: ExternalTabObservation,
+    observe?: (address: string) => void,
+  ) {
+    const expires = this.now().getTime() + Math.max(this.timings.stepTimeoutMs, 20_000);
+    let timeout = false;
+    const address = await browserAddress({
+      ...this.browserRead(rule),
+      expired: () => this.now().getTime() >= expires || this.stopping?.aborted === true,
+      onBrowserTimeout: () => {
+        timeout = true;
+      },
+      pause: () => this.pause(this.timings.lookupPollMs),
+    });
+    if (address) observe?.(address);
+    let closed: boolean | void = undefined;
+    if (
+      tab &&
+      (address || timeout) &&
+      !this.stopping?.aborted &&
+      (await this.driver.foregroundPackage()) === rule.package &&
+      (await this.linkHealth(rule.package))
+    ) {
+      closed = await tab.closeOwned(address).catch(() => undefined);
+      if (closed === false) this.sourceTabUnclosed = true;
+    }
+    return { address, closed };
+  }
+
+  // An undeclared browser opened by a source action is evidence only after its new target
+  // is verified. Return directly to the collecting App even if an existing tab was reused.
+  private async unexpectedSource(tab?: ExternalTabObservation, observe?: (url: string) => void) {
+    const pkg = "com.android.browser";
+    if (
+      !this.driver.beginExternalTab ||
+      this.stopping?.aborted ||
+      this.signal?.aborted ||
+      (await this.driver.foregroundPackage()) !== pkg
+    )
+      return;
+    const result =
+      tab &&
+      (await this.readSourceAddress({ package: pkg, address: { id: pkg + ":id/url" } }, tab));
+    const address = typeof result?.closed === "boolean" ? result.address : undefined;
+    if (address) observe?.(address);
+    const foreground = await this.driver.foregroundPackage();
+    if (foreground === pkg && (await this.linkHealth(pkg)))
+      await this.driver.activateApp(this.contract.package);
+    return {
+      address,
+      restored: (await this.driver.foregroundPackage()) === this.contract.package,
+    };
+  }
+
+  private async openSourcePanel(contract: SourcePath, panel: Selector, open: () => Promise<void>) {
+    await using stack = new AsyncDisposableStack();
+    if (this.sourceTabUnclosed) throw changed("source_tab_not_closed");
+    const links = contract.links;
+    const rule =
+      links &&
+      ("browserAddress" in links
+        ? links.browserAddress
+        : links.openWith && "browser" in links.openWith
+          ? links.openWith.browser
+          : undefined);
+    const scoped =
+      this.driver.beginExternalTab && (!rule || rule.package === "com.android.browser");
+    const tab = scoped ? await this.beginSourceTab(stack) : undefined;
+    let ready: UiControl | undefined;
+    try {
+      await open();
+      ready = await this.waitForControl(panel, this.timings.stepTimeoutMs);
+    } catch (error) {
+      if (tab && error instanceof DriverError) await this.unexpectedSource(tab).catch(() => {});
+      throw error;
+    }
+    if (ready && (!scoped || (await this.driver.foregroundPackage()) === this.contract.package))
+      return { ready: true };
+    const source = scoped ? await this.unexpectedSource(tab) : undefined;
+    return { ready: false, address: source?.address };
+  }
   // The link of one source, from the panel back to the panel. `closed`: the panel is on screen
   // again and nothing of the page is. `clipboard`: what the clipboard holds afterwards.
   private async readLink(
@@ -1504,213 +1642,245 @@ class Screen {
         return undefined;
       return marker;
     };
-    const leave = async (
-      issue: LinkIssue | undefined,
-      clipboard = previous,
-    ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean }> => {
-      const closed = await this.leaveLinkPage(contract, links);
-      return { ...(issue ? { issue } : {}), clipboard, closed };
-    };
-    // Another App in front after a source was tapped: the back key until this App is in front
-    // again, then on to the page or the panel as below. A blocker or a system dialog keeps its
-    // class and nothing is pressed on it; an App that does not give way is a crash, as before.
-    const leaveForeign = async (
-      issue: LinkIssue | undefined,
-      clipboard = previous,
-    ): Promise<{ issue?: LinkIssue; clipboard: string; closed: boolean }> => {
+    const leave = async (issue: LinkIssue | undefined, clipboard = previous, foreign = false) => {
+      if (canObserve && this.driver.beginExternalTab) {
+        const source = await this.unexpectedSource(externalTab, (url) => observe?.(url, false));
+        if (source) {
+          const closed =
+            source.restored &&
+            ((await this.visible(links.page))
+              ? await this.leaveLinkPage(contract, links)
+              : Boolean(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)));
+          return {
+            issue: source.address ? undefined : issue,
+            clipboard,
+            closed,
+            address: source.address,
+          };
+        }
+      }
+      if (!foreign) return { issue, clipboard, closed: await this.leaveLinkPage(contract, links) };
       await this.backToApp();
-      if (await this.visible(links.page)) return leave(issue, clipboard);
-      const panel = await this.waitForControl(contract.panel, this.timings.stepTimeoutMs);
-      return { ...(issue ? { issue } : {}), clipboard, closed: panel !== undefined };
+      const closed = (await this.visible(links.page))
+        ? await this.leaveLinkPage(contract, links)
+        : Boolean(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs));
+      return { issue, clipboard, closed };
     };
+    const leaveForeign = (issue: LinkIssue | undefined, clipboard = previous) =>
+      leave(issue, clipboard, true);
     // A row tapped right after a page was left, or under the preview of a copy, can miss (real
     // device, Doubao 15.7.0). Whether the page opened is looked at; a page that did not is given
     // one more tap once the panel is at rest.
     const chooser = "openWith" in links ? links.openWith : undefined;
     const chooserBrowser = chooser && "browser" in chooser ? chooser.browser : undefined;
     const rule = "browserAddress" in links ? links.browserAddress : chooserBrowser;
-    const browser = rule
-      ? {
-          driver: this.driver,
-          app: this.contract.package,
-          rule,
-          find: (selector: Selector) => this.waitFor(selector, 0),
-          healthy: (allowed: string) => this.linkHealth(allowed),
-        }
-      : undefined;
+    const browser = rule ? this.browserRead(rule) : undefined;
+    const canObserve = !rule || rule.package === "com.android.browser";
+    const beginTab = canObserve && this.driver.beginExternalTab;
     let resolverOpened = false;
     let page: UiControl | undefined;
-    for (let tap = 1; tap <= 2 && !page; tap += 1) {
-      if (tap > 1) {
-        // The first tap may have opened another App instead of a page (design §11.1).
-        if (!(await this.linkHealth())) return leaveForeign("left_app");
-        await this.snapshotAtRest();
-        if (!(await this.linkHealth())) return leaveForeign("left_app");
-      } else await this.assertHealthy();
-      // The page may have come after all.
-      if (tap > 1 && (await this.visible(links.page))) break;
-      const row = await this.linkRow(contract, title, titles);
-      if (!row) {
-        if (tap > 1) break;
-        return { issue: "row_not_found", clipboard: previous, closed: true };
-      }
-      await this.driver.tap(row);
-      const marker = chooser && ("marker" in chooser ? chooser.marker : chooser);
-      if (
-        marker &&
-        (await this.waitForControl(marker, PANEL_BACK_WAIT_MS)) &&
-        (await this.driver.foregroundPackage()) === "android" &&
-        (await this.linkHealth("android"))
-      ) {
-        if (chooserBrowser) {
-          resolverOpened = true;
-          break;
+    let externalTab: ExternalTabObservation | undefined;
+    await using observations = new AsyncDisposableStack();
+    const read = async (): Promise<{
+      issue?: LinkIssue;
+      clipboard: string;
+      closed: boolean;
+      address?: string;
+      copyUnconfirmed?: boolean;
+    }> => {
+      for (let tap = 1; tap <= 2 && !page; tap += 1) {
+        if (tap > 1) {
+          // The first tap may have opened another App instead of a page (design §11.1).
+          if (!(await this.linkHealth())) return leaveForeign("left_app");
+          await this.snapshotAtRest();
+          if (!(await this.linkHealth())) return leaveForeign("left_app");
+        } else await this.assertHealthy();
+        // The page may have come after all.
+        if (tap > 1 && (await this.visible(links.page))) break;
+        // A default-browser row may open its tab on the tap itself. Each real retry gets a
+        // fresh baseline; a late destination discovered above keeps the original one.
+        const row = await this.linkRow(contract, title, titles);
+        if (!row) {
+          if (tap > 1) break;
+          return { issue: "row_not_found", clipboard: previous, closed: true };
         }
-        await this.backFromPackage("android");
-      }
-      page = await this.waitForControl(links.page, PAGE_OPEN_MS);
-      if ("browserAddress" in links && !links.browserAddress.open) {
-        const pkg = await this.driver.foregroundPackage();
+        if (beginTab) externalTab = await this.beginSourceTab(observations);
+        await this.driver.tap(row);
+        const marker = chooser && ("marker" in chooser ? chooser.marker : chooser);
         if (
-          (pkg === "android" || pkg === links.browserAddress.package) &&
-          (await this.linkHealth(pkg))
+          marker &&
+          (await this.waitForControl(marker, PANEL_BACK_WAIT_MS)) &&
+          (await this.driver.foregroundPackage()) === "android" &&
+          (await this.linkHealth("android"))
+        ) {
+          if (chooserBrowser) {
+            resolverOpened = true;
+            break;
+          }
+          await this.backFromPackage("android");
+        }
+        page = await this.waitForControl(links.page, PAGE_OPEN_MS);
+        if ("browserAddress" in links && !links.browserAddress.open) {
+          const pkg = await this.driver.foregroundPackage();
+          if (
+            (pkg === "android" || pkg === links.browserAddress.package) &&
+            (await this.linkHealth(pkg))
+          ) {
+            resolverOpened = true;
+            break;
+          }
+        }
+        // With a default browser, Android skips the resolver. Accept only the reviewed browser
+        // reached by this row's tap, after checking the same blocker markers as the chooser.
+        if (
+          !page &&
+          chooserBrowser &&
+          (await this.driver.foregroundPackage()) === chooserBrowser.package &&
+          (await this.linkHealth(chooserBrowser.package))
         ) {
           resolverOpened = true;
           break;
         }
+        if (!page && browser && "browserAddress" in links) {
+          await dismissExternalPrompt(browser);
+          page = await this.waitForControl(links.page, PAGE_OPEN_MS);
+        }
       }
-      // With a default browser, Android skips the resolver. Accept only the reviewed browser
-      // reached by this row's tap, after checking the same blocker markers as the chooser.
-      if (
-        !page &&
-        chooserBrowser &&
-        (await this.driver.foregroundPackage()) === chooserBrowser.package &&
-        (await this.linkHealth(chooserBrowser.package))
-      ) {
-        resolverOpened = true;
-        break;
+      if (!resolverOpened && !page && !(await this.visible(links.page))) {
+        if (!(await this.linkHealth())) return leaveForeign("left_app");
+        // Nothing opened: the panel must still be there for the next source.
+        const panel = await this.waitForControl(contract.panel, this.timings.stepTimeoutMs);
+        return { issue: "page_not_opened", clipboard: previous, closed: panel !== undefined };
       }
-      if (!page && browser && "browserAddress" in links) {
+      if (!resolverOpened && !(await this.linkHealth())) return leaveForeign("left_app");
+      if (browser && (resolverOpened || "browserAddress" in links)) {
+        const { address } = await this.readSourceAddress(browser.rule, externalTab, (value) =>
+          observe?.(value, false),
+        );
+        externalTab = undefined;
+        // A redirect can add browser history or put another package in front. Press back
+        // only in the reviewed browser and resolver, then restore the App that owns the list.
+        for (let n = 0; n < FOREIGN_BACK_PRESSES; n++) {
+          const pkg = await this.driver.foregroundPackage();
+          if (pkg !== browser.rule.package && pkg !== "android") break;
+          // The exact tab was closed or could not be proved. Back might now dismiss a user's tab.
+          if (pkg === browser.rule.package && beginTab) break;
+          if (!(await this.linkHealth(pkg))) break;
+          await this.backFromPackage(pkg, pkg === "android" ? browser.rule.package : "android");
+        }
+        if ((await this.driver.foregroundPackage()) !== this.contract.package) {
+          await this.linkHealth();
+          await this.driver.activateApp(this.contract.package);
+          if (beginTab && (await this.driver.foregroundPackage()) !== this.contract.package) {
+            return {
+              clipboard: previous,
+              closed: false,
+              ...(address ? { address } : { issue: "not_a_link" }),
+            };
+          }
+        }
         await dismissExternalPrompt(browser);
-        page = await this.waitForControl(links.page, PAGE_OPEN_MS);
+        const returned = await leaveForeign(address ? undefined : "not_a_link");
+        return { ...returned, ...(address ? { address } : {}) };
       }
-    }
-    if (!resolverOpened && !page && !(await this.visible(links.page))) {
-      if (!(await this.linkHealth())) return leaveForeign("left_app");
-      // Nothing opened: the panel must still be there for the next source.
-      const panel = await this.waitForControl(contract.panel, this.timings.stepTimeoutMs);
-      return { issue: "page_not_opened", clipboard: previous, closed: panel !== undefined };
-    }
-    if (!resolverOpened && !(await this.linkHealth())) return leaveForeign("left_app");
-    if (browser && (resolverOpened || "browserAddress" in links)) {
-      const expires = this.now().getTime() + Math.max(this.timings.stepTimeoutMs, 20_000);
-      const address = await browserAddress({
-        ...browser,
-        expired: () => this.now().getTime() >= expires || this.stopping?.aborted === true,
-        pause: () => this.pause(this.timings.lookupPollMs),
-      });
-      if (address) observe?.(address, false);
-      // A redirect can add browser history or put another package in front. Press back
-      // only in the reviewed browser and resolver, then restore the App that owns the list.
-      for (let n = 0; n < FOREIGN_BACK_PRESSES; n++) {
-        const pkg = await this.driver.foregroundPackage();
-        if (pkg !== browser.rule.package && pkg !== "android") break;
-        if (!(await this.linkHealth(pkg))) break;
-        await this.backFromPackage(pkg, pkg === "android" ? browser.rule.package : "android");
+      if (!("share" in links)) throw changed("source_link_mode");
+      const share = await this.waitForControl(links.share, this.timings.stepTimeoutMs);
+      if (!share) {
+        if (!(await this.linkHealth())) return leaveForeign("left_app");
+        return leave("share_missing");
       }
-      if ((await this.driver.foregroundPackage()) !== this.contract.package) {
-        await this.linkHealth();
-        await this.driver.activateApp(this.contract.package);
+      if (beginTab) externalTab = await this.beginSourceTab(observations);
+      await this.driver.tap(share);
+      // The share control can open the App's own sheet or Android's (real device, Doubao 15.7.0 on
+      // Android 15: once in 12 sources, `com.android.intentresolver`). Whichever copy control
+      // shows first is used; the package of Android's sheet is tolerated in front only from here
+      // until the clipboard is read.
+      const system = links.systemShare;
+      const sheet = await this.shareSheet(links);
+      if (sheet === "foreign") return leaveForeign("share_external");
+      if (sheet === "none") return leave("copy_missing");
+      if (sheet === "system") {
+        // As the App's sheet: tapped once at rest, and the clipboard must have changed.
+        const sheet = await this.snapshotAtRest();
+        const copy = await this.waitForControl(system!.copy, this.timings.stepTimeoutMs, sheet);
+        if (!copy || !(await this.linkHealth(system!.package)))
+          return leaveForeign("share_external");
+        const baseline = await copyBaseline(system!.package);
+        if (baseline === undefined) return leaveForeign("share_external");
+        await this.driver.tap(copy);
+        let text = await this.clipboardAfterCopy(baseline);
+        if (text === baseline) {
+          const again = await this.waitForControl(system!.copy, 0);
+          if (again) {
+            await this.driver.tap(again);
+            text = await this.clipboardAfterCopy(baseline);
+          }
+        }
+        if (text === baseline) {
+          // The same failure class is used for an undeclared chooser where no copy was
+          // attempted. Only this path actually pressed Android's reviewed copy control.
+          const returned = await leaveForeign(
+            isWebLink(text) ? "clipboard_unchanged" : "share_external",
+            text,
+          );
+          return { ...returned, copyUnconfirmed: true };
+        }
+        if (isWebLink(text)) observe?.(text, true);
+        // The sheet usually closes itself after the copy; one that stays takes one back press,
+        // after a look for a crash or blocker.
+        if (
+          (await this.driver.foregroundPackage()) === system!.package &&
+          (await this.linkHealth(system!.package))
+        ) {
+          await this.backFromPackage(system!.package);
+        }
+        return leaveForeign(isWebLink(text) ? undefined : "not_a_link", text);
       }
-      await dismissExternalPrompt(browser);
-      const returned = await leaveForeign(address ? undefined : "not_a_link");
-      return { ...returned, ...(address ? { address } : {}) };
-    }
-    if (!("share" in links)) throw changed("source_link_mode");
-    const share = await this.waitForControl(links.share, this.timings.stepTimeoutMs);
-    if (!share) {
-      if (!(await this.linkHealth())) return leaveForeign("left_app");
-      return leave("share_missing");
-    }
-    await this.driver.tap(share);
-    // The share control can open the App's own sheet or Android's (real device, Doubao 15.7.0 on
-    // Android 15: once in 12 sources, `com.android.intentresolver`). Whichever copy control
-    // shows first is used; the package of Android's sheet is tolerated in front only from here
-    // until the clipboard is read.
-    const system = links.systemShare;
-    const sheet = await this.shareSheet(links);
-    if (sheet === "foreign") return leaveForeign("share_external");
-    if (sheet === "none") return leave("copy_missing");
-    if (sheet === "system") {
-      // As the App's sheet: tapped once at rest, and the clipboard must have changed.
-      const sheet = await this.snapshotAtRest();
-      const copy = await this.waitForControl(system!.copy, this.timings.stepTimeoutMs, sheet);
-      if (!copy || !(await this.linkHealth(system!.package))) return leaveForeign("share_external");
-      const baseline = await copyBaseline(system!.package);
-      if (baseline === undefined) return leaveForeign("share_external");
+      // The App's own sheet also offers "more", which opens Android's sheet; the smoke of
+      // 2026-11-25 could not tell whether that is how Android's sheet came. Another package in
+      // front after the App's sheet showed is left with the back key as above, not taken for a
+      // crash (PRD R9); a link already copied is kept. `leaveForeign` looks for a crash or blocker
+      // before every press.
+      const leaveSheet = async (issue: LinkIssue | undefined, clipboard = previous) => {
+        const foreground = await this.driver.foregroundPackage();
+        if (foreground === null || foreground === this.contract.package)
+          return leave(issue, clipboard);
+        return leaveForeign(
+          issue === "copy_missing" || issue === "clipboard_unchanged" ? "share_external" : issue,
+          clipboard,
+        );
+      };
+      // A tap while the share sheet still slides in lands nowhere (real device, Doubao 15.7.0):
+      // "copy link" is tapped once the sheet is at rest.
+      const settled = await this.snapshotAtRest();
+      const copy = await this.waitForControl(links.copy, this.timings.stepTimeoutMs, settled);
+      if (!copy) return leaveSheet("copy_missing");
+      const baseline = await copyBaseline();
+      if (baseline === undefined) return leaveSheet("clipboard_unchanged");
       await this.driver.tap(copy);
       let text = await this.clipboardAfterCopy(baseline);
       if (text === baseline) {
-        const again = await this.waitForControl(system!.copy, 0);
+        // The sheet still showing means the tap missed it.
+        const again = await this.waitForControl(links.copy, 0);
         if (again) {
           await this.driver.tap(again);
           text = await this.clipboardAfterCopy(baseline);
         }
       }
-      if (text === baseline) {
-        // The same failure class is used for an undeclared chooser where no copy was
-        // attempted. Only this path actually pressed Android's reviewed copy control.
-        const returned = await leaveForeign(
-          isWebLink(text) ? "clipboard_unchanged" : "share_external",
-          text,
-        );
-        return { ...returned, copyUnconfirmed: true };
-      }
+      if (text === baseline) return leaveSheet("clipboard_unchanged", text);
       if (isWebLink(text)) observe?.(text, true);
-      // The sheet usually closes itself after the copy; one that stays takes one back press,
-      // after a look for a crash or blocker.
-      if (
-        (await this.driver.foregroundPackage()) === system!.package &&
-        (await this.linkHealth(system!.package))
-      ) {
-        await this.backFromPackage(system!.package);
-      }
-      return leaveForeign(isWebLink(text) ? undefined : "not_a_link", text);
-    }
-    // The App's own sheet also offers "more", which opens Android's sheet; the smoke of
-    // 2026-11-25 could not tell whether that is how Android's sheet came. Another package in
-    // front after the App's sheet showed is left with the back key as above, not taken for a
-    // crash (PRD R9); a link already copied is kept. `leaveForeign` looks for a crash or blocker
-    // before every press.
-    const leaveSheet = async (issue: LinkIssue | undefined, clipboard = previous) => {
-      const foreground = await this.driver.foregroundPackage();
-      if (foreground === null || foreground === this.contract.package)
-        return leave(issue, clipboard);
-      return leaveForeign(
-        issue === "copy_missing" || issue === "clipboard_unchanged" ? "share_external" : issue,
-        clipboard,
-      );
+      return leaveSheet(isWebLink(text) ? undefined : "not_a_link", text);
     };
-    // A tap while the share sheet still slides in lands nowhere (real device, Doubao 15.7.0):
-    // "copy link" is tapped once the sheet is at rest.
-    const settled = await this.snapshotAtRest();
-    const copy = await this.waitForControl(links.copy, this.timings.stepTimeoutMs, settled);
-    if (!copy) return leaveSheet("copy_missing");
-    const baseline = await copyBaseline();
-    if (baseline === undefined) return leaveSheet("clipboard_unchanged");
-    await this.driver.tap(copy);
-    let text = await this.clipboardAfterCopy(baseline);
-    if (text === baseline) {
-      // The sheet still showing means the tap missed it.
-      const again = await this.waitForControl(links.copy, 0);
-      if (again) {
-        await this.driver.tap(again);
-        text = await this.clipboardAfterCopy(baseline);
+    // Keep this row's observation alive until every asynchronous return path finishes.
+    // A driver can report a failed tap after Android already launched the source.
+    try {
+      return await read();
+    } catch (error) {
+      if (externalTab && error instanceof DriverError) {
+        await this.unexpectedSource(externalTab, (url) => observe?.(url, false)).catch(() => {});
       }
+      throw error;
     }
-    if (text === baseline) return leaveSheet("clipboard_unchanged", text);
-    if (isWebLink(text)) observe?.(text, true);
-    return leaveSheet(isWebLink(text) ? undefined : "not_a_link", text);
   }
   // After a tap on a page's share control: which sheet shows its copy control, the App's own or
   // Android's (where the contract declares it). "foreign": another package is in front instead,
@@ -1738,7 +1908,8 @@ class Screen {
     if (guard !== false) {
       if (await this.systemDialog())
         throw new AppChannelError("app_crashed", undefined, "system_dialog");
-      await this.assertNoBlocker(guard);
+      if ((await this.driver.foregroundPackage()) !== "com.android.browser")
+        await this.assertNoBlocker(guard);
     }
     const foreground = await this.driver.foregroundPackage();
     return foreground === null || foreground === this.contract.package || foreground === allow;
@@ -1966,8 +2137,6 @@ class Screen {
       )
         throw changed("source_panel_not_closed");
     };
-    if (!(await this.waitForControl(via.panel, this.timings.stepTimeoutMs)))
-      throw changed("source_panel_not_opened");
     // From here on a back key or a close control is used on the way back to the conversation.
     this.sourceStepsOpened = true;
     if (via.expandEntry) await this.expandToolSummary(contract.entry, via, entryText);
@@ -2005,8 +2174,11 @@ class Screen {
       // Lists were opened and left since the screen was last looked at for a crash or blocker
       // (a notice can answer just that): a row is not tapped on or under one.
       await this.assertHealthy();
-      await this.driver.tap(await this.sourceRow(via.item, row));
-      if (!(await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)))
+      const element = await this.sourceRow(via.item, row);
+      if (
+        !(await this.openSourcePanel(contract, contract.panel, () => this.driver.tap(element)))
+          .ready
+      )
         throw changed("source_panel_not_opened");
       const list = await this.readOpenList(contract, "");
       // A source that several lists show is kept once.
@@ -2639,26 +2811,28 @@ export class AppAdapter {
     let recording: ActiveRecording;
     try {
       directory = await store.recordDirectory(batchId, answerId);
-      screen.recordDirectory = directory;
-      recording = await this.options.recorder.start({ serial, answerId, directory });
     } catch (error) {
       await screen.driver.close().catch(() => undefined);
-      if (!(error instanceof AppChannelError)) throw error;
-      // No confirmed recording: nothing is sent and no ledger line is written.
-      return finish({
-        ...base,
-        sentAt: null,
-        completedAt: null,
-        status: "failed",
-        failureCode: error.code,
-        phase: "pre_send",
-        answerText: null,
-        citations: [],
-        searchState: null,
-        video: null,
-        screenshot: null,
-        uiDump: null,
-      });
+      throw error;
+    }
+    screen.recordDirectory = directory;
+    try {
+      recording = await this.options.recorder.start({ serial, answerId, directory });
+    } catch (error) {
+      if (!(error instanceof AppChannelError)) {
+        await screen.driver.close().catch(() => undefined);
+        throw error;
+      }
+      // A recorder that does not start no longer stops the question (2026-12-11, the collector
+      // judges as little as possible): it is asked anyway and the record has no video, so a
+      // sample ends as `evidence_incomplete` instead of not being taken.
+      this.log({ event: "app_recording_unavailable", ...identity, answerId });
+      recording = {
+        answerId,
+        startedAt: startedAt.toISOString(),
+        isRecording: () => true,
+        stop: async () => ({ complete: false, issue: "recorder_exited", video: null }),
+      };
     }
 
     // Always release the session, including when writing evidence fails.
@@ -2668,7 +2842,7 @@ export class AppAdapter {
       let fatal: { error: unknown } | undefined;
       try {
         await retryBeforeSend(
-          () => this.ask(screen, request, { answerId, sentText }, progress, recording),
+          () => this.ask(screen, request, { answerId, sentText }, progress),
           progress,
         );
       } catch (error) {
@@ -2784,7 +2958,6 @@ export class AppAdapter {
     request: AttemptRequest,
     attempt: { answerId: string; sentText: string },
     progress: Progress,
-    recording: ActiveRecording,
   ): Promise<void> {
     const { contract, driver } = screen;
     const { binding, batchId, questionText } = request;
@@ -2799,16 +2972,17 @@ export class AppAdapter {
       if (!(await screen.waitGone(selector, this.timings.stepTimeoutMs)))
         throw changed("conversation_not_empty");
 
-    // Fill the composer with the question as it is and read it back.
+    // Fill the composer with the question as it is and read it back. Whitespace is not compared
+    // (2026-12-11): Apps trim, fold line breaks or show spaces differently, and that used to fail
+    // the same question on every device. Different characters still mean the wrong text is there.
     await screen.runSteps(contract.composer.prepare);
     await driver.setText(await screen.require(contract.composer.input), attempt.sentText);
     const filled = await driver.readText(await screen.require(contract.composer.input));
-    if (filled !== attempt.sentText) throw changed("composer_readback_differs");
+    if (squash(filled) !== squash(attempt.sentText)) throw changed("composer_readback_differs");
     const send = await screen.requireControl(contract.composer.send);
 
-    // A question is never sent without a running recording (with recording switched off there
-    // is nothing that could have stopped), and never after a stop request.
-    if (!recording.isRecording()) throw new AppChannelError("recording_failed");
+    // A question is never sent after a stop request. A recorder that ended on its own no longer
+    // holds the send back (2026-12-11): the record only lacks a complete video.
     if (request.signal.aborted) throw new AppChannelError("collection_timeout");
     if (request.task) {
       if (!request.onSendIntent || !request.onConfirmedSend) throw new Error("send_hooks_required");
@@ -2819,7 +2993,6 @@ export class AppAdapter {
         progress.sendIntentStarted = true;
         await onSendIntent();
         if (request.signal.aborted) throw new AppChannelError("collection_timeout");
-        if (!recording.isRecording()) throw new AppChannelError("recording_failed");
         progress.attemptedTap = true;
       });
     }
@@ -3134,7 +3307,8 @@ export function createLoginProbe(options: LoginProbeOptions): LoginProbe {
     let contract: AppContract;
     try {
       contract = await options.contracts.verified(binding, {
-        // check.ts has already compared the installed version with the reviewed one.
+        // The probe is not told the installed version; check.ts reports it next to the reviewed
+        // one, and a version difference no longer refuses the contract anyway.
         installedAppVersion: binding.reviewedAppVersion,
         deviceLocale: device.actual.locale,
         now: now(),

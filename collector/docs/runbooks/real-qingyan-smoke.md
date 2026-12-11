@@ -61,7 +61,9 @@ popups, ambiguous panels, contradictory zero counts or unusable URLs fail closed
 Popup capture is bounded to thirty seconds per card and the overall collection
 deadline. A 150 ms event-delivery window checks both popup events and new pages
 identified by navigation requests, rejecting multiple pages from the same click.
-Abort closes opened source tabs. The adapter rechecks unchanged body,
+The adapter verifies the source popup closed before clicking the next card. If the
+first close fails, it retries once on the same popup. A popup that stays open
+stops the read with `browser_failed`. Abort closes opened source tabs. The adapter rechecks unchanged body,
 origin, positive completion and blockers before returning the result.
 
 The exported `readQingyanSources` helper can verify a historical completed

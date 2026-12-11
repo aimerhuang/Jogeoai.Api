@@ -395,6 +395,16 @@ only synthetic fixtures.
     declared browser. Its optional `open` selector identifies the article's browser button.
     Omit `open` when tapping the source itself brings up the default browser or Android's
     chooser. In the chooser the collector selects the reviewed browser for this visit only.
+  - On LDPlayer, source actions share the same tab cleanup, including a source row,
+    share action or footnote that opens the built-in browser directly. The collector
+    records the browser's live tabs before the source action. After reading an address,
+    it uses the native tab switcher to preview the matching card and verify its browser
+    target before closing it. In portrait or landscape, cards with the same title also
+    require a second identity check after the switcher re-centers. This covers sources
+    that redirect to an external registration page.
+    If closing a known new tab fails, the reader keeps the address and stops opening
+    further sources for that answer. A reused tab, or a tab whose ownership cannot be
+    established after a cold browser start, stays open.
   - `budgetSeconds` accepts 30 to 600 seconds and defaults to 180. For required citation lists,
     the link reader renews this time after collecting a source address. A long list can therefore
     take more than one budget to finish. Search-only lists share one budget across the link read.

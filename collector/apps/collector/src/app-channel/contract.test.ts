@@ -5,6 +5,7 @@ import { parseBindings, resolveBindings } from "./bindings.ts";
 import {
   ContractSource,
   appContractSchema,
+  contractDrift,
   contractPath,
   contractRejection,
   isQuestionBubble,
@@ -681,10 +682,12 @@ describe("App screen contract schema", () => {
   });
 });
 
-// AC-A8: the installed version, the binding's reviewed version and the contract must agree.
+// AC-A8 as changed on 2026-12-11: only a contract for another platform or package is refused;
+// version, language and review date differences are drift that is logged.
 describe("contract verification", () => {
   it("accepts a contract for the installed version and the device language, however old", () => {
-    expect(contractRejection(parsed(), binding, facts)).toBeNull();
+    expect(contractRejection(parsed(), binding)).toBeNull();
+    expect(contractDrift(parsed(), binding, facts)).toEqual([]);
     // A review does not expire with time; one minute of clock skew into the future is tolerated.
     for (const reviewedAt of [
       "2026-11-08T03:59:59.000Z",
@@ -692,32 +695,38 @@ describe("contract verification", () => {
       "2026-11-15T04:00:59.000Z",
     ])
       expect(
-        contractRejection(
+        contractDrift(
           parsed((contract) => void (contract.reviewedAt = reviewedAt)),
           binding,
           facts,
         ),
-      ).toBeNull();
+      ).toEqual([]);
   });
   type Mutate = (contract: ReturnType<typeof referenceContract>) => void;
-  const rejections: [string, Partial<typeof facts>, Mutate | undefined][] = [
+  const rejections: [string, Mutate][] = [
+    ["package_mismatch", (contract) => void (contract.package = "com.example.other")],
+    ["platform_mismatch", (contract) => void (contract.platformCode = "kimi")],
+  ];
+  it.each(rejections)("rejects with %s", (reason, mutate) => {
+    expect(contractRejection(parsed(mutate), binding)).toBe(reason);
+  });
+  const drifts: [string, Partial<typeof facts>, Mutate | undefined][] = [
     ["version_mismatch", { installedAppVersion: "15.8.0" }, undefined],
     ["version_mismatch", {}, (contract) => void (contract.appVersions = ["15.6.0"])],
     ["locale_mismatch", { deviceLocale: "en-US" }, undefined],
     ["review_in_future", {}, (contract) => void (contract.reviewedAt = "2026-11-15T04:01:01.000Z")],
-    ["package_mismatch", {}, (contract) => void (contract.package = "com.example.other")],
-    ["platform_mismatch", {}, (contract) => void (contract.platformCode = "kimi")],
   ];
-  it.each(rejections)("rejects with %s", (reason, overrides, mutate) => {
-    expect(contractRejection(parsed(mutate), binding, { ...facts, ...overrides })).toBe(reason);
+  it.each(drifts)("accepts but reports drift %s", (reason, overrides, mutate) => {
+    const contract = parsed(mutate);
+    expect(contractRejection(contract, binding)).toBeNull();
+    expect(contractDrift(contract, binding, { ...facts, ...overrides })).toEqual([reason]);
   });
-  it("accepts a contract reviewed for several versions only for the installed one", () => {
+  it("reports a version drift against the binding's reviewed version too", () => {
     const contract = parsed((value) => void (value.appVersions = ["15.6.0", "15.7.0"]));
-    expect(contractRejection(contract, binding, facts)).toBeNull();
-    // The binding's reviewed version is part of the agreement.
-    expect(contractRejection(contract, { ...binding, reviewedAppVersion: "15.6.0" }, facts)).toBe(
+    expect(contractDrift(contract, binding, facts)).toEqual([]);
+    expect(contractDrift(contract, { ...binding, reviewedAppVersion: "15.6.0" }, facts)).toEqual([
       "version_mismatch",
-    );
+    ]);
   });
 });
 
@@ -759,26 +768,25 @@ describe("contract files", () => {
     expect(JSON.stringify(rejection.issues)).not.toContain('x"');
     expect(rejection.issues.length).toBeGreaterThan(0);
   });
-  it("turns every rejection into app_contract_unverified and logs the reason", async () => {
+  it("turns every rejection into app_contract_unverified and logs drift without refusing", async () => {
     const directory = await contractDirectory(created, {
       doubao: { ...referenceContract(), appVersions: ["15.6.0"] },
     });
     const logs: Record<string, unknown>[] = [];
     const source = ContractSource.fromDirectory(directory, (line) => logs.push(line));
-    await expect(source.verified(binding, facts)).rejects.toMatchObject({
-      code: "app_contract_unverified",
-      phase: "pre_send",
-    });
+    expect((await source.verified(binding, facts)).platformCode).toBe("doubao");
     const kimi = resolveBindings(parseBindings(bindingsFixture()))[1]!;
     await expect(
       source.verified(kimi, { ...facts, installedAppVersion: "3.1.8" }),
-    ).rejects.toMatchObject({ code: "app_contract_unverified" });
+    ).rejects.toMatchObject({ code: "app_contract_unverified", phase: "pre_send" });
     expect(logs).toEqual([
       {
-        event: "app_contract_rejected",
+        event: "app_contract_drift",
         device: "AI_Apps_4KB",
         platform: "doubao",
-        reason: "version_mismatch",
+        reasons: ["version_mismatch"],
+        reviewedAppVersion: "15.7.0",
+        installedAppVersion: "15.7.0",
       },
       {
         event: "app_contract_rejected",
@@ -790,7 +798,7 @@ describe("contract files", () => {
   });
   it("reads the file again on every use, so a new review is picked up without a restart", async () => {
     const directory = await contractDirectory(created, {
-      doubao: { ...referenceContract(), appVersions: ["15.6.0"] },
+      doubao: { ...referenceContract(), package: "com.example.other" },
     });
     const source = ContractSource.fromDirectory(directory);
     await expect(source.verified(binding, facts)).rejects.toMatchObject({

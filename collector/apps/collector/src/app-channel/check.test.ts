@@ -53,13 +53,13 @@ describe("binding self-check", () => {
     });
     expect(results.every((result) => result.status === "pass")).toBe(true);
   });
-  // AC-A8: a reviewed version that differs from the installed one stops that binding only.
-  it("fails a binding whose installed version differs from the reviewed version", async () => {
+  // AC-A8 as changed on 2026-12-11: a version other than the reviewed one is shown, not failed.
+  it("passes a binding whose installed version differs from the reviewed version and shows both", async () => {
     const { results } = check([emulatorA(), emulatorB()], {
       mutate: (config) => void (config.bindings[0]!.reviewedAppVersion = "15.6.0"),
     });
     expect(await statuses(results)).toEqual([
-      [DEVICE_A, "doubao", "fail", "app_contract_unverified"],
+      [DEVICE_A, "doubao", "pass", undefined],
       [DEVICE_A, "kimi", "pass", undefined],
       [DEVICE_B, "doubao", "pass", undefined],
       [DEVICE_B, "kimi", "pass", undefined],
@@ -69,17 +69,13 @@ describe("binding self-check", () => {
       installedAppVersion: "15.7.0",
     });
   });
-  it("fails after an App update changed the installed version", async () => {
+  it("passes after an App update changed the installed version", async () => {
     const { results } = check([
       emulatorA({ packages: { "com.larus.nova": "15.8.0", "com.moonshot.kimichat": "3.1.8" } }),
       emulatorB(),
     ]);
-    expect((await statuses(results))[0]).toEqual([
-      DEVICE_A,
-      "doubao",
-      "fail",
-      "app_contract_unverified",
-    ]);
+    expect((await statuses(results))[0]).toEqual([DEVICE_A, "doubao", "pass", undefined]);
+    expect((await results)[0]).toMatchObject({ installedAppVersion: "15.8.0" });
   });
   it("fails every binding of a device whose properties differ from its declaration", async () => {
     const { results } = check([emulatorA({ timezone: "Asia/Taipei" }), emulatorB()]);

@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   QingyanAdapter,
   qingyanPageContractSchema,
@@ -126,6 +126,25 @@ describe("Qingyan synthetic popup sources, no live website requests", () => {
   it("deduplicates actual popup URLs after verifying the card count", async () => {
     await historical(fixture(2, ["https://example.com/one", "https://example.com/one"]));
     expect(await read()).toEqual(["https://example.com/one"]);
+  });
+  it("retries closing the source popup and preserves a pre-existing tab at the same URL", async () => {
+    const url = "https://example.com/register";
+    await historical(fixture(1, [url]));
+    const existing = await context.newPage();
+    await existing.goto(url);
+    page.once("popup", (popup) => {
+      vi.spyOn(popup, "close").mockRejectedValueOnce(new Error("temporary close failure"));
+    });
+    expect(await read(undefined, 3_000)).toEqual([url]);
+    expect(context.pages()).toEqual([page, existing]);
+  });
+  it("stops before opening the next source if the browser cannot close the current one", async () => {
+    await historical();
+    page.once("popup", (popup) => {
+      vi.spyOn(popup, "close").mockRejectedValue(new Error("close unavailable"));
+    });
+    await expect(read(undefined, 3_000)).rejects.toMatchObject({ code: "browser_failed" });
+    expect(await page.locator(".source-card").nth(1).getAttribute("data-clicks")).toBeNull();
   });
   it("preserves the initial browser target when its load fails", async () => {
     await historical(fixture(1, ["https://example.com/unreachable"]));

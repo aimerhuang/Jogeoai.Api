@@ -539,6 +539,64 @@ describe("Appium server lifecycle", () => {
   }
   const env = { ANDROID_HOME: "/sdk", JAVA_HOME: "/jdk", SECRET_TOKEN: "do-not-pass" };
 
+  it("holds a non-reused attended device through connect and delete, and releases it after failures", async () => {
+    const serial = randomUUID();
+    let connects = 0,
+      deletes = 0;
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => {
+        expect(await lockDevice(serial)).toBeUndefined();
+        if (++connects === 1) throw new Error("unavailable");
+        return fakeClient({
+          deleteSession: async () => {
+            expect(await lockDevice(serial)).toBeUndefined();
+            deletes++;
+            throw new Error("already disconnected");
+          },
+        }).client;
+      },
+    });
+    const open = () => drivers.open({ serial, deviceId: "fixture" });
+    await expect(open()).rejects.toMatchObject({ kind: "unreachable" });
+    const first = await open();
+    expect(first.beginExternalTab).toBeTypeOf("function");
+    expect(first.restartSession).toBeUndefined();
+    await expect(open()).rejects.toMatchObject({ kind: "unreachable" });
+    await Promise.all([first.close(), first.close()]);
+    expect(deletes).toBe(1);
+    await open();
+    await drivers.close();
+    expect(deletes).toBe(2);
+    const nowAvailable = await lockDevice(serial);
+    expect(nowAvailable).toBeDefined();
+    await nowAvailable?.();
+  });
+
+  it("borrows a resident caller's lock for a fresh session without releasing it", async () => {
+    const serial = randomUUID();
+    const original = await lockDevice(serial);
+    expect(original).toBeDefined();
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      startServer: async () => ({ port: 1234, stop: async () => {} }),
+      connect: async () => fakeClient().client,
+    });
+    try {
+      await expect(
+        drivers.open({ deviceId: "fixture", serial, lockedSerial: "other" }),
+      ).rejects.toMatchObject({ kind: "unreachable" });
+      const driver = await drivers.open({ deviceId: "fixture", serial, lockedSerial: serial });
+      expect(driver.beginExternalTab).toBeTypeOf("function");
+      await driver.close();
+      expect(await lockDevice(serial)).toBeUndefined();
+    } finally {
+      await drivers.close();
+      await original?.();
+    }
+  });
+
   it("reuses one protocol session across three locked attempts but never their references or screen size", async () => {
     const serial = randomUUID();
     const connected: ReturnType<typeof fakeClient>[] = [];
@@ -839,6 +897,11 @@ describe("Appium server lifecycle", () => {
   });
   it("starts one server on first use, one session per open, and stops it on close", async () => {
     const { runner, started, kills } = fakeRunner();
+    const [firstSerial, secondSerial, missingSerial] = [
+      randomUUID(),
+      randomUUID(),
+      randomUUID(),
+    ] as const;
     const connected: [number, string][] = [];
     const drivers = new AppiumDrivers({
       runner,
@@ -848,24 +911,27 @@ describe("Appium server lifecycle", () => {
       sleep: async () => undefined,
       connect: async (port, serial) => {
         connected.push([port, serial]);
-        if (serial === "emulator-9999") throw new Error("device not found");
+        if (serial === missingSerial) throw new Error("device not found");
         return fakeClient().client;
       },
     });
     expect(started).toEqual([]);
     const [first, second] = await Promise.all([
-      drivers.open({ deviceId: "AI_Apps_4KB", serial: "emulator-5556" }),
-      drivers.open({ deviceId: "AI_Apps_4KB_2", serial: "emulator-5558" }),
+      drivers.open({ deviceId: "AI_Apps_4KB", serial: firstSerial }),
+      drivers.open({ deviceId: "AI_Apps_4KB_2", serial: secondSerial }),
     ]);
     expect(first).not.toBe(second);
     expect(started).toHaveLength(1);
-    expect(connected).toEqual([
-      [47_235, "emulator-5556"],
-      [47_235, "emulator-5558"],
-    ]);
+    expect(connected).toHaveLength(2);
+    expect(connected).toEqual(
+      expect.arrayContaining([
+        [47_235, firstSerial],
+        [47_235, secondSerial],
+      ]),
+    );
     // A session that cannot be created is the device's problem, not a setup error.
     await expect(
-      drivers.open({ deviceId: "missing", serial: "emulator-9999" }),
+      drivers.open({ deviceId: "missing", serial: missingSerial }),
     ).rejects.toMatchObject({ name: "DriverError", kind: "unreachable" });
     await drivers.close();
     expect(kills).toEqual(["SIGTERM"]);

@@ -305,3 +305,15 @@ New App results require a storable public URL for each citation. A required list
 partial or unreadable stays in local failure evidence with the recorded cause. The node
 checks pending records against the same rule before sending them. A list explicitly marked
 `searchResultsOnly: true` supplies search evidence and is excluded from the citation count.
+
+On a Windows LDPlayer host, the App node was checked on-device with a local article and
+a local connection that returned an empty response. In both cases it read the destination
+from the browser address bar, closed the source through the native tab manager, and
+retained the pre-existing tab. These checks used local links and placed no model question.
+
+A separate device check used two local registration pages with the same title. The
+source opened through an HTTP redirect. On both AI-01 in landscape and AI-02 in
+portrait, the collector read the redirected address and closed only the newly opened
+tab. The previously opened registration page was still present. On AI-02 all five
+browser targets present before the check were also verified after cleanup. AI-02
+also closed a page without an HTML title, for which the browser displayed the URL.

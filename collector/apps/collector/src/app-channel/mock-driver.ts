@@ -347,8 +347,10 @@ export interface MockChatOptions {
   echo?: boolean;
   // Rows of the message list that fit on the screen.
   viewport?: number;
-  // The composer keeps something other than what was set.
+  // The composer keeps the text with different whitespace (blank lines folded).
   composerDropsBlankLines?: boolean;
+  // The composer keeps other characters than were set (the last one is cut off).
+  composerTruncates?: boolean;
   // The bubble shows the sent text with different spacing: a space between Chinese and Latin
   // text and after a Chinese comma, as Apps add them.
   respaceBubble?: boolean;
@@ -1034,9 +1036,11 @@ export class MockChatApp implements MockModel {
             className: "android.widget.EditText",
             text: this.input,
             onText: (text: string) =>
-              void (this.input = this.options.composerDropsBlankLines
-                ? text.replaceAll("\n\n", "\n")
-                : text),
+              void (this.input = this.options.composerTruncates
+                ? text.slice(0, -1)
+                : this.options.composerDropsBlankLines
+                  ? text.replaceAll("\n\n", "\n")
+                  : text),
           },
       ...(this.mode === "text" && this.input !== "" && this.options.missing !== "send"
         ? [

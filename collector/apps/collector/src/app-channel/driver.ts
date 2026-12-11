@@ -193,6 +193,14 @@ export type SwipeDirection = "up" | "down";
 // One gesture call never swipes more often than this; callers bound their own totals as well.
 export const MAX_SWIPES_PER_CALL = 10;
 
+export interface ExternalTabObservation {
+  // Close only a target created after this observation that belongs to the current citation.
+  // Without a complete address, only a positively identified browser error page qualifies.
+  closeOwned(address?: string): Promise<boolean | void>;
+  // Release observation resources without changing any tab.
+  dispose(): Promise<void>;
+}
+
 export interface DeviceDriver {
   // Only a scoped reusable session exposes recovery. It is safe to renew only before send intent.
   readonly sessionInvalid?: boolean;
@@ -202,6 +210,7 @@ export interface DeviceDriver {
   terminateApp(packageName: string): Promise<void>;
   // Package of the focused window; null when it cannot be told.
   foregroundPackage(): Promise<string | null>;
+  beginExternalTab?(browserPackage: string): Promise<ExternalTabObservation | undefined>;
   // Visible views matching every condition, in screen order.
   find(selector: Selector, byPlace?: boolean): Promise<UiElement[]>;
   findControls?(selector: Selector): Promise<UiControl[]>;
