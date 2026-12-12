@@ -506,6 +506,15 @@ in the hierarchy under it), or the answer cannot be read. A login, verification,
 emulator notice that shows during the source read keeps its own class and stops the binding as
 before; the back key is not pressed once such a notice is on screen.
 
+For Yuanbao in copy mode, an optional reviewed `searchState.processPanel` rule reads
+labeled terms in the process sheet after the answer and cited sources have been read.
+Configure the exact `summary` text, `expand` and `detail` descriptions, `panel` heading,
+`count` and `query` full-line patterns (one capture group each), and `maxSwipes` (1-40).
+Use the tool summary directly after the current question. Check the number of search rows
+before deduplication; never use the reference count or card titles as queries. A missing
+or mismatched list yields `unreadable`. The collector must return to the end of the answer.
+Do not enable this rule on other platforms or with `queriesNotExposed`.
+
 A reviewed `citations.searchQueries` rule uses exactly one of `selector` and `after`.
 Its optional `emptyMarker` identifies an explicit zero-keyword message. The local record
 keeps the observed terms in `searchState.searchQueries`. Its `queryAvailability` records

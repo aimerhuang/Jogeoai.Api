@@ -2406,6 +2406,102 @@ class Screen {
     return false;
   }
 
+  private processPanelTapped = false;
+
+  // A separate tool history at the *start* of a Yuanbao answer. Never follow links
+  // here: the footer source list is the only authority for citations.
+  async readProcessQueries(sentText: string): Promise<string[]> {
+    const rule = this.contract.searchState?.processPanel;
+    if (!rule) return [];
+    const panel = { text: rule.panel, className: "android.widget.TextView" };
+    const expand = { desc: rule.expand, className: "android.view.View" };
+    const detail = { desc: rule.detail, className: "android.view.View" };
+    const count = new RegExp(`^(?:${rule.count})$`, "u");
+    const query = new RegExp(`^(?:${rule.query})$`, "u");
+    const unique = (root: UiNode, selector: Selector) => {
+      const matches = findNodes(root, selector);
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    // Do not act on a stale sheet or on another message's tool header.
+    await this.assertHealthy();
+    if (await this.visible(panel)) throw changed("answer_end_not_visible");
+    // A tall answer can export identical text and clipped bounds on many consecutive
+    // screens. Only check for a stationary layout once the sent question itself is visible.
+    let atQuestion: string | undefined;
+    for (let swipe = 0; ; swipe++) {
+      await this.assertHealthy();
+      const root = await this.snapshot();
+      const texts = [...descendants(root)].filter((node) => node.text.trim());
+      const question = texts.findIndex((node) => squash(node.text) === squash(sentText));
+      if (question >= 0) {
+        const layout = layoutSignature(root);
+        if (layout === atQuestion || swipe === rule.maxSwipes) {
+          const summary = unique(root, { text: rule.summary, className: "android.widget.TextView" });
+          if (!summary?.parent?.clickable || texts[question + 1] !== summary) return [];
+          const toggle = unique(root, expand);
+          if (toggle?.parent === summary.parent) {
+            await this.assertHealthy();
+            await this.driver.tap(await this.requireControl(expand));
+            if (!(await this.waitForControl(detail, this.timings.stepTimeoutMs))) return [];
+          }
+          break;
+        }
+        atQuestion = layout;
+      }
+      if (swipe >= rule.maxSwipes) return [];
+      await this.driver.swipe("down", 1);
+    }
+    await this.assertHealthy();
+    const root = await this.snapshotAtRest();
+    const entry = unique(root, detail);
+    if (!entry?.parent?.clickable) return [];
+    const counts = entry.parent.children.flatMap(
+      (node) => count.exec(node.text.trim())?.slice(1) ?? [],
+    );
+    const expected = Number(counts[0]);
+    if (counts.length !== 1 || !Number.isSafeInteger(expected) || expected < 1 || expected > 32)
+      return [];
+    await this.assertHealthy();
+    const button = await this.requireControl(detail);
+    this.processPanelTapped = true;
+    await this.driver.tap(button);
+    if (!(await this.waitForControl(panel, this.timings.stepTimeoutMs))) return [];
+    await this.assertHealthy();
+    const sheet = await this.snapshotAtRest();
+    const heading = unique(sheet, panel);
+    if (!heading) return [];
+    const nodes = [...descendants(sheet)];
+    const terms: string[] = [];
+    for (const node of nodes.slice(nodes.indexOf(heading) + 1)) {
+      if (node.className !== "android.widget.TextView" || node.clickable || node.parent?.clickable)
+        continue;
+      const text = node.text.trim();
+      const term = query.exec(text)?.[1]?.trim();
+      if (term && !count.test(text) && term.length <= 500) terms.push(term);
+    }
+    return terms.length === expected ? [...new Set(terms)] : [];
+  }
+
+  async restoreAfterProcess(): Promise<void> {
+    const rule = this.contract.searchState?.processPanel;
+    if (!rule) return;
+    const panel = { text: rule.panel, className: "android.widget.TextView" };
+    await this.assertHealthy();
+    if (await this.visible(panel)) {
+      if (!this.processPanelTapped) throw changed("answer_end_not_visible");
+      await this.backFromView(panel, [{ desc: rule.detail }]);
+      if (!(await this.waitGone(panel, this.timings.stepTimeoutMs)))
+        throw changed("answer_end_not_visible");
+    }
+    await this.assertHealthy();
+    if (
+      !(await this.revealEnd()) &&
+      !(await this.waitFor(this.contract.completion.marker, this.timings.stepTimeoutMs))
+    )
+      throw changed("answer_end_not_visible");
+    if (await this.visible(panel)) throw changed("answer_end_not_visible");
+  }
+
   searchState(
     roots: readonly UiNode[],
     queries: string[] | null,
@@ -2416,9 +2512,10 @@ class Screen {
       selector !== undefined && roots.some((root) => findNodes(root, selector).length > 0);
     const state = (on: Selector | undefined, off: Selector | undefined) =>
       shown(on) ? "on" : shown(off) ? "off" : "unknown";
-    const webSearch = this.sourceRowSeen
-      ? "on"
-      : state(markers?.webSearchOn, markers?.webSearchOff);
+    const webSearch =
+      this.sourceRowSeen || (markers?.processPanel && queries?.length)
+        ? "on"
+        : state(markers?.webSearchOn, markers?.webSearchOff);
     let queryAvailability = availability;
     if (queryAvailability === "unknown") {
       if (markers?.queriesNotExposed) queryAvailability = "not_exposed";
@@ -3282,6 +3379,28 @@ export class AppAdapter {
       progress.sources?.status,
       progress.citationsPartial,
     );
+    // Only after the complete answer and its real citations are safe. A missing tool
+    // row must not change either; a blocker or a lost conversation still fails closed.
+    if (contract.searchState?.processPanel && !progress.searchQueries?.length) {
+      let terms: string[] = [];
+      try {
+        terms = await screen.readProcessQueries(attempt.sentText);
+      } catch (error) {
+        if (
+          !(error instanceof DriverError) &&
+          !(error instanceof AppChannelError && error.code === "app_contract_changed")
+        )
+          throw error;
+        await screen.assertHealthy();
+      }
+      await screen.restoreAfterProcess();
+      if (terms.length) {
+        progress.searchQueries = terms;
+        progress.queryAvailability = "available";
+      } else if (progress.queryAvailability === "unknown") {
+        progress.queryAvailability = "unreadable";
+      }
+    }
   }
 }
 

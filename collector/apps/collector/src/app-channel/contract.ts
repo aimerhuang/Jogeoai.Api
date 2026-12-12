@@ -483,13 +483,35 @@ export const appContractSchema = z
         webSearchOff: selectorSchema.optional(),
         deepThinkingOn: selectorSchema.optional(),
         deepThinkingOff: selectorSchema.optional(),
+        // A separate process sheet, not a list of cited sources. The operator reviews
+        // exact tool controls; only the count and the labeled query row vary by answer.
+        processPanel: z
+          .object({
+            summary: z.string().trim().min(1).max(40),
+            expand: z.string().trim().min(1).max(40),
+            detail: z.string().trim().min(1).max(40),
+            panel: z.string().trim().min(1).max(40),
+            count: capturePattern,
+            query: capturePattern,
+            maxSwipes: z.number().int().min(1).max(40),
+          })
+          .strict()
+          .optional(),
         // Declared only when this reviewed platform/version does not expose search terms.
         queriesNotExposed: z.literal(true).optional(),
       })
       .strict()
       .optional(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (contract) =>
+      !contract.searchState?.processPanel ||
+      (contract.platformCode === "tencent_yuanbao" &&
+        contract.answer.method === "copy" &&
+        !contract.searchState.queriesNotExposed),
+    "processPanel requires a Yuanbao copy contract with disclosed queries",
+  );
 export type AppContract = z.infer<typeof appContractSchema>;
 
 export type ContractRejectionReason =

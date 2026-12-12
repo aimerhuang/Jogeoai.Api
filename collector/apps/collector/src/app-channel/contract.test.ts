@@ -58,6 +58,32 @@ describe("App screen contract schema", () => {
       exclude: [{ id: "com.larus.nova:id/tv_reference_index" }],
     });
   });
+  it("limits the process sheet to a reviewed Yuanbao copy flow", () => {
+    const processPanel = {
+      summary: "处理摘要",
+      expand: "显示详情",
+      detail: "查看步骤",
+      panel: "步骤列表",
+      count: "检索([0-9]+)次",
+      query: "检索【(.+)】",
+      maxSwipes: 20,
+    };
+    const candidate = {
+      ...referenceContract(),
+      platformCode: "tencent_yuanbao",
+      answer: { method: "copy", copy: { desc: "复制" } },
+      searchState: { processPanel },
+    };
+    expect(appContractSchema.safeParse(candidate).success).toBe(true);
+    for (const patch of [
+      { platformCode: "deepseek" },
+      { answer: referenceContract().answer },
+      { searchState: { processPanel, queriesNotExposed: true } },
+      { searchState: { processPanel: { ...processPanel, query: ".*" } } },
+      { searchState: { processPanel: { ...processPanel, maxSwipes: 41 } } },
+    ])
+      expect(appContractSchema.safeParse({ ...candidate, ...patch }).success).toBe(false);
+  });
   it("expresses an App without resource IDs, with a copy control and a swipe to the end", () => {
     const contract = referenceContract();
     Object.assign(contract, {

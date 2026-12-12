@@ -335,6 +335,8 @@ Trellis `11-07-sec-task-storage-quota` 的 R10（R11 内容图片额度本轮未
 
 ## App 渠道采集（2026-11-17，本机已执行 049 并重启 API / Worker；默认不对任何租户开放）
 
+**App 搜索词**：豆包和 Kimi 已有带词的采集记录。腾讯元宝新增可选的处理过程取词规则，已在模拟器的已有回答上验证，尚未切换常驻节点。平台核对结果和启用步骤见 [App 搜索词与参考资料](docx/search-query-collection.md)。
+
 Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A。采集器接入（子任务 B，Collector 仓库）和前端（子任务 C）在 049 发布当日尚未接入。
 
 **做了什么**

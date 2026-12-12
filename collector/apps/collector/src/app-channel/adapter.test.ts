@@ -1450,6 +1450,132 @@ describe("one collection attempt", () => {
     });
   });
 
+  it.each(["valid", "tall", "wrong count", "other question", "no summary", "gate", "stuck"])(
+    "reads the Yuanbao process sheet independently from citations: %s",
+    async (mode) => {
+      let expanded = false;
+      let opened = false;
+      let copied = false;
+      let swipes = 0;
+      const h = await syntheticHarness({
+        platformCode: "tencent_yuanbao",
+        app: {
+          toolSteps: [{ text: "unused" }],
+          toolScreenBacks: mode === "stuck" ? 10 : 1,
+          citations: [{ title: "合成引用", url: "https://source.example/a" }],
+        },
+        panelUrls: true,
+        contract: (contract) => {
+          contract.answer = { method: "copy", copy: { id: "com.larus.nova:id/msg_action_copy" } };
+          delete contract.citations.searchQueries;
+          contract.searchState = {
+            processPanel: {
+              summary: "处理摘要",
+              expand: "显示详情",
+              detail: "查看步骤",
+              panel: "步骤列表",
+              count: "检索([0-9]+)次",
+              query: "检索【(.+)】",
+              maxSwipes: 3,
+            },
+          };
+        },
+        screen: (screen) => {
+          const text = (value: string): MockNode => ({
+            className: "android.widget.TextView",
+            text: value,
+          });
+          if (screen.nodes.some((n) => n.text === "工具调用"))
+            return {
+              ...screen,
+              nodes: [
+                text("步骤列表"),
+                text("检索【设备 预算】"),
+                text("检索【城市管道】"),
+                text("检索【城市管道】"),
+                { onTap: () => {}, children: [text("检索【标题不是词】")] },
+                ...(mode === "gate" ? [{ id: "com.larus.nova:id/mock_verification" }] : []),
+              ],
+            };
+          return {
+            ...screen,
+            nodes: screen.nodes.map((n) => {
+              if (n.id !== "com.larus.nova:id/message_list") return n;
+              const tool = n.children?.find(
+                (node) => node.id === "com.larus.nova:id/mock_tool_summary",
+              );
+              if (!tool || mode === "no summary") return n;
+              // Several successive swipes through a tall text view export identical trees.
+              if (mode === "tall" && copied && swipes < 2)
+                return { ...n, children: [text("长正文")] };
+              const action = (desc: string, onTap: () => void) => ({
+                className: "android.view.View",
+                desc,
+                onTap,
+              });
+              return {
+                ...n,
+                children: n.children!.flatMap((child): MockNode[] => {
+                  if (child !== tool) return [child];
+                  return [
+                    ...(mode === "other question" ? [text("另一条问题")] : []),
+                    {
+                      clickable: true,
+                      children: [
+                        text("处理摘要"),
+                        action(expanded ? "已展开" : "显示详情", () => {
+                          expanded = true;
+                        }),
+                      ],
+                    },
+                    ...(expanded
+                      ? [
+                          {
+                            clickable: true,
+                            children: [
+                              text(mode === "wrong count" ? "检索4次" : "检索3次"),
+                              action("查看步骤", () => {
+                                opened = true;
+                                tool.onTap!();
+                              }),
+                            ],
+                          },
+                        ]
+                      : []),
+                  ];
+                }),
+              };
+            }),
+          };
+        },
+      });
+      h.hooks.intercept = (method) => {
+        if (method === "readClipboard") copied = true;
+        if (copied && method === "swipe") swipes++;
+      };
+      const result = await h.collect();
+      if (mode === "gate" || mode === "stuck") {
+        expect(result.failureCode).toBe(
+          mode === "gate" ? "challenge_required" : "app_contract_changed",
+        );
+        if (mode === "gate") expect(h.driverCalls()).not.toContain("back");
+        return;
+      }
+      expect(result.status).toBe("valid");
+      const readable = mode === "valid" || mode === "tall";
+      if (mode === "tall") expect(swipes).toBe(3);
+      expect(opened).toBe(readable || mode === "wrong count");
+      const record = h.records[0]!;
+      expect(record.searchState).toMatchObject({
+        queryAvailability: readable ? "available" : "unreadable",
+        searchQueries: readable ? ["设备 预算", "城市管道"] : null,
+      });
+      expect(record.answerText).not.toContain("城市管道");
+      expect(record.citations).toHaveLength(1);
+      expect(record.citations[0]!.title).toBe("合成引用");
+    },
+  );
+
   it("distinguishes an explicit empty keyword marker from a missing keyword selector", async () => {
     const h = await harness({
       app: { citations: [{ title: "合成来源一" }] },
@@ -2831,6 +2957,34 @@ describe("several source lists of one answer", () => {
       .some((selector) => selector.textMatches === SEARCH_ENTRY);
   const PANEL = "com.larus.nova:id/bottom_sheet_title";
   const showsPanel = (screen: MockScreen) => screen.nodes.some((node) => node.id === PANEL);
+
+  it.each([1, 5])(
+    "keeps Kimi tool queries separate from the cited sources (limit %i)",
+    async (maxItems) => {
+      const h = await syntheticHarness({
+        platformCode: "kimi",
+        app: APP,
+        contract: (contract) => {
+          twoPaths(contract);
+          const search = path(contract, "search");
+          search.searchResultsOnly = true;
+          Object.assign(search.via as object, { maxItems });
+        },
+      });
+      expect((await h.collect()).status).toBe("valid");
+      expect(h.records[0]).toMatchObject({
+        searchState: {
+          searchQueries: ["合成关键词一", "合成关键词二"],
+          queryAvailability: "available",
+        },
+        citationLists: [
+          { label: "cited", count: 2 },
+          { label: "search", searchResultsOnly: true, count: maxItems === 1 ? 2 : 3 },
+        ],
+      });
+      expect(h.records[0]).not.toHaveProperty("citationsPartial");
+    },
+  );
 
   it("persists the search-only role without losing the search list or its keywords", async () => {
     const h = await harness({
