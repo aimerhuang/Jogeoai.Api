@@ -42,6 +42,7 @@ public sealed class FreeCheckController(IFreeCheckStore store, IFreeCheckReportS
 
     /// <summary>记录首次登录认领报告的用户。</summary>
     [HttpPost("{token}/claim"), EnableRateLimiting(FreeCheckRateLimit.Read), ProducesResponseType(204)]
+    [TenantFreezeExempt(TenantFreezeExemption.UserScoped)]
     public async Task<IActionResult> Claim(string token, CancellationToken ct)
     {
         var session = SessionAuthenticationMiddleware.GetContext(HttpContext);

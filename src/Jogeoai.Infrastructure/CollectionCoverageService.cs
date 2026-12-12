@@ -303,6 +303,9 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
 
         var platforms = new List<CollectionCoverageAppPlatformView>(targets.Length);
         var missingTotal = 0;
+        // Missing pairs are priced as a backfill would queue them: by the platform's target mode (deep 15, fast 10).
+        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, tenantId, siteId, ct);
+        long missingDeep = 0;
         foreach (var target in targets)
         {
             var engine = target.Value.Engine;
@@ -331,6 +334,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
                 started, _ => reason);
             var missing = classification.Missing.Select(item => new CollectionCoverageAppMissingItem(item.Pair.PromptId, item.Status, item.ReasonCode)).ToArray();
             missingTotal += missing.Length;
+            if (modes.CheckMode(engine) == AnswerMode.Deep) missingDeep += missing.Length;
             var excludedPrompts = excluded.GetValueOrDefault(engine, []).GroupBy(code => code, StringComparer.Ordinal)
                 .OrderBy(group => group.Key, StringComparer.Ordinal).Select(group => new AppReasonCount(group.Key, group.Count())).ToArray();
             var lastNotCollected = cycleStart is { } current
@@ -339,7 +343,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
                 : 0;
             platforms.Add(new(engine, startsAt, endsAt, classification.Counts, excludedPrompts, lastNotCollected, missing));
         }
-        return new CollectionCoverageAppView(platforms, PromptMonitoringPricing.Estimate((long)missingTotal));
+        return new CollectionCoverageAppView(platforms, AppChannelPricing.Estimate(missingTotal - missingDeep, missingDeep));
     }
 
     private static async Task<(string? SkipCode, DateTimeOffset CreatedAt)?> LatestSlotAsync(MySqlConnection c, MySqlTransaction? t, Guid planId,

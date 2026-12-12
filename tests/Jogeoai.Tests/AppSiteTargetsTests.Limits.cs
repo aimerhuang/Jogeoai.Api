@@ -90,7 +90,7 @@ public sealed partial class AppSiteTargetsTests
         (TeamMonitoringCellWrite Cell, string Code)[] invalid =
         [
             (new("app_collector", "doubao", null, (MonitoringFrequency)9), MonitoringFrequencyRules.FrequencyInvalid),
-            (new("app_collector", "doubao", AnswerMode.Deep, MonitoringFrequency.Weekly), AnswerModeRules.AnswerModeUnsupported),
+            (new("app_collector", "doubao", (AnswerMode)7, MonitoringFrequency.Weekly), AnswerModeRules.AnswerModeUnsupported),
             (new("app_collector", "chatgpt", null, MonitoringFrequency.Weekly), "TARGET_NOT_ALLOWED"),
             (new("domestic_collector", "doubao"), "TARGET_NOT_ALLOWED"),
         ];
@@ -151,7 +151,7 @@ public sealed partial class AppSiteTargetsTests
     }
 
     [Fact]
-    public void AnswerModeNormalizationFoldsFastAndRejectsOtherModesForAppTargets()
+    public void AnswerModeNormalizationFoldsFastKeepsDeepAndRejectsOtherModesForAppTargets()
     {
         static CloroVisibilityTarget Target(string provider, string engine, string? mode) => new(provider, engine, "zh-CN", "CN", "{}", mode);
         foreach (var mode in new[] { null, "", "  ", "fast", " FAST " })
@@ -160,7 +160,14 @@ public sealed partial class AppSiteTargetsTests
             Assert.Null(normalized.AnswerMode);
             Assert.Equal(CollectionIdentity.AppTargetKey("doubao"), CollectionIdentity.TargetKey(normalized));
         }
-        foreach (var mode in new[] { "deep", "DEEP", "thinking" })
+        // Deep thinking is kept as the stored value; the key is the same one target per platform, with no mode segment.
+        foreach (var mode in new[] { "deep", " DEEP " })
+        {
+            Assert.True(AnswerModeRules.TryNormalize(Target("app_collector", "doubao", mode), out var normalized));
+            Assert.Equal("deep", normalized.AnswerMode);
+            Assert.Equal(CollectionIdentity.AppTargetKey("doubao"), CollectionIdentity.TargetKey(normalized));
+        }
+        foreach (var mode in new[] { "thinking", "slow" })
         {
             var target = Target(" APP_COLLECTOR ", "doubao", mode);
             Assert.False(AnswerModeRules.TryNormalize(target, out var unchanged));

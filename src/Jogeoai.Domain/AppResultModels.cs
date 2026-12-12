@@ -35,11 +35,15 @@ public sealed record AppResultCitation(string? Title, string? Site, string? Url,
 /// <param name="ScreenshotSha256">完成截图文件的 SHA-256（64 位十六进制）；截图本身不上传。没有截图时为空。</param>
 /// <param name="QueryAvailability">搜索词读取状态，available、empty、not_exposed、unreadable 或 unknown。旧节点可省略。</param>
 /// <param name="CitationsPartial">采集节点已知仅取得部分来源。</param>
+/// <param name="ConfirmedAnswerMode">
+/// 采集端发题前在界面上确认过的回答模式；任务带要求的模式（answerMode）时必须提供且与之相同，否则结果被拒收（400
+/// <see cref="AppResultRules.AnswerModeMismatchCode"/>）。任务不带要求的模式时忽略。
+/// </param>
 public sealed record AppResultCommand(string NodeId, Guid TaskId, int LeaseVersion, string IdempotencyKey, string CollectorBuildRevision,
     DateTimeOffset SentAt, DateTimeOffset CompletedAt, string AnswerText, IReadOnlyList<AppResultCitation> Citations,
     AppCitationsStatus CitationsStatus, string? CitationsIssue, AppVisibleState WebSearch, AppVisibleState DeepThinking,
     IReadOnlyList<string>? SearchQueries, string DeviceId, string AndroidVersion, string? Abi, string AppPackage, string AppVersion,
-    string? ScreenshotSha256, string? QueryAvailability = null, bool CitationsPartial = false);
+    string? ScreenshotSha256, string? QueryAvailability = null, bool CitationsPartial = false, AnswerMode? ConfirmedAnswerMode = null);
 
 /// <summary>App 结果提交的纯规则（contract.md 9.6）：校验与上限、回显判定、幂等用的内容哈希。不访问数据库。</summary>
 public static partial class AppResultRules
@@ -68,6 +72,12 @@ public static partial class AppResultRules
 
     /// <summary>同一任务同一幂等键、内容不同的错误码（409）。</summary>
     public const string IdempotencyConflictCode = "RESULT_IDEMPOTENCY_CONFLICT";
+
+    /// <summary>
+    /// 任务带要求的回答模式，而结果没有 confirmedAnswerMode 或与之不同的错误码（400）：结果不入库、不结算，与回显（<see cref="EchoCode"/>）
+    /// 一样什么都不写；这次租约到期后按一次失败的尝试处理，任务回到队列。
+    /// </summary>
+    public const string AnswerModeMismatchCode = "ANSWER_MODE_MISMATCH";
 
     /// <summary>回答正文的 UTF-8 字节上限（1 MiB）。</summary>
     public const int MaxAnswerBytes = 1_048_576;
@@ -165,6 +175,7 @@ public static partial class AppResultRules
             throw Invalid("app 需要 1–255 个字符的 package 和 1–64 个字符的 version。");
         var screenshot = Optional(command.ScreenshotSha256)?.ToLowerInvariant();
         if (screenshot is not null && !Sha256Hex().IsMatch(screenshot)) throw Invalid("screenshotSha256 必须是 64 位十六进制。");
+        if (command.ConfirmedAnswerMode is { } confirmed && !Enum.IsDefined(confirmed)) throw Invalid("confirmedAnswerMode 必须是 fast 或 deep。");
 
         return command with
         {

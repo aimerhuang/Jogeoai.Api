@@ -27,9 +27,11 @@ internal static class AppMonitoringEstimate
     /// <see cref="Instant"/>: the cell is newly enabled by the draft (or no current cycle covers it), so its first cycle starts
     /// at once through an instant slot of the App plan (11-27-app-first-cycle-now) and its first result is expected now rather
     /// than at its next due App slot.
+    /// <see cref="Mode"/>: the cell's answer mode (deep when the draft switches deep thinking on, 12-12-app-answer-mode-deep); a deep
+    /// cell's checks are priced at <see cref="AppChannelPricing.UnitPrice(AnswerMode)"/> (15 instead of 10).
     /// </summary>
     internal sealed record AppCell(string Engine, DateOnly Anchor, bool Instant = false,
-        MonitoringFrequency Frequency = MonitoringFrequency.Weekly);
+        MonitoringFrequency Frequency = MonitoringFrequency.Weekly, AnswerMode Mode = AnswerMode.Fast);
 
     /// <summary>Reads the brand's enabled prompts, their scopes, their text and the active operator exclusions.</summary>
     internal static async Task<BrandPrompts> BrandPromptsAsync(MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId,
@@ -78,8 +80,10 @@ internal static class AppMonitoringEstimate
     /// <summary>
     /// Adds the App part to the API estimate (contract.md section 10):
     /// <list type="bullet">
-    /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (fast, the cell's frequency,
-    /// weekly runs of that frequency, prompt count = prompts in scope that pass the App check);</item>
+    /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (the cell's answer mode, fast or
+    /// deep; the cell's frequency, weekly runs of that frequency, prompt count = prompts in scope that pass the App check);</item>
+    /// <item>the App credits price every check at its cell's mode (10 fast, 15 deep); without a deep cell the figure is
+    /// exactly the former checks × 10;</item>
     /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> counts every prompt
     /// that passes the check × weekly runs, whether or not it fits the platform capacity; the capacity
     /// (<see cref="AppCapacityRules.ForBrand"/>, fed with the weekly demand of <see cref="WeeklyDemand"/>) only fills
@@ -104,7 +108,7 @@ internal static class AppMonitoringEstimate
             .OrderBy(cell => Position(cell.Engine)).ThenBy(cell => cell.Engine, StringComparer.Ordinal).ToArray();
         var cells = new List<MonitoringTargetCellEstimate>(api.Cells.Select(cell => cell with { Channel = CollectionChannel.Api }));
         var platforms = new List<AppPlatformEstimate>();
-        decimal appChecks = 0;
+        decimal appChecks = 0, deepChecks = 0;
         DateTimeOffset? firstResult = null;
         foreach (var cell in ordered)
         {
@@ -112,8 +116,9 @@ internal static class AppMonitoringEstimate
             var runs = MonitoringFrequencyRules.WeeklyRuns(cell.Frequency);
             var demand = Demand(prompts, cell.Engine);
             var platform = share(cell.Engine, WeeklyDemand(demand, cell.Frequency));
-            cells.Add(new MonitoringTargetCellEstimate(CollectionIdentity.AppTargetKey(cell.Engine), cell.Engine, AppChannelDefinition.DefaultAnswerMode,
+            cells.Add(new MonitoringTargetCellEstimate(CollectionIdentity.AppTargetKey(cell.Engine), cell.Engine, cell.Mode,
                 cell.Frequency, runs, eligible, CollectionChannel.App));
+            if (cell.Mode == AnswerMode.Deep) deepChecks += demand * runs;
             platforms.Add(new AppPlatformEstimate(cell.Engine, platform.Capacity.WeeklyCapacity, platform.Capacity.WeeklyDemand,
                 platform.Capacity.ExpectedUncollected));
             // One sample per check: the App cycle run always uses a sample count of 1. The cost is the full demand (12-02: the
@@ -129,6 +134,10 @@ internal static class AppMonitoringEstimate
         // keep two decimals instead of 28; every other frequency yields multiples of 0.5 and is unchanged by the rounding.
         appChecks = Math.Round(appChecks, 2, MidpointRounding.AwayFromZero);
         var appCredits = appChecks * PromptMonitoringPricing.UnitPrice;
+        // Deep cells add their surcharge on top of the base price (10 + 5 = 15 per deep check); rounded the same way.
+        if (deepChecks > 0)
+            appCredits += Math.Round(deepChecks, 2, MidpointRounding.AwayFromZero)
+                * (AppChannelPricing.UnitPrice(AnswerMode.Deep) - AppChannelPricing.UnitPrice(AnswerMode.Fast));
         var channels = new MonitoringEstimateChannels(
             new ApiChannelEstimate(api.Cells.Count, api.WeeklyChecks, api.WeeklyCredits),
             new AppChannelEstimate(ordered.Length, appChecks, appCredits,

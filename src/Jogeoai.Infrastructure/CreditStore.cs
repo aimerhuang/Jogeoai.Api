@@ -6,8 +6,11 @@ using MySqlConnector;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>使用 MySQL 行锁维护租户积分余额、预占和不可变账本。</summary>
-public sealed partial class CreditStore(MySqlDatabase database) : ICreditStore
+/// <summary>
+/// 使用 MySQL 行锁维护租户积分余额、预占和不可变账本。系统管理员发积分（<see cref="GrantAsync"/>）新入账时在同一事务内追加一条
+/// 后台审计记录（迁移 072）；外部流水号重放不写。
+/// </summary>
+public sealed partial class CreditStore(MySqlDatabase database, AdminAuditWriter audit) : ICreditStore
 {
     // The actor scope is part of the opaque cursor.  Without it, a member's
     // cursor could be replayed against the tenant-wide view (or another
@@ -190,8 +193,9 @@ public sealed partial class CreditStore(MySqlDatabase database) : ICreditStore
 
     /// <inheritdoc />
     public async Task<CreditLedgerEntryView> GrantAsync(Guid tenantId, decimal amount, string externalReference,
-        Guid actorUserId, string reason, CancellationToken cancellationToken = default)
+        AdminActor actor, string reason, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(actor);
         if (amount <= 0 || amount > 10_000_000) throw new CollectorStoreException("INVALID_CREDIT_AMOUNT", "积分数量无效。", 400);
         if (string.IsNullOrWhiteSpace(externalReference) || externalReference.Length > 191)
             throw new CollectorStoreException("INVALID_EXTERNAL_REFERENCE", "外部流水号无效。", 400);
@@ -216,10 +220,18 @@ public sealed partial class CreditStore(MySqlDatabase database) : ICreditStore
             SELECT UUID_TO_BIN(@id), tenant_id, 'grant', @amount, available_credits, UUID_TO_BIN(@actor), @reference, @reason, UTC_TIMESTAMP(6)
             FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);
             """, cancellationToken, ("@amount", amount), ("@tenant", tenantId.ToString()), ("@id", Guid.NewGuid().ToString()),
-            ("@actor", actorUserId.ToString()), ("@reference", externalReference), ("@reason", reason.Length > 500 ? reason[..500] : reason));
+            ("@actor", actor.UserId.ToString()), ("@reference", externalReference), ("@reason", reason.Length > 500 ? reason[..500] : reason));
         var result = await RowAsync(connection, transaction, "SELECT BIN_TO_UUID(id),entry_type,amount,balance_after,BIN_TO_UUID(reservation_id),BIN_TO_UUID(article_version_id),BIN_TO_UUID(actor_user_id),external_reference,reason,created_at FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND external_reference=@reference;", cancellationToken,
             ("@tenant", tenantId.ToString()), ("@reference", externalReference));
-        await transaction.CommitAsync(cancellationToken); return ToLedger(result!);
+        var entry = ToLedger(result!);
+        // Only the new-entry branch is audited; the replay branch above returns before reaching here.
+        // available_credits before = balance_after − amount: the UPDATE and the ledger INSERT ran on the same locked account row.
+        await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.CreditGrant,
+            AdminAuditTargetTypes.Credit, entry.EntryId.ToString(), tenantId, reason,
+            new CreditGrantBeforeAuditSummary(AdminAuditValues.Trim(entry.BalanceAfter - entry.Amount)),
+            new CreditGrantAfterAuditSummary(entry.EntryId, AdminAuditValues.Trim(entry.Amount), AdminAuditValues.Trim(entry.BalanceAfter),
+                externalReference)), cancellationToken);
+        await transaction.CommitAsync(cancellationToken); return entry;
     }
 
     private static async Task EnsureAccountAsync(MySqlConnection connection, MySqlTransaction? transaction, Guid tenantId, CancellationToken cancellationToken)

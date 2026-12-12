@@ -383,11 +383,16 @@ internal static class AutomaticMonitoringSelection
         return await plan.ExecuteScalarAsync(ct) as string;
     }
 
+    // Reconcile is a no-op for a brand whose tenant is not active (frozen included): no activation boundary, plan snapshot or
+    // night plan changes while the tenant is frozen. The tenant is read in a subquery, which the locking clause does not
+    // lock, so the Site -> Target -> Schedule order is unchanged and no tenant row lock is taken here.
     private static async Task<bool> LockActiveSiteAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant, Guid site, CancellationToken ct)
     {
         await using var siteLock = Scoped(connection, tx, """
             SELECT id FROM sites WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@site)
-              AND status='active' FOR UPDATE;
+              AND status='active'
+              AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = sites.tenant_id AND t.status = 'active' AND t.deleted_at IS NULL)
+            FOR UPDATE;
             """, tenant, site);
         return await siteLock.ExecuteScalarAsync(ct) is not null;
     }

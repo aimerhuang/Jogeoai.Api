@@ -500,6 +500,8 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
     drivers = driversFor(options, env);
     const revision = await scriptRevision(env, runner);
     const adapter = adapterFor(options, env, { store, inspector, drivers, revision, log });
+    // Reads the same contract files as the adapter, for the answer-mode control of a report.
+    const contracts = ContractSource.fromDirectory(env.APP_COLLECTOR_CONTRACT_DIR, log);
     log({
       event: "app_serve_started",
       nodeId: env.APP_COLLECTOR_NODE_ID,
@@ -522,6 +524,7 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
       store,
       bindings,
       inspector,
+      answerModeControl: (binding) => contracts.answerModeControl(binding),
       attempt: adapter.collect,
       revision,
       stop: options.signal ?? new AbortController().signal,

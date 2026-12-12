@@ -95,6 +95,9 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         var tenant = await QuerySingleAsync(connection, transaction,
             "SELECT status FROM tenants WHERE id = UUID_TO_BIN(@tenant) AND deleted_at IS NULL FOR UPDATE;",
             cancellationToken, ("@tenant", command.TenantId.ToString()));
+        // A frozen tenant creates no run: read under the tenant lock that the freeze itself takes, so a run is either
+        // complete before the freeze commits or not created at all (no run without its reservation, nor the reverse).
+        if (tenant is not null && TenantStatuses.IsFrozen(tenant[0])) throw TenantFreeze.Error();
         if (tenant is null || tenant[0] != "active") throw Error("RESOURCE_NOT_FOUND", "租户不存在或未启用。", 404);
         var existing = await QuerySingleAsync(connection, transaction, """
             SELECT BIN_TO_UUID(id), status, total_checks, created_at, request_hash, succeeded_checks, failed_checks, http_request_hash
@@ -1023,6 +1026,9 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         await RefreshMonitoringReservationAsync(connection, transaction, tenantId, Guid.Parse(item[0]), cancellationToken);
     }
 
+    // The status compares the items with the reservation's unit price; App items may carry their own price (a deep App check is
+    // 15 while unit_price stays 10, 12-12-app-answer-mode-deep), so "every item captured" / "every item released" also counts.
+    // When every item costs unit_price (all API reservations, every App run without a deep check) the result is the same as before.
     internal static async Task RefreshMonitoringReservationAsync(MySqlConnection connection, MySqlTransaction transaction,
         Guid tenantId, Guid reservationId, CancellationToken cancellationToken)
     {
@@ -1045,8 +1051,8 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
                 r.status = CASE WHEN x.unknown_count > 0 THEN 'unknown'
                                 WHEN x.held > 0 AND x.captured_count > 0 THEN 'partial'
                                 WHEN x.held > 0 THEN 'held'
-                                WHEN x.captured = x.total * r.unit_price THEN 'captured'
-                                WHEN x.released = x.total * r.unit_price THEN 'released'
+                                WHEN x.captured = x.total * r.unit_price OR x.captured_count = x.total THEN 'captured'
+                                WHEN x.released = x.total * r.unit_price OR x.released_count = x.total THEN 'released'
                                 ELSE 'partial' END,
                 r.captured_at = CASE WHEN x.held = 0 THEN COALESCE(r.captured_at, UTC_TIMESTAMP(6)) ELSE r.captured_at END,
                 r.released_at = CASE WHEN x.held = 0 THEN COALESCE(r.released_at, UTC_TIMESTAMP(6)) ELSE r.released_at END

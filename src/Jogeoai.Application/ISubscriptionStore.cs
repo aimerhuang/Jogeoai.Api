@@ -25,10 +25,10 @@ public interface ISubscriptionStore
 
     /// <summary>系统管理员指派套餐；允许降级（立即生效，不清零、不发放）。</summary>
     /// <param name="tenantId">租户标识。</param>
-    /// <param name="actorUserId">操作管理员。</param>
+    /// <param name="actor">操作管理员上下文；成功时在同一事务内写一条后台审计记录。</param>
     /// <param name="request">目标套餐、时长或到期时间、原因。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<TenantSubscriptionView> AssignAsync(Guid tenantId, Guid actorUserId, AssignSubscriptionRequest request, CancellationToken cancellationToken = default);
+    Task<TenantSubscriptionView> AssignAsync(Guid tenantId, AdminActor actor, AssignSubscriptionRequest request, CancellationToken cancellationToken = default);
 
     /// <summary>系统管理员读取租户订阅详情与最近事件。</summary>
     /// <param name="tenantId">租户标识。</param>
@@ -37,16 +37,16 @@ public interface ISubscriptionStore
 
     /// <summary>系统管理员修改套餐目录；编码不可新增或删除。</summary>
     /// <param name="code">套餐编码。</param>
-    /// <param name="update">需要修改的字段。</param>
-    /// <param name="actorUserId">操作管理员。</param>
+    /// <param name="update">需要修改的字段与可选原因。</param>
+    /// <param name="actor">操作管理员上下文；有字段实际变化时在同一事务内写一条后台审计记录（只含变化字段）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, Guid actorUserId, CancellationToken cancellationToken = default);
+    Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, AdminActor actor, CancellationToken cancellationToken = default);
 
     /// <summary>批量生成卡密；明文只在返回值中出现一次。</summary>
-    /// <param name="request">套餐、时长、数量、截止时间、备注。</param>
-    /// <param name="actorUserId">操作管理员。</param>
+    /// <param name="request">套餐、时长、数量、截止时间、备注与可选原因。</param>
+    /// <param name="actor">操作管理员上下文；在同一事务内写一条后台审计记录（不含任何卡密明文、哈希或末 4 位）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, Guid actorUserId, CancellationToken cancellationToken = default);
+    Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, AdminActor actor, CancellationToken cancellationToken = default);
 
     /// <summary>分页查询卡密。</summary>
     /// <param name="batchId">按批次过滤。</param>
@@ -59,9 +59,10 @@ public interface ISubscriptionStore
 
     /// <summary>作废未使用的卡密。</summary>
     /// <param name="codeId">卡密标识。</param>
-    /// <param name="actorUserId">操作管理员。</param>
+    /// <param name="actor">操作管理员上下文；实际作废时在同一事务内写一条后台审计记录，已作废的重复调用不写。</param>
+    /// <param name="reason">作废原因（可选），最多 500 字符。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<PlanCodeView> RevokeCodeAsync(Guid codeId, Guid actorUserId, CancellationToken cancellationToken = default);
+    Task<PlanCodeView> RevokeCodeAsync(Guid codeId, AdminActor actor, string? reason, CancellationToken cancellationToken = default);
 
     /// <summary>Worker：处理到期周期（清零可用积分、发放下一周期额度，或在付费到期时降级），返回处理的订阅数。</summary>
     /// <param name="utcNow">当前 UTC 时间。</param>

@@ -637,8 +637,8 @@ public sealed class VisibilityRunPermissionTests
         public Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
             => Task.FromResult(exclusion ?? CollectionExclusion.FromEngines(disabled));
         public Task<ModelVisibilityListView> ListAsync(CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+            string? reason, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<IReadOnlySet<string>> GetDisabledEnginesAsync(CancellationToken cancellationToken = default) => Task.FromResult(disabled);
     }
 

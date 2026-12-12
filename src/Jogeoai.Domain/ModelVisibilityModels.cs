@@ -20,4 +20,5 @@ public sealed record ModelVisibilityListView(IReadOnlyList<ModelVisibilityView> 
 /// <summary>修改一个模型的可见性。</summary>
 /// <param name="Enabled">true 启用（重新在全系统显示并于下一次计划时隙起恢复采集）；false 禁用（隐藏并停止新采集，已在途的任务按现有流程结束）。</param>
 /// <param name="ExpectedUpdatedAt">可选：页面读取时的最后修改时间；与当前值不一致时返回 409 MODEL_VISIBILITY_CONFLICT，省略则不检查。</param>
-public sealed record ModelVisibilityUpdateRequest(bool Enabled, DateTimeOffset? ExpectedUpdatedAt = null);
+/// <param name="Reason">修改原因（可选），最多 500 字符，写入后台审计记录。</param>
+public sealed record ModelVisibilityUpdateRequest(bool Enabled, DateTimeOffset? ExpectedUpdatedAt = null, string? Reason = null);

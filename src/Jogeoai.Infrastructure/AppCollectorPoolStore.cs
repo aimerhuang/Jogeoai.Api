@@ -20,7 +20,9 @@ namespace Jogeoai.Infrastructure;
 /// </summary>
 /// <param name="database">业务数据库。</param>
 /// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds）；不提供时没有任何租户的任务可以被领取。</param>
-public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null)
+/// <param name="audit">后台审计写入（迁移 072）：平台深度思考开关实际变化时在同一事务内追加一条记录；不提供时只写 collector_app_events。</param>
+public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null,
+    AdminAuditWriter? audit = null)
     : IAppCollectorPoolStore
 {
     /// <summary>绑定不存在或不属于令牌对应的节点（403）。</summary>

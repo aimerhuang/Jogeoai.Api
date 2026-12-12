@@ -172,4 +172,53 @@ internal static class AppChannelSchema
             throw new CollectorStoreException(NotMigratedCode, "App 设备详细状态所需的迁移 054 尚未部署。", 503);
         DeviceStatusMigrated.TryAdd(key, true);
     }
+
+    private static readonly ConcurrentDictionary<string, bool> AnswerModeControlMigrated = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// App 深度思考（迁移 075）的三列是否已在当前库：collector_app_platform_states.answer_mode_control（平台开关）、
+    /// collector_app_bindings.answer_mode_control（绑定能力）与 collector_tasks.required_answer_mode（任务要求的模式），
+    /// 并且 collector_attempts 的失败码 CHECK 已放宽到 answer_mode_unconfirmed（075 的最后一步，见 <see cref="ProbeAnswerModeControlAsync"/>）。
+    /// 未迁移时读取按「平台开关全关」处理：目录只有快速回答，生成的任务不带模式，快速采集不受影响。
+    /// 肯定的结果按「数据源 / 库名」缓存，否定的结果每次重新探测（与 <see cref="AnswerModeSchema"/> 同一规则）。
+    /// </summary>
+    internal static async Task<bool> HasAnswerModeControlAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (AnswerModeControlMigrated.ContainsKey(key)) return true;
+        if (!await ProbeAnswerModeControlAsync(c, t, ct)) return false;
+        AnswerModeControlMigrated.TryAdd(key, true);
+        return true;
+    }
+
+    /// <summary>
+    /// 不经缓存直接探测 075 是否完整执行：三列齐全，并且 collector_attempts 的失败码 CHECK 已放宽到 answer_mode_unconfirmed。
+    /// 放宽 CHECK 是 075 的最后一步，相当于它的完成标记（与 052 的做法相同）：只加了列、CHECK 还没放宽的库按未迁移处理，
+    /// 否则 answer_mode_unconfirmed 的失败记录会违反约束。缺任何一项都视为未迁移。
+    /// </summary>
+    // Do not catch arbitrary SQL errors as missing schema; probe information_schema explicitly.
+    internal static async Task<bool> ProbeAnswerModeControlAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        await using var query = new MySqlCommand("""
+            SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+                      AND ((table_name IN ('collector_app_platform_states', 'collector_app_bindings') AND column_name = 'answer_mode_control')
+                        OR (table_name = 'collector_tasks' AND column_name = 'required_answer_mode')))
+                 + (SELECT COUNT(*) FROM information_schema.check_constraints WHERE constraint_schema = DATABASE()
+                      AND constraint_name = 'ck_collector_attempts_failure_code' AND check_clause LIKE '%answer_mode_unconfirmed%');
+            """, c, t);
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct)) == 4;
+    }
+
+    /// <summary>需要 075 新列的写入前调用（保存深度的 App 目标或团队单元格、平台开关与绑定能力的写入）；未执行 075 时返回 503，不做任何写入。</summary>
+    internal static async Task RequireAnswerModeControlAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        if (!await HasAnswerModeControlAsync(c, t, ct)) throw AnswerModeControlMissing();
+    }
+
+    /// <summary>
+    /// 迁移 075 未执行时抛出的异常：503 <see cref="AnswerModeSchema.NotMigratedCode"/>（ANSWER_MODE_SCHEMA_NOT_MIGRATED，
+    /// 与 047 未执行时保存非默认回答模式的错误码相同，文案指明缺的是 075）。
+    /// </summary>
+    internal static CollectorStoreException AnswerModeControlMissing()
+        => new(AnswerModeSchema.NotMigratedCode, "App 采集的深度思考所需的迁移 075 尚未部署。", 503);
 }

@@ -33,14 +33,16 @@ public sealed record SessionMetadata(string? IpAddress = null, string? UserAgent
 /// <param name="TenantName">租户名称。</param>
 /// <param name="Role">成员角色。</param>
 /// <param name="Status">成员状态。</param>
-public sealed record TenantMembershipView(Guid TenantId, string TenantName, string Role, string Status);
+/// <param name="TenantStatus">租户状态：active（正常）或 frozen（已冻结）。冻结的团队照常可读，租户侧写操作返回 403 TENANT_FROZEN。</param>
+public sealed record TenantMembershipView(Guid TenantId, string TenantName, string Role, string Status,
+    string TenantStatus = TenantStatuses.Active);
 
 /// <summary>已登录用户摘要。</summary>
 /// <param name="UserId">用户标识。</param>
 /// <param name="Email">规范化登录邮箱。</param>
 /// <param name="DisplayName">显示名称。</param>
 /// <param name="Status">用户状态。</param>
-/// <param name="Memberships">用户所属的有效租户。</param>
+/// <param name="Memberships">用户所属的有效租户（成员关系 active，租户未删除且状态为 active 或 frozen）；冻结的团队也在其中，以 TenantStatus 区分。</param>
 /// <param name="IsSystemAdmin">是否为系统管理员；决定前端是否显示兑换码管理等管理员入口。</param>
 public sealed record AuthUserView(Guid UserId, string Email, string? DisplayName, string Status,
     IReadOnlyList<TenantMembershipView> Memberships, bool IsSystemAdmin = false);

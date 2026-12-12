@@ -31,7 +31,7 @@ public sealed class CreditStoreSqlTests
             var monitoringAt = today.ToDateTime(new TimeOnly(9, 0), DateTimeKind.Utc);
             await f.ArticleCaptureAsync(articleAt);
             await f.MonitoringCaptureAsync(monitoringAt);
-            var store = new CreditStore(new MySqlDatabase(f.ConnectionString));
+            var store = new CreditStore(new MySqlDatabase(f.ConnectionString), TestAudit.Writer);
             var request = new CreditUsageRequest(today.AddDays(-2), today, "UTC");
 
             var tenantWide = await store.UsageAsync(f.Tenant, null, request);

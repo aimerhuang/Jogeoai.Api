@@ -475,6 +475,35 @@ export function referenceContract(reviewedAt = "2026-11-14T04:00:00.000Z") {
   };
 }
 
+// The `answerModes` part of a contract for `MockChatApp` with `thinkingSwitch`: one switch that a
+// tap flips, left alone when the marker of the mode asked for already shows. Every identifier
+// and text here is invented for the mock; none is taken from an App.
+export function answerModesFixture() {
+  const id = (name: string) => ({ id: `com.larus.nova:id/${name}` });
+  const mode = (marker: string) => ({
+    ensure: [{ tap: id("mock_thinking_switch"), unless: id(marker) }] as Record<string, unknown>[],
+    confirm: id(marker) as Record<string, unknown>,
+  });
+  return { fast: mode("mock_thinking_off"), deep: mode("mock_thinking_on") };
+}
+// `referenceContract` for an App whose deep thinking can be switched: it declares both answer
+// modes, reads the switch's state on the finished screen, and keeps the reasoning block of a
+// deep answer out of the answer text. Synthetic, like `referenceContract`.
+export function answerModeContract(reviewedAt = "2026-11-14T04:00:00.000Z") {
+  const id = (name: string) => ({ id: `com.larus.nova:id/${name}` });
+  const contract = referenceContract(reviewedAt);
+  (contract.answer.exclude as unknown[]).push(id("mock_thinking_process"));
+  return {
+    ...contract,
+    answerModes: answerModesFixture(),
+    searchState: {
+      webSearchOn: id("ll_reference_title"),
+      deepThinkingOn: id("mock_thinking_on"),
+      deepThinkingOff: id("mock_thinking_off"),
+    },
+  };
+}
+
 // The parameters the reference App appends to a copied link, and the host of its redirect, as
 // seen on the real device (task 11-24 research). Every address in a test is a placeholder.
 export const LINK_APP_PARAMS = [

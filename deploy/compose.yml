@@ -68,6 +68,8 @@ services:
       AppChannel__AutoApproveBindings: ${APP_CHANNEL_AUTO_APPROVE_BINDINGS:-true}
       AppChannel__TerminalStaleSeconds: ${APP_CHANNEL_TERMINAL_STALE_SECONDS:-180}
       Collector__RateLimit__ActivationPermitPerMinute: ${COLLECTOR_ACTIVATION_PERMIT_PER_MINUTE:-10}
+      # Frontend origin used in admin-triggered password reset links (API only, migration 073). Empty = resets answer 503.
+      Auth__PasswordReset__SiteUrl: ${PASSWORD_RESET_SITE_URL:-}
       # Trusted forwarded headers (API only; the worker has no HTTP entry point, so these stay out of x-dotnet-env).
       # The host gateway reaches the container through the published port, so the peer the API sees is an
       # address of this compose network: trust that subnet as the first hop.

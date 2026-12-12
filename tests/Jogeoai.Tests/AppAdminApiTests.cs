@@ -48,6 +48,7 @@ public sealed class AppAdminApiTests
             (nameof(c.ResumePlatform), (await c.ResumePlatform("doubao", default)).Result!),
             (nameof(c.SetPlatformLimits), (await c.SetPlatformLimits("doubao", new(30), default)).Result!),
             (nameof(c.RestorePlatformEntry), (await c.RestorePlatformEntry("doubao", default)).Result!),
+            (nameof(c.SetPlatformAnswerModeControl), (await c.SetPlatformAnswerModeControl("doubao", new(true), default)).Result!),
             (nameof(c.Capacity), (await c.Capacity(default)).Result!),
             (nameof(c.TaskAttempts), (await c.TaskAttempts(Guid.NewGuid(), default)).Result!),
             (nameof(c.ExcludePrompt), (await c.ExcludePrompt(new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "原因"), default)).Result!),
@@ -193,6 +194,41 @@ public sealed class AppAdminApiTests
         Assert.Equal("nodes/{nodeId}/max-devices", Assert.Single(route.GetCustomAttributes<HttpPutAttribute>()).Template);
     }
 
+    // 12-12-app-answer-mode-deep design 2.7: the platform's deep-thinking switch. The body is { enabled }; the store gets the
+    // platform, the value and the administrator (for the 072 audit), then the platform is read back; its errors keep their shape.
+    [Fact]
+    public async Task ThePlatformAnswerModeSwitchPassesTheAdministratorAndKeepsTheStoreErrors()
+    {
+        var f = new Fixture();
+        AssertError((await f.Controller.SetPlatformAnswerModeControl("doubao", new(null), default)).Result!, 400, "INVALID_REQUEST");
+        AssertError((await f.Controller.SetPlatformAnswerModeControl("doubao", null!, default)).Result!, 400, "INVALID_REQUEST");
+        Assert.Empty(f.AllStoreCalls());
+        foreach (var enabled in new[] { true, false })
+        {
+            var change = Assert.IsType<AppPlatformChange>(Assert.IsType<OkObjectResult>(
+                (await f.Controller.SetPlatformAnswerModeControl("doubao", new(enabled), default)).Result).Value);
+            Assert.True(change.Changed);
+            Assert.Equal("doubao", change.Platform.PlatformCode);
+            var call = f.Admin.Calls.Last(item => item.Method == nameof(IAppCollectorAdminStore.SetPlatformAnswerModeControlAsync));
+            Assert.Equal(("doubao", enabled, f.UserId), ((string)call.Args[0]!, (bool)call.Args[1]!, ((AdminActor)call.Args[2]!).UserId));
+        }
+        Assert.Equal([nameof(IAppCollectorAdminStore.SetPlatformAnswerModeControlAsync), nameof(IAppCollectorAdminStore.ListPlatformsAsync)],
+            f.AllStoreCalls().Distinct());
+        // The platform view carries the switch and the capable bindings.
+        var json = JsonSerializer.SerializeToNode(new AppPlatformStateView("doubao", "豆包", 0, null, null, false, null, null, true, null, false)
+            { AnswerModeControl = true, AnswerModeCapableBindings = 2 }, AppCycleRunApi)!;
+        Assert.Equal((true, 2), ((bool)json["answerModeControl"]!, (int)json["answerModeCapableBindings"]!));
+        foreach (var (code, status) in new[] { ("ANSWER_MODE_SCHEMA_NOT_MIGRATED", 503), ("INVALID_PLATFORM", 400) })
+        {
+            var reads = f.Admin.Count(nameof(IAppCollectorAdminStore.ListPlatformsAsync));
+            f.Admin.Handlers[nameof(IAppCollectorAdminStore.SetPlatformAnswerModeControlAsync)] = _ => throw new CollectorStoreException(code, "x", status);
+            AssertError((await f.Controller.SetPlatformAnswerModeControl("doubao", new(true), default)).Result!, status, code);
+            Assert.Equal(reads, f.Admin.Count(nameof(IAppCollectorAdminStore.ListPlatformsAsync)));
+        }
+        var route = typeof(AppCollectorAdminController).GetMethod(nameof(AppCollectorAdminController.SetPlatformAnswerModeControl))!;
+        Assert.Equal("platforms/{platformCode}/answer-mode-control", Assert.Single(route.GetCustomAttributes<HttpPutAttribute>()).Template);
+    }
+
     // PRD A10: the attempt history is read by task id; an unknown or non-App task is a 404 in the usual error shape, and the
     // response has no member that could carry the question or the answer.
     [Fact]
@@ -304,7 +340,8 @@ public sealed class AppAdminApiTests
                 ("/nodes/{nodeId}/resume", "post"), ("/nodes/{nodeId}/max-devices", "put"), ("/bindings", "get"), ("/bindings/{bindingId}/disable", "post"),
                 ("/bindings/{bindingId}/resume", "post"), ("/bindings/{bindingId}/limits", "put"), ("/platforms", "get"),
                 ("/platforms/{platformCode}/pause", "post"), ("/platforms/{platformCode}/resume", "post"),
-                ("/platforms/{platformCode}/limits", "put"), ("/platforms/{platformCode}/entry/restore", "post"), ("/capacity", "get"),
+                ("/platforms/{platformCode}/limits", "put"), ("/platforms/{platformCode}/entry/restore", "post"),
+                ("/platforms/{platformCode}/answer-mode-control", "put"), ("/capacity", "get"),
                 ("/tasks/{taskId}/attempts", "get"), ("/prompt-exclusions", "post"), ("/prompt-exclusions/revoke", "post"), ("/events", "get"), ("/alerts", "get"),
                 ("/daily-reports", "get"), ("/daily-reports/{reportDate}", "get"),
             };
@@ -333,6 +370,8 @@ public sealed class AppAdminApiTests
                 ("AppNodeView", "maxDevices"), ("AppNodeMaxDevicesRequest", "maxDevices"), ("AppBindingAdminView", "approvalPending"),
                 ("AppBindingAdminView", "approvedAt"), ("AppAlertsView", "pendingApprovalBindings"),
                 ("AppPendingApprovalBindingAlert", "registeredAt"), ("AppPendingApprovalBindingAlert", "accountLabel"),
+                ("AppPlatformStateView", "answerModeControl"), ("AppPlatformStateView", "answerModeCapableBindings"),
+                ("AppPlatformAnswerModeControlRequest", "enabled"),
             })
             {
                 var description = schemas.GetProperty(schema).GetProperty("properties").GetProperty(property);
@@ -443,6 +482,7 @@ public sealed class AppAdminApiTests
             Admin.Handlers[nameof(IAppCollectorAdminStore.PausePlatformAsync)] = _ => Task.FromResult(true);
             Admin.Handlers[nameof(IAppCollectorAdminStore.SetPlatformLimitsAsync)] = _ => Task.FromResult(true);
             Admin.Handlers[nameof(IAppCollectorAdminStore.RestorePlatformEntryAsync)] = _ => Task.FromResult(true);
+            Admin.Handlers[nameof(IAppCollectorAdminStore.SetPlatformAnswerModeControlAsync)] = _ => Task.FromResult(true);
             Admin.Handlers[nameof(IAppCollectorAdminStore.GetQueueAsync)] = _ => Task.FromResult<IReadOnlyList<AppPlatformQueueView>>(
                 AppChannelDefinition.Engines.Select(e => new AppPlatformQueueView(e, 1, 0)).ToArray());
             Admin.Handlers[nameof(IAppCollectorAdminStore.GetTaskAttemptsAsync)] = args => Task.FromResult(new AppTaskAttemptsView((Guid)args[0]!,

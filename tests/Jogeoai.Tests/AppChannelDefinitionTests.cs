@@ -15,7 +15,9 @@ public sealed partial class AppChannelDefinitionTests
         Assert.Equal("zh-CN", AppChannelDefinition.Locale);
         Assert.Equal("consumer_app", AppChannelDefinition.CollectorChannel);
         Assert.Equal(AnswerMode.Fast, AppChannelDefinition.DefaultAnswerMode);
-        Assert.Equal([AnswerMode.Fast], AppChannelDefinition.SupportedAnswerModes);
+        // The channel can do fast and deep thinking; a platform whose answer-mode switch is off only offers fast.
+        Assert.Equal([AnswerMode.Fast, AnswerMode.Deep], AppChannelDefinition.SupportedAnswerModes);
+        Assert.Equal([AnswerMode.Fast], AppChannelDefinition.FastOnlyAnswerModes);
         // Only the read-side fallback for an unreadable stored frequency; App targets accept every frequency.
         Assert.Equal(MonitoringFrequency.Weekly, AppChannelDefinition.DefaultFrequency);
     }
@@ -67,10 +69,24 @@ public sealed partial class AppChannelDefinitionTests
     }
 
     [Fact]
-    public void OnlyFastButEveryFrequencyIsSupported()
+    public void DeepThinkingCostsFiveCreditsOnTopOfTheBasePrice()
+    {
+        Assert.Equal(5m, AppChannelPricing.DeepThinkingSurcharge);
+        Assert.Equal(PromptMonitoringPricing.UnitPrice, AppChannelPricing.UnitPrice(AnswerMode.Fast));
+        Assert.Equal((10m, 15m), (AppChannelPricing.UnitPrice(AnswerMode.Fast), AppChannelPricing.UnitPrice(AnswerMode.Deep)));
+        // Stored values (visibility_checks.answer_mode): only "deep" carries the surcharge; anything else is the base price.
+        Assert.Equal(15m, AppChannelPricing.UnitPrice("deep"));
+        foreach (var stored in new[] { null, "", "fast", "thinking" })
+            Assert.Equal(10m, AppChannelPricing.UnitPrice(stored));
+    }
+
+    [Fact]
+    public void FastAndDeepAndEveryFrequencyAreSupported()
     {
         foreach (var mode in Enum.GetValues<AnswerMode>())
-            Assert.Equal(mode == AnswerMode.Fast, AppChannelDefinition.SupportsAnswerMode(mode));
+            Assert.True(AppChannelDefinition.SupportsAnswerMode(mode));
+        Assert.Equal([AnswerMode.Fast, AnswerMode.Deep], Enum.GetValues<AnswerMode>());
+        Assert.False(AppChannelDefinition.SupportsAnswerMode((AnswerMode)7));
         // 11-30-monitoring-unified-frequency: all five frequencies, nothing undefined.
         Assert.All(MonitoringFrequencyRules.All, frequency => Assert.True(AppChannelDefinition.SupportsFrequency(frequency)));
         Assert.Equal(5, MonitoringFrequencyRules.All.Count);

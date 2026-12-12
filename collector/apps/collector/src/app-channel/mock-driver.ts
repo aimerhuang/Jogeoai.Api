@@ -445,6 +445,13 @@ export interface MockChatOptions {
   // this long: the list does not move (real device, Doubao 15.7.0; design of task 11-24, §13).
   // Independent of `linkOverlayMs`, which hides rows.
   linkSwipeSwallowMs?: number;
+  // The composer has a deep-thinking switch, in this state when the App is first opened. A tap
+  // flips it, and one of two marker views says which state it is in. The App keeps the state
+  // across conversations and restarts. An answer to a question sent with the switch on starts
+  // with a reasoning block of its own. Absent: the App has no such switch.
+  thinkingSwitch?: "on" | "off";
+  // A tap on the switch changes nothing.
+  thinkingSwitchDead?: boolean;
 }
 
 export const MOCK_PACKAGE = "com.larus.nova";
@@ -462,6 +469,12 @@ const CUT_CARD_HEIGHT = 60;
 export class MockChatApp implements MockModel {
   // Every text that was actually sent.
   readonly sent: string[] = [];
+  // With `thinkingSwitch`: the state of the switch when each of those texts was sent.
+  readonly sentThinking: ("on" | "off")[] = [];
+  // With `thinkingSwitch`: its state now, and how often it was tapped. A test may set the state
+  // to stand for an App that changes it on its own.
+  thinking: "on" | "off" | null;
+  thinkingTaps = 0;
   running = false;
   private foregrounded = false;
   // "chooser": Android's own share sheet over a source's page; "foreign": another App a source
@@ -492,7 +505,7 @@ export class MockChatApp implements MockModel {
   private toolBacks = 0;
   private mode: "voice" | "text" = "voice";
   private input = "";
-  private conversation: { text: string; at: number } | null = null;
+  private conversation: { text: string; at: number; thinking?: boolean } | null = null;
   private top = 0;
   private sourcesTop = 0;
   private popupOpen: boolean;
@@ -505,6 +518,7 @@ export class MockChatApp implements MockModel {
 
   constructor(private readonly options: MockChatOptions) {
     this.popupOpen = options.popup ?? false;
+    this.thinking = options.thinkingSwitch ?? null;
   }
 
   private get complete(): boolean {
@@ -711,6 +725,11 @@ export class MockChatApp implements MockModel {
     return [
       ...items,
       ...(this.options.sourceEntryAtEnd ? [] : sourceEntry),
+      // The reasoning of an answer written with the thinking switch on: inside the message list,
+      // and not part of the answer.
+      ...(this.conversation.thinking
+        ? [{ id: id("mock_thinking_process"), className: TEXT_VIEW, text: "合成思考过程" }]
+        : []),
       ...(this.options.tallAnswerRows
         ? [{ text: answer.join("\n"), className: TEXT_VIEW, rows: this.options.tallAnswerRows }]
         : answer.flatMap((text, index): MockNode[] => [
@@ -1029,6 +1048,23 @@ export class MockChatApp implements MockModel {
             },
           ]
         : []),
+      // The thinking switch and the marker of its state, above the composer.
+      ...(this.thinking === null
+        ? []
+        : [
+            {
+              id: id("mock_thinking_switch"),
+              desc: "合成思考开关",
+              onTap: () => {
+                this.thinkingTaps += 1;
+                if (this.options.thinkingSwitchDead) return;
+                this.thinking = this.thinking === "on" ? "off" : "on";
+              },
+            },
+            this.thinking === "on"
+              ? { id: id("mock_thinking_on"), className: TEXT_VIEW, text: "合成思考：开" }
+              : { id: id("mock_thinking_off"), className: TEXT_VIEW, text: "合成思考：关" },
+          ]),
       this.mode === "voice"
         ? { id: id("action_input"), desc: "切换到文本输入", onTap: () => void (this.mode = "text") }
         : {
@@ -1049,7 +1085,12 @@ export class MockChatApp implements MockModel {
               desc: "发送",
               onTap: () => {
                 this.sent.push(this.input);
-                this.conversation = { text: this.input, at: this.options.now().getTime() };
+                if (this.thinking !== null) this.sentThinking.push(this.thinking);
+                this.conversation = {
+                  text: this.input,
+                  at: this.options.now().getTime(),
+                  thinking: this.thinking === "on",
+                };
                 this.input = "";
                 this.top = 0;
               },

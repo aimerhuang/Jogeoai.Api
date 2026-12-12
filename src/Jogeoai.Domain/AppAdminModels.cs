@@ -201,7 +201,20 @@ public sealed record AppBindingChange(bool Changed, AppBindingAdminView Binding)
 /// <param name="EntryRestorable">入口不可用且原因是 APP_EMULATOR_REJECTED，可以由运营恢复。</param>
 public sealed record AppPlatformStateView(string PlatformCode, string DisplayName, int MinIntervalSeconds, int? DailyCap,
     DateTimeOffset? LastDispatchedAt, bool Paused, DateTimeOffset? PausedAt, string? PauseReason, bool EntryAvailable,
-    string? UnavailableReason, bool EntryRestorable);
+    string? UnavailableReason, bool EntryRestorable)
+{
+    /// <summary>
+    /// 平台的深度思考开关（collector_app_platform_states.answer_mode_control，迁移 075）：true 时该平台的 App 任务都带要求的回答模式，
+    /// 目录提供「开启深度思考」；false（默认）时不下发模式。未执行迁移 075 时为 false。
+    /// </summary>
+    public bool AnswerModeControl { get; init; }
+
+    /// <summary>
+    /// 该平台可领取带回答模式任务的绑定数：最近一次上报声明了模式切换（answerModeControl）、已被运营批准、状态为 active 且 15 分钟内上报或领取过的绑定。
+    /// 开关为 true 时只有这些绑定领得到该平台的任务。未执行迁移 075 时为 0。
+    /// </summary>
+    public int AnswerModeCapableBindings { get; init; }
+}
 
 /// <summary>运营对平台的一次操作的结果。</summary>
 /// <param name="Changed">true 表示平台确实发生了变化（并写了审计事件）；false 表示本来就是目标状态或目标取值。</param>

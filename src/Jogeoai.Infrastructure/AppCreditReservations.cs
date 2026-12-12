@@ -41,7 +41,8 @@ internal static class AppCreditReservations
     }
 
     /// <summary>
-    /// 为一个即将被领取的检测预留一次的积分。余额条件只有一条：可用积分不少于单价，不为 API 监控留保护额（先到先用）。
+    /// 为一个即将被领取的检测预留一次的积分，金额按该检测的回答模式取 <see cref="AppChannelPricing.UnitPrice(string?)"/>（快速 10、深度思考 15），
+    /// 计费项记下这个金额，之后的结算与释放都按计费项自己的金额。余额条件只有一条：可用积分不少于这一次的价格，不为 API 监控留保护额（先到先用）。
     /// 余额先不加锁读一次，不够就直接返回，这样余额不足的租户的账户行不会被这次领取一直锁到提交。
     /// </summary>
     internal static async Task<Outcome> ReserveAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid runId, Guid checkId,
@@ -54,7 +55,10 @@ internal static class AppCreditReservations
             """, ct, tenant, check);
         if (item is not null) return item[0] == "held" ? Outcome.AlreadyHeld : Outcome.Closed;
 
-        var price = PromptMonitoringPricing.UnitPrice;
+        // The check's own price (design 2.6): 15 for a deep check, 10 otherwise. Plain read; the check's answer mode never changes.
+        var mode = await QuerySingleAsync(c, t, "SELECT answer_mode FROM visibility_checks WHERE id = UUID_TO_BIN(@check) AND tenant_id = UUID_TO_BIN(@tenant);",
+            ct, check, tenant);
+        var price = AppChannelPricing.UnitPrice(mode?[0]);
         const string balanceSql = "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant)";
         var glance = await QuerySingleAsync(c, t, balanceSql + ";", ct, tenant);
         if (glance is null)
@@ -77,13 +81,19 @@ internal static class AppCreditReservations
         var reservationId = reservation is null ? Guid.NewGuid() : Guid.Parse(reservation[0]);
         var id = ("@reservation", (object)reservationId.ToString());
         if (reservation is null)
-            // estimated_credits is the whole cycle (total checks × unit price); held / captured / released follow the items.
+            // estimated_credits is the whole cycle: the sum of its checks' prices (total checks × the base unit price, plus the
+            // deep-thinking surcharge for every deep check of the run); unit_price stays the base price. Without a deep check
+            // it is total checks × unit price, as before. held / captured / released follow the items.
             await ExecuteAsync(c, t, """
                 INSERT INTO monitoring_credit_reservations
                     (id, tenant_id, site_id, run_id, unit_price, estimated_credits, held_credits, captured_credits, released_credits, status, created_at)
-                SELECT UUID_TO_BIN(@reservation), tenant_id, site_id, id, @unit, GREATEST(total_checks, 1) * @unit, 0, 0, 0, 'held', UTC_TIMESTAMP(6)
+                SELECT UUID_TO_BIN(@reservation), tenant_id, site_id, id, @unit,
+                       GREATEST(total_checks, 1) * @unit
+                         + (SELECT COUNT(*) FROM visibility_checks deep WHERE deep.run_id = visibility_runs.id AND deep.answer_mode = @deep) * @surcharge,
+                       0, 0, 0, 'held', UTC_TIMESTAMP(6)
                 FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND id = UUID_TO_BIN(@run);
-                """, ct, tenant, run, id, ("@unit", price));
+                """, ct, tenant, run, id, ("@unit", AppChannelPricing.UnitPrice(AnswerMode.Fast)), ("@deep", AnswerModeRules.Deep),
+                ("@surcharge", AppChannelPricing.UnitPrice(AnswerMode.Deep) - AppChannelPricing.UnitPrice(AnswerMode.Fast)));
         await ExecuteAsync(c, t, """
             INSERT INTO monitoring_credit_items (id, tenant_id, site_id, reservation_id, run_id, check_id, amount, status, created_at)
             SELECT UUID_TO_BIN(@item), tenant_id, site_id, id, run_id, UUID_TO_BIN(@check), @amount, 'held', UTC_TIMESTAMP(6)

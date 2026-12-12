@@ -5,6 +5,7 @@ namespace Jogeoai.Api.Controllers;
 /// 依赖迁移 025（表）与 030（默认行）。引用记录的是检索来源（每次搜索返回的结果），接口不提供行内引用。
 /// </summary>
 [ApiController, Route("api/v1/providers/deepseek")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class DeepSeekProviderController(
     IAnswerProviderSettingsStore settingsStore,
     IDeepSeekAnswerClient client,

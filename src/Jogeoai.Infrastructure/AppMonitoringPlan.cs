@@ -155,7 +155,9 @@ internal static class AppMonitoringPlan
     /// its plan and its flag (its slots simply have nothing due).</item>
     /// <item>App evening plan (21:11), in the same transaction: see <see cref="ReconcileEveningAsync"/>.</item>
     /// </list>
-    /// Lock order: site → App plan row → App evening plan row. Does nothing for a tenant the App channel is not open for.
+    /// Lock order: site → App plan row → App evening plan row. Does nothing for a tenant the App channel is not open for,
+    /// and nothing for a brand whose tenant is not active (frozen included): the tenant is read in a subquery of the site
+    /// lock statement, so no tenant row lock is taken and the lock order is unchanged.
     /// </summary>
     internal static async Task ReconcileAsync(MySqlDatabase database, Guid tenant, Guid site, bool open, bool starting, CancellationToken ct)
     {
@@ -167,7 +169,9 @@ internal static class AppMonitoringPlan
         await using (var siteLock = Scoped(connection, tx, """
             SELECT COALESCE(b.time_zone, '') FROM sites s
             LEFT JOIN site_brand_settings b ON b.site_id = s.id AND b.tenant_id = s.tenant_id
-            WHERE s.tenant_id=UUID_TO_BIN(@tenant) AND s.id=UUID_TO_BIN(@site) AND s.status='active' FOR UPDATE OF s;
+            WHERE s.tenant_id=UUID_TO_BIN(@tenant) AND s.id=UUID_TO_BIN(@site) AND s.status='active'
+              AND EXISTS (SELECT 1 FROM tenants t WHERE t.id = s.tenant_id AND t.status = 'active' AND t.deleted_at IS NULL)
+            FOR UPDATE OF s;
             """, tenant, site))
             brandZone = await siteLock.ExecuteScalarAsync(ct) as string;
         if (brandZone is null) return;
@@ -348,7 +352,9 @@ internal static class AppMonitoringPlan
     /// Runs inside the reconcile transaction (site and App plan rows locked) for an open tenant and an enabled plan. Nothing is
     /// inserted while the plan's regular slot is due (the Worker takes it), while any slot of the plan is still pending (the
     /// Worker reconciles again after each App slot), after the plan's latest slot was skipped as APP_CHANNEL_NOT_OPEN (the
-    /// Worker's tenant list differs from this process's), or when every pair is covered or would be skipped. No run, task or reservation is written here.
+    /// Worker's tenant list differs from this process's), after a TENANT_FROZEN skip that no later App slot has followed
+    /// (<see cref="FrozenSkipSql"/>: a cycle skipped while the tenant was frozen is not collected again after it is restored),
+    /// or when every pair is covered or would be skipped. No run, task or reservation is written here.
     /// </summary>
     private static async Task TryInsertInstantSlotAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant, Guid site,
         Guid planId, string zoneId, string selectionJson, CollectionScheduleSelection selection, DateTimeOffset now, CancellationToken ct)
@@ -357,12 +363,13 @@ internal static class AppMonitoringPlan
         if (!await AppChannelSchema.IsMigratedAsync(connection, tx, ct)) return;
         var zone = CollectionScheduleCalendar.ParseTimeZone(zoneId);
         var key = AppCycleRules.InstantSlotKey(TimeZoneInfo.ConvertTime(now, zone).DateTime);
-        await using (var state = new MySqlCommand("""
+        await using (var state = new MySqlCommand($"""
             SELECT plan.next_slot_at IS NULL OR plan.next_slot_at <= @now,
                    EXISTS (SELECT 1 FROM schedule_slots slot WHERE slot.schedule_id = plan.id
                            AND (slot.status = 'pending' OR slot.local_slot_key = @key))
                    OR COALESCE((SELECT last.skip_code = @closed FROM schedule_slots last WHERE last.schedule_id = plan.id
                                 ORDER BY last.created_at DESC, last.id DESC LIMIT 1), FALSE)
+                   OR {FrozenSkipSql}
             FROM collection_schedules plan WHERE plan.id = UUID_TO_BIN(@plan);
             """, connection, tx))
         {
@@ -371,6 +378,7 @@ internal static class AppMonitoringPlan
             // The Worker answered the last slot with "not open": its Collector:AppTenantIds differs from this process's. No more
             // instant slots until a slot of the plan is expanded again, or each reconcile would add one that is skipped.
             state.Parameters.AddWithValue("@closed", NotOpenCode);
+            AddFrozenSkipParameters(state);
             state.Parameters.AddWithValue("@plan", planId.ToString());
             await using var reader = await state.ExecuteReaderAsync(ct);
             if (!await reader.ReadAsync(ct) || reader.GetBoolean(0) || reader.GetBoolean(1)) return;
@@ -394,6 +402,28 @@ internal static class AppMonitoringPlan
         await insert.ExecuteNonQueryAsync(ct);
     }
 
+    // Tenant freeze (12-11-admin-tenant-brand-directory, design 6.4), a boolean SQL expression over the App plan row aliased
+    // "plan": the plan's latest slot was skipped as TENANT_FROZEN, or the latest slot of the brand's two App plans (09:11 and the
+    // 21:11 evening plan) was. The second half covers a frozen evening slot, whose pairs are otherwise uncovered right after
+    // 21:11 and would be collected by an instant slot at the first reconcile after the tenant is restored. Either way the stop
+    // ends by itself with the next App slot, which is newer than the frozen one: the next regular slot, or a manual backfill
+    // slot (InsertBackfillSlotAsync does not apply this stop). Used by the automatic instant slot only.
+    private const string FrozenSkipSql = """
+        (COALESCE((SELECT last.skip_code = @frozen FROM schedule_slots last WHERE last.schedule_id = plan.id
+                   ORDER BY last.created_at DESC, last.id DESC LIMIT 1), FALSE)
+         OR COALESCE((SELECT last.skip_code = @frozen FROM schedule_slots last
+                      JOIN collection_schedules app ON app.id = last.schedule_id
+                      WHERE app.tenant_id = plan.tenant_id AND app.site_id = plan.site_id AND app.name IN (@frozenApp, @frozenEvening)
+                      ORDER BY last.created_at DESC, last.id DESC LIMIT 1), FALSE))
+        """;
+
+    private static void AddFrozenSkipParameters(MySqlCommand command)
+    {
+        command.Parameters.AddWithValue("@frozen", TenantFreeze.Code);
+        command.Parameters.AddWithValue("@frozenApp", PromptMonitoringIdentity.AppScheduleName);
+        command.Parameters.AddWithValue("@frozenEvening", PromptMonitoringIdentity.AppEveningScheduleName);
+    }
+
     /// <summary>
     /// Inserts the App part of a one-click backfill (task 12-07-collection-completeness-coverage, design「补采 / App 渠道」): one
     /// pending instant slot of the App plan whose snapshot keeps only the pairs to queue again and carries
@@ -408,6 +438,9 @@ internal static class AppMonitoringPlan
     /// key → SCHEDULED_SLOT_PENDING; then planning (pairs not
     /// covered or cancelled, platforms with an entry, platforms whose current cycle has started), paused platforms dropped
     /// (APP_PLATFORM_PAUSED), nothing left → NOTHING_TO_BACKFILL; balance below one check → CREDIT_INSUFFICIENT.</para>
+    /// Tenant freeze: an App slot skipped as TENANT_FROZEN does not hold a backfill back (only the automatic instant slot stops,
+    /// <see cref="FrozenSkipSql"/>). The tenant status is not read here: a backfill slot queued for a tenant that is frozen before
+    /// the Worker expands it is skipped there as TENANT_FROZEN, and a replay of its key then returns that skipped slot.
     /// No run, task or reservation is written here. Returns null for a tenant the channel is not open for or before 049.
     /// </summary>
     internal static async Task<CollectionBackfillAppResult?> InsertBackfillSlotAsync(MySqlDatabase database, Guid tenant, Guid site, bool open,
@@ -448,6 +481,8 @@ internal static class AppMonitoringPlan
         var key = AppCycleRules.InstantSlotKey(TimeZoneInfo.ConvertTime(now, zone).DateTime);
         // The App evening plan's 21:11 slot is a regular slot too: while it is due or pending, a backfill would queue that whole
         // evening cycle ahead of it (plain read of the evening row; the lock order site → App plan is unchanged).
+        // A TENANT_FROZEN skip is not a stop here (unlike the automatic instant slot, FrozenSkipSql): a backfill is the tenant's own
+        // request after it is restored and is charged as usual; while the tenant is frozen the endpoint is refused before it gets here.
         await using (var state = new MySqlCommand("""
             SELECT plan.next_slot_at IS NULL OR plan.next_slot_at <= @now
                    OR EXISTS (SELECT 1 FROM collection_schedules evening WHERE evening.tenant_id = plan.tenant_id
@@ -504,13 +539,18 @@ internal static class AppMonitoringPlan
             return Nothing(skipped.Any(s => s.ReasonCode == CollectionCoverageCodes.AppPlatformPaused)
                 ? "缺失的 App 组合所在平台已暂停，没有可补的组合。" : "当前周期没有缺失的 App 组合，没有可补的组合。", skipped);
 
+        // The checks are priced by their platform's target mode as the Worker will write them (12-12-app-answer-mode-deep: a deep
+        // check is 15, AppAnswerModeControl.TaskModesAsync); without a deep target this is pairs × 10, as before.
+        var modes = await AppAnswerModeControl.TaskModesAsync(connection, tx, tenant, site, ct);
+        var estimated = EstimateCredits(pairs.Select(pair => planned.Targets[pair.TargetIndex].Engine), modes);
+
         // Credits are reserved per check when leased; refuse only when not even one check can be paid for.
         await using (var balance = Scoped(connection, tx, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant, site))
         {
             var value = await balance.ExecuteScalarAsync(ct);
             var available = value is null or DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
             if (available < PromptMonitoringPricing.UnitPrice)
-                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, PromptMonitoringPricing.Estimate((long)pairs.Length), null, skipped,
+                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
                     "CREDIT_INSUFFICIENT", $"余额不足，未补采：当前可用 {available:0.###} 积分，不足一次检测（{PromptMonitoringPricing.UnitPrice:0} 积分）。", false);
         }
 
@@ -536,7 +576,7 @@ internal static class AppMonitoringPlan
         // The deadline the Worker gives these tasks (CreateCycleRunAsync with the backfill marker): the end of the current cycle.
         var deadlineOf = AppCollectionStore.DeadlineFunc(key, zone, cadences, backfill: true);
         var deadline = pairs.Select(pair => deadlineOf(planned.Targets[pair.TargetIndex].Engine)).Max();
-        var credits = PromptMonitoringPricing.Estimate((long)pairs.Length);
+        var credits = estimated;
         return new(CollectionBackfillAppStatus.Queued, slotId, pairs.Length, credits, deadline, skipped, null,
             $"已排入 App 补采：{pairs.Length} 个组合，约 {credits:0.###} 积分（领取时逐条预留），截止 {deadline:yyyy-MM-dd HH:mm} UTC。", false);
 
@@ -546,7 +586,8 @@ internal static class AppMonitoringPlan
             => new(CollectionBackfillAppStatus.NothingToBackfill, null, 0, 0m, null, platforms, CollectionCoverageCodes.NothingToBackfill, message, false);
     }
 
-    // A backfill slot of the plan with the same key hash, reported as it stands (its pairs, its current status).
+    // A backfill slot of the plan with the same key hash, reported as it stands (its pairs, its current status). A skipped one
+    // keeps the code the Worker gave it, TENANT_FROZEN included (queued, then the tenant was frozen before the slot was expanded).
     private static async Task<CollectionBackfillAppResult?> BackfillSlotAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant,
         Guid site, Guid planId, string zoneId, string keyDigest, CancellationToken ct)
     {
@@ -567,7 +608,11 @@ internal static class AppMonitoringPlan
         }
         var selection = JsonSerializer.Deserialize<CollectionScheduleSelection>(json, Json) ?? Empty;
         var pairs = (int)MonitoringMatrix.CountChecks(selection);
-        var credits = PromptMonitoringPricing.Estimate((long)pairs);
+        // Priced like the first answer (EstimateCredits with the brand's current target modes); without a deep target: pairs × 10.
+        var modes = await AppAnswerModeControl.TaskModesAsync(connection, tx, tenant, site, ct);
+        var credits = modes.DeepTargets.Count == 0 ? PromptMonitoringPricing.Estimate((long)pairs)
+            : EstimateCredits(MonitoringMatrix.Expand(selection.PromptIds, selection.Targets, selection.PromptTargets)
+                .SelectMany(pair => Enumerable.Repeat(selection.Targets[pair.TargetIndex].Engine, Math.Max(0, selection.SampleCount))), modes);
         if (status == "skipped")
             return new(CollectionBackfillAppStatus.Skipped, Guid.Parse(id), pairs, credits, null, [], skipCode,
                 skipMessage ?? "同一幂等键的 App 补采时隙已被跳过。", true);
@@ -577,6 +622,14 @@ internal static class AppMonitoringPlan
         DateTimeOffset? deadline = selection.Targets.Count == 0 ? null : selection.Targets.Select(target => deadlineOf(target.Engine)).Max();
         return new(CollectionBackfillAppStatus.Queued, Guid.Parse(id), pairs, credits, deadline, [], null,
             $"同一幂等键的 App 补采已排队：{pairs} 个组合，约 {credits:0.###} 积分。", true);
+    }
+
+    // One entry per check (its platform): fast checks at 10 and deep ones at 15 (AppChannelPricing.Estimate).
+    private static decimal EstimateCredits(IEnumerable<string> checkEngines, AppAnswerModeControl.TaskModes modes)
+    {
+        var engines = checkEngines.ToArray();
+        var deep = engines.LongCount(engine => modes.CheckMode(engine) == AnswerMode.Deep);
+        return AppChannelPricing.Estimate(engines.Length - deep, deep);
     }
 
     private static async Task<HashSet<string>> PausedPlatformsAsync(MySqlConnection connection, MySqlTransaction tx, CancellationToken ct)

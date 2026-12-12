@@ -172,12 +172,16 @@ public static partial class BlogPageRenderer
         { NoIndex = true }, body, "blog");
     }
 
-    /// <summary>sitemap.xml：首页、/blog 与全部已发布文章（带 lastmod）。</summary>
+    /// <summary>
+    /// sitemap.xml：首页、/blog 与全部已发布文章（带 lastmod），以及公开榜单：/rankings、每张有已发布期的榜单的最新页与各平台页、
+    /// 各已发布往期页（往期只列「全部」，不列平台子页）。没有榜单时输出与加入榜单之前逐字节相同。
+    /// </summary>
     /// <param name="options">站点配置。</param>
     /// <param name="entries">已发布文章。</param>
     /// <param name="categories">可见且非空的分类与分类下最近更新的时间。</param>
+    /// <param name="rankings">有已发布期的公开榜单；为空或读取失败时不输出榜单部分。</param>
     public static string RenderSitemap(BlogSiteOptions options, IReadOnlyList<BlogSitemapEntry> entries,
-        IReadOnlyList<BlogVisibleCategory>? categories = null)
+        IReadOnlyList<BlogVisibleCategory>? categories = null, IReadOnlyList<PublicRankingCatalogEntry>? rankings = null)
     {
         var settings = new XmlWriterSettings { Encoding = new UTF8Encoding(false), Indent = true, OmitXmlDeclaration = false };
         using var stream = new MemoryStream();
@@ -191,6 +195,7 @@ public static partial class BlogPageRenderer
             foreach (var category in categories ?? [])
                 WriteUrl(writer, options.BaseUrl + CategoryPath(category.Slug), category.UpdatedAt);
             foreach (var entry in entries) WriteUrl(writer, $"{options.BaseUrl}/blog/{entry.Slug}", entry.UpdatedAt);
+            WriteRankingUrls(writer, options, rankings);
             writer.WriteEndElement();
             writer.WriteEndDocument();
         }
@@ -260,6 +265,22 @@ public static partial class BlogPageRenderer
         foreach (var block in head.JsonLd)
             html.Append("<script type=\"application/ld+json\">").Append(JsonSerializer.Serialize(block, JsonOptions)).Append("</script>\n");
         html.Append("</head>\n<body class=\"blog-body\">\n");
+        AppendSiteHeader(html, options, activeNav);
+        html.Append(main).Append('\n');
+        AppendSiteFooter(html, options);
+        html.Append("</body>\n</html>\n");
+        return html.ToString();
+    }
+
+    /// <summary>
+    /// 站点导航（跳转链接与页头），博客与公开榜单页面共用。博客输出逐字节不变由
+    /// <c>PublicRankingPagesBlogBaselineTests</c> 对照抽取前的基线保证；改动这里会同时改变两类页面。
+    /// </summary>
+    /// <param name="html">输出。</param>
+    /// <param name="options">站点配置。</param>
+    /// <param name="activeNav">当前所在的导航项；为 "blog" 时「文章」带 aria-current。</param>
+    internal static void AppendSiteHeader(StringBuilder html, BlogSiteOptions options, string activeNav)
+    {
         html.Append("<a class=\"blog-skip\" href=\"#main-content\">跳至主要内容</a>\n");
         html.Append("<header class=\"blog-header\"><nav class=\"blog-wrap blog-header-inner\" aria-label=\"站点导航\">");
         html.Append("<a class=\"blog-logo\" href=\"/\" aria-label=\"").Append(Attr(options.SiteName)).Append(" 首页\">");
@@ -269,14 +290,18 @@ public static partial class BlogPageRenderer
         html.Append("<a class=\"blog-nav-link\" href=\"/login\">登录</a>");
         html.Append("<a class=\"blog-button\" href=\"/free-check\">免费体检</a>");
         html.Append("</div></nav></header>\n");
-        html.Append(main).Append('\n');
+    }
+
+    /// <summary>站点页脚，博客与公开榜单页面共用（见 <see cref="AppendSiteHeader"/>）。</summary>
+    /// <param name="html">输出。</param>
+    /// <param name="options">站点配置。</param>
+    internal static void AppendSiteFooter(StringBuilder html, BlogSiteOptions options)
+    {
         html.Append("<footer class=\"blog-footer\"><div class=\"blog-wrap\"><div class=\"blog-footer-top\">");
         html.Append("<div class=\"blog-footer-brand\"><a class=\"blog-logo\" href=\"/\"><span class=\"blog-logo-mark\" aria-hidden=\"true\">J</span><span class=\"blog-logo-name\">")
             .Append(Text(options.SiteName)).Append("</span></a><p class=\"blog-footer-tagline\">AI 搜索品牌可见度监测</p></div>");
         html.Append("<nav class=\"blog-footer-nav\" aria-label=\"页脚导航\"><a href=\"/blog\">文章</a><a href=\"/#faq\">常见问题</a><a href=\"/free-check\">免费体检</a><a href=\"/login\">登录</a></nav>");
         html.Append("</div><div class=\"blog-footer-bottom\"><span>© ").Append(DateTime.UtcNow.Year).Append(' ').Append(Text(options.SiteName)).Append("</span></div></div></footer>\n");
-        html.Append("</body>\n</html>\n");
-        return html.ToString();
     }
 
     // content 须已编码；与原先逐行拼接的输出逐字节相同。
@@ -379,6 +404,24 @@ public static partial class BlogPageRenderer
             if (link.LocalId is { } id && article.Videos?.GetValueOrDefault(id)?.DurationSeconds is { } seconds)
                 video["duration"] = XmlConvert.ToString(TimeSpan.FromSeconds(seconds));
             yield return video;
+        }
+    }
+
+    private static void WriteRankingUrls(XmlWriter writer, BlogSiteOptions options, IReadOnlyList<PublicRankingCatalogEntry>? rankings)
+    {
+        var published = rankings?.Where(ranking => ranking.Weeks.Count > 0).ToArray() ?? [];
+        if (published.Length == 0) return;
+        // 只有一张榜单时 /rankings 直接显示它，规范链接指向 /rankings/{slug}：不列这个非规范地址。
+        if (published.Length > 1)
+            WriteUrl(writer, options.BaseUrl + "/rankings", published.Max(ranking => ranking.Weeks[0].PublishedAt));
+        foreach (var ranking in published)
+        {
+            var latest = ranking.Weeks[0];
+            var path = $"{options.BaseUrl}/rankings/{ranking.Slug}";
+            WriteUrl(writer, path, latest.PublishedAt);
+            foreach (var platform in ranking.Platforms) WriteUrl(writer, $"{path}/{platform}", latest.PublishedAt);
+            foreach (var week in ranking.Weeks.Skip(1))
+                WriteUrl(writer, $"{path}/weeks/{PublicRankingRules.FormatWeek(week.WeekStart)}", week.PublishedAt);
         }
     }
 

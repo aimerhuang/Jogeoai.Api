@@ -128,6 +128,35 @@ public sealed class FreeCheckStoreSqlTests
                 && r[3] == AppPromptRules.RuleVersion.ToString(CultureInfo.InvariantCulture)).Select(r => r[1]).Order());
     }
 
+    // 12-12-app-answer-mode-deep: the free check never offers deep thinking. Its checks stay fast; a task carries the required
+    // mode "fast" only on a platform whose answer-mode switch is on (migration 075), and none at all otherwise or before 075.
+    [FreeCheckMySqlFact]
+    public async Task TheFreeCheckStaysFastAndOnlyFollowsThePlatformSwitch()
+    {
+        var (cs, _, store) = await FixtureAsync();
+        var migrated = (await AppAnswerModeMigrationTests.AddedColumnsAsync(cs)).Length == 3;
+        async Task<string[]> ModesAsync(string token) => (await RowsAsync(cs, $"""
+            SELECT DISTINCT CONCAT_WS('|', v.engine, v.answer_mode, {(migrated ? "COALESCE(t.required_answer_mode, '-')" : "'-'")})
+            FROM free_checks f JOIN visibility_checks v ON v.run_id = f.run_id JOIN collector_tasks t ON t.check_id = v.id
+            WHERE f.token_hash = @hash ORDER BY 1;
+            """, ("@hash", FreeCheckDefinition.HashToken(token)))).Select(row => row[0]!).ToArray();
+        var plain = await store.CreateAsync(Input, null, default);
+        Assert.Contains(plain.Platforms, p => p.Engine == "doubao");
+        Assert.Equal(plain.Platforms.Select(p => $"{p.Engine}|fast|-").Order(StringComparer.Ordinal), await ModesAsync(plain.Token));
+        if (!migrated) return;
+        try
+        {
+            await AppSiteTargetsSqlTests.SwitchAnswerModeControlAsync(cs, true, "doubao");
+            var controlled = await store.CreateAsync(Input, null, default);
+            Assert.Equal(plain.Platforms, controlled.Platforms);
+            Assert.Equal(controlled.Platforms.Select(p => $"{p.Engine}|fast|{(p.Engine == "doubao" ? "fast" : "-")}").Order(StringComparer.Ordinal),
+                await ModesAsync(controlled.Token));
+            // The order placed before the switch was turned on is not rewritten.
+            Assert.Equal(plain.Platforms.Select(p => $"{p.Engine}|fast|-").Order(StringComparer.Ordinal), await ModesAsync(plain.Token));
+        }
+        finally { await AppSiteTargetsSqlTests.ResetAnswerModeControlAsync(cs); }
+    }
+
     [FreeCheckMySqlFact]
     public async Task ConcurrentRequestsSerializeAtQuotaAndUnknownIpOnlyConsumesGlobalQuota()
     {

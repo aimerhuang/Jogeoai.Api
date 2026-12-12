@@ -4,6 +4,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="store">官网文章分类存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/blog-categories"), ProducesResponseType(401), ProducesResponseType(403), ProducesResponseType(503)]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class BlogCategoriesAdminController(IBlogCategoryStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出分类、各状态文章总数和已发布文章数，按排序值和名称排序。</summary>

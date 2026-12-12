@@ -18,7 +18,7 @@ public sealed partial class AppCollectorPoolStore
     internal const string AccountAlreadyBoundCode = "APP_ACCOUNT_ALREADY_BOUND";
 
     private sealed record ValidBinding(string DeviceId, string PlatformCode, string AccountLabel, string AppPackage, string? Reviewed,
-        string? Installed, string? Android, AppBindingStopReason? Health);
+        string? Installed, string? Android, AppBindingStopReason? Health, bool AnswerModeControl = false);
 
     /// <inheritdoc />
     public async Task<AppBindingReportResult> ReportBindingsAsync(AppBindingReportCommand command, CancellationToken cancellationToken = default)
@@ -66,6 +66,9 @@ public sealed partial class AppCollectorPoolStore
             var time = await QuerySingleAsync(c, t, "SELECT DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_nodes WHERE node_id = @node;",
                 ct, ("@node", command.NodeId));
             var receivedAt = time![0];
+            // 075: every report records the binding's declared answer-mode capability (absent = false, so a later report without
+            // it puts it back to 0). Without the column the report is unchanged and the field is ignored.
+            var answerModeColumn = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
             // One node lock orders whole snapshots, including their omissions. Expected binding rejections remain per item.
             var accepted = new List<AppBindingState>();
             var rejected = new List<AppBindingRejection>();
@@ -74,7 +77,7 @@ public sealed partial class AppCollectorPoolStore
             {
                 if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
                 observations.Add(binding!);
-                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, ct);
+                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, ct);
                 if (state is not null) accepted.Add(state);
                 else rejected.Add(rejection!);
             }
@@ -133,13 +136,15 @@ public sealed partial class AppCollectorPoolStore
             health = reason;
         }
         binding = new ValidBinding(device, platform.Code, label, package, Optional(reported.ReviewedAppVersion),
-            Optional(reported.InstalledAppVersion), Optional(reported.AndroidVersion), health);
+            Optional(reported.InstalledAppVersion), Optional(reported.AndroidVersion), health, reported.AnswerModeControl == true);
         return null;
     }
 
     private async Task<(AppBindingState? State, AppBindingRejection? Rejection)> UpsertBindingAsync(MySqlConnection c, MySqlTransaction t,
-        string nodeId, int maxDevices, ValidBinding binding, CancellationToken ct)
+        string nodeId, int maxDevices, ValidBinding binding, bool answerModeColumn, CancellationToken ct)
     {
+        var (modeColumn, modeValue) = answerModeColumn ? (", answer_mode_control", ", @answer_mode") : ("", "");
+        var modeSet = answerModeColumn ? ", answer_mode_control = @answer_mode" : "";
         var actor = NodeActor(nodeId);
         var existing = await QuerySingleAsync(c, t, """
             SELECT BIN_TO_UUID(id), account_label, stop_reason, approved_at IS NOT NULL FROM collector_app_bindings
@@ -178,17 +183,18 @@ public sealed partial class AppCollectorPoolStore
         [
             ("@id", id.ToString()), ("@label", binding.AccountLabel), ("@package", binding.AppPackage), ("@reviewed", binding.Reviewed),
             ("@installed", binding.Installed), ("@android", binding.Android), ("@status", next is null ? "active" : "stopped"), ("@reason", reason),
+            ("@answer_mode", binding.AnswerModeControl),
         ];
         if (existing is null)
         {
             try
             {
-                await ExecuteAsync(c, t, """
+                await ExecuteAsync(c, t, $"""
                     INSERT INTO collector_app_bindings (id, node_id, device_id, platform_code, account_label, app_package,
                         reviewed_app_version, installed_app_version, android_version, status, stop_reason, stopped_at, approved_at,
-                        last_seen_at, created_at, updated_at)
+                        last_seen_at, created_at, updated_at{modeColumn})
                     VALUES (UUID_TO_BIN(@id), @node, @device, @platform, @label, @package, @reviewed, @installed, @android, @status, @reason,
-                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6){modeValue});
                     """, ct, [.. columns, ("@auto", autoApprove), ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode)]);
             }
             // A concurrent report took the account label or the same device slot between the checks and the insert.
@@ -202,12 +208,12 @@ public sealed partial class AppCollectorPoolStore
         }
         else
         {
-            await ExecuteAsync(c, t, """
+            await ExecuteAsync(c, t, $"""
                 UPDATE collector_app_bindings
                 SET account_label = @label, app_package = @package, reviewed_app_version = @reviewed, installed_app_version = @installed,
                     android_version = @android, status = @status, stop_reason = @reason,
                     stopped_at = CASE WHEN @reason IS NULL THEN NULL ELSE COALESCE(stopped_at, UTC_TIMESTAMP(6)) END,
-                    last_seen_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
+                    last_seen_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6){modeSet}
                 WHERE id = UUID_TO_BIN(@id);
                 """, ct, columns);
             if (!string.Equals(existing[1], binding.AccountLabel, StringComparison.Ordinal))

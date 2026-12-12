@@ -12,6 +12,8 @@
 | 证据 | 真实 URL 可贡献引用排行。只有标题或站点的来源可贡献来源覆盖，详情显示无链接材料。平台未公开、读取失败、旧数据未知、确认读取为空分别显示。旧 App 没有读取证明的空数组记为未知。 |
 | 只读 MCP | get_collection_analytics 按令牌的品牌范围返回同一快照的可见性、口碑、搜索词及来源汇总。旧工具继续按原范围读取。 |
 
+> 前端去除网页采集与精简筛选（2026-12-12，只在 `Jogeoai.web` 源码中实现，尚未发布）：新版 Web 只发送 `collectionScope=all`、不发送 `device`，页面上没有渠道与设备筛选；旧链接中的这两个参数被忽略。后端仍接受 app / api / web 与 device。见[源需求](frontend-remove-web-collection-filter-slim-prd.md)。
+
 ## 发布与抽样
 
 先在目标库执行 064，再同时发布 API 与 Worker，随后升级采集节点、为试点品牌发布新版 Web。报表和只读盘点 `audit` 使用既有分析表。批次操作 `repair`、`status`、`unrecoverable` 和 `publish` 需要 064，缺表时返回 `ANALYTICS_HISTORY_SCHEMA_NOT_MIGRATED`。先发 Web 时，旧 API 的首页等入口会对未知的 `collectionScope` 返回 400（2026-12-03 本机首页曾出现）。团队概览和内容引用等入口会忽略该参数、各自沿用旧默认。比如旧团队概览默认排除 App，即使页面选了 App 也会显示原口径的数字。统计口径变化会反映在历史趋势与对比期。用同一品牌、时区与窗口，核对各渠道的回答 ID、合格样本分母、提及数、已判定口碑数与来源覆盖。确认查询、分页、旧 token 和贡献回答一致后扩大范围。需要回退读取时切回旧客户端或重新签发省略 collectionScope 的旧版快照，保留已接受的原始提交及已发布分析版本。

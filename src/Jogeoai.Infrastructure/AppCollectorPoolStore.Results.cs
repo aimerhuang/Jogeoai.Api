@@ -67,10 +67,13 @@ public sealed partial class AppCollectorPoolStore
                 """, ct, ("@id", glance[0]));
             if (owner is not null) binding = new LeaseBinding(Guid.Parse(glance[0]), owner[0], owner[1], owner[2]);
         }
-        var row = await QuerySingleAsync(c, t, """
+        // From 075 the task's required answer mode is read as well (before it no task has one and the column is not referenced).
+        var answerModes = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
+        var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(run_id), BIN_TO_UUID(check_id), status, lease_owner, lease_version,
                    (lease_until IS NOT NULL AND lease_until > UTC_TIMESTAMP(6)), BIN_TO_UUID(lease_app_binding_id), question_snapshot,
-                   COALESCE(prompt_rule_version, 0), region, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ')
+                   COALESCE(prompt_rule_version, 0), region, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
+                   {(answerModes ? "required_answer_mode" : "NULL")}
             FROM collector_tasks WHERE id = UUID_TO_BIN(@task) FOR UPDATE;
             """, ct, task) ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
         var moved = !string.Equals(row[7], glance[0], StringComparison.OrdinalIgnoreCase);
@@ -80,6 +83,14 @@ public sealed partial class AppCollectorPoolStore
         // The same comparison the collector makes locally: an answer that is the question is not a sample.
         if (AppResultRules.IsEcho(command.AnswerText, row[8]))
             throw new CollectorStoreException(AppResultRules.EchoCode, "回答与提问原文相同（回显），不是有效样本。", 400);
+
+        // design 2.5: a task with a required answer mode takes only a result whose confirmed mode is that mode. Like an echo the
+        // result is refused as a whole: nothing is written, nothing is settled (the check keeps its held reservation), and the
+        // lease running out counts as that attempt's failure, which puts the task back in the queue for another device.
+        // A task without a required mode ignores the field. It should never happen: the collector does not send otherwise.
+        if (AnswerModeRules.TryParse(row[12], out var required) && command.ConfirmedAnswerMode != required)
+            throw new CollectorStoreException(AppResultRules.AnswerModeMismatchCode,
+                $"任务要求以{(required == AnswerMode.Deep ? "深度思考" : "快速回答")}模式采集，结果{(command.ConfirmedAnswerMode is null ? "没有确认回答模式" : "确认的回答模式与之不同")}，不入库。", 400);
 
         var key = ("@key", (object)command.IdempotencyKey);
         var prior = await QuerySingleAsync(c, t, """

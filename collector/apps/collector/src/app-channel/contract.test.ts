@@ -14,6 +14,8 @@ import {
   type AppContract,
 } from "./contract.ts";
 import {
+  answerModeContract,
+  answerModesFixture,
   bindingsFixture,
   contractDirectory,
   iconAppContract,
@@ -706,6 +708,47 @@ describe("App screen contract schema", () => {
     expect(withNotices([{ as: "declined" }]).success).toBe(false);
     expect(withNotices(Array.from({ length: 6 }, () => notice("declined"))).success).toBe(false);
   });
+  it("declares the answer modes of an App together, each with its steps and its marker", () => {
+    // Absent: the App's thinking switch is not part of the contract at all.
+    expect(parsed().answerModes).toBeUndefined();
+    const contract = appContractSchema.parse(answerModeContract());
+    const marker = (name: string) => ({ id: `com.larus.nova:id/${name}` });
+    expect(contract.answerModes).toEqual({
+      fast: {
+        ensure: [{ tap: marker("mock_thinking_switch"), unless: marker("mock_thinking_off") }],
+        confirm: marker("mock_thinking_off"),
+      },
+      deep: {
+        ensure: [{ tap: marker("mock_thinking_switch"), unless: marker("mock_thinking_on") }],
+        confirm: marker("mock_thinking_on"),
+      },
+    });
+    const withModes = (answerModes: unknown) =>
+      appContractSchema.safeParse({ ...referenceContract(), answerModes });
+    const { fast, deep } = answerModesFixture();
+    // A mode that needs no step still needs its marker.
+    expect(withModes({ fast: { ...fast, ensure: [] }, deep }).success).toBe(true);
+    // One mode alone: the App keeps the last mode, so asking for the other could not be met.
+    expect(withModes({ deep }).success).toBe(false);
+    expect(withModes({ fast }).success).toBe(false);
+    expect(withModes({}).success).toBe(false);
+    expect(withModes({ fast, deep: { ensure: deep.ensure } }).success).toBe(false);
+    expect(withModes({ fast, deep: { confirm: deep.confirm } }).success).toBe(false);
+    // The same marker for both would confirm either mode.
+    const same = withModes({ fast, deep: { ...deep, confirm: fast.confirm } });
+    expect(same.success).toBe(false);
+    expect(same.error?.issues[0]?.path).toEqual(["answerModes"]);
+    expect(withModes({ fast, deep, auto: deep }).success).toBe(false);
+    expect(withModes({ fast, deep: { ...deep, toggle: deep.confirm } }).success).toBe(false);
+    // The steps are the ones every other part of a contract uses.
+    expect(withModes({ fast, deep: { ...deep, ensure: [{ press: "switch" }] } }).success).toBe(
+      false,
+    );
+    expect(
+      withModes({ fast, deep: { ...deep, ensure: [{ swipe: "up", count: 1 }, { back: true }] } })
+        .success,
+    ).toBe(true);
+  });
 });
 
 // AC-A8 as changed on 2026-12-11: only a contract for another platform or package is refused;
@@ -832,5 +875,30 @@ describe("contract files", () => {
     });
     await writeFile(join(directory, "doubao.json"), JSON.stringify(referenceContract()));
     expect((await source.verified(binding, facts)).platformCode).toBe("doubao");
+  });
+  it("says a binding can control the answer mode only while its own contract declares the modes", async () => {
+    const directory = await contractDirectory(created, { doubao: referenceContract() });
+    const logs: Record<string, unknown>[] = [];
+    const source = ContractSource.fromDirectory(directory, (line) => logs.push(line));
+    const path = join(directory, "doubao.json");
+    expect(await source.answerModeControl(binding)).toBe(false);
+    // Read again on every call, like for an attempt.
+    await writeFile(path, JSON.stringify(answerModeContract()));
+    expect(await source.answerModeControl(binding)).toBe(true);
+    // A contract written for another version, package or platform is not this binding's.
+    expect(await source.answerModeControl({ ...binding, reviewedAppVersion: "15.8.0" })).toBe(
+      false,
+    );
+    expect(await source.answerModeControl({ ...binding, package: "com.example.other" })).toBe(
+      false,
+    );
+    await writeFile(path, JSON.stringify({ ...answerModeContract(), platformCode: "kimi" }));
+    expect(await source.answerModeControl(binding)).toBe(false);
+    // Missing or invalid: false, and nothing is logged for a report.
+    const kimi = resolveBindings(parseBindings(bindingsFixture()))[1]!;
+    expect(await source.answerModeControl(kimi)).toBe(false);
+    await writeFile(path, JSON.stringify({ ...answerModeContract(), answerModes: {} }));
+    expect(await source.answerModeControl(binding)).toBe(false);
+    expect(logs).toEqual([]);
   });
 });

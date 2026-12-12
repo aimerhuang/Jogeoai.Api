@@ -8,6 +8,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="store">官网文章存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/blog-articles")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class BlogArticlesAdminController(IBlogStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>文章列表：按更新时间倒序，可按状态筛选，游标分页（items / nextCursor）。</summary>

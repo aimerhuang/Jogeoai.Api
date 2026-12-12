@@ -7,7 +7,7 @@ namespace Jogeoai.Domain;
 /// 每3天1次、1次/周 分别为 1、2、3、7 天后）；到点仍未成功的检测记为未采集。</param>
 /// <param name="RunCreated">该周期是否已为这个目标展开了周期 Run。为 false 时下面的检测数都是 0，被排除的提问是按当前的提问在读取时现算的。</param>
 /// <param name="SkipCode">该周期的时隙被跳过时的原因码（例如 APP_CHANNEL_NOT_OPEN、SCHEDULE_DISABLED、MONITORING_SELECTION_EMPTY、
-/// APP_PLATFORM_UNAVAILABLE）；时隙未跳过或尚未生成时为空。</param>
+/// APP_PLATFORM_UNAVAILABLE，团队冻结期间为 TENANT_FROZEN）；时隙未跳过或尚未生成时为空。</param>
 /// <param name="Planned">计划数：该周期为这个目标生成的检测数。</param>
 /// <param name="Collected">已采集数：成功的检测数。</param>
 /// <param name="InProgress">进行中数：等待领取或采集中的检测数。</param>

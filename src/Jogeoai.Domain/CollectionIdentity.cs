@@ -10,8 +10,8 @@ public static class CollectionIdentity
     /// <summary>
     /// 计算 Provider、引擎、采集模式、地区语言及回答模式构成的 Target 键；采集模式与默认国家由 Provider 定义派生。
     /// 回答模式为空或等于 Provider 默认模式时省略模式段，与引入回答模式前的键逐字节一致；其他模式追加 <c>|mode</c>（小写）。
-    /// App 目标（<see cref="AppChannelDefinition.Provider"/>）的采集模式、国家、语言和回答模式是固定的，
-    /// 键恒等于 <see cref="AppTargetKey"/>，不看输入上的国家、语言和回答模式。
+    /// App 目标（<see cref="AppChannelDefinition.Provider"/>）的采集模式、国家和语言是固定的，每个平台只有一个目标：
+    /// 键恒等于 <see cref="AppTargetKey"/>，不看输入上的国家、语言和回答模式（快速回答与深度思考是同一个目标的属性，键相同）。
     /// </summary>
     public static string TargetKey(CloroVisibilityTarget target)
     {
@@ -25,7 +25,7 @@ public static class CollectionIdentity
     }
 
     /// <summary>
-    /// 计算 App 目标的目标键：<c>TargetKey("app_collector", engine, "app", "CN", "zh-CN")</c>，不带模式段。
+    /// 计算 App 目标的目标键：<c>TargetKey("app_collector", engine, "app", "CN", "zh-CN")</c>，不带模式段（开启深度思考也不带）。
     /// 与同平台 API 目标、国内网页目标的 Provider 和采集模式都不同，键必然不同。
     /// </summary>
     /// <param name="engine">平台代码（引擎标识），调用方负责先规范化为小写。</param>

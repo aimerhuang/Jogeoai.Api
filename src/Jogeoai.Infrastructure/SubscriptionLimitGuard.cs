@@ -21,16 +21,26 @@ internal static class SubscriptionLimitGuard
     /// <summary>品牌：租户内 <c>sites.status='active'</c> 的数量。</summary>
     internal static Task EnsureBrandAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
         int additional, CancellationToken cancellationToken)
-        => EnsureAsync(connection, transaction, tenantId, PlanLimitKind.Brands, "max_brands",
-            "SELECT COUNT(*) FROM sites WHERE tenant_id = UUID_TO_BIN(@tenant) AND status = 'active';",
+        => EnsureAsync(connection, transaction, tenantId, PlanLimitKind.Brands, "max_brands", BrandCountSql,
             [("@tenant", tenantId.ToString())], additional, cancellationToken);
 
     /// <summary>成员：租户内 <c>tenant_members.status IN ('active','invited')</c> 的数量（含所有者）。</summary>
     internal static Task EnsureMembersAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
         int additional, CancellationToken cancellationToken)
-        => EnsureAsync(connection, transaction, tenantId, PlanLimitKind.Members, "max_members",
-            "SELECT COUNT(*) FROM tenant_members WHERE tenant_id = UUID_TO_BIN(@tenant) AND status IN ('active','invited');",
+        => EnsureAsync(connection, transaction, tenantId, PlanLimitKind.Members, "max_members", MemberCountSql,
             [("@tenant", tenantId.ToString())], additional, cancellationToken);
+
+    /// <summary>
+    /// 不做拒绝判断，返回租户生效套餐的成员上限（NULL 为不限）与当前占用名额的成员数，口径与 <see cref="EnsureMembersAsync"/> 相同。
+    /// 后台加入或恢复成员时用它记录操作后的人数与是否超限。
+    /// </summary>
+    internal static async Task<(int? Limit, int Current)> ReadMemberUsageAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, CancellationToken cancellationToken)
+    {
+        var (_, _, limit) = await ReadLimitAsync(connection, transaction, tenantId, "max_members", cancellationToken);
+        var row = await ReadAsync(connection, transaction, MemberCountSql, cancellationToken, ("@tenant", tenantId.ToString()));
+        return (limit, Convert.ToInt32(row![0], CultureInfo.InvariantCulture));
+    }
 
     /// <summary>监控提问：租户内启用、未归档且所属品牌 active 的 <c>prompts</c> 数量。</summary>
     internal static Task EnsurePromptsAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
@@ -47,9 +57,16 @@ internal static class SubscriptionLimitGuard
         return (limit, Convert.ToInt32(row![0], CultureInfo.InvariantCulture));
     }
 
-    private const string PromptCountSql = """
-        SELECT COUNT(*) FROM prompts p JOIN sites s ON s.id = p.site_id
-        WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.status = 'active' AND p.enabled = TRUE AND p.archived_at IS NULL;
+    // 三条计数语句的条件取自 TenantUsageSql（计数口径的唯一出处）；拼出的 SQL 文本与改为引用之前逐字相同（TenantUsageSqlTests）。
+    internal const string BrandCountSql =
+        $"SELECT COUNT(*) FROM sites WHERE tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.ActiveBrand};";
+
+    internal const string MemberCountSql =
+        $"SELECT COUNT(*) FROM tenant_members WHERE tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.SeatedMember};";
+
+    internal const string PromptCountSql = $"""
+        SELECT COUNT(*) FROM {TenantUsageSql.PromptsWithBrand}
+        WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.ActivePrompt};
         """;
 
     /// <summary>竞品：指定品牌下 <c>competitors.status='active'</c> 的数量。</summary>
@@ -63,16 +80,9 @@ internal static class SubscriptionLimitGuard
     internal static async Task<(string PlanCode, string PlanName, int? Limit)> ReadLimitAsync(MySqlConnection connection,
         MySqlTransaction? transaction, Guid tenantId, string limitColumn, CancellationToken cancellationToken)
     {
-        // limitColumn 只来自本类的固定字符串，不接受外部输入。
-        var sql = $"""
-            SELECT p.code, p.name, p.{limitColumn}
-            FROM tenant_subscriptions s
-            JOIN subscription_plans p ON p.code = IF(s.expires_at IS NOT NULL AND s.expires_at <= UTC_TIMESTAMP(6), 'free_trial', s.plan_code)
-            WHERE s.tenant_id = UUID_TO_BIN(@tenant);
-            """;
         try
         {
-            var row = await ReadAsync(connection, transaction, sql, cancellationToken, ("@tenant", tenantId.ToString()));
+            var row = await ReadAsync(connection, transaction, LimitSql(limitColumn), cancellationToken, ("@tenant", tenantId.ToString()));
             row ??= await ReadAsync(connection, transaction,
                 $"SELECT code, name, {limitColumn} FROM subscription_plans WHERE code = 'free_trial';", cancellationToken);
             if (row is null) return ("free_trial", "免费体验版", null);
@@ -84,6 +94,17 @@ internal static class SubscriptionLimitGuard
             throw SchemaNotMigrated();
         }
     }
+
+    /// <summary>
+    /// 读取生效套餐指定上限列的语句（参数 @tenant）。生效套餐表达式取自 <see cref="TenantUsageSql.EffectivePlan"/>，这里继续用库时钟。
+    /// limitColumn 只来自本类的固定字符串，不接受外部输入。
+    /// </summary>
+    internal static string LimitSql(string limitColumn) => $"""
+        SELECT p.code, p.name, p.{limitColumn}
+        FROM tenant_subscriptions s
+        JOIN subscription_plans p ON p.code = {TenantUsageSql.EffectivePlan(TenantUsageSql.DatabaseClock)}
+        WHERE s.tenant_id = UUID_TO_BIN(@tenant);
+        """;
 
     private static async Task EnsureAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
         PlanLimitKind kind, string limitColumn, string countSql, (string Name, object? Value)[] countParameters, int additional,

@@ -10,6 +10,7 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <param name="limit">每页数量，范围 1–100，默认 50。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet, ProducesResponseType<CursorPage<CollectionScheduleView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public async Task<ActionResult<CursorPage<CollectionScheduleView>>> List(Guid siteId,
         [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
         => await Query(() => schedules.ListAsync(tenantContext.Resolve(HttpContext), siteId, cursor, limit, cancellationToken));
@@ -68,12 +69,10 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     // 只读角色（viewer）不能写；其他角色与开发环境兼容桥放行。
     private Guid Writer()
     {
-        var tenantId = tenantContext.Resolve(HttpContext);
-        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-            .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active");
-        if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
+        var access = tenantContext.RequireAccess(HttpContext);
+        if (access.IsViewer)
             throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改监控计划。", 403);
-        return tenantId;
+        return access.TenantId;
     }
 }
 

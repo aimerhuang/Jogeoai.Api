@@ -2,6 +2,7 @@ namespace Jogeoai.Api.Controllers;
 
 /// <summary>管理系统级品牌研究 Provider 配置。</summary>
 [ApiController, Route("api/v1/research/providers")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class ResearchProvidersController(IResearchStore store) : ControllerBase
 {
     /// <summary>列出已配置的 Provider 元数据，不返回密钥。</summary>

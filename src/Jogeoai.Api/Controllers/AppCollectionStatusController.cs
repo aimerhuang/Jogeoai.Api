@@ -19,6 +19,7 @@ public sealed class AppCollectionStatusController(IAppCollectionStatusQuery stat
     /// <response code="404">品牌不存在、已归档或不属于当前团队（RESOURCE_NOT_FOUND）。</response>
     [HttpGet("status"), ProducesResponseType<AppCollectionStatusView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<ActionResult<AppCollectionStatusView>> Get(Guid siteId, CancellationToken cancellationToken)
         => Query(() => status.GetAsync(tenants.Resolve(HttpContext), siteId, cancellationToken));
 }

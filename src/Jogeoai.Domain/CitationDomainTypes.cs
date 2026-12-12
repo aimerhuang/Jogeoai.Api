@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Jogeoai.Domain;
 
@@ -7,13 +8,13 @@ namespace Jogeoai.Domain;
 public enum CitationDomainSiteType
 {
     /// <summary>品牌官网：企业/品牌/厂商/经销商官网，含品牌自营商城与帮助中心。</summary>
-    BrandSite,
+    [JsonStringEnumMemberName("brand_site")] BrandSite,
     /// <summary>媒体平台：自媒体/内容平台、社区问答、新闻门户、行业媒体、百科、视频、博客、文库、测评导购站。</summary>
-    MediaPlatform,
+    [JsonStringEnumMemberName("media_platform")] MediaPlatform,
     /// <summary>电商B2B：零售电商、B2B 采购/供应商平台及其店铺子域。</summary>
-    EcommerceB2b,
+    [JsonStringEnumMemberName("ecommerce_b2b")] EcommerceB2b,
     /// <summary>其他：政府、协会、学术、应用商店、云服务与工具等。</summary>
-    Other
+    [JsonStringEnumMemberName("other")] Other
 }
 
 /// <summary>域名类型字典中的一条规则。</summary>
@@ -74,6 +75,10 @@ public sealed class CitationDomainTypeIndex
 
     /// <summary>按规范化域名排序后计算的 SHA-256 摘要，仅绑定规则域名、子域覆盖与有效网站类别。</summary>
     public string Digest { get; }
+
+    /// <summary>按规范化域名精确查找规则（不向上匹配父域）。</summary>
+    /// <param name="domain">规范化 ASCII 主机域名。</param>
+    public CitationDomainTypeRule? Exact(string domain) => rules.GetValueOrDefault(Normalize(domain));
 
     /// <summary>查找域名命中的规则；逐级去掉最左一段向上查找包含子域名的规则，因此最长规则优先。</summary>
     /// <param name="domain">规范化 ASCII 主机域名。</param>

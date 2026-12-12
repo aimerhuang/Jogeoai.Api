@@ -12,6 +12,7 @@ namespace Jogeoai.Infrastructure;
 /// <item>平台的 App 入口停用 → platform_unavailable；</item>
 /// <item>请求领取的绑定已停止，并且该平台此刻没有任何可用的绑定（已被运营批准、状态为 active 且 15 分钟内上报或领取过）→ binding_stopped。
 /// 还有别的绑定可用时不写：这些任务等的是容量。</item>
+/// <item>迁移 075 起，带要求回答模式的任务在平台开关为 0 或没有可用的、声明了模式切换的绑定时 → binding_stopped（<see cref="StampModeBlockedAsync"/>）。</item>
 /// </list>
 /// 一次领取走到“选任务”这一步，说明这个平台此刻没有上述阻塞，之前写下的这三种原因随即清空。
 /// 间隔、每日上限、冷却、设备占用、没有任务都不写入。第四种取值 credit_insufficient 在选任务时按租户写入（implement 6.2），
@@ -60,32 +61,61 @@ public sealed partial class AppCollectorPoolStore
     /// 只有任务真的被领取时才清空。余额不加锁读取；每次最多处理 <see cref="BlockReasonBatch"/> 条。
     /// </summary>
     private static async Task StampCreditBlockedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, IReadOnlyList<Guid> tenants,
-        CancellationToken ct)
+        bool answerModes, CancellationToken ct)
     {
+        // The threshold is the task's own price from 075 on (a deep task needs 15): see TenantLacksCredit.
         var ids = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id) FROM collector_tasks task
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
               AND deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus}
               AND (last_block_reason IS NULL OR last_block_reason <> @reason)
-              AND NOT {HeldItemExists} AND {TenantLacksCredit}
+              AND NOT {HeldItemExists} AND {TenantLacksCredit(answerModes)}
             ORDER BY fair_rank, created_at, id
             LIMIT {BlockReasonBatch}
             FOR UPDATE OF task SKIP LOCKED;
             """, ct, [("@platform", platformCode), ("@reason", AppTaskBlockReasons.CreditInsufficient),
-                ("@price", PromptMonitoringPricing.UnitPrice), .. TenantParameters(tenants)]);
+                .. PriceParameters(), .. TenantParameters(tenants)]);
         await SetBlockReasonAsync(c, t, ids, AppTaskBlockReasons.CreditInsufficient, ct);
     }
 
-    private static async Task ClearBlockReasonsAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
+    /// <summary>
+    /// 清空这个平台上已失效的三种原因。<paramref name="keepModeBlocked"/>（迁移 075）：这个平台此刻没有可用的绑定能领带要求回答模式的任务，
+    /// 这些任务的原因不清空，由 <see cref="StampModeBlockedAsync"/> 保持为 binding_stopped，所以每次领取不会把同一批行反复清空又写回。
+    /// 没有带要求模式的任务时，多出的条件不改变结果。
+    /// </summary>
+    private static async Task ClearBlockReasonsAsync(MySqlConnection c, MySqlTransaction t, string platformCode, bool keepModeBlocked, CancellationToken ct)
     {
         var ids = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(id) FROM collector_tasks
             WHERE channel = '{AppChannel}' AND platform_code = @platform
-              AND status IN ('pending', 'retryable_failed', 'leased', 'collecting') AND last_block_reason IN ({OwnBlockReasons})
+              AND status IN ('pending', 'retryable_failed', 'leased', 'collecting') AND last_block_reason IN ({OwnBlockReasons}){(keepModeBlocked ? " AND required_answer_mode IS NULL" : "")}
             LIMIT {BlockReasonBatch}
             FOR UPDATE SKIP LOCKED;
             """, ct, ("@platform", platformCode));
         await SetBlockReasonAsync(c, t, ids, null, ct);
+    }
+
+    /// <summary>
+    /// 迁移 075（design 2.5）：平台开关为 0，或这个平台没有任何可用的绑定（已批准、active、15 分钟内出现过）声明了回答模式切换时，
+    /// 带要求回答模式的等待中任务谁都领不到，记 binding_stopped；截止时由现有的截止处理按 APP_NOT_COLLECTED_BINDING 记为未采集，
+    /// 不新增原因码。已经记了 credit_insufficient 的不改写（余额不足同样挡住它们，且那个原因只在被领取时清空）。
+    /// 只处理开放租户的任务，每次最多 <see cref="BlockReasonBatch"/> 条，跳过被别的事务锁住的任务。
+    /// </summary>
+    private async Task StampModeBlockedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
+    {
+        var tenants = OpenTenants();
+        if (tenants.Count == 0) return;
+        var ids = await QueryRowsAsync(c, t, $"""
+            SELECT BIN_TO_UUID(id) FROM collector_tasks
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+              AND deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus} AND required_answer_mode IS NOT NULL
+              AND (last_block_reason IS NULL OR last_block_reason IN (@paused, @unavailable))
+            ORDER BY fair_rank, created_at, id
+            LIMIT {BlockReasonBatch}
+            FOR UPDATE SKIP LOCKED;
+            """, ct, [("@platform", platformCode), ("@paused", AppTaskBlockReasons.PlatformPaused),
+                ("@unavailable", AppTaskBlockReasons.PlatformUnavailable), .. TenantParameters(tenants)]);
+        await SetBlockReasonAsync(c, t, ids, AppTaskBlockReasons.BindingStopped, ct);
     }
 
     private static async Task SetBlockReasonAsync(MySqlConnection c, MySqlTransaction t, List<string[]> ids, string? reason, CancellationToken ct)

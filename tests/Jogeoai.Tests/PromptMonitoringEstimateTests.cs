@@ -171,6 +171,7 @@ public sealed class PromptMonitoringEstimateTests
         public CollectorStoreException? Failure;
         public Task<PromptMonitoringView> EnsureAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringView> GetAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default)
         {

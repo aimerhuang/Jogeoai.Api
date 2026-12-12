@@ -124,8 +124,8 @@ public sealed class MonitoringTaskStatusSqlTests
         var cs = ConnectionString();
         var database = new MySqlDatabase(cs);
         var (analytics, fixture) = await CreateFixtureAsync(cs);
-        var models = new ModelVisibilityStore(database);
-        var channels = new CollectionChannelStore(database);
+        var models = new ModelVisibilityStore(database, TestAudit.Writer);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var actor = Guid.NewGuid();
         // What the controller sends without collectionScope (AnalyticsController.AllSourcesFilter): every non-App source.
         var defaults = new AnalyticsFilterRequest(Providers: AnalyticsSourceDefaults.Providers,
@@ -146,14 +146,14 @@ public sealed class MonitoringTaskStatusSqlTests
             Assert.Equal(new MonitoringTaskStatusWindow(0, 0, 1), appOpen.Window);
 
             // 057: the web check's model is hidden system-wide.
-            await models.SetAsync("deepseek", false, null, actor);
+            await models.SetAsync("deepseek", false, null, TestAudit.Actor(actor), null);
             var hidden = await analytics.MonitoringTaskStatusAsync(fixture.Tenant, fixture.Site, defaults);
             Assert.Equal(new MonitoringTaskStatusLive(1, 1, 3, 2, 2), hidden.Live);
             Assert.Equal(open.Window, hidden.Window);
 
             // 060: the domestic API channel (doubao_api) and the App channel are closed.
-            await channels.SetAsync("api", false, null, actor);
-            await channels.SetAsync("app", false, null, actor);
+            await channels.SetAsync("api", false, null, TestAudit.Actor(actor), null);
+            await channels.SetAsync("app", false, null, TestAudit.Actor(actor), null);
             var closed = await analytics.MonitoringTaskStatusAsync(fixture.Tenant, fixture.Site, defaults);
             Assert.Equal(new MonitoringTaskStatusLive(0, 0, 0, 0, 0), closed.Live);
             Assert.Equal(new MonitoringTaskStatusWindow(0, 0, 0), closed.Window);

@@ -53,15 +53,19 @@ public sealed class CreditsController(ICreditStore credits, IResearchStore resea
         return day;
     }
 
-    /// <summary>系统管理员为租户幂等入账；普通租户成员不可调用。</summary>
+    /// <summary>
+    /// 系统管理员为租户幂等入账；普通租户成员不可调用。新入账时写一条后台审计记录（credit.grant，原因沿用请求中的 reason）；
+    /// 相同外部流水号的重放直接返回原记录，不再写审计。
+    /// </summary>
     [HttpPost("/api/v1/admin/tenants/{tenantId:guid}/credits/grants"), ProducesResponseType<CreditLedgerEntryView>(201)]
+    [TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
     public Task<IActionResult> Grant(Guid tenantId, [FromBody] CreditGrantRequest request, CancellationToken cancellationToken)
         => Execute(async () =>
         {
             var user = RequireUser();
             if (!await research.IsSystemAdministratorAsync(user.UserId, cancellationToken))
                 throw new CollectorStoreException("ADMIN_REQUIRED", "需要系统管理员权限。", 403);
-            return StatusCode(201, await credits.GrantAsync(tenantId, request.Amount, request.ExternalReference, user.UserId, request.Reason,
+            return StatusCode(201, await credits.GrantAsync(tenantId, request.Amount, request.ExternalReference, AdminActorFactory.From(HttpContext), request.Reason,
                 cancellationToken));
         });
 }

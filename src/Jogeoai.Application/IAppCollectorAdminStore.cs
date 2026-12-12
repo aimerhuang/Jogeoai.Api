@@ -128,6 +128,19 @@ public interface IAppCollectorAdminStore
     /// <param name="cancellationToken">取消令牌。</param>
     Task<bool> RestorePlatformEntryAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 打开或关闭平台的深度思考开关（collector_app_platform_states.answer_mode_control，迁移 075）。打开后该平台之后生成的 App 任务都带要求的
+    /// 回答模式（快速或深度思考），只有声明了模式切换的绑定领得到；目录提供「开启深度思考」。关闭后不再下发快速模式，已勾选深度思考的目标
+    /// 保持勾选，其任务没有绑定可领、到期记为未采集。与现值相同时返回 false，不写事件也不写后台审计；实际变化时在同一事务里追加
+    /// collector_app_events 事件（answer_mode_control_changed）与后台审计记录（迁移 072，表缺失时只记警告）。
+    /// 不是 App 平台时返回 400 INVALID_PLATFORM；未执行迁移 075 时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED，不做任何写入。
+    /// </summary>
+    /// <param name="platformCode">平台代码。</param>
+    /// <param name="enabled">true 打开，false 关闭。</param>
+    /// <param name="actor">执行操作的系统管理员（写入审计）。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<bool> SetPlatformAnswerModeControlAsync(string platformCode, bool enabled, AdminActor actor, CancellationToken cancellationToken = default);
+
     /// <summary>每个已知 App 平台（按平台顺序）当前的待领取数与进行中数。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<IReadOnlyList<AppPlatformQueueView>> GetQueueAsync(CancellationToken cancellationToken = default);

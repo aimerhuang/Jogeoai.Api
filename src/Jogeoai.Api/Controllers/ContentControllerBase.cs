@@ -3,14 +3,15 @@ namespace Jogeoai.Api.Controllers;
 /// <summary>内容管理控制器共享的会话和错误处理。</summary>
 public abstract class ContentControllerBase(TenantContextResolver tenantContext) : JogeoaiController
 {
-    /// <summary>获取已登录用户及其租户角色。</summary>
+    /// <summary>获取已登录用户及其租户角色；系统管理员的只读视角返回目标租户、管理员自己的用户 ID 与角色 viewer。</summary>
     protected (Guid TenantId, Guid UserId, string Role) RequireUser()
     {
-        var identity = SessionAuthenticationMiddleware.GetContext(HttpContext) ?? throw new CollectorStoreException("AUTHENTICATION_REQUIRED", "请先登录。", 401);
-        var tenant = tenantContext.Resolve(HttpContext);
-        var membership = identity.User.Memberships.FirstOrDefault(item => item.TenantId == tenant && item.Status == "active")
-            ?? throw new CollectorStoreException("TENANT_FORBIDDEN", "当前用户不是该租户成员。", 403);
-        return (tenant, identity.User.UserId, membership.Role);
+        // requireSession: no session is 401 before any tenant-header check, Development bridge included.
+        var access = tenantContext.RequireAccess(HttpContext, requireSession: true);
+        if (access is { IsAdminView: true, UserId: { } adminUserId }) return (access.TenantId, adminUserId, "viewer");
+        if (access.Kind != TenantAccessKind.Member || access.MemberStatus != "active" || access.UserId is not { } userId || access.Role is null)
+            throw new CollectorStoreException("TENANT_FORBIDDEN", "当前用户不是该租户成员。", 403);
+        return (access.TenantId, userId, access.Role);
     }
 
     /// <summary>校验内容写权限。</summary>

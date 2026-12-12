@@ -39,8 +39,8 @@ public static class AppChannelDefinition
     public const string Locale = "zh-CN";
 
     /// <summary>
-    /// App 目标唯一支持、也是默认的回答模式。这是归类位置（配置矩阵里的“快速回答”列），不表示采集器会在 App 里切换模式；
-    /// 目标键不带模式段。
+    /// App 目标的默认回答模式：快速回答。省略回答模式、或未勾选「开启深度思考」的 App 目标都是这个模式，存储时折叠为空值。
+    /// 每个 App 平台只有一个目标，目标键不带模式段：勾选深度思考只改变这个目标的回答模式属性，不产生第二个目标。
     /// </summary>
     public const AnswerMode DefaultAnswerMode = AnswerMode.Fast;
 
@@ -71,8 +71,15 @@ public static class AppChannelDefinition
     /// <summary>App 渠道已知的平台代码（即 App 目标的引擎标识），顺序同 <see cref="Platforms"/>。</summary>
     public static IReadOnlyList<string> Engines { get; } = Platforms.Select(platform => platform.Code).ToArray();
 
-    /// <summary>App 目标支持的回答模式：只有快速回答。</summary>
-    public static IReadOnlyList<AnswerMode> SupportedAnswerModes { get; } = [DefaultAnswerMode];
+    /// <summary>
+    /// App 渠道本身支持的回答模式：快速回答与深度思考。这是渠道的能力上限；某个平台当前是否提供深度思考由运营按平台打开的开关决定
+    /// （collector_app_platform_states.answer_mode_control，迁移 075），目录里每个平台的 supportedAnswerModes 以开关为准：
+    /// 开关关闭的平台只有快速回答（见 <see cref="FastOnlyAnswerModes"/>）。
+    /// </summary>
+    public static IReadOnlyList<AnswerMode> SupportedAnswerModes { get; } = [AnswerMode.Fast, AnswerMode.Deep];
+
+    /// <summary>平台开关关闭（或迁移 075 未执行）时，该平台的 App 目标可选的回答模式：只有快速回答。</summary>
+    public static IReadOnlyList<AnswerMode> FastOnlyAnswerModes { get; } = [DefaultAnswerMode];
 
     /// <summary>按平台代码查找平台（忽略首尾空白与大小写）；不是已知平台时返回空值。</summary>
     /// <param name="engine">平台代码（引擎标识）。</param>
@@ -89,9 +96,12 @@ public static class AppChannelDefinition
     /// <param name="engine">平台代码（引擎标识）。</param>
     public static bool SupportsEngine(string? engine) => TryGetPlatform(engine) is not null;
 
-    /// <summary>App 目标是否支持指定回答模式（只支持快速回答）。</summary>
+    /// <summary>
+    /// App 渠道是否认识指定回答模式（快速回答、深度思考）。这是不看数据库的纯函数判断：某个平台当前能否<b>新开启</b>深度思考，
+    /// 还要看该平台的开关，由带目录的校验决定（保存时开关关闭返回 400 ANSWER_MODE_UNSUPPORTED）。
+    /// </summary>
     /// <param name="mode">回答模式。</param>
-    public static bool SupportsAnswerMode(AnswerMode mode) => mode == DefaultAnswerMode;
+    public static bool SupportsAnswerMode(AnswerMode mode) => mode is AnswerMode.Fast or AnswerMode.Deep;
 
     /// <summary>
     /// App 目标是否接受指定采集频率：全部五档（2次/天、1次/天、每2天1次、每3天1次、1次/周）都接受，未定义的取值不接受。
@@ -109,4 +119,37 @@ public static class AppChannelDefinition
             ?? throw new ArgumentException($"未知的 App 平台：{platform}", nameof(platform));
         return $"{known.Code}.{CollectorChannel}";
     }
+}
+
+/// <summary>
+/// App 采集的积分单价：快速回答与每日监控相同（<see cref="PromptMonitoringPricing.UnitPrice"/>），深度思考每次加收
+/// <see cref="DeepThinkingSurcharge"/>。按检测的回答模式计价，预留、结算、释放与预估都用这一个函数。
+/// </summary>
+public static class AppChannelPricing
+{
+    /// <summary>App 目标开启深度思考后，每次采集在基础单价之上加收的积分。</summary>
+    public const decimal DeepThinkingSurcharge = 5m;
+
+    /// <summary>App 一次采集的积分单价：快速回答 10，深度思考 15。</summary>
+    /// <param name="mode">该次采集（检测）的回答模式。</param>
+    public static decimal UnitPrice(AnswerMode mode)
+        => PromptMonitoringPricing.UnitPrice + (mode == AnswerMode.Deep ? DeepThinkingSurcharge : 0m);
+
+    /// <summary>
+    /// 按存储的模式字符串取 App 一次采集的积分单价：<c>deep</c>（忽略首尾空白与大小写）为深度思考的单价，
+    /// 空值、<c>fast</c> 或无法识别的取值按快速回答计。
+    /// </summary>
+    /// <param name="storedMode">visibility_checks.answer_mode 或 site_targets.answer_mode 的取值。</param>
+    public static decimal UnitPrice(string? storedMode)
+        => UnitPrice(AnswerModeRules.TryParse(storedMode, out var mode) ? mode : AppChannelDefinition.DefaultAnswerMode);
+
+    /// <summary>
+    /// 一批 App 检测的预计积分：快速回答的部分与 <see cref="PromptMonitoringPricing.Estimate(long)"/> 完全相同（没有深度思考的检测时
+    /// 结果逐位相同），深度思考的检测每次按 <see cref="UnitPrice(AnswerMode)"/> 计。补采与覆盖视图的预估用它。
+    /// </summary>
+    /// <param name="fastChecks">按快速回答采集的检测数。</param>
+    /// <param name="deepChecks">按深度思考采集的检测数。</param>
+    public static decimal Estimate(long fastChecks, long deepChecks)
+        => deepChecks <= 0 ? PromptMonitoringPricing.Estimate(fastChecks)
+            : PromptMonitoringPricing.Estimate(fastChecks) + deepChecks * UnitPrice(AnswerMode.Deep);
 }

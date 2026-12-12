@@ -86,6 +86,10 @@ public partial interface IAnalyticsQueryStore
     Task<BrandDashboardView> BrandDashboardAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? snapshotToken, CancellationToken cancellationToken = default);
 
+    /// <summary>读取「监测问题 × 平台」矩阵（可见度分析）：每格为范围内单条回答曝光分与名次的平均值，附逐日代表回答。</summary>
+    Task<PromptMatrixView> PromptMatrixAsync(Guid tenantId, Guid siteId,
+        AnalyticsFilterRequest request, string? snapshotToken, CancellationToken cancellationToken = default);
+
     /// <summary>分页读取品牌概览分组。</summary>
     Task<AnalyticsPage<BrandDashboardGroup>> BrandDashboardBreakdownsAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? snapshotToken, string? cursor, int limit,

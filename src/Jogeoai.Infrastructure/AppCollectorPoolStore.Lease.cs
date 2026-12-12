@@ -162,9 +162,12 @@ public sealed partial class AppCollectorPoolStore
                 return Empty(AppLeaseEmptyReason.PlatformUnavailable, null);
             }
 
-            // 8. No binding- or platform-level condition blocks this platform now: older block reasons are stale.
-            await ClearBlockReasonsAsync(c, t, binding.PlatformCode, ct);
-            var taskId = await PickLeasableTaskAsync(c, t, command.NodeId, binding.DeviceId, binding.PlatformCode, ct);
+            // 8. No binding- or platform-level condition blocks this platform now: older block reasons are stale. Tasks with a
+            // required answer mode that no usable binding of the platform can take (075) keep, or get, binding_stopped.
+            var mode = await ModeGateAsync(c, t, binding, ct);
+            await ClearBlockReasonsAsync(c, t, binding.PlatformCode, mode is { Blocked: true }, ct);
+            if (mode is { Blocked: true }) await StampModeBlockedAsync(c, t, binding.PlatformCode, ct);
+            var taskId = await PickLeasableTaskAsync(c, t, command.NodeId, binding.DeviceId, binding.PlatformCode, mode, ct);
             if (taskId.Id is null)
                 return taskId.CreditBlocked
                     ? Empty(AppLeaseEmptyReason.CreditInsufficient, AppPoolRules.CreditInsufficientRetrySeconds)
@@ -192,7 +195,7 @@ public sealed partial class AppCollectorPoolStore
                 UPDATE collector_app_platform_states SET last_dispatched_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
                 WHERE platform_code = @platform;
                 """, ct, ("@platform", binding.PlatformCode));
-            var leased = await ReadLeasedTaskAsync(c, t, taskId.Id.Value, binding.Id, ct);
+            var leased = await ReadLeasedTaskAsync(c, t, taskId.Id.Value, binding.Id, mode is not null, ct);
             await ExecuteAsync(c, t, """
                 INSERT INTO collector_app_device_attempts(task_id, lease_version, binding_id, node_id, device_id, leased_at, lease_until)
                 SELECT id, lease_version, lease_app_binding_id, lease_owner, @device, UTC_TIMESTAMP(6), lease_until
@@ -221,9 +224,41 @@ public sealed partial class AppCollectorPoolStore
                 WHERE held.tenant_id = task.tenant_id AND held.check_id = task.check_id AND held.status = 'held')
         """;
 
-    // The tenant cannot pay for one more check right now. Read without a lock; the reservation checks again under the lock.
-    private const string TenantLacksCredit =
-        "COALESCE((SELECT account.available_credits FROM credit_accounts account WHERE account.tenant_id = task.tenant_id), 0) < @price";
+    // The tenant cannot pay for this check right now. Read without a lock; the reservation checks again under the lock. From 075
+    // the price is the task's own (AppChannelPricing: 15 for a deep task, 10 otherwise), so a tenant with 10 ≤ available < 15
+    // gets fast tasks but not deep ones; before 075 it is the one unit price and the new column is not referenced.
+    private static string TenantLacksCredit(bool answerModes)
+        => "COALESCE((SELECT account.available_credits FROM credit_accounts account WHERE account.tenant_id = task.tenant_id), 0) < "
+            + (answerModes ? $"CASE WHEN task.required_answer_mode = '{AnswerModeRules.Deep}' THEN @deepPrice ELSE @price END" : "@price");
+
+    // The price parameters of TenantLacksCredit (@deepPrice is not referenced before 075).
+    private static IEnumerable<object> PriceParameters()
+        => [("@price", AppChannelPricing.UnitPrice(AnswerMode.Fast)), ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep))];
+
+    /// <summary>
+    /// 一次领取的回答模式闸门（迁移 075，design 2.5）。<see cref="Leasable"/>：这个绑定可以领带要求模式的任务（平台开关为 1，且绑定最近一次上报
+    /// 声明了模式切换）；为 false 时候选条件多一条 required_answer_mode IS NULL。<see cref="Blocked"/>：这个平台此刻没有任何可用的绑定
+    /// 能领带要求模式的任务（平台开关为 0，或没有已批准、active、15 分钟内出现过、声明了模式切换的绑定），这些任务记 binding_stopped，
+    /// 截止时按 APP_NOT_COLLECTED_BINDING 记为未采集。未执行 075 时整个闸门为空值，SQL 与引入本功能之前相同。
+    /// </summary>
+    private sealed record ModeGate(bool Leasable, bool Blocked);
+
+    private static async Task<ModeGate?> ModeGateAsync(MySqlConnection c, MySqlTransaction t, BindingRow binding, CancellationToken ct)
+    {
+        if (!await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct)) return null;
+        // The platform row is already locked by this lease; the binding row too (whole device).
+        var row = (await QuerySingleAsync(c, t, """
+            SELECT COALESCE((SELECT answer_mode_control FROM collector_app_platform_states WHERE platform_code = @platform), 0),
+                   COALESCE((SELECT answer_mode_control FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id)), 0),
+                   EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND answer_mode_control = 1
+                           AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE);
+            """, ct, ("@platform", binding.PlatformCode), ("@id", binding.Id.ToString()), ("@offline", AppPoolRules.BindingOfflineMinutes)))!;
+        var control = Flag(row[0]);
+        return new ModeGate(control && Flag(row[1]), !(control && Flag(row[2])));
+    }
+
+    // The candidate condition of the gate: nothing when the binding may take every task (or before 075).
+    private static string ModeFilter(ModeGate? gate) => gate is { Leasable: false } ? " AND task.required_answer_mode IS NULL" : "";
 
     private sealed record Candidate(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, bool LeaseExpired, int FailureCount, string? LeaseOwner,
         Guid? LeaseBindingId, int LeaseVersion);
@@ -240,15 +275,15 @@ public sealed partial class AppCollectorPoolStore
     /// 返回被选中的任务；一条也没有选中时，<c>CreditBlocked</c> 表示此刻有任务只因为余额不足而没有被领取。
     /// </summary>
     private async Task<(Guid? Id, bool CreditBlocked)> PickLeasableTaskAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode,
-        CancellationToken ct)
+        ModeGate? mode, CancellationToken ct)
     {
         var tenants = OpenTenants();
         if (tenants.Count == 0) return (null, false);
-        await StampCreditBlockedAsync(c, t, platformCode, tenants, ct);
+        await StampCreditBlockedAsync(c, t, platformCode, tenants, mode is not null, ct);
         var (broke, closed) = (new List<Guid>(), new List<Guid>());
         for (var examined = 0; examined < AppPoolRules.MaxLeaseCandidates; examined++)
         {
-            if (await NextCandidateAsync(c, t, nodeId, deviceId, platformCode, tenants, broke, closed, ct) is not { } candidate) break;
+            if (await NextCandidateAsync(c, t, nodeId, deviceId, platformCode, tenants, broke, closed, mode, ct) is not { } candidate) break;
             if (candidate.LeaseExpired) await RecordExpiredLeaseAsync(c, t, nodeId, platformCode, candidate, ct);
             switch (await AppCreditReservations.ReserveAsync(c, t, candidate.TenantId, candidate.RunId, candidate.CheckId, ct))
             {
@@ -267,13 +302,14 @@ public sealed partial class AppCollectorPoolStore
                     return (candidate.Id, false);
             }
         }
+        // Only tasks this binding could have taken count: a task with a required answer mode it cannot take is not "credit_insufficient" for it.
         var blocked = await QuerySingleAsync(c, t, $"""
             SELECT 1 FROM collector_tasks task
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
-              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}
-              AND NOT {HeldItemExists} AND {TenantLacksCredit}
+              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
+              AND NOT {HeldItemExists} AND {TenantLacksCredit(mode is not null)}
             LIMIT 1;
-            """, ct, [("@platform", platformCode), ("@price", PromptMonitoringPricing.UnitPrice), .. TenantParameters(tenants)]);
+            """, ct, [("@platform", platformCode), .. PriceParameters(), .. TenantParameters(tenants)]);
         return (null, blocked is not null || broke.Count > 0);
     }
 
@@ -284,9 +320,10 @@ public sealed partial class AppCollectorPoolStore
     // attempt was never resolved (send_state NULL: still leased, or its lease ran out with no report), so a device that went
     // silent cannot get the same task back. 'not_sent' failures say nothing about the question on this device and do not
     // exclude it, up to AppPoolRules.MaxNotSentAttemptsPerDevice of them, which keeps a device that keeps failing before
-    // the send from spinning on one task.
+    // the send from spinning on one task. From 075 a task with a required answer mode is a candidate only for a binding that
+    // declared the mode switch on a platform whose switch is on (ModeGate), and its credit threshold is its own price.
     private static async Task<Candidate?> NextCandidateAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode, IReadOnlyList<Guid> tenants,
-        List<Guid> broke, List<Guid> closed, CancellationToken ct)
+        List<Guid> broke, List<Guid> closed, ModeGate? mode, CancellationToken ct)
     {
         var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
@@ -294,7 +331,7 @@ public sealed partial class AppCollectorPoolStore
                    BIN_TO_UUID(task.lease_app_binding_id), task.lease_version
             FROM collector_tasks task
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
-              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}
+              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
               AND NOT EXISTS (SELECT 1 FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
                    AND prev.node_id = @node AND prev.device_id = @device
                    AND (prev.sent_at IS NOT NULL OR prev.send_state IS NULL OR prev.send_state <> 'not_sent'))
@@ -302,11 +339,11 @@ public sealed partial class AppCollectorPoolStore
                    AND prev.node_id = @node AND prev.device_id = @device
                    AND prev.send_state = 'not_sent' AND prev.sent_at IS NULL) < @maxNotSent
               {(closed.Count == 0 ? "" : $"AND task.id NOT IN ({IdList("closed", closed)})")}
-              AND ({HeldItemExists} OR (NOT {TenantLacksCredit}{(broke.Count == 0 ? "" : $" AND task.tenant_id NOT IN ({IdList("broke", broke)})")}))
+              AND ({HeldItemExists} OR (NOT {TenantLacksCredit(mode is not null)}{(broke.Count == 0 ? "" : $" AND task.tenant_id NOT IN ({IdList("broke", broke)})")}))
             ORDER BY fair_rank, created_at, id
             LIMIT 1
             FOR UPDATE OF task SKIP LOCKED;
-            """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), ("@price", PromptMonitoringPricing.UnitPrice),
+            """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), .. PriceParameters(),
                 ("@maxNotSent", AppPoolRules.MaxNotSentAttemptsPerDevice), .. TenantParameters(tenants),
                 .. IdParameters("closed", closed), .. IdParameters("broke", broke)]);
         return row is null ? null : new Candidate(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Flag(row[4]),
@@ -346,13 +383,15 @@ public sealed partial class AppCollectorPoolStore
     private static IEnumerable<object> IdParameters(string name, IReadOnlyList<Guid> ids)
         => ids.Select((id, i) => (object)($"@{name}{i}", id.ToString()));
 
-    private static async Task<AppLeasedTask> ReadLeasedTaskAsync(MySqlConnection c, MySqlTransaction t, Guid taskId, Guid bindingId, CancellationToken ct)
+    // answerModes: migration 075 is applied, so the task's required answer mode is read (before it, every task has none).
+    private static async Task<AppLeasedTask> ReadLeasedTaskAsync(MySqlConnection c, MySqlTransaction t, Guid taskId, Guid bindingId, bool answerModes,
+        CancellationToken ct)
     {
         var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
                    BIN_TO_UUID(r.site_id), task.platform_code, e.entry_code, BIN_TO_UUID(chk.prompt_id), task.question_snapshot,
                    task.region, task.language, task.channel, COALESCE(task.prompt_rule_version, 0), {Iso("task.deadline_at")},
-                   task.lease_version, {Iso("task.lease_until")}
+                   task.lease_version, {Iso("task.lease_until")}, {(answerModes ? "task.required_answer_mode" : "NULL")}
             FROM collector_tasks task
             JOIN collector_platform_entries e ON e.id = task.platform_entry_id
             JOIN visibility_runs r ON r.id = task.run_id
@@ -361,7 +400,7 @@ public sealed partial class AppCollectorPoolStore
             """, ct, ("@task", taskId.ToString())) ?? throw new InvalidOperationException("领取的任务不存在。");
         return new AppLeasedTask(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Guid.Parse(row[4]),
             row[5], row[6], Guid.Parse(row[7]), row[8], row[9], row[10], row[11], Int(row[12]), ParseIso(row[13]), Int(row[14]),
-            ParseIso(row[15]), bindingId);
+            ParseIso(row[15]), bindingId, AnswerModeRules.TryParse(row[16], out var required) ? required : null);
     }
 
     /// <inheritdoc />

@@ -194,6 +194,102 @@ To verify a deployed node on an authorized App run, find the accepted sample ID 
 rows in its local record, and confirm each saved row has a URL. This checks the path through
 storage even when a destination page is unavailable.
 
+## Answer mode (deep thinking)
+
+Status 2026-12-12: implemented and covered by unit tests on the mock driver only. No real App
+has been reviewed for it and no real contract declares `answerModes`.
+
+A leased task can name an answer mode in `answerMode`: `deep` asks with the App's deep thinking
+on, `fast` with it off. A task without the field, or with `null`, is asked as before: the node
+neither looks at the switch nor touches it. The dispatch protocol stays `device-v1`; every field
+below is optional.
+
+### The contract section
+
+A platform takes part only when its reviewed contract declares `answerModes`. Both modes are
+required: an App keeps the last mode across conversations, so a `fast` task needs deep thinking
+switched off and confirmed just as a `deep` task needs it on. The selectors below are
+placeholders, not values of any App:
+
+```json
+"answerModes": {
+  "fast": {
+    "ensure": [{ "tap": { "id": "<switch>" }, "unless": { "id": "<marker while off>" } }],
+    "confirm": { "id": "<marker while off>" }
+  },
+  "deep": {
+    "ensure": [{ "tap": { "id": "<switch>" }, "unless": { "id": "<marker while on>" } }],
+    "confirm": { "id": "<marker while on>" }
+  }
+}
+```
+
+- `ensure`: the ordinary contract steps (`tap`, `waitFor`, `swipe`, `back`; at most 8, may be
+  empty) that put the App in the mode. Give a tap on a switch `unless` with the mode's own
+  marker, so an App that is already in the mode is left alone. A control a step names that is
+  not on screen fails as `app_contract_changed`, like in any other step.
+- `confirm`: a view that is visible only while that mode is in force. The two modes need
+  different markers; a contract with the same marker for both, or with one mode only, is rejected
+  as a whole (`app_contract_unverified`), so every attempt on that platform then fails before
+  the send until the file is corrected.
+- Where a deep answer shows its reasoning inside the answer container, put that block into
+  `answer.exclude`: the reasoning must not become answer text.
+- `searchState.deepThinkingOn` / `deepThinkingOff` are unchanged. They describe the finished
+  answer screen and are submitted as an observation; they do not confirm a mode.
+
+What to establish on the device before writing the section, for each App: where the switch is
+and its selector; a marker for either state that the hierarchy actually exports; whether the
+mode survives a new conversation, the App going to the background and a restart; whether either
+marker is still on screen once the question is typed; how long a deep answer takes against
+`APP_COLLECTOR_COLLECTION_TIMEOUT_SECONDS` and the lease; and whether the reasoning block can be
+excluded and the source entry is where it was. An App whose switch state cannot be read gets no
+`answerModes`.
+
+### What the node does for a task with a mode
+
+1. After the new conversation and `composer.prepare`, before anything is typed, it runs the
+   mode's `ensure`.
+2. It waits for the mode's `confirm` (the step time, 10 seconds). A missing marker is first
+   checked against a crash, a blocker and a declared popup, which keep their own class.
+3. It types the question. Right before the send tap, and before the send intent is written to
+   the task state, it looks once more: the _other_ mode's `confirm` must not be on screen.
+
+If step 2 or 3 fails, the attempt ends as `answer_mode_unconfirmed` and nothing is sent: the
+failure is reported with phase `pre_send` and send state `not_sent`, like any other failure
+before the send, and the node does not stop the binding. A mode is never downgraded: a `deep`
+task is not asked in `fast`. The log line `app_attempt_failure_cause` names the check:
+
+| Cause                        | Meaning                                                                                                       |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `answer_mode_marker_missing` | the mode's marker did not show after `ensure`                                                                 |
+| `answer_mode_other_visible`  | the other mode's marker was on screen right before the send                                                   |
+| `answer_modes_undeclared`    | the task names a mode and the contract declares none; the App is not opened (logged in `app_attempt_skipped`) |
+
+A successful switch logs `app_answer_mode_confirmed` with the mode. The local record keeps
+`answerMode: { requested, confirmed }`, and the result carries `confirmedAnswerMode` with the
+mode that was confirmed. A task without a mode writes and submits neither.
+
+### Reporting the control, and the upgrade order
+
+Each binding report carries `answerModeControl: true` for a binding whose contract file fits
+the binding (platform, package, reviewed App version) and declares `answerModes`. The file is
+read again for every report, so a re-review is picked up without a restart. A binding without
+it reports the body it always did, with no such field. By the control plane's design
+(Jogeoai.Api task `12-12-app-answer-mode-deep`) a task with a mode is handed only to a binding
+that reported the control, on a platform whose switch an operator has turned on.
+
+1. Deploy the Jogeoai API and Worker that know the answer mode first (migration 075), with every
+   platform switch off.
+2. Upgrade the node. With no `answerModes` in its contracts it reports and collects as before.
+3. Per platform, after the review on the device: back up the private contract, add
+   `answerModes` and update `reviewedAt`. A file the schema rejects shows as
+   `app_contract_rejected` with the validator paths at the next attempt or `collector:app:check`.
+4. Only then turn that platform's switch on in the control plane.
+
+To withdraw a platform, turn its switch off in the control plane first. Removing `answerModes`
+from a contract stops the node reporting the control at its next report; a task with a mode
+that is still leased to it then fails `answer_mode_unconfirmed` without opening the App.
+
 ## Failures
 
 A failure report carries the task ID, lease version, binding, failure code and send state. It
@@ -210,6 +306,10 @@ The safety stops are the only exceptions:
 
 The platform breaker is unchanged: it pauses a platform when several of its bindings report
 login or verification failures inside its window, and an operator resumes it.
+
+`answer_mode_unconfirmed` is an ordinary failure, always before the send: the task named an
+answer mode and the App could not be confirmed in it. See
+[Answer mode](#answer-mode-deep-thinking) for its causes.
 
 A stopped binding is never resumed automatically, and nothing here permits handling a login,
 CAPTCHA or device verification by automation.
@@ -265,7 +365,8 @@ JSON lines with identifiers, codes and counts only, never question or answer tex
 events: `app_bindings_reported` (active / stopped / unhealthy bindings), `app_task_leased`,
 `app_task_attempted`, `app_sent_reported` (`disposition`), `app_sent_report_failed` (`kind`,
 `code`), `app_result_submitted` (`disposition`, `sampleId`), `app_failure_reported`,
-`app_lease_failed`, `app_result_submit_failed` (`kind`, `code`), `app_node_stopped`.
+`app_lease_failed`, `app_result_submit_failed` (`kind`, `code`), `app_node_stopped`. For a task
+that names an answer mode, `app_answer_mode_confirmed` (`mode`) precedes the send.
 
 A healthy task shows `app_sent_reported` with `accepted` a few seconds after the send, then
 `app_result_submitted` with `accepted` and a `sampleId`.

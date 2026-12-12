@@ -13,14 +13,21 @@ public static class SessionAuthorization
     /// <summary>Development 兼容桥使用的租户请求头。</summary>
     public const string TenantHeader = "X-Tenant-Id";
 
-    /// <summary>注册默认会话策略、其要求处理器与统一的 401/403 JSON 结果处理器。Program.cs 与测试宿主共用。</summary>
+    /// <summary>
+    /// 注册默认会话策略、其要求处理器与统一的 401/403 JSON 结果处理器。Program.cs 与测试宿主共用。
+    /// 策略有三个要求：会话或 Development 兼容桥（<see cref="SessionOrDevelopmentBridgeRequirement"/>），
+    /// 租户未冻结或请求不是租户侧写入（<see cref="TenantWritableRequirement"/>），
+    /// 以及不带只读头或只读视角下的请求是放行清单内的读取（<see cref="AdminViewRequirement"/>）。
+    /// </summary>
     /// <param name="services">服务集合。</param>
     /// <returns>同一服务集合，便于链式调用。</returns>
     public static IServiceCollection AddJogeoaiSessionAuthorization(this IServiceCollection services)
     {
         services.AddAuthorization(options => options.AddPolicy(Policy, policy =>
-            policy.AddRequirements(new SessionOrDevelopmentBridgeRequirement())));
+            policy.AddRequirements(new SessionOrDevelopmentBridgeRequirement(), new TenantWritableRequirement(), new AdminViewRequirement())));
         services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorizationHandler, SessionOrDevelopmentBridgeHandler>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorizationHandler, TenantFreezeHandler>());
+        services.TryAddEnumerable(ServiceDescriptor.Singleton<IAuthorizationHandler, AdminViewHandler>());
         services.Replace(ServiceDescriptor.Singleton<IAuthorizationMiddlewareResultHandler, SessionAuthorizationResultHandler>());
         return services;
     }
@@ -68,7 +75,9 @@ public sealed class SessionOrDevelopmentBridgeHandler(IHostEnvironment environme
 }
 
 /// <summary>
-/// 把授权拒绝写成项目统一的错误结构：未通过认证 401 <c>AUTHENTICATION_REQUIRED</c>，已认证但被拒 403 <c>CONTENT_FORBIDDEN</c>（兜底）。
+/// 把授权拒绝写成项目统一的错误结构，按顺序：未通过认证 401 <c>AUTHENTICATION_REQUIRED</c>；只读视角拒绝（<see cref="AdminViewHandler"/>）
+/// 按错误码取 <see cref="AdminViewSessionRules.Errors"/> 里的状态码（400、403、404、503）与文案；租户冻结拦截（<see cref="TenantFreezeHandler"/>）
+/// 403 <c>TENANT_FROZEN</c>；其余 403 <c>CONTENT_FORBIDDEN</c>（兜底）。
 /// 项目没有注册 authentication scheme，交给默认处理器会调用 <c>ChallengeAsync</c> 并抛出异常，因此必须在这里自行响应。
 /// </summary>
 public sealed class SessionAuthorizationResultHandler : IAuthorizationMiddlewareResultHandler
@@ -83,6 +92,8 @@ public sealed class SessionAuthorizationResultHandler : IAuthorizationMiddleware
         var (status, code, message) = authorizeResult switch
         {
             { Challenged: true } => (StatusCodes.Status401Unauthorized, "AUTHENTICATION_REQUIRED", "请先登录。"),
+            { Forbidden: true } when FindAdminViewRejection(authorizeResult) is { } rejection => (rejection.Status, rejection.Code, rejection.Message),
+            { Forbidden: true } when IsTenantFrozen(authorizeResult) => (StatusCodes.Status403Forbidden, TenantFreeze.Code, TenantFreeze.Message),
             { Forbidden: true } => (StatusCodes.Status403Forbidden, "CONTENT_FORBIDDEN", "当前角色无权执行此操作。"),
             _ => (0, "", ""),
         };
@@ -94,4 +105,16 @@ public sealed class SessionAuthorizationResultHandler : IAuthorizationMiddleware
         context.Response.StatusCode = status;
         await context.Response.WriteAsJsonAsync(new { error = new { code, message } }, context.RequestAborted);
     }
+
+    // 只读视角的拒绝：失败原因里 AdminViewHandler 写入的那一条，消息是 AdminViewSessionRules.Errors 里的错误码。
+    private static AdminViewRejection? FindAdminViewRejection(PolicyAuthorizationResult result)
+        => result.AuthorizationFailure?.FailureReasons
+            .Where(reason => reason.Handler is AdminViewHandler && AdminViewSessionRules.Errors.ContainsKey(reason.Message))
+            .Select(reason => AdminViewRejection.For(reason.Message))
+            .FirstOrDefault();
+
+    // 拒绝是否来自租户冻结拦截：看失败原因里有没有 TenantFreezeHandler 写入的那一条。
+    private static bool IsTenantFrozen(PolicyAuthorizationResult result)
+        => result.AuthorizationFailure?.FailureReasons.Any(reason =>
+            reason.Handler is TenantFreezeHandler && reason.Message == TenantFreezeHandler.FailureMessage) == true;
 }

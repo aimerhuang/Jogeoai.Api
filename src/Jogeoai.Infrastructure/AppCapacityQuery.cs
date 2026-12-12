@@ -50,7 +50,8 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     /// <summary>
     /// Reads the inputs of every known platform (049 must be applied) and assembles them with <see cref="AppCapacityRules.Inputs"/>.
     /// Bindings: every binding with its own status and its node's status (the rules count active bindings on active nodes only,
-    /// for the rate limit and for the device time). Task durations: per accepted App result whose accepted row falls in the last
+    /// for the rate limit and for the device time); from 075, on a platform whose deep-thinking switch is on, a binding that did
+    /// not declare the answer-mode switch counts as not active. Task durations: per accepted App result whose accepted row falls in the last
     /// 14 Asia/Shanghai days including today, the time from the 'leased' row of the same task and lease version to the
     /// 'accepted' row; results without such a leased row are not samples. Demand: brands of the open tenants with an enabled
     /// App target on the platform (active brands only), their enabled prompts that pass the App check, are not excluded by an
@@ -59,10 +60,19 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     internal static async Task<Snapshot> ReadAsync(MySqlConnection c, MySqlTransaction? t, IReadOnlyList<Guid> openTenants, CancellationToken ct)
     {
         var demands = await DemandsAsync(c, t, openTenants, ct);
+        // 075: on a platform whose deep-thinking switch is on every task carries a required answer mode, so only the bindings
+        // that declared the mode switch can collect there; the others do not count (design 2.6). Without the switch, or before
+        // 075, the query is the one it was.
+        var modeGate = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct)
+            ? """
+               AND (b.answer_mode_control = 1 OR COALESCE((SELECT p.answer_mode_control FROM collector_app_platform_states p
+                                                           WHERE p.platform_code = b.platform_code), 0) = 0)
+              """
+            : "";
         var bindings = (await QueryRowsAsync(c, t, $"""
                 SELECT b.node_id, b.device_id, b.platform_code,
                        b.status = 'active' AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.BindingOfflineMinutes} MINUTE
-                         AND (b.cooldown_until IS NULL OR b.cooldown_until <= UTC_TIMESTAMP(6)), n.status = 'active'
+                         AND (b.cooldown_until IS NULL OR b.cooldown_until <= UTC_TIMESTAMP(6)){modeGate}, n.status = 'active'
                 FROM collector_app_bindings b JOIN collector_app_nodes n ON n.node_id = b.node_id;
                 """, ct))
             .Select(row => new AppPoolBinding(row[0], row[1], row[2], AppPoolRules.DeviceCooldownSeconds, null, Flag(row[3]), Flag(row[4])))

@@ -20,8 +20,9 @@ public interface ICollectionChannelStore
     /// <param name="channel">渠道代码：api 或 app。</param>
     /// <param name="enabled">是否开启。</param>
     /// <param name="expectedUpdatedAt">可选的预期最后修改时间。</param>
-    /// <param name="actor">操作的系统管理员用户标识。</param>
+    /// <param name="actor">操作的系统管理员上下文；开关实际变化时在同一事务内写一条后台审计记录，提交相同值不写。</param>
+    /// <param name="reason">修改原因（可选），最多 500 字符。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-        CancellationToken cancellationToken = default);
+    Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+        string? reason, CancellationToken cancellationToken = default);
 }

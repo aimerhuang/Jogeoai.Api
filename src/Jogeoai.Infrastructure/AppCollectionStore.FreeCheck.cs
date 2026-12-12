@@ -45,7 +45,10 @@ public sealed partial class AppCollectionStore
         }, Web);
         var run = new AppRunWrite(FreeCheckDefinition.TenantId.ToString(), site.ToString(), $"free-check:{checkId:N}",
             "free-check", now.UtcDateTime, audit);
-        var runId = await InsertAppRunAsync(c, t, run, selection, plan, new int[plan.Pairs.Length], _ => deadline, ct);
+        // The free check never offers deep thinking (no site is passed, so no target reads as deep): its checks stay fast, and a
+        // task only carries the required mode "fast" on a platform whose answer-mode switch is on.
+        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, FreeCheckDefinition.TenantId, null, ct);
+        var runId = await InsertAppRunAsync(c, t, run, selection, plan, new int[plan.Pairs.Length], _ => deadline, modes, ct);
         return (runId, platforms);
     }
 }

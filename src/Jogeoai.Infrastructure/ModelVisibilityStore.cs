@@ -17,7 +17,8 @@ namespace Jogeoai.Infrastructure;
 /// </list>
 /// </summary>
 /// <param name="database">业务数据库。</param>
-public sealed class ModelVisibilityStore(MySqlDatabase database) : IModelVisibilityStore
+/// <param name="audit">后台审计写入（开关实际变化时在同一事务内追加一条记录，迁移 072）。</param>
+public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWriter audit) : IModelVisibilityStore
 {
     /// <summary>排除判定（禁用模型 + 关闭渠道）的进程内缓存时长。</summary>
     internal static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(30);
@@ -146,9 +147,11 @@ public sealed class ModelVisibilityStore(MySqlDatabase database) : IModelVisibil
     }
 
     /// <inheritdoc />
-    public async Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-        CancellationToken cancellationToken = default)
+    public async Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+        string? reason, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(actor);
+        var auditReason = AdminAuditReason.NormalizeOptional(reason);
         var entry = ModelCatalog.TryGet(engine)
             ?? throw new CollectorStoreException(ModelVisibilityRules.ModelNotFoundCode, "模型不存在。", 404);
         await using var connection = database.CreateConnection();
@@ -181,9 +184,15 @@ public sealed class ModelVisibilityStore(MySqlDatabase database) : IModelVisibil
                     """, connection, transaction);
                 write.Parameters.AddWithValue("@engine", entry.Engine);
                 write.Parameters.AddWithValue("@enabled", enabled);
-                write.Parameters.AddWithValue("@actor", actor.ToString());
+                write.Parameters.AddWithValue("@actor", actor.UserId.ToString());
                 await write.ExecuteNonQueryAsync(cancellationToken);
             }
+            // A missing row means enabled: submitting the effective current value is not a change and is not audited.
+            var effective = current ?? true;
+            if (effective != enabled)
+                await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.ModelVisibilitySet,
+                    AdminAuditTargetTypes.FeatureFlag, entry.Engine, null, auditReason, new FeatureFlagAuditSummary(effective),
+                    new FeatureFlagAuditSummary(enabled)), cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
         Invalidate(database);

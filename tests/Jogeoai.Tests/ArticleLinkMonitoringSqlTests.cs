@@ -180,7 +180,7 @@ public sealed class ArticleLinkMonitoringSqlTests
             var database = new MySqlDatabase(connection);
             Management = new ManagementStore(database);
             Store = new ContentStore(database, Management, null!, null!, null!, null!, null!);
-            Credits = new CreditStore(database);
+            Credits = new CreditStore(database, TestAudit.Writer);
             Reader = new FakeReader();
             Monitoring = new ArticleLinkMonitoringStore(database, Management, Reader, NullLogger<ArticleLinkMonitoringStore>.Instance);
         }

@@ -38,8 +38,13 @@ public sealed class AppCollectorContractTests
         Assert.Null(body["reason"]);
         Assert.Null(body["retryAfterSeconds"]);
         Assert.Equal(["id", "tenantId", "runId", "checkId", "brandProjectId", "platformCode", "platformEntryCode", "questionVersionId", "questionText",
-            "region", "language", "channel", "promptRuleVersion", "deadlineAt", "leaseVersion", "leaseExpiresAt", "bindingId"],
+            "region", "language", "channel", "promptRuleVersion", "deadlineAt", "leaseVersion", "leaseExpiresAt", "bindingId", "answerMode"],
             body["task"]!.AsObject().Select(member => member.Key));
+        // 12-12-app-answer-mode-deep: answerMode is always written, null when the task does not control the mode, else fast / deep.
+        Assert.True(body["task"]!.AsObject().ContainsKey("answerMode"));
+        Assert.Null(body["task"]!["answerMode"]);
+        foreach (var (mode, wire) in new[] { (AnswerMode.Fast, "fast"), (AnswerMode.Deep, "deep") })
+            Assert.Equal(wire, (string)JsonSerializer.SerializeToNode(task with { AnswerMode = mode }, Json)!["answerMode"]!);
         Assert.Equal(("consumer_app", "cn", "zh-CN", 1, "2026-11-24T01:11:00.000Z", Id.ToString()),
             ((string)body["task"]!["channel"]!, (string)body["task"]!["region"]!, (string)body["task"]!["language"]!,
                 (int)body["task"]!["promptRuleVersion"]!, (string)body["task"]!["deadlineAt"]!, (string)body["task"]!["bindingId"]!));
@@ -252,13 +257,22 @@ public sealed class AppCollectorContractTests
         AssertError((await Fail("login_required", "pre_send", task with { TaskId = "x" })).Result, 400, "INVALID_FAILURE");
         Assert.DoesNotContain(f.Calls, call => call.Method != nameof(IAppCollectorPoolStore.AuthenticateNodeAsync));
 
-        foreach (var code in AppContractNames.All<AppFailureCode>())
+        foreach (var code in AppContractNames.All<AppFailureCode>().Where(code => code != "answer_mode_unconfirmed"))
         {
             Assert.IsType<OkObjectResult>((await Fail(code, "post_send", task)).Result);
             var command = f.Last<AppFailureCommand>();
             Assert.Equal((code, "mac-1", Id, CollectorPhase.PostSend, new CollectorReportedTask(Id, 2)),
                 (AppContractNames.ToStorage(command.FailureCode), command.NodeId, command.BindingId, command.Phase, command.Task));
         }
+        // answer_mode_unconfirmed only with pre_send (the collector never sent): post_send and probe are refused before the store.
+        var calls = f.Calls.Count;
+        AssertError((await Fail("answer_mode_unconfirmed", "post_send", task)).Result, 400, "INVALID_FAILURE");
+        AssertError((await Fail("answer_mode_unconfirmed", "probe", null)).Result, 400, "INVALID_FAILURE");
+        Assert.DoesNotContain(f.Calls.Skip(calls), call => call.Method == nameof(IAppCollectorPoolStore.ReportFailureAsync));
+        Assert.IsType<OkObjectResult>((await f.Controller.Failure(new AppFailureRequest(f.Node, Id.ToString(), "answer_mode_unconfirmed", "pre_send", task,
+            "not_sent"), default)).Result);
+        Assert.Equal((AppFailureCode.AnswerModeUnconfirmed, CollectorPhase.PreSend, "not_sent"),
+            (f.Last<AppFailureCommand>().FailureCode, f.Last<AppFailureCommand>().Phase, f.Last<AppFailureCommand>().SendState));
         var probe = Assert.IsType<OkObjectResult>((await Fail("device_offline", "probe", null)).Result);
         Assert.Null(f.Last<AppFailureCommand>().Task);
         Assert.Equal("""{"bindingStatus":"active","stopReason":null,"cooldownUntil":null,"taskDisposition":null,"platformPaused":false,"platformUnavailable":false}""",
@@ -314,6 +328,49 @@ public sealed class AppCollectorContractTests
         var sample = AppCollectorPoolStore.SampleTimes(At, prior is null ? null : At.AddSeconds(prior.Value), At.AddSeconds(20),
             TimeSpan.FromSeconds(duration));
         Assert.Equal((At.AddSeconds(sent), At.AddSeconds(completed)), sample);
+    }
+
+    // 12-12-app-answer-mode-deep, the wire names fixed with the collector: binding answerModeControl (optional bool, sent only as
+    // true), task answerMode (fast / deep / null), failure answer_mode_unconfirmed (pre_send only), result confirmedAnswerMode
+    // (optional fast / deep; anything else is refused before the store).
+    [Fact]
+    public async Task AnswerModeFieldsUseTheAgreedWireNamesAndValues()
+    {
+        var f = new Fixture();
+        var reported = JsonSerializer.Deserialize<AppBindingReportRequest>("""
+            {"collectorBuildRevision":"rev-1","bindings":[{"deviceId":"A","platformCode":"doubao","accountLabel":"a","appPackage":"p","health":"ok","answerModeControl":true},
+                                                       {"deviceId":"A","platformCode":"kimi","accountLabel":"k","appPackage":"p","health":"ok"}]}
+            """, Json)!;
+        Assert.Equal([true, null], reported.Bindings!.Select(binding => binding.AnswerModeControl));
+        Assert.IsType<OkObjectResult>((await f.Controller.ReportBindings(reported, default)).Result);
+        Assert.Equal([true, null], f.Last<AppBindingReportCommand>().Bindings.Select(binding => binding.AnswerModeControl));
+
+        foreach (var (mode, wire) in new (AnswerMode?, string?)[] { (null, null), (AnswerMode.Fast, "fast"), (AnswerMode.Deep, "deep") })
+        {
+            f.Leased = new AppLeasedTask(Id, Id, Id, Id, Id, "doubao", "doubao.consumer_app", Id, "问题", "cn", "zh-CN", "consumer_app", 1,
+                At.AddDays(7), 2, At, Id, mode);
+            var leased = JsonSerializer.SerializeToNode(Assert.IsType<OkObjectResult>((await f.Controller.Lease(
+                new AppLeaseRequest(f.Node, Id.ToString()), default)).Result).Value, Json)!;
+            Assert.True(leased["task"]!.AsObject().ContainsKey("answerMode"));
+            Assert.Equal(wire, (string?)leased["task"]!["answerMode"]);
+        }
+
+        var body = JsonSerializer.SerializeToNode(AppResultContractTests.Request(f.Node), Json)!.AsObject();
+        body["confirmedAnswerMode"] = "deep";
+        var request = JsonSerializer.Deserialize<AppResultRequest>(body.ToJsonString(), Json)!;
+        Assert.Equal("deep", request.ConfirmedAnswerMode);
+        foreach (var (wire, mode) in new (string?, AnswerMode?)[] { (null, null), ("fast", AnswerMode.Fast), ("deep", AnswerMode.Deep) })
+        {
+            Assert.IsType<OkObjectResult>((await f.Controller.Result(request with { ConfirmedAnswerMode = wire }, default)).Result);
+            Assert.Equal(mode, f.Last<AppResultCommand>().ConfirmedAnswerMode);
+        }
+        var submitted = f.Calls.Count(call => call.Method == nameof(IAppCollectorPoolStore.SubmitResultAsync));
+        foreach (var invalid in new[] { "DEEP", " deep", "slow", "" })
+            AssertError((await f.Controller.Result(request with { ConfirmedAnswerMode = invalid }, default)).Result, 400, AppResultRules.InvalidCode);
+        Assert.Equal(submitted, f.Calls.Count(call => call.Method == nameof(IAppCollectorPoolStore.SubmitResultAsync)));
+        // The store's refusal of a result whose confirmed mode is not the task's keeps its status and code.
+        f.StoreError = new CollectorStoreException(AppResultRules.AnswerModeMismatchCode, "m", 400);
+        AssertError((await f.Controller.Result(request, default)).Result, 400, "ANSWER_MODE_MISMATCH");
     }
 
     [Fact]

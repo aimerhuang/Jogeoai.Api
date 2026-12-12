@@ -20,6 +20,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <param name="device">设备筛选：desktop 或 android，省略时统计全部设备。</param>
     /// <param name="collectionScope">实际采集渠道 all、app、api 或 web。</param>
     [HttpGet("summary"), ProducesResponseType<TeamSummaryView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Summary([FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? timeZone,
         [FromQuery] string? provider, [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default,
         [FromQuery] string? device = null, [FromQuery] string? collectionScope = null)
@@ -44,6 +45,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
     [HttpGet("monitoring-config"), ProducesResponseType<TeamMonitoringConfigView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> MonitoringConfig(CancellationToken cancellationToken = default)
         => Execute(async () =>
         {
@@ -55,18 +57,22 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <summary>
     /// 保存团队默认监控配置，并在同一事务内同步到团队内所有启用且跟随的品牌：跟随品牌的可监控目标替换为新配置（国家 / 语言沿用品牌已有目标，
     /// 被移除的单元格停用，国内网页采集目标不变），各品牌目标配置版本加 1；单独配置的品牌不受影响。从下一个尚未冻结的时隙开始生效，不补采。
+    /// App 单元格（provider=app_collector）的「开启深度思考」（answerMode=deep）随单元格同步到跟随品牌；平台已不再开放深度思考时，
+    /// 已经开启深度思考的品牌保持深度，其他品牌按快速回答同步（未开放的平台从不新开启深度思考）。
     /// 仅团队所有者或管理员可调用。
     /// </summary>
     /// <param name="request">期望版本与新的完整单元格集合。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">保存并下发后的最新团队默认配置与品牌列表。</response>
     /// <response code="400">单元格为空（MONITORING_TARGETS_REQUIRED）、超过 20 个（MONITORING_TOO_LARGE）、重复（DUPLICATE_TARGET）、
-    /// 不可参与每日监控或不在目录中（TARGET_NOT_ALLOWED）、回答模式不受支持（ANSWER_MODE_UNSUPPORTED）或频率无效（FREQUENCY_INVALID）。</response>
+    /// 不可参与每日监控或不在目录中（TARGET_NOT_ALLOWED）、回答模式不受支持（ANSWER_MODE_UNSUPPORTED，含 App 单元格在未开放深度思考的平台上
+    /// 新开启深度思考）或频率无效（FREQUENCY_INVALID）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
     /// <response code="409">团队默认配置版本已变化（CONFIG_VERSION_CONFLICT）。</response>
     /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含 every_three_days（3天1次）单元格、
-    /// 或含 weekly 以外频率（含省略频率时的 daily）的 App 单元格（provider=app_collector），而迁移 055 尚未部署（FREQUENCY_SCHEMA_NOT_MIGRATED）。</response>
+    /// 或含 weekly 以外频率（含省略频率时的 daily）的 App 单元格（provider=app_collector），而迁移 055 尚未部署（FREQUENCY_SCHEMA_NOT_MIGRATED）；
+    /// 或含开启深度思考（answerMode=deep）的 App 单元格，而迁移 075 尚未部署（ANSWER_MODE_SCHEMA_NOT_MIGRATED）。</response>
     [HttpPut("monitoring-config"), ProducesResponseType<TeamMonitoringConfigView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(409), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
@@ -86,13 +92,16 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <param name="request">草稿单元格。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">影响预估。</response>
-    /// <response code="400">单元格为空、重复、不可参与每日监控、回答模式不受支持或频率无效（错误码同保存）。</response>
+    /// <response code="400">单元格为空、重复、不可参与每日监控、回答模式不受支持（含 App 单元格在未开放深度思考的平台上新开启深度思考）
+    /// 或频率无效（错误码同保存）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
-    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
+    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含开启深度思考（answerMode=deep）的 App 单元格，
+    /// 而迁移 075 尚未部署（ANSWER_MODE_SCHEMA_NOT_MIGRATED）。</response>
     [HttpPost("monitoring-config/estimate"), ProducesResponseType<TeamMonitoringEstimateView>(200)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
     public Task<IActionResult> EstimateMonitoringConfig([FromBody] TeamMonitoringEstimateRequest request,
         CancellationToken cancellationToken = default)
         => Execute(async () =>

@@ -19,10 +19,11 @@ public interface IModelVisibilityStore
     /// <param name="engine">引擎代码。</param>
     /// <param name="enabled">是否启用。</param>
     /// <param name="expectedUpdatedAt">可选的预期最后修改时间。</param>
-    /// <param name="actor">操作的系统管理员用户标识。</param>
+    /// <param name="actor">操作的系统管理员上下文；开关实际变化时在同一事务内写一条后台审计记录，提交相同值不写。</param>
+    /// <param name="reason">修改原因（可选），最多 500 字符。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-        CancellationToken cancellationToken = default);
+    Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+        string? reason, CancellationToken cancellationToken = default);
 
     /// <summary>当前被禁用的引擎代码（进程内缓存 30 秒）；未迁移时为空集合。</summary>
     /// <param name="cancellationToken">取消令牌。</param>

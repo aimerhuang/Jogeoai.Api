@@ -28,7 +28,7 @@ public sealed class SubscriptionStoreSqlTests
 
     private static MySqlDatabase Database() => new(ConnectionString);
     private static SubscriptionStore Subscriptions(int failuresPerHour = 10) =>
-        new(Database(), Options.Create(new SubscriptionOptions { RedeemFailuresPerHour = failuresPerHour }));
+        new(Database(), Options.Create(new SubscriptionOptions { RedeemFailuresPerHour = failuresPerHour }), TestAudit.Writer);
 
     private static async Task<(Guid TenantId, Guid UserId)> RegisterTenantAsync()
     {
@@ -69,7 +69,7 @@ public sealed class SubscriptionStoreSqlTests
     public async Task Migration031UpgradesExistingProAndReplaysWithoutChangingCatalogOrTenantState()
     {
         var (tenantId, userId) = await RegisterTenantAsync();
-        await Subscriptions().AssignAsync(tenantId, userId, new("pro", 1, null, "迁移回归"));
+        await Subscriptions().AssignAsync(tenantId, TestAudit.Actor(userId), new("pro", 1, null, "迁移回归"));
         await using var connection = new MySqlConnection(ConnectionString);
         await connection.OpenAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -125,7 +125,7 @@ public sealed class SubscriptionStoreSqlTests
     {
         var (tenantId, userId) = await RegisterTenantAsync();
         var subscriptions = Subscriptions();
-        var assigned = await subscriptions.AssignAsync(tenantId, userId, new("pro", 1, null, "专业版额度回归"));
+        var assigned = await subscriptions.AssignAsync(tenantId, TestAudit.Actor(userId), new("pro", 1, null, "专业版额度回归"));
         Assert.Equal((20, 20), (assigned.Plan.Limits.MaxBrands, assigned.Plan.Limits.MaxMembers));
         var catalog = Assert.Single(await subscriptions.ListPlansAsync(tenantId), plan => plan.Code == "pro");
         Assert.Equal(assigned.Plan.Limits, catalog.Limits);
@@ -164,7 +164,7 @@ public sealed class SubscriptionStoreSqlTests
     public async Task ProMemberGuardCountsOwnerActiveAndInvitedButExcludesSuspendedAtTwenty()
     {
         var (tenantId, userId) = await RegisterTenantAsync();
-        await Subscriptions().AssignAsync(tenantId, userId, new("pro", 1, null, "成员额度回归"));
+        await Subscriptions().AssignAsync(tenantId, TestAudit.Actor(userId), new("pro", 1, null, "成员额度回归"));
         await using var connection = new MySqlConnection(ConnectionString);
         await connection.OpenAsync();
         await using var transaction = await connection.BeginTransactionAsync();
@@ -285,7 +285,7 @@ public sealed class SubscriptionStoreSqlTests
     {
         var (tenantId, userId) = await RegisterTenantAsync();
         var store = Subscriptions();
-        var assigned = await store.AssignAsync(tenantId, userId, new("basic", 1, null, "验收指派"));
+        var assigned = await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("basic", 1, null, "验收指派"));
         Assert.Equal("basic", assigned.Plan.Code);
         Assert.Equal(SubscriptionSource.Admin, assigned.Source);
         Assert.NotNull(assigned.ExpiresAt);
@@ -312,7 +312,7 @@ public sealed class SubscriptionStoreSqlTests
         Assert.Equal(42000m, (await store.GetAsync(tenantId)).Usage.AvailableCredits);
 
         // 降级指派立即生效且不发放；到期后 Worker 自动降为免费体验版并写事件。
-        var downgraded = await store.AssignAsync(tenantId, userId, new("starter", 2, null, "降级验收"));
+        var downgraded = await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("starter", 2, null, "降级验收"));
         Assert.Equal("starter", downgraded.Plan.Code);
         Assert.Equal(42000m, downgraded.Usage.AvailableCredits);
         await Sql("UPDATE tenant_subscriptions SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE tenant_id = UUID_TO_BIN(@tenant)", ("@tenant", tenantId.ToString()));
@@ -330,7 +330,7 @@ public sealed class SubscriptionStoreSqlTests
     {
         var (tenantId, userId) = await RegisterTenantAsync();
         var store = Subscriptions(failuresPerHour: 3);
-        var batch = await store.CreateCodeBatchAsync(new("basic", 3, 2, null, "验收批次"), userId);
+        var batch = await store.CreateCodeBatchAsync(new("basic", 3, 2, null, "验收批次"), TestAudit.Actor(userId));
         Assert.Equal(2, batch.Codes.Count);
         Assert.Equal(0L, await Scalar("SELECT COUNT(*) FROM plan_codes WHERE code_hint = @hint AND code_sha256 <> @sha",
             ("@hint", PlanCodeFormat.Hint(batch.Codes[0])), ("@sha", PlanCodeFormat.Hash(batch.Codes[0]))));
@@ -350,12 +350,12 @@ public sealed class SubscriptionStoreSqlTests
         Assert.Equal(42500m, renewed.Usage.AvailableCredits);
         Assert.Equal(1L, await Scalar("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id = UUID_TO_BIN(@tenant) AND external_reference LIKE 'plan-activate:%'", ("@tenant", tenantId.ToString())));
 
-        var starter = await store.CreateCodeBatchAsync(new("starter", 1, 2), userId);
+        var starter = await store.CreateCodeBatchAsync(new("starter", 1, 2), TestAudit.Actor(userId));
         Assert.Equal("PLAN_DOWNGRADE_NOT_ALLOWED", (await Assert.ThrowsAsync<CollectorStoreException>(() => store.RedeemAsync(tenantId, userId, starter.Codes[0], "203.0.113.1"))).Code);
         // 同批次卡密创建时间相同、列表顺序不保证，按末 4 位找到第二张再作废。
         var secondStarter = Assert.Single((await store.ListCodesAsync(starter.Batch.BatchId, null, null, null, 10)).Items,
             item => item.CodeHint == PlanCodeFormat.Hint(starter.Codes[1]));
-        var revoked = await store.RevokeCodeAsync(secondStarter.CodeId, userId);
+        var revoked = await store.RevokeCodeAsync(secondStarter.CodeId, TestAudit.Actor(userId), null);
         Assert.Equal(PlanCodeStatus.Revoked, revoked.Status);
         Assert.Equal("PLAN_CODE_REVOKED", (await Assert.ThrowsAsync<CollectorStoreException>(() => store.RedeemAsync(tenantId, userId, starter.Codes[1], "203.0.113.1"))).Code);
 
@@ -374,14 +374,14 @@ public sealed class SubscriptionStoreSqlTests
         var tenant = ("@tenant", (object?)tenantId.ToString());
 
         // 第一轮：开通基础版并滚动到第 2 周期。
-        await store.AssignAsync(tenantId, userId, new("basic", 3, null, "第一轮"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("basic", 3, null, "第一轮"));
         await Sql("UPDATE tenant_subscriptions SET period_ends_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE tenant_id = UUID_TO_BIN(@tenant)", tenant);
         Assert.Equal(1, await store.RolloverDuePeriodsAsync(DateTime.UtcNow, 100));
         Assert.Equal(2, (await store.GetAsync(tenantId)).Period!.Index);
 
         // 降回免费体验版，再次开通：周期序号重置为 1。
-        await store.AssignAsync(tenantId, userId, new("free_trial", null, null, "降回免费"));
-        var reactivated = await store.AssignAsync(tenantId, userId, new("basic", 3, null, "第二轮"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("free_trial", null, null, "降回免费"));
+        var reactivated = await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("basic", 3, null, "第二轮"));
         Assert.Equal(1, reactivated.Period!.Index);
         Assert.Equal(84000m, reactivated.Usage.AvailableCredits);
 
@@ -402,12 +402,12 @@ public sealed class SubscriptionStoreSqlTests
         var (tenantId, userId) = await RegisterTenantAsync();
         var store = Subscriptions();
         var tenant = ("@tenant", (object?)tenantId.ToString());
-        await store.AssignAsync(tenantId, userId, new("standard", 1, null, "开通标准版"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("standard", 1, null, "开通标准版"));
         // 已到期但 Worker 尚未降级：读取按免费体验版生效，行上仍是 standard。
         await Sql("UPDATE tenant_subscriptions SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE tenant_id = UUID_TO_BIN(@tenant)", tenant);
         Assert.Equal("standard", await Scalar("SELECT plan_code FROM tenant_subscriptions WHERE tenant_id = UUID_TO_BIN(@tenant)", tenant));
 
-        var assigned = await store.AssignAsync(tenantId, userId, new("free_trial", null, null, "显式降回免费"));
+        var assigned = await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("free_trial", null, null, "显式降回免费"));
         Assert.Equal("free_trial", assigned.Plan.Code);
         Assert.Null(assigned.ExpiresAt);
         Assert.Null(assigned.Period);
@@ -429,18 +429,18 @@ public sealed class SubscriptionStoreSqlTests
         await CaptureAsync(300m);
         Assert.Equal(300m, (await store.GetAsync(tenantId)).Usage.SignupUsed);
 
-        await store.AssignAsync(tenantId, userId, new("basic", 1, null, "开通"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("basic", 1, null, "开通"));
         await CaptureAsync(200m);
         Assert.Equal(200m, (await store.GetAsync(tenantId)).Period!.Used);
 
         // 降回免费体验版：基线取当时的累计结算，免费版「已用」从 0 起算，不把付费期与历史消耗算进来。
-        await store.AssignAsync(tenantId, userId, new("free_trial", null, null, "降回"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("free_trial", null, null, "降回"));
         Assert.Equal(0m, (await store.GetAsync(tenantId)).Usage.SignupUsed);
         await CaptureAsync(50m);
         Assert.Equal(50m, (await store.GetAsync(tenantId)).Usage.SignupUsed);
 
         // 到期降级同样重置基线。
-        await store.AssignAsync(tenantId, userId, new("starter", 1, null, "再开通"));
+        await store.AssignAsync(tenantId, TestAudit.Actor(userId), new("starter", 1, null, "再开通"));
         await CaptureAsync(10m);
         await Sql("UPDATE tenant_subscriptions SET expires_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE tenant_id = UUID_TO_BIN(@tenant)", tenant);
         Assert.Equal(1, await store.DowngradeExpiredAsync(DateTime.UtcNow, 100));

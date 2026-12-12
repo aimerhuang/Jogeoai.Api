@@ -11,6 +11,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="settings">采集端运行参数的读取与保存。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/collector-runtime-settings")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class CollectorRuntimeSettingsController(ICollectorRuntimeSettings settings, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>读取当前的心跳间隔与网页探测间隔、各自允许的范围和默认值，以及最后修改人与时间。</summary>

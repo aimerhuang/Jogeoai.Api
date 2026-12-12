@@ -130,7 +130,7 @@ public sealed partial class AppAnalyticsSqlTests
         var database = rig.Database;
         var analyzer = new AnalysisStore(database);
         var analytics = new AnalyticsQueryStore(database, analyzer);
-        var credits = new CreditStore(database);
+        var credits = new CreditStore(database, TestAudit.Writer);
         var research = StudioFakes.Of<IResearchStore>((method, _) => method == nameof(IResearchStore.ListProviderSettingsAsync)
             ? Task.FromResult<IReadOnlyList<ResearchProviderSettingsView>>([]) : throw new InvalidOperationException(method));
         var knowledge = StudioFakes.Of<IKnowledgeStore>((method, _) => method switch

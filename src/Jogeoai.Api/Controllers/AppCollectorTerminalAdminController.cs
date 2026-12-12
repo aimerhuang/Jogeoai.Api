@@ -4,6 +4,7 @@ namespace Jogeoai.Api.Controllers;
 [ApiController, Route("api/v1/admin/collector-app"), ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
 [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
 [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class AppCollectorTerminalAdminController(IAppCollectorAdminStore admin, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>新建待激活终端并生成授权码，明文仅在本次响应显示。</summary>

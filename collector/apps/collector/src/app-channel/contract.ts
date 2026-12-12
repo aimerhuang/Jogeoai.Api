@@ -52,6 +52,14 @@ export type ContractStep = z.infer<typeof stepSchema>;
 const steps = z.array(stepSchema).max(8);
 const markers = z.array(selectorSchema).max(8);
 
+// One answer mode of an App whose deep thinking can be switched (`answerModes` below).
+//   ensure   steps that put the App in this mode, run on the empty conversation after
+//            `composer.prepare`. A tap on a switch carries `unless` with the mode's own marker,
+//            so an App that is already in the mode is left alone.
+//   confirm  a view that is visible only while this mode is in force. Looked for after `ensure`;
+//            the other mode's `confirm` is looked for once more right before the send tap.
+const answerModeSchema = z.object({ ensure: steps, confirm: selectorSchema }).strict();
+
 // A control to tap, or the back key where the screen has none.
 const closeSchema = z.union([selectorSchema, z.object({ back: z.literal(true) }).strict()]);
 
@@ -446,6 +454,22 @@ export const appContractSchema = z
         send: selectorSchema,
       })
       .strict(),
+    // Declared only for an App whose deep thinking was seen to switch reliably, with a visible
+    // marker for either state: `deep` asks with it on, `fast` with it off. Both must be given,
+    // because the App keeps the last mode across conversations and a task that asks for `fast`
+    // needs it switched off and confirmed just the same. Used only for a leased task that names
+    // a mode; such a task fails `answer_mode_unconfirmed`, with nothing sent, when the mode cannot
+    // be confirmed. Absent: the node reports no answer-mode control for this platform and the
+    // flow never touches the switch. Where deep thinking shows its reasoning inside the answer
+    // container, that block belongs in `answer.exclude`.
+    answerModes: z
+      .object({ fast: answerModeSchema, deep: answerModeSchema })
+      .strict()
+      .refine(
+        (modes) => JSON.stringify(modes.fast.confirm) !== JSON.stringify(modes.deep.confirm),
+        "fast and deep need different confirm markers",
+      )
+      .optional(),
     completion: z
       .object({
         // Run on every poll before looking for `marker`: brings the end of the answer on screen
@@ -680,5 +704,26 @@ export class ContractSource {
       ...(rejection.issues.length > 0 ? { issues: rejection.issues } : {}),
     });
     throw new AppChannelError("app_contract_unverified", "pre_send");
+  }
+
+  // For the binding report: whether the contract on file for the binding's platform, package and
+  // reviewed App version declares `answerModes`. The file is read again on every call, like for
+  // an attempt. A contract that is missing, unreadable or written for something else gives
+  // false without a log line: the attempt on that binding is what reports it (`verified`).
+  async answerModeControl(
+    binding: Pick<ResolvedBinding, "platformCode" | "package" | "reviewedAppVersion">,
+  ): Promise<boolean> {
+    try {
+      const contract = await this.options.load(binding.platformCode);
+      return (
+        contract.answerModes !== undefined &&
+        contract.platformCode === binding.platformCode &&
+        contract.package === binding.package &&
+        contract.appVersions.includes(binding.reviewedAppVersion)
+      );
+    } catch (error) {
+      if (!(error instanceof ContractRejection)) throw error;
+      return false;
+    }
   }
 }

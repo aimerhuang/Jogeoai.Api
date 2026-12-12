@@ -15,8 +15,9 @@ namespace Jogeoai.Infrastructure;
 /// 周期清零 / 发放、开通发放都在同一事务内直接写 <c>credit_accounts</c> / <c>credit_ledger</c>，
 /// 账本引用确定且唯一（<c>plan-activate:{订阅}:{事件}</c>、<c>plan-period:{订阅}:{开通时间}:{周期}</c>、<c>plan-expire:{订阅}:{开通时间}:{周期}</c>），重复执行不重复入账。
 /// 锁顺序：<c>plan_codes</c> → <c>tenant_subscriptions</c> → <c>credit_accounts</c>。
+/// 4 个后台写操作（生成卡密、作废卡密、指派订阅、改套餐目录）在提交前于同一事务内追加一条后台审计记录（迁移 072）。
 /// </summary>
-public sealed class SubscriptionStore(MySqlDatabase database, IOptions<SubscriptionOptions> options) : ISubscriptionStore
+public sealed class SubscriptionStore(MySqlDatabase database, IOptions<SubscriptionOptions> options, AdminAuditWriter audit) : ISubscriptionStore
 {
     private const string FreeTrial = "free_trial";
     private const int MaxMonths = 36;
@@ -160,9 +161,10 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
     }
 
     /// <inheritdoc />
-    public async Task<TenantSubscriptionView> AssignAsync(Guid tenantId, Guid actorUserId, AssignSubscriptionRequest request,
+    public async Task<TenantSubscriptionView> AssignAsync(Guid tenantId, AdminActor actor, AssignSubscriptionRequest request,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(actor);
         var planCode = NormalizePlanCode(request.PlanCode);
         var reason = request.Reason?.Trim() ?? "";
         if (reason.Length is < 1 or > 500) throw new CollectorStoreException("INVALID_REASON", "请填写 1–500 字符的指派原因。", 400);
@@ -186,7 +188,11 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             if (target is null || !target.Enabled) throw PlanNotFound();
             var account = await LockAccountAsync(connection, transaction, tenantId, cancellationToken);
             await ApplyPlanChangeAsync(connection, transaction, subscription, account, target, request.Months ?? 0,
-                request.ExpiresAt?.UtcDateTime, true, SubscriptionEventType.AdminAssign, actorUserId, null, reason, utcNow, cancellationToken);
+                request.ExpiresAt?.UtcDateTime, true, SubscriptionEventType.AdminAssign, actor.UserId, null, reason, utcNow, cancellationToken);
+            var assigned = await ReadSubscriptionAsync(connection, transaction, tenantId, false, cancellationToken) ?? throw SubscriptionMissing();
+            await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.SubscriptionAssign,
+                AdminAuditTargetTypes.Subscription, tenantId.ToString(), tenantId, reason,
+                SubscriptionSummary(subscription, utcNow), SubscriptionSummary(assigned, utcNow)), cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return true;
         });
@@ -213,10 +219,13 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
         });
 
     /// <inheritdoc />
-    public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, Guid actorUserId,
+    public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, AdminActor actor,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(update);
+        ArgumentNullException.ThrowIfNull(actor);
         var planCode = NormalizePlanCode(code);
+        var auditReason = AdminAuditReason.NormalizeOptional(update.Reason);
         var name = update.Name?.Trim();
         if (name is not null && name.Length is < 1 or > 64) throw new CollectorStoreException("INVALID_PLAN", "套餐名称长度必须为 1–64。", 400);
         var tagline = update.Tagline?.Trim();
@@ -268,16 +277,23 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
                 ("@daily", next.DailyMonitoringLimit), ("@engines", next.EngineCount), ("@domain", next.DomainAnalysis),
                 ("@prompt_rec", next.PromptRecommendation), ("@article_rec", next.ArticleRecommendation), ("@geo", next.GeoAgent),
                 ("@code", planCode));
+            // 目录级修改没有租户上下文，不写租户事件；有字段实际变化时写一条后台审计记录（只含变化字段）。
+            var (before, after) = PlanDiff(current, next);
+            if (before.Count > 0)
+                await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.PlanUpdate,
+                    AdminAuditTargetTypes.Plan, planCode, null, auditReason, before, after), cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            _ = actorUserId; // 目录级修改没有租户上下文，不写租户事件；修改时间由 updated_at 记录。
             return next.ToView(false);
         });
     }
 
     /// <inheritdoc />
-    public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, Guid actorUserId,
+    public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, AdminActor actor,
         CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(actor);
+        var actorUserId = actor.UserId;
         var planCode = NormalizePlanCode(request.PlanCode);
         if (planCode == FreeTrial) throw new CollectorStoreException("INVALID_PLAN_CODE_BATCH", "免费体验版不能生成卡密。", 400);
         if (request.Months is < 1 or > MaxMonths) throw new CollectorStoreException("INVALID_PLAN_CODE_BATCH", $"months 必须在 1–{MaxMonths}。", 400);
@@ -286,6 +302,7 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             throw new CollectorStoreException("INVALID_PLAN_CODE_BATCH", "expiresAt 必须晚于当前时间。", 400);
         var note = string.IsNullOrWhiteSpace(request.Note) ? null : request.Note.Trim();
         if (note is { Length: > 200 }) throw new CollectorStoreException("INVALID_PLAN_CODE_BATCH", "备注最多 200 字符。", 400);
+        var auditReason = AdminAuditReason.NormalizeOptional(request.Reason);
         return Translate(async () =>
         {
             await using var connection = database.CreateConnection();
@@ -324,6 +341,11 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
                 }
                 codes.Add(plaintext);
             }
+            // 摘要只含批次元数据：卡密明文、哈希与末 4 位一律不进入审计记录。
+            await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.PlanCodeBatchCreate,
+                AdminAuditTargetTypes.PlanCode, batchId.ToString(), null, auditReason, null,
+                new PlanCodeBatchAuditSummary(batchId, planCode, request.Months, request.Quantity, request.ExpiresAt?.ToUniversalTime(), note)),
+                cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             return new PlanCodeBatchResult(new PlanCodeBatchView(batchId, planCode, request.Months, request.Quantity,
                 request.ExpiresAt?.ToUniversalTime(), note, actorUserId, Offset(createdAt)), codes);
@@ -372,8 +394,11 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
     }
 
     /// <inheritdoc />
-    public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, Guid actorUserId, CancellationToken cancellationToken = default)
-        => Translate(async () =>
+    public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, AdminActor actor, string? reason, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        var auditReason = AdminAuditReason.NormalizeOptional(reason);
+        return Translate(async () =>
         {
             await using var connection = database.CreateConnection();
             await connection.OpenAsync(cancellationToken);
@@ -387,13 +412,20 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             {
                 await Exec(connection, transaction, "UPDATE plan_codes SET status = 'revoked', revoked_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id) AND status = 'unused';",
                     cancellationToken, ("@id", codeId.ToString()));
+                var batchId = G(row[1]);
+                var codePlan = S(row[2]);
                 row = await Row(connection, transaction, $"SELECT {CodeColumns} FROM plan_codes WHERE id = UUID_TO_BIN(@id);",
                     cancellationToken, ("@id", codeId.ToString()));
+                // 只有本次真正作废才写审计；已作废的重复调用走不到这里。
+                await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.PlanCodeRevoke,
+                    AdminAuditTargetTypes.PlanCode, codeId.ToString(), null, auditReason,
+                    new PlanCodeRevokeBeforeAuditSummary("unused", codePlan, batchId), new PlanCodeRevokeAfterAuditSummary("revoked")),
+                    cancellationToken);
             }
             await transaction.CommitAsync(cancellationToken);
-            _ = actorUserId;
             return ToCodeView(row!, DateTime.UtcNow);
         });
+    }
 
     /// <inheritdoc />
     public Task<int> RolloverDuePeriodsAsync(DateTime utcNow, int batchSize, CancellationToken cancellationToken = default)
@@ -583,6 +615,40 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             cancellationToken);
     }
 
+    private static SubscriptionAuditSummary SubscriptionSummary(SubscriptionRow row, DateTime now) => new(row.PlanCode,
+        row.EffectivePlanCode(now), row.Source, Offset(row.StartedAt), row.ExpiresAt is { } expires ? Offset(expires) : null, row.PeriodIndex,
+        row.PeriodStartedAt is { } start ? Offset(start) : null, row.PeriodEndsAt is { } end ? Offset(end) : null);
+
+    /// <summary>套餐目录修改的字段 diff：只比较 <see cref="SubscriptionPlanUpdate"/> 能改的字段，只返回有变化的字段（camelCase 键）。</summary>
+    private static (Dictionary<string, object?> Before, Dictionary<string, object?> After) PlanDiff(PlanRow current, PlanRow next)
+    {
+        var before = new Dictionary<string, object?>(StringComparer.Ordinal);
+        var after = new Dictionary<string, object?>(StringComparer.Ordinal);
+        void Compare<T>(string key, T oldValue, T newValue)
+        {
+            if (EqualityComparer<T>.Default.Equals(oldValue, newValue)) return;
+            before[key] = oldValue is decimal oldDecimal ? AdminAuditValues.Trim(oldDecimal) : oldValue;
+            after[key] = newValue is decimal newDecimal ? AdminAuditValues.Trim(newDecimal) : newValue;
+        }
+        Compare("name", current.Name, next.Name);
+        Compare("tagline", current.Tagline, next.Tagline);
+        Compare("recommended", current.Recommended, next.Recommended);
+        Compare("enabled", current.Enabled, next.Enabled);
+        Compare("maxBrands", current.MaxBrands, next.MaxBrands);
+        Compare("maxMembers", current.MaxMembers, next.MaxMembers);
+        Compare("maxPrompts", current.MaxPrompts, next.MaxPrompts);
+        Compare("maxCompetitorsPerBrand", current.MaxCompetitors, next.MaxCompetitors);
+        Compare("signupCredits", current.SignupCredits, next.SignupCredits);
+        Compare("monthlyCredits", current.MonthlyCredits, next.MonthlyCredits);
+        Compare("dailyMonitoringLimit", current.DailyMonitoringLimit, next.DailyMonitoringLimit);
+        Compare("engineCount", current.EngineCount, next.EngineCount);
+        Compare("domainAnalysis", current.DomainAnalysis, next.DomainAnalysis);
+        Compare("promptRecommendation", current.PromptRecommendation, next.PromptRecommendation);
+        Compare("articleRecommendation", current.ArticleRecommendation, next.ArticleRecommendation);
+        Compare("geoAgent", current.GeoAgent, next.GeoAgent);
+        return (before, after);
+    }
+
     /// <summary>
     /// 开通周期（cycle）标识：每次升级 / 切换套餐都把 started_at 置为当前时间并把 period_index 重置为 1，
     /// 因此账本引用必须带上 started_at，否则第二次开通的 period 2 / expire 1 会与上一轮的引用相同而被幂等检查跳过（不发放、不清零）。
@@ -653,6 +719,17 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             ("@code", planCodeId?.ToString()), ("@period", periodIndex), ("@expired", creditsExpired), ("@granted", creditsGranted),
             ("@reason", reason is { Length: > 500 } ? reason[..500] : reason), ("@now", now));
 
+    /// <summary>
+    /// 订阅视图的三项用量（品牌、成员、提问；参数 @tenant）。条件取自 <see cref="TenantUsageSql"/>，与上限守卫和后台租户列表同一口径；
+    /// 拼出的 SQL 文本与改为引用之前逐字相同（TenantUsageSqlTests）。
+    /// </summary>
+    internal const string UsageCountsSql = $"""
+        SELECT (SELECT COUNT(*) FROM sites WHERE tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.ActiveBrand}),
+               (SELECT COUNT(*) FROM tenant_members WHERE tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.SeatedMember}),
+               (SELECT COUNT(*) FROM {TenantUsageSql.PromptsWithBrand}
+                WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND {TenantUsageSql.ActivePrompt});
+        """;
+
     private async Task<TenantSubscriptionView> BuildViewAsync(MySqlConnection connection, MySqlTransaction transaction, Guid tenantId,
         CancellationToken cancellationToken)
     {
@@ -664,12 +741,7 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
             SELECT available_credits, reserved_credits, lifetime_granted, lifetime_captured FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);
             """, cancellationToken, ("@tenant", tenantId.ToString()));
         var account = accountRow is null ? new AccountRow(0, 0, 0, 0) : new AccountRow(D(accountRow[0]), D(accountRow[1]), D(accountRow[2]), D(accountRow[3]));
-        var counts = await Row(connection, transaction, """
-            SELECT (SELECT COUNT(*) FROM sites WHERE tenant_id = UUID_TO_BIN(@tenant) AND status = 'active'),
-                   (SELECT COUNT(*) FROM tenant_members WHERE tenant_id = UUID_TO_BIN(@tenant) AND status IN ('active','invited')),
-                   (SELECT COUNT(*) FROM prompts p JOIN sites s ON s.id = p.site_id
-                    WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.status = 'active' AND p.enabled = TRUE AND p.archived_at IS NULL);
-            """, cancellationToken, ("@tenant", tenantId.ToString()));
+        var counts = await Row(connection, transaction, UsageCountsSql, cancellationToken, ("@tenant", tenantId.ToString()));
         var competitorRows = await Rows(connection, transaction, """
             SELECT BIN_TO_UUID(s.id), s.display_name,
                    (SELECT COUNT(*) FROM competitors c WHERE c.tenant_id = s.tenant_id AND c.site_id = s.id AND c.status = 'active')

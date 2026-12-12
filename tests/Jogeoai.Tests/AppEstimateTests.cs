@@ -284,6 +284,44 @@ public sealed class AppEstimateTests
         Assert.Equal((0m, 5L), (tooLarge.Channels!.App.WeeklyChecks, tooLarge.Channels.App.Platforms[0].WeeklyDemand));
     }
 
+    // 12-12-app-answer-mode-deep design 2.6: a deep cell carries its mode and its checks cost 15; fast cells stay at 10, and a
+    // draft without a deep cell gives byte-for-byte the figures it gave before.
+    [Fact]
+    public void ADeepCellIsPricedAtFifteenAndAFastOneStaysAtTen()
+    {
+        AppMonitoringEstimate.BrandPrompt[] prompts = [.. Enumerable.Range(0, 3).Select(_ => Prompt(null))];
+        var api = ApiEstimate(prompts);
+        AppBrandCapacityShare Wide(string engine, long demand) => AppCapacityRules.ForBrand(Input(engine, bindings: 1), [], demand);
+        AppMonitoringEstimate.AppCell Cell(string engine, AnswerMode mode, MonitoringFrequency frequency = MonitoringFrequency.Weekly)
+            => new(engine, Monday, false, frequency, mode);
+
+        var fast = AppMonitoringEstimate.Combine(api, new(prompts, false), [Cell("doubao", AnswerMode.Fast), Cell("kimi", AnswerMode.Fast)], Wide, BeforeMain, Shanghai);
+        var unset = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday), new("kimi", Monday)], Wide, BeforeMain, Shanghai);
+        Assert.Equal(JsonSerializer.Serialize(unset, Api), JsonSerializer.Serialize(fast, Api));
+        Assert.Equal((6m, 60m), (fast.Channels!.App.WeeklyChecks, fast.Channels.App.WeeklyCredits));
+
+        // doubao deep (3 × 15) and kimi fast (3 × 10): the cell says deep, the checks are unchanged, the credits are 75.
+        var deep = AppMonitoringEstimate.Combine(api, new(prompts, false), [Cell("doubao", AnswerMode.Deep), Cell("kimi", AnswerMode.Fast)], Wide, BeforeMain, Shanghai);
+        Assert.Equal([AnswerMode.Deep, AnswerMode.Fast], deep.Cells.Select(cell => cell.AnswerMode));
+        Assert.Equal("deep", (string)JsonSerializer.SerializeToNode(deep, Api)!["cells"]![0]!["answerMode"]!);
+        Assert.Equal((6m, 75m), (deep.Channels!.App.WeeklyChecks, deep.Channels.App.WeeklyCredits));
+        Assert.Equal((api.WeeklyChecks + 6m, api.WeeklyCredits + 75m), (deep.WeeklyChecks, deep.WeeklyCredits));
+        // Unchecking deep thinking gives the fast figure back.
+        Assert.Equal(60m, AppMonitoringEstimate.Combine(api, new(prompts, false), [Cell("doubao", AnswerMode.Fast), Cell("kimi", AnswerMode.Fast)],
+            Wide, BeforeMain, Shanghai).Channels!.App.WeeklyCredits);
+        // Two decimals like the checks: two deep prompts every three days are 4.67 checks, 4.67 × 15 = 70.05 credits.
+        var everyThree = AppMonitoringEstimate.Combine(api, new(prompts[..2], false), [Cell("doubao", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays)],
+            Wide, BeforeMain, Shanghai).Channels!.App;
+        Assert.Equal((4.67m, 70.05m), (everyThree.WeeklyChecks, everyThree.WeeklyCredits));
+
+        // The shared estimate helper (backfill and coverage): without deep checks exactly the monitoring estimate.
+        Assert.Equal(PromptMonitoringPricing.Estimate(7L).ToString(System.Globalization.CultureInfo.InvariantCulture),
+            AppChannelPricing.Estimate(7, 0).ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.Equal(70m + 45m, AppChannelPricing.Estimate(7, 3));
+        Assert.Equal((10m, 15m, 15m, 10m, 10m), (AppChannelPricing.UnitPrice(AnswerMode.Fast), AppChannelPricing.UnitPrice(AnswerMode.Deep),
+            AppChannelPricing.UnitPrice("deep"), AppChannelPricing.UnitPrice((string?)null), AppChannelPricing.UnitPrice("fast")));
+    }
+
     [Fact]
     public void AppCellsCarryTheirFrequencyAndCountItsWeeklyRuns()
     {

@@ -69,10 +69,12 @@ public sealed partial class ManagementStore
     }
 
     /// <summary>
-    /// App 目标（app_collector）的校验与规范化（design 3.4）：除平台与采集频率外全部取值固定。平台不是已知的 App 平台、采集模式不是 app、
-    /// 国家 / 语言不是 CN / zh-CN → 400 TARGET_NOT_ALLOWED；回答模式不是 fast → 400 ANSWER_MODE_UNSUPPORTED；频率不是五种已定义的取值 →
-    /// 400 FREQUENCY_INVALID。五种频率都接受（11-30-monitoring-unified-frequency），省略与 API 目标一样为 daily。平台是否可用需要目录，见
-    /// <see cref="EnsureAppTargetsAllowed"/>。
+    /// App 目标（app_collector）的校验与规范化（design 3.4）：除平台、采集频率与是否开启深度思考外全部取值固定。平台不是已知的 App 平台、
+    /// 采集模式不是 app、国家 / 语言不是 CN / zh-CN → 400 TARGET_NOT_ALLOWED；回答模式不是 fast / deep → 400 ANSWER_MODE_UNSUPPORTED；
+    /// 频率不是五种已定义的取值 → 400 FREQUENCY_INVALID。五种频率都接受（11-30-monitoring-unified-frequency），省略与 API 目标一样为 daily。
+    /// 回答模式是目标的属性而不是另一个目标：快速回答（省略或 fast）不存储，深度思考存为 <c>deep</c>，两者的目标键相同（不含模式段），
+    /// 同一平台重复提交仍是 DUPLICATE_TARGET。平台是否可用、是否开放深度思考需要目录，见 <see cref="EnsureAppTargetsAllowed"/> 与
+    /// <see cref="EnsureAppDeepAllowed"/>。
     /// </summary>
     private static NormalizedSiteTarget NormalizeAppTarget(SiteTargetWrite target, string engine, string capture, string country, string locale)
     {
@@ -85,10 +87,12 @@ public sealed partial class ManagementStore
                 $"{AppChannelDefinition.DisplayName} 不支持回答模式 {(Enum.IsDefined(mode) ? AnswerModeRules.ToStorage(mode) : mode.ToString())}。", 400);
         if (!Enum.IsDefined(target.Frequency) || !AppChannelDefinition.SupportsFrequency(target.Frequency))
             throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 twice_daily、daily、every_other_day、every_three_days 或 weekly。", 400);
-        // The only mode is the default one, so nothing is stored and the key has no mode segment.
+        // Fast is the default: nothing is stored, exactly as before deep thinking existed. Deep thinking is an attribute of the
+        // same target (stored as "deep"), so the key has no mode segment either way.
+        var deep = target.AnswerMode == AnswerMode.Deep;
         var write = new SiteTargetWrite(AppChannelDefinition.Provider, engine, AppChannelDefinition.CaptureMode, country, locale,
-            target.Enabled, null, target.Frequency);
-        return new NormalizedSiteTarget(write, null, CollectionIdentity.AppTargetKey(engine), false, true);
+            target.Enabled, deep ? AnswerMode.Deep : null, target.Frequency);
+        return new NormalizedSiteTarget(write, deep ? AnswerModeRules.Deep : null, CollectionIdentity.AppTargetKey(engine), false, true);
     }
 
     /// <summary>
@@ -149,6 +153,71 @@ public sealed partial class ManagementStore
         await connection.OpenAsync(cancellationToken);
         return await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken);
     }
+
+    /// <summary>
+    /// 深度思考的 App 目标的目录校验（PUT、团队默认配置与预估共用，纯函数，在 <see cref="EnsureAppTargetsAllowed"/> 之后调用）。
+    /// <paramref name="deepTargets"/> 只含回答模式为 deep 的 App 目标；为空时什么都不做，所以没有深度目标的请求与引入本功能之前完全相同。
+    /// 迁移 075 未执行（<paramref name="schemaMigrated"/> 为 false）→ 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED，先于其他判断，启用与否都一样；
+    /// 启用一个深度目标而目录里该平台没有开放深度思考（平台开关为 0）→ 400 ANSWER_MODE_UNSUPPORTED。
+    /// <paramref name="alreadyDeep"/> 是保存前已经启用且为深度的 App 平台：平台开关后来关闭时，这些目标仍被接受并保持深度
+    /// （与 alreadyEnabled 同一规则，否则会挡住同一品牌或团队默认配置的其他修改），只拒绝新开启。未启用的深度目标按原样保存。
+    /// </summary>
+    internal static void EnsureAppDeepAllowed(IEnumerable<(string Engine, bool Enabled)> deepTargets, IReadOnlyList<CollectionTargetView> catalog,
+        bool schemaMigrated = true, IReadOnlySet<string>? alreadyDeep = null)
+    {
+        var requested = deepTargets.ToArray();
+        if (requested.Length == 0) return;
+        if (!schemaMigrated) throw AppChannelSchema.AnswerModeControlMissing();
+        foreach (var engine in DeepUnofferedAppEngines(requested, catalog))
+        {
+            if (alreadyDeep?.Contains(engine) == true) continue;
+            var name = AppChannelDefinition.TryGetPlatform(engine)?.DisplayName ?? engine;
+            throw new CollectorStoreException(AnswerModeRules.AnswerModeUnsupported, $"{name} 的 App 采集当前未开放深度思考，不能新开启。", 400);
+        }
+    }
+
+    /// <summary>
+    /// 请求里要启用的深度 App 目标中，目录里该平台没有开放深度思考的平台。非空时调用方才需要读取保存前已经是深度的目标
+    /// （<see cref="EnsureAppDeepAllowed"/> 的 alreadyDeep）。目录里没有的平台不在这里报告（由 <see cref="EnsureAppTargetsAllowed"/> 拒绝）。
+    /// </summary>
+    internal static string[] DeepUnofferedAppEngines(IEnumerable<(string Engine, bool Enabled)> deepTargets, IReadOnlyList<CollectionTargetView> catalog)
+        => deepTargets.Where(t => t.Enabled && catalog.Any(c => MonitoringProviders.IsApp(c.Provider) && c.Engine == t.Engine
+                && c.SupportedAnswerModes?.Contains(AnswerMode.Deep) != true))
+            .Select(t => t.Engine).ToArray();
+
+    /// <summary>品牌当前已启用且开启了深度思考的 App 目标的平台代码（迁移 047 未执行时为空）。</summary>
+    internal static async Task<IReadOnlySet<string>> EnabledDeepAppEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, CancellationToken cancellationToken)
+        => !await AnswerModeSchema.IsMigratedAsync(connection, transaction, cancellationToken)
+            ? new HashSet<string>(StringComparer.Ordinal)
+            : (await Rows(connection, transaction, """
+                    SELECT engine FROM site_targets
+                    WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND provider = @provider AND enabled = TRUE
+                        AND answer_mode = @deep;
+                    """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
+                    ("@provider", AppChannelDefinition.Provider), ("@deep", AnswerModeRules.Deep)))
+                .Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
+
+    /// <summary>
+    /// <see cref="EnsureAppDeepAllowed"/> 的带数据库版本：请求里没有深度的 App 目标时不访问数据库；有时探测迁移 075，并且只在有
+    /// 「要启用深度而平台未开放」的目标时才用 <paramref name="alreadyDeep"/> 读取保存前已经是深度的平台。读取不加锁：之后的保存有版本校验。
+    /// </summary>
+    internal static async Task EnsureAppDeepAllowedAsync(MySqlDatabase database, IEnumerable<(string Engine, bool Enabled)> deepTargets,
+        IReadOnlyList<CollectionTargetView> catalog, Func<MySqlConnection, Task<IReadOnlySet<string>>> alreadyDeep,
+        CancellationToken cancellationToken)
+    {
+        var requested = deepTargets.ToArray();
+        if (requested.Length == 0) return;
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        var migrated = await AppChannelSchema.HasAnswerModeControlAsync(connection, null, cancellationToken);
+        EnsureAppDeepAllowed(requested, catalog, migrated,
+            migrated && DeepUnofferedAppEngines(requested, catalog).Length > 0 ? await alreadyDeep(connection) : null);
+    }
+
+    /// <summary>请求里回答模式为深度思考的 App 目标（平台代码与是否启用），供 <see cref="EnsureAppDeepAllowed"/> 使用。</summary>
+    internal static (string Engine, bool Enabled)[] DeepAppTargets(IEnumerable<NormalizedSiteTarget> targets)
+        => targets.Where(t => t.App && t.StoredMode == AnswerModeRules.Deep).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
 
     /// <summary>
     /// PUT 的纯函数部分：逐项规范化、按含模式的目标键查重（DUPLICATE_TARGET）、限制启用的每日监控目标数（MONITORING_TOO_LARGE），
@@ -256,27 +325,38 @@ public sealed partial class ManagementStore
         _ => new(code, "平台的 App 入口已停用"),
     };
 
-    /// <summary>目录里的一行 App 目标（design 3.3）：每个平台一行，固定 CN / zh-CN / app，只有快速回答；频率可选全部五种（FixedFrequency 为空）。</summary>
-    internal static CollectionTargetView AppCatalogRow(AppChannelPlatform platform, AppEntryState entry) =>
+    /// <summary>
+    /// 目录里的一行 App 目标（design 3.3）：每个平台一行，固定 CN / zh-CN / app；频率可选全部五种（FixedFrequency 为空）。
+    /// <paramref name="deepOffered"/> 为该平台的回答模式开关（迁移 075，collector_app_platform_states.answer_mode_control）：
+    /// 为 true 时回答模式是 [fast, deep] 并带上深度思考加收的积分；为 false（默认，也是迁移 075 未执行时的取值）时只有快速回答、
+    /// 不带加收积分，与引入深度思考之前的目录行相同。
+    /// </summary>
+    internal static CollectionTargetView AppCatalogRow(AppChannelPlatform platform, AppEntryState entry, bool deepOffered = false) =>
         new(null, AppChannelDefinition.Provider, platform.Code, platform.DisplayName, AppChannelDefinition.CaptureMode,
             AppChannelDefinition.EvidenceClass, AppChannelDefinition.Country, AppChannelDefinition.Locale, entry.Enabled,
             entry.Enabled ? "available" : "unavailable", "supported", "conditional", "conditional",
-            CollectionIdentity.AppTargetKey(platform.Code), true, AppChannelDefinition.SupportedAnswerModes,
+            CollectionIdentity.AppTargetKey(platform.Code), true,
+            deepOffered ? AppChannelDefinition.SupportedAnswerModes : AppChannelDefinition.FastOnlyAnswerModes,
             AppChannelDefinition.DefaultAnswerMode, Channel: CollectionChannel.App, FixedFrequency: null,
-            UnavailableReason: entry.Enabled ? null : AppUnavailableReason(entry.Reason));
+            UnavailableReason: entry.Enabled ? null : AppUnavailableReason(entry.Reason),
+            DeepThinkingExtraCredits: deepOffered ? AppChannelPricing.DeepThinkingSurcharge : null);
 
     /// <summary>
     /// 给目录行或站点目标行补上渠道字段。渠道只由 Provider 推导。站点目标里的 App 行另外补上 App 的显示名（固定频率为空）、
     /// 可参与定时监控的标记，以及入口停用时的不可用状态与原因（<paramref name="appEntries"/> 为空表示 049 未执行）。
+    /// <paramref name="appDeepPlatforms"/> 为已开放深度思考的 App 平台（平台开关为 1）：站点目标里这些平台的 App 行的回答模式为
+    /// [fast, deep] 并带上加收的积分，与目录行一致；为空或不含该平台时这两项不变（只有快速回答，不带加收积分）。行自己的回答模式不在这里改。
     /// 非 App 行除 <see cref="CollectionTargetView.Channel"/> 外不变。
     /// </summary>
-    internal static CollectionTargetView WithChannel(CollectionTargetView row, IReadOnlyDictionary<string, AppEntryState>? appEntries = null)
+    internal static CollectionTargetView WithChannel(CollectionTargetView row, IReadOnlyDictionary<string, AppEntryState>? appEntries = null,
+        IReadOnlySet<string>? appDeepPlatforms = null)
     {
         var channel = MonitoringProviders.Channel(row.Provider);
         if (channel != CollectionChannel.App) return row with { Channel = channel };
         if (row.TargetId is null) return row with { Channel = channel };
         var entry = appEntries?.GetValueOrDefault(row.Engine);
         var usable = entry is { Enabled: true };
+        var deepOffered = appDeepPlatforms?.Contains(row.Engine) == true;
         return row with
         {
             DisplayName = TargetDisplayName(row.Provider, row.Engine),
@@ -286,6 +366,8 @@ public sealed partial class ManagementStore
             Channel = channel,
             FixedFrequency = null,
             UnavailableReason = usable ? null : AppUnavailableReason(entry?.Reason),
+            SupportedAnswerModes = deepOffered ? AppChannelDefinition.SupportedAnswerModes : row.SupportedAnswerModes,
+            DeepThinkingExtraCredits = deepOffered ? AppChannelPricing.DeepThinkingSurcharge : null,
         };
     }
 
@@ -368,8 +450,11 @@ public sealed partial class ManagementStore
         if (tenantId is { } tenant && AppOpen(tenant) && await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken))
         {
             var entries = await AppEntryStatesAsync(connection, cancellationToken);
+            // 075: deep thinking is offered per platform, by its answer-mode switch. Every switch is off by default and before
+            // 075 none can be read, so the rows are then the fast-only rows they were before.
+            var deepPlatforms = await AppAnswerModeControl.ControlledPlatformsAsync(connection, null, cancellationToken);
             result.AddRange(AppChannelDefinition.Platforms.Where(platform => entries.ContainsKey(platform.Code))
-                .Select(platform => AppCatalogRow(platform, entries[platform.Code])));
+                .Select(platform => AppCatalogRow(platform, entries[platform.Code], deepPlatforms.Contains(platform.Code))));
         }
         // 057: a model disabled system-wide is hidden on every channel (API, web, App). 060: a closed channel (domestic API
         // providers, or App) is hidden as well; 062 adds a switch for mobile Cloro rows.
@@ -407,6 +492,9 @@ public sealed partial class ManagementStore
         var appEntries = rows.Any(row => MonitoringProviders.IsApp(row[1])) && await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken)
             ? await AppEntryStatesAsync(connection, cancellationToken)
             : null;
+        // 075: platforms whose answer-mode switch is on offer deep thinking on their App rows, as in the catalog.
+        var appDeepPlatforms = appEntries is null ? null
+            : await AppAnswerModeControl.ControlledPlatformsAsync(connection, null, cancellationToken);
         // Evidence class and display name follow the catalog row of the same provider/engine (Cloro rows are unchanged).
         // App rows are listed after every other row, as in the catalog; the other rows keep their order.
         return new SiteTargetsView(uint.Parse(config![0]), rows.OrderBy(row => MonitoringProviders.IsApp(row[1])).Select(row =>
@@ -423,7 +511,7 @@ public sealed partial class ManagementStore
                 MonitoringFrequencyRules.TryParse(row[8], out var frequency) ? frequency : MonitoringFrequency.Daily,
                 DateOnly.TryParseExact(row[9], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var anchor) ? anchor : null,
                 Device: CloroDeviceRules.ViewDevice(row[1], row[10])),
-                appEntries);
+                appEntries, appDeepPlatforms);
         }).ToArray(), follows);
     }
 
@@ -444,6 +532,10 @@ public sealed partial class ManagementStore
         var appTargets = visible.Where(t => t.App).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
         EnsureAppTargetsAllowed(appTargets, catalog, appOpen,
             appOpen ? await EnabledAppEnginesIfNeededAsync(database, tenantId, siteId, appTargets, catalog, cancellationToken) : null);
+        // Deep thinking on App targets: 503 before 075, 400 when it is newly switched on for a platform that does not offer it
+        // (a target that was already deep before this save is kept). Requests without a deep App target read nothing here.
+        await EnsureAppDeepAllowedAsync(database, DeepAppTargets(visible), catalog,
+            connection => EnabledDeepAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken), cancellationToken);
         foreach (var target in visible)
             if (!catalog.Any(c => c.Provider == target.Write.Provider && c.Engine == target.Write.Engine))
                 throw Error("TARGET_NOT_ALLOWED", "目标不在 Provider 目录中。", 400);
@@ -568,6 +660,9 @@ public sealed partial class ManagementStore
             // enabled / frequency before they are overwritten. The anchor moves to today when the target is newly enabled
             // or its frequency changes to an anchored one (MonitoringFrequencyRules.IsAnchored: every_other_day /
             // every_three_days / weekly); otherwise it is kept (daily / twice_daily ignore it).
+            // The answer mode of an App target is an attribute of the row (its key has no mode segment), so a save that only
+            // switches deep thinking on or off lands on the existing row and has to write it; for every other provider the mode
+            // is part of the key, the row found always has the same mode, and it is left untouched.
             await Exec(connection, transaction, migrated
                 ? $"""
                 INSERT INTO site_targets (id, tenant_id, site_id, provider, engine, capture_mode, country, locale,
@@ -580,6 +675,7 @@ public sealed partial class ManagementStore
                         OR (VALUES(frequency) IN ({AnchoredFrequenciesSql}) AND frequency <> VALUES(frequency)),
                         VALUES(frequency_anchor), frequency_anchor),
                     monitoring_enabled_at = IF(NOT enabled AND VALUES(enabled), UTC_TIMESTAMP(6), monitoring_enabled_at),
+                    answer_mode = IF(provider = '{AppChannelDefinition.Provider}', VALUES(answer_mode), answer_mode),
                     enabled = VALUES(enabled), frequency = VALUES(frequency), updated_at = UTC_TIMESTAMP(6);
                 """
                 : """

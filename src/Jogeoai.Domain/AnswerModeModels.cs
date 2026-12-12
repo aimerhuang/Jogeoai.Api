@@ -109,7 +109,8 @@ public static class AnswerModeRules
     /// 规范化目标的回答模式：与 Provider 默认模式相同（忽略首尾空白与大小写）或为空时折叠为 null，保证目标键与哈希不变；
     /// 其他受支持的模式写为小写存储值。已注册 Provider 的模式无效或不受支持时返回 false。
     /// 未注册 Provider 没有能力表：非空模式只做小写化并保留（目标键会追加模式段）。
-    /// App 目标（<see cref="AppChannelDefinition.Provider"/>）只有快速回答：fast 折叠为 null，其他取值返回 false。
+    /// App 目标（<see cref="AppChannelDefinition.Provider"/>）：fast 折叠为 null，deep 保留为小写存储值 <c>deep</c>，其他取值返回 false。
+    /// App 目标键不带模式段，所以保留下来的 deep 不改变目标键与选择哈希。这里不看平台开关：某个平台当前是否提供深度思考由带目录的校验判断。
     /// </summary>
     /// <param name="target">待规范化的目标。</param>
     /// <param name="normalized">规范化后的目标；失败时为原目标。</param>
@@ -122,11 +123,12 @@ public static class AnswerModeRules
             normalized = target.AnswerMode is null ? target : target with { AnswerMode = null };
             return true;
         }
-        // App targets only have the fast position and their key carries no mode segment: fast folds to null, anything else fails.
+        // App targets: fast (the default) folds to null, deep is kept as the stored value. The App key carries no mode
+        // segment either way, so one platform stays one target; anything else fails.
         if (MonitoringProviders.IsApp(target.Provider))
         {
             if (!TryParse(target.AnswerMode, out var appMode) || !AppChannelDefinition.SupportsAnswerMode(appMode)) return false;
-            normalized = target with { AnswerMode = null };
+            normalized = target with { AnswerMode = appMode == AppChannelDefinition.DefaultAnswerMode ? null : ToStorage(appMode) };
             return true;
         }
         var definition = AnswerProviderDefinition.TryGet(target.Provider);

@@ -1,4 +1,4 @@
-import type { AppQueryAvailability } from "@aivc/contracts";
+import type { AppAnswerMode, AppQueryAvailability } from "@aivc/contracts";
 import { cardNodes, cardTexts, fitCard, wholeCards } from "./cards.ts";
 import { randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
@@ -107,6 +107,10 @@ export interface AttemptRequest {
   task?: { taskId: string; leaseVersion: number };
   onSendIntent?: () => Promise<void>;
   onConfirmedSend?: (sentAt: string) => Promise<void>;
+  // The answer mode the leased task names. The App is put in it and the mode is confirmed on
+  // screen before the question is sent; an attempt that cannot confirm it fails
+  // `answer_mode_unconfirmed` with nothing sent. Absent: the mode is not looked at or touched.
+  answerMode?: AppAnswerMode;
 }
 export interface AttemptOutcome {
   // null: the pre-check failed, so no attempt was made and no record exists.
@@ -206,6 +210,10 @@ const isWebLink = (text: string) => /^https?:\/\/\S+$/iu.test(text);
 
 // `cause` names the check that failed: a fixed word for the logs, never text from a screen.
 const changed = (cause: string) => new AppChannelError("app_contract_changed", undefined, cause);
+// The answer mode a task names was not confirmed. Only ever thrown before the send intent.
+const modeUnconfirmed = (cause: string) =>
+  new AppChannelError("answer_mode_unconfirmed", "pre_send", cause);
+const otherMode = (mode: AppAnswerMode): AppAnswerMode => (mode === "deep" ? "fast" : "deep");
 // Log fields for a failed driver command: its name and the protocol error code, nothing else.
 const driverDetail = (error: unknown) =>
   error instanceof DriverError
@@ -624,6 +632,31 @@ class Screen {
         if (this.features.earlyBackReturn) this.lastBackAt = this.now().getTime();
       }
     }
+  }
+
+  // Puts the App in the answer mode a task names and waits for that mode's marker. The switch
+  // itself is only what the contract's `ensure` steps say: a control they name that is missing
+  // is a contract change like any other. A marker that does not show is first checked against a
+  // crash, a blocker and a declared popup, which keep their own class.
+  async ensureAnswerMode(mode: AppAnswerMode): Promise<void> {
+    const declared = this.contract.answerModes?.[mode];
+    if (!declared) throw modeUnconfirmed("answer_modes_undeclared");
+    await this.runSteps(declared.ensure);
+    const lookup = () => this.waitFor(declared.confirm, this.timings.stepTimeoutMs);
+    let marker = await lookup();
+    if (!marker) {
+      await this.assertHealthy();
+      if (await this.dismissPopups()) marker = await lookup();
+    }
+    if (!marker) throw modeUnconfirmed("answer_mode_marker_missing");
+  }
+  // The last look before the send: the marker of the mode that was not asked for must not be on
+  // screen. Typing can hide a mode's own marker, so its absence alone is not held against the
+  // attempt; the other mode's marker says that the App is not in the mode asked for.
+  async assertAnswerModeHeld(mode: AppAnswerMode): Promise<void> {
+    const other = this.contract.answerModes?.[otherMode(mode)];
+    if (!other) throw modeUnconfirmed("answer_modes_undeclared");
+    if (await this.visible(other.confirm)) throw modeUnconfirmed("answer_mode_other_visible");
   }
 
   // One parsed hierarchy export. An empty or failing export is retried a bounded number of times.
@@ -2640,6 +2673,8 @@ interface Prepared {
   driver: DeviceDriver;
 }
 interface Progress {
+  // The task's answer mode passed its last look before the send. Stays false without a mode.
+  answerModeConfirmed: boolean;
   sendIntentStarted: boolean;
   attemptedTap: boolean;
   sentAt: Date | null;
@@ -2693,6 +2728,7 @@ export class AppAdapter {
     binding: ResolvedBinding,
     leased: boolean,
     lockedSerial?: string,
+    answerMode?: AppAnswerMode,
   ): Promise<Prepared> {
     const { inspector } = this.options;
     let serial: string;
@@ -2728,6 +2764,11 @@ export class AppAdapter {
       deviceLocale: actual.locale,
       now: this.now(),
     });
+    // The control plane hands a task with a mode only to a binding that reported the control,
+    // so this is a contract that lost its `answerModes` since the last report. The App is not
+    // opened for a question that could not be sent.
+    if (answerMode !== undefined && contract.answerModes === undefined)
+      throw new AppChannelError("answer_mode_unconfirmed", "pre_send", "answer_modes_undeclared");
     try {
       const driver = await this.options.drivers.open({
         deviceId: binding.device.id,
@@ -2760,7 +2801,12 @@ export class AppAdapter {
 
     let prepared: Prepared;
     try {
-      prepared = await this.prepare(binding, request.task !== undefined, request.lockedSerial);
+      prepared = await this.prepare(
+        binding,
+        request.task !== undefined,
+        request.lockedSerial,
+        request.answerMode,
+      );
     } catch (error) {
       if (request.task && error instanceof AppSetupError && error.code === "adb_unavailable") {
         this.log({ event: "app_attempt_skipped", ...identity, failureCode: "device_offline" });
@@ -2772,7 +2818,12 @@ export class AppAdapter {
         };
       }
       if (!(error instanceof AppChannelError)) throw error;
-      this.log({ event: "app_attempt_skipped", ...identity, failureCode: error.code });
+      this.log({
+        event: "app_attempt_skipped",
+        ...identity,
+        failureCode: error.code,
+        ...(error.cause !== undefined ? { cause: error.cause } : {}),
+      });
       return { answerId: null, status: "failed", failureCode: error.code, phase: "pre_send" };
     }
     const { serial, actual, appVersion, contract, driver } = prepared;
@@ -2836,6 +2887,7 @@ export class AppAdapter {
     // The approved question as it is: nothing is put before or after it.
     const sentText = questionText;
     const progress: Progress = {
+      answerModeConfirmed: false,
       sendIntentStarted: false,
       attemptedTap: false,
       sentAt: null,
@@ -2874,6 +2926,11 @@ export class AppAdapter {
       accountLabel: binding.accountLabel,
       startedAt: timestampPair(startedAt),
     } satisfies Partial<AppRecord>;
+    // Only for a task that names an answer mode: the mode and how far its confirmation got.
+    const modeEvidence = (): Pick<AppRecord, "answerMode"> =>
+      request.answerMode !== undefined
+        ? { answerMode: { requested: request.answerMode, confirmed: progress.answerModeConfirmed } }
+        : {};
     const finish = async (record: AppRecord): Promise<AttemptOutcome> => {
       await store.writeRecord({ ...record, finishedAt: timestampPair(this.now()) });
       this.log({
@@ -2996,6 +3053,7 @@ export class AppAdapter {
       const keepSourceEvidence = status !== "failed" || failure === "citation_incomplete";
       const result = await finish({
         ...base,
+        ...modeEvidence(),
         sentAt: progress.sentAt ? timestampPair(progress.sentAt) : null,
         completedAt: progress.completedAt ? timestampPair(progress.completedAt) : null,
         status,
@@ -3073,6 +3131,26 @@ export class AppAdapter {
     // (2026-12-11): Apps trim, fold line breaks or show spaces differently, and that used to fail
     // the same question on every device. Different characters still mean the wrong text is there.
     await screen.runSteps(contract.composer.prepare);
+    // A task that names an answer mode: switch to it and see its marker before anything is
+    // typed. Without a mode none of this runs and the switch is neither looked at nor touched.
+    const mode = request.answerMode;
+    if (mode !== undefined) {
+      await screen.ensureAnswerMode(mode);
+      this.log({
+        event: "app_answer_mode_confirmed",
+        batchId,
+        device: binding.device.id,
+        platform: binding.platformCode,
+        answerId: attempt.answerId,
+        mode,
+      });
+    }
+    // Right before the send, and before anything says that a send was intended: the App must
+    // not show the other mode. A failure here leaves the attempt at `pre_send`, nothing sent.
+    const holdAnswerMode = async (held: AppAnswerMode) => {
+      await screen.assertAnswerModeHeld(held);
+      progress.answerModeConfirmed = true;
+    };
     await driver.setText(await screen.require(contract.composer.input), attempt.sentText);
     const filled = await driver.readText(await screen.require(contract.composer.input));
     if (squash(filled) !== squash(attempt.sentText)) throw changed("composer_readback_differs");
@@ -3087,6 +3165,7 @@ export class AppAdapter {
       // Appium can take time to revalidate the target. Check the lease after that
       // lookup, at the last boundary before issuing the irreversible click.
       await driver.tap(send, async () => {
+        if (mode !== undefined) await holdAnswerMode(mode);
         progress.sendIntentStarted = true;
         await onSendIntent();
         if (request.signal.aborted) throw new AppChannelError("collection_timeout");
@@ -3108,6 +3187,7 @@ export class AppAdapter {
     } else {
       // The attended local trial conservatively counts the send before tapping.
       if (!this.options.gate) throw new Error("trial_rate_gate_required");
+      if (mode !== undefined) await holdAnswerMode(mode);
       progress.sendIntentStarted = true;
       await this.options.store.appendLedger(entry);
       this.options.gate.noteSent(entry);

@@ -2,6 +2,7 @@ namespace Jogeoai.Api.Controllers;
 
 /// <summary>系统管理员管理豆包（火山方舟 Responses API，或 options.requestMode=messages 时的 Messages API）连接设置并执行诊断请求；响应从不包含凭据。依赖迁移 025。</summary>
 [ApiController, Route("api/v1/providers/doubao")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class DoubaoProviderController(
     IAnswerProviderSettingsStore settingsStore,
     IDoubaoAnswerClient client,

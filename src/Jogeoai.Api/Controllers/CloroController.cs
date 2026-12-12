@@ -2,6 +2,7 @@ namespace Jogeoai.Api.Controllers;
 
 /// <summary>系统管理员管理 Cloro 全局连接并执行诊断请求；多账号 key 由 key 池接口管理。</summary>
 [ApiController, Route("api/v1/providers/cloro")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class CloroController(
     ICloroSettingsStore settingsStore,
     ICloroAdapter adapter,

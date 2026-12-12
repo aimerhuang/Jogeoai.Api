@@ -37,6 +37,7 @@ import { ScreenRecorder, disabledScreenRecorder } from "./recorder.ts";
 import { pendingCells } from "./scheduler.ts";
 import {
   DEVICE_A,
+  answerModeContract,
   bindingsFixture,
   emulatorA,
   emulatorB,
@@ -181,7 +182,7 @@ function adapterHarness(options: HarnessOptions, store: AppAdapterOptions["store
     signal: AbortSignal = new AbortController().signal,
     leased?: Pick<
       AttemptRequest,
-      "task" | "lockedSerial" | "onSendIntent" | "onConfirmedSend" | "stopping"
+      "task" | "lockedSerial" | "onSendIntent" | "onConfirmedSend" | "stopping" | "answerMode"
     >,
   ) =>
     adapter.collect({
@@ -6490,5 +6491,231 @@ describe("Doubao citation completeness", () => {
     const absent = await harness({ platformCode: "doubao", app: { citations: [] } });
     expect(await absent.collect()).toMatchObject({ status: "valid" });
     expect((await absent.records())[0]).toMatchObject({ citationsStatus: "absent", citations: [] });
+  });
+});
+
+describe("answer mode of a leased task", () => {
+  const TASK = { taskId: ANSWER_IDS[1]!, leaseVersion: 1 };
+  // The synthetic contract of an App whose thinking switch is declared (`answerModeContract`).
+  const withModes = (contract: ReturnType<typeof referenceContract>) => {
+    const modes = answerModeContract();
+    contract.answerModes = modes.answerModes;
+    contract.searchState = modes.searchState;
+    contract.answer = modes.answer;
+  };
+  async function leased(
+    app: HarnessOptions["app"],
+    contract: HarnessOptions["contract"] = withModes,
+  ) {
+    const h = await harness({ recording: "off", app: { citations: [], ...app }, contract });
+    const counts = { intents: 0, confirmed: 0 };
+    const ask = (answerMode?: "fast" | "deep") =>
+      h.collect(undefined, {
+        task: TASK,
+        onSendIntent: async () => void (counts.intents += 1),
+        onConfirmedSend: async () => void (counts.confirmed += 1),
+        ...(answerMode ? { answerMode } : {}),
+      });
+    const lookups = () => h.drivers.opened.flatMap((driver) => driver.lookups);
+    const cause = () => h.logs.find((line) => line.event === "app_attempt_failure_cause");
+    return { ...h, counts, ask, lookups, cause };
+  }
+
+  it("asks a task without a mode exactly as before, whatever the contract declares", async () => {
+    const plain = await leased({}, () => undefined);
+    const capable = await leased({ thinkingSwitch: "on" });
+    expect(await plain.ask()).toMatchObject({ status: "valid" });
+    expect(await capable.ask()).toMatchObject({ status: "valid" });
+    // The same driver commands with the same selectors: the switch is not looked at or touched.
+    expect(capable.driverCalls()).toEqual(plain.driverCalls());
+    expect(capable.lookups()).toEqual(plain.lookups());
+    expect(JSON.stringify(capable.lookups())).not.toContain("mock_thinking");
+    expect(capable.app.thinkingTaps).toBe(0);
+    // Asked in whatever mode the App was in.
+    expect(capable.app.sentThinking).toEqual(["on"]);
+    expect((await capable.records())[0]).not.toHaveProperty("answerMode");
+    expect(capable.logs.some((line) => line.event === "app_answer_mode_confirmed")).toBe(false);
+  });
+
+  it.each([
+    { start: "off", mode: "deep", sentWith: "on" },
+    { start: "on", mode: "fast", sentWith: "off" },
+  ] as const)(
+    "switches the App from thinking $start to $mode, sees its marker and sends",
+    async ({ start, mode, sentWith }) => {
+      const h = await leased({ thinkingSwitch: start });
+      expect(await h.ask(mode)).toMatchObject({ status: "valid", failureCode: null });
+      expect(h.app.thinkingTaps).toBe(1);
+      expect(h.app.sent).toEqual([QUESTION]);
+      expect(h.app.sentThinking).toEqual([sentWith]);
+      expect(h.counts).toEqual({ intents: 1, confirmed: 1 });
+      const [record] = await h.records();
+      expect(record!.answerMode).toEqual({ requested: mode, confirmed: true });
+      // What the finished screen showed agrees, and the reasoning block is not answer text.
+      expect(record!.searchState).toMatchObject({ deepThinking: sentWith });
+      expect(record!.answerText).toContain("合成回答第一段");
+      expect(record!.answerText).not.toContain("合成思考过程");
+      expect(h.logs.filter((line) => line.event === "app_answer_mode_confirmed")).toEqual([
+        {
+          event: "app_answer_mode_confirmed",
+          batchId: BATCH,
+          device: DEVICE_A,
+          platform: "deepseek",
+          answerId: ANSWER_IDS[0],
+          mode,
+        },
+      ]);
+      // Neither marker's text reaches the log.
+      expect(JSON.stringify(h.logs)).not.toContain("合成思考");
+    },
+  );
+
+  it.each([
+    { start: "on", mode: "deep" },
+    { start: "off", mode: "fast" },
+  ] as const)(
+    "leaves the switch alone when the App is already in $mode",
+    async ({ start, mode }) => {
+      const h = await leased({ thinkingSwitch: start });
+      expect(await h.ask(mode)).toMatchObject({ status: "valid" });
+      expect(h.app.thinkingTaps).toBe(0);
+      expect(h.app.sentThinking).toEqual([start]);
+      expect((await h.records())[0]!.answerMode).toEqual({ requested: mode, confirmed: true });
+    },
+  );
+
+  it("does not send when the mode's marker never shows after the switch", async () => {
+    const h = await leased({ thinkingSwitch: "off", thinkingSwitchDead: true });
+    expect(await h.ask("deep")).toEqual({
+      answerId: ANSWER_IDS[0],
+      status: "failed",
+      failureCode: "answer_mode_unconfirmed",
+      phase: "pre_send",
+    });
+    expect(h.app.thinkingTaps).toBe(1);
+    await expectNothingSent(h);
+    expect(h.counts).toEqual({ intents: 0, confirmed: 0 });
+    // Nothing was typed either.
+    expect(h.driverCalls()).not.toContain("setText");
+    expect((await h.records())[0]).toMatchObject({
+      status: "failed",
+      failureCode: "answer_mode_unconfirmed",
+      phase: "pre_send",
+      sentAt: null,
+      answerText: null,
+      answerMode: { requested: "deep", confirmed: false },
+    });
+    expect(h.cause()).toMatchObject({
+      failureCode: "answer_mode_unconfirmed",
+      cause: "answer_mode_marker_missing",
+    });
+  });
+
+  it.each(["while the question is typed", "as the send tap begins"] as const)(
+    "does not send when the App shows the other mode %s",
+    async (moment) => {
+      const h = await leased({ thinkingSwitch: "off" });
+      if (moment === "while the question is typed")
+        h.hooks.intercept = (method) => {
+          if (method === "setText") h.app.thinking = "off";
+        };
+      else {
+        const open = h.drivers.open.bind(h.drivers);
+        h.drivers.open = async (target) => {
+          const driver = await open(target);
+          const tap = driver.tap.bind(driver);
+          // The App falls back after the send control was found again, right before the click.
+          driver.tap = async (element, beforeClick) => {
+            if (beforeClick) h.app.thinking = "off";
+            return tap(element, beforeClick);
+          };
+          return driver;
+        };
+      }
+      expect(await h.ask("deep")).toMatchObject({
+        status: "failed",
+        failureCode: "answer_mode_unconfirmed",
+        phase: "pre_send",
+      });
+      // It had been switched to deep and confirmed once.
+      expect(h.app.thinkingTaps).toBe(1);
+      expect(h.logs.some((line) => line.event === "app_answer_mode_confirmed")).toBe(true);
+      await expectNothingSent(h);
+      // No send intent was recorded: the control plane hears `not_sent`.
+      expect(h.counts).toEqual({ intents: 0, confirmed: 0 });
+      expect((await h.records())[0]).toMatchObject({
+        phase: "pre_send",
+        sentAt: null,
+        answerMode: { requested: "deep", confirmed: false },
+      });
+      expect(h.cause()).toMatchObject({
+        failureCode: "answer_mode_unconfirmed",
+        cause: "answer_mode_other_visible",
+      });
+    },
+  );
+
+  it("does not open the App for a task with a mode when the contract declares none", async () => {
+    const h = await leased({ thinkingSwitch: "off" }, () => undefined);
+    expect(await h.ask("deep")).toEqual({
+      answerId: null,
+      status: "failed",
+      failureCode: "answer_mode_unconfirmed",
+      phase: "pre_send",
+    });
+    expect(h.drivers.opened).toHaveLength(0);
+    expect(await h.records()).toEqual([]);
+    await expectNothingSent(h);
+    expect(h.logs).toContainEqual({
+      event: "app_attempt_skipped",
+      batchId: BATCH,
+      device: DEVICE_A,
+      platform: "deepseek",
+      failureCode: "answer_mode_unconfirmed",
+      cause: "answer_modes_undeclared",
+    });
+  });
+
+  it("calls a declared switch that is not on screen a contract change, with nothing sent", async () => {
+    const h = await leased({});
+    expect(await h.ask("fast")).toMatchObject({
+      status: "failed",
+      failureCode: "app_contract_changed",
+      phase: "pre_send",
+    });
+    await expectNothingSent(h);
+    expect(h.counts).toEqual({ intents: 0, confirmed: 0 });
+    expect(h.cause()).toMatchObject({ cause: "required_view_missing" });
+    expect((await h.records())[0]!.answerMode).toEqual({ requested: "fast", confirmed: false });
+  });
+
+  it("keeps the class of a blocker that takes the screen while the mode is switched", async () => {
+    // A verification screen takes the place of the conversation once the switch was tapped: the
+    // marker is missing because of it, which is not an unconfirmed mode.
+    const h = await harness({
+      recording: "off",
+      app: { citations: [], thinkingSwitch: "off" },
+      contract: withModes,
+      screen: (screen, app) =>
+        app.thinkingTaps > 0
+          ? {
+              foreground: MOCK_PACKAGE,
+              nodes: [{ id: `${MOCK_PACKAGE}:id/mock_verification`, text: "合成验证页" }],
+            }
+          : screen,
+    });
+    const outcome = await h.collect(undefined, {
+      task: TASK,
+      onSendIntent: async () => undefined,
+      onConfirmedSend: async () => undefined,
+      answerMode: "deep",
+    });
+    expect(h.app.thinkingTaps).toBe(1);
+    expect(outcome).toMatchObject({
+      status: "failed",
+      failureCode: "challenge_required",
+      phase: "pre_send",
+    });
+    await expectNothingSent(h);
   });
 });

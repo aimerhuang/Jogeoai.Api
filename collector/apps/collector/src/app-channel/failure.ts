@@ -16,6 +16,9 @@ export const appFailureCodeSchema = z.enum([
   "collection_timeout",
   "citation_incomplete",
   "recording_failed",
+  // A leased task named an answer mode and the App could not be confirmed in it. Always thrown
+  // before the send intent, so nothing was sent; the control plane gets the same word.
+  "answer_mode_unconfirmed",
 ]);
 export type AppFailureCode = z.infer<typeof appFailureCodeSchema>;
 

@@ -14,6 +14,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="adminStore">系统管理员校验。</param>
 /// <param name="logger">日志；不记录令牌、提问原文或排除原因。</param>
 [ApiController, Route("api/v1/admin/collector-app")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAppCollectorAdminStore admin, IAppCollectionStore collection,
     IAppCapacityQuery capacity, IAppAlertQuery alerts, IAppDailyReportStore reports, IResearchStore adminStore,
     ILogger<AppCollectorAdminController> logger) : JogeoaiController
@@ -207,7 +208,10 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
 
     // ---------------- 平台 ----------------
 
-    /// <summary>列出平台的暂停及入口状态。旧平台间隔和每日上限固定为 0 和 null，均不参与派单。</summary>
+    /// <summary>
+    /// 列出平台的暂停及入口状态。旧平台间隔和每日上限固定为 0 和 null，均不参与派单。answerModeControl 是平台的深度思考开关，
+    /// answerModeCapableBindings 是该平台声明了回答模式切换、此刻可用的绑定数（开关打开后只有这些绑定领得到该平台的任务）；未执行迁移 075 时为 false 和 0。
+    /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">平台列表，按平台顺序。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
@@ -284,6 +288,33 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     public Task<ActionResult<AppPlatformChange>> RestorePlatformEntry(string platformCode, CancellationToken cancellationToken)
         => RunAsync(async () => new AppPlatformChange(await admin.RestorePlatformEntryAsync(platformCode, OperatorId(), cancellationToken),
             await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
+
+    /// <summary>
+    /// 打开或关闭平台的深度思考开关（迁移 075）。打开后：该平台之后生成的 App 任务都带要求的回答模式（勾选了深度思考的目标为 deep，其余为 fast），
+    /// 只有声明了回答模式切换（answerModeControl）的绑定领得到；目录对该平台提供「开启深度思考（+5 积分）」。关闭后：不再下发快速模式，
+    /// 不能新开启深度思考；已勾选深度思考的目标保持勾选，其任务没有绑定可领、到期记为未采集（不扣积分）。已生成的任务不改写。
+    /// 应在真机确认该平台能可靠切换并在界面上确认开 / 关两种状态、采集端的合约已写入之后再打开。
+    /// 与现值相同时不做修改；实际变化时追加 App 审计事件 answer_mode_control_changed 与后台审计记录（feature_flag.app_answer_mode_control.set）。
+    /// </summary>
+    /// <param name="platformCode">平台代码，例如 doubao。</param>
+    /// <param name="request">开关的目标状态。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <response code="200">是否发生了变化，以及操作之后的平台。</response>
+    /// <response code="400">不是 App 平台（INVALID_PLATFORM），或缺少 enabled（INVALID_REQUEST）。</response>
+    /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
+    /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
+    /// <response code="503">迁移 075 未部署（ANSWER_MODE_SCHEMA_NOT_MIGRATED），或迁移 049 未部署（APP_CHANNEL_SCHEMA_NOT_MIGRATED）。</response>
+    [HttpPut("platforms/{platformCode}/answer-mode-control"), ProducesResponseType<AppPlatformChange>(200)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    public Task<ActionResult<AppPlatformChange>> SetPlatformAnswerModeControl(string platformCode, [FromBody] AppPlatformAnswerModeControlRequest request,
+        CancellationToken cancellationToken)
+        => RunAsync(async () =>
+        {
+            var enabled = request?.Enabled ?? throw new CollectorStoreException("INVALID_REQUEST", "enabled 必填。", 400);
+            return new AppPlatformChange(await admin.SetPlatformAnswerModeControlAsync(platformCode, enabled, AdminActorFactory.From(HttpContext),
+                cancellationToken), await PlatformAsync(platformCode, cancellationToken));
+        }, cancellationToken);
 
     private async Task<AppPlatformStateView> PlatformAsync(string platformCode, CancellationToken cancellationToken)
     {
@@ -495,6 +526,10 @@ public sealed record AppBindingLimitsRequest(int? MinIntervalSeconds, int? Daily
 /// <param name="MinIntervalSeconds">必填，全部节点、全部账号合计的最小领取间隔秒数（10–86400），默认值是 30。</param>
 /// <param name="DailyCap">Asia/Shanghai 自然日的领取上限（1–100000）；为 null 或省略表示不设上限。</param>
 public sealed record AppPlatformLimitsRequest(int? MinIntervalSeconds, int? DailyCap = null);
+
+/// <summary>设置平台深度思考开关的请求。</summary>
+/// <param name="Enabled">必填，true 打开该平台的深度思考开关（任务带要求的回答模式），false 关闭。</param>
+public sealed record AppPlatformAnswerModeControlRequest(bool? Enabled);
 
 /// <summary>运营代表租户把一条提问排除出 App 渠道的请求。</summary>
 /// <param name="TenantId">租户标识。</param>

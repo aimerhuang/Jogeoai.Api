@@ -5,6 +5,7 @@ namespace Jogeoai.Api.Controllers;
 /// 同一组织的多个 key 共享余额，请勿把它们录成多个账号。任何响应都只返回 key 后 4 位。
 /// </summary>
 [ApiController, Route("api/v1/providers/cloro")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class CloroKeysController(
     ICloroKeyAdminStore store,
     ICloroKeyPool pool,

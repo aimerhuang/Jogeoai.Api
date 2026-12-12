@@ -360,6 +360,11 @@ only synthetic fixtures.
   `{ "className": "android.widget.TextView", "withoutDesc": true }`.
 - Bring the end of the answer on screen with the App's own scroll-to-end control when it has
   one; some answer controls sit under the App's shortcut bar until then.
+- An App whose deep thinking can be switched, with a visible marker for either state, can
+  declare `answerModes` (`fast` and `deep`, each with `ensure` steps and a `confirm` marker).
+  Only the resident node uses it, for a leased task that names a mode; the local trial never
+  touches the switch. The section, what to establish on the device first and the upgrade order
+  are in the [resident node runbook](app-channel-node.md#answer-mode-deep-thinking).
 - Do not send a question only to discover selectors more than once per App. A discovery
   attempt is recorded as a failed attempt and counts against the limits.
 - Where the source panel lists titles only, `links` in a source path has every source opened to
@@ -450,6 +455,7 @@ only synthetic fixtures.
 | `citation_incomplete`                      | the required citations could not be submitted in full     | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
 | `collection_timeout`                       | no finished answer within the time limit                         | check `failure.png` and `ui.xml`, and the video if recorded                                                             |
 | `recording_failed`                         | recording is on and the recorder did not start; nothing was sent | check the device                                                                                                        |
+| `answer_mode_unconfirmed`                  | a leased task's answer mode was not confirmed; nothing was sent  | see [Answer mode](app-channel-node.md#answer-mode-deep-thinking); review the contract's `answerModes`                   |
 
 A `collection_timeout` whose `app_attempt_failure_cause` is `platform_declined` ended early on a
 declared `declined` notice: the platform did not answer, the binding keeps working, and in

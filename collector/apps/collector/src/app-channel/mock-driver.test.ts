@@ -435,6 +435,43 @@ describe("mock driver", () => {
     expect(await driver.find(id("iv_sidebar_close"))).toEqual([]);
     expect(app.strayTaps).toEqual([]);
   });
+  it("shows a thinking switch with a marker per state, and keeps the state across conversations", async () => {
+    const plain = chat();
+    await plain.driver.activateApp(MOCK_PACKAGE);
+    expect(await plain.driver.find(id("mock_thinking_switch"))).toEqual([]);
+    expect(plain.app.thinking).toBeNull();
+
+    const { driver, app, clock } = chat({ thinkingSwitch: "off" });
+    const shown = async (name: string) => (await driver.find(id(name))).length;
+    await driver.activateApp(MOCK_PACKAGE);
+    expect([await shown("mock_thinking_off"), await shown("mock_thinking_on")]).toEqual([1, 0]);
+    await driver.tap((await driver.find(id("mock_thinking_switch")))[0]!);
+    expect([await shown("mock_thinking_off"), await shown("mock_thinking_on")]).toEqual([0, 1]);
+    expect(app.thinking).toBe("on");
+    // An answer to a question sent with the switch on starts with its reasoning block.
+    await ask(driver, "合成问题一");
+    clock.advance(20_000);
+    expect(await shown("mock_thinking_process")).toBe(1);
+    // A new conversation, and a restart of the App, leave the switch where it was.
+    await driver.tap((await driver.find(id("back_icon")))[0]!);
+    await driver.tap((await driver.find({ text: "新对话" }))[0]!);
+    expect(await shown("mock_thinking_on")).toBe(1);
+    await driver.terminateApp(MOCK_PACKAGE);
+    await driver.activateApp(MOCK_PACKAGE);
+    expect(await shown("mock_thinking_on")).toBe(1);
+    await driver.tap((await driver.find(id("mock_thinking_switch")))[0]!);
+    await ask(driver, "合成问题二");
+    clock.advance(20_000);
+    expect(await shown("mock_thinking_process")).toBe(0);
+    expect(app.sentThinking).toEqual(["on", "off"]);
+    expect(app.thinkingTaps).toBe(2);
+
+    const dead = chat({ thinkingSwitch: "off", thinkingSwitchDead: true });
+    await dead.driver.activateApp(MOCK_PACKAGE);
+    await dead.driver.tap((await dead.driver.find(id("mock_thinking_switch")))[0]!);
+    expect(dead.app.thinking).toBe("off");
+    expect(dead.app.thinkingTaps).toBe(1);
+  });
   it("opens one session per call for a known device only", async () => {
     const clock = steppingClock();
     const drivers = new MockDrivers({ [DEVICE_A]: new MockChatApp({ now: clock.now }) });

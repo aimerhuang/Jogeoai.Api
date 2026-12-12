@@ -31,8 +31,8 @@ public sealed class CollectionChannelSqlTests
     {
         var cs = ConnectionString();
         var database = new MySqlDatabase(cs);
-        var channels = new CollectionChannelStore(database);
-        var visibility = new ModelVisibilityStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
+        var visibility = new ModelVisibilityStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
         try
@@ -41,7 +41,7 @@ public sealed class CollectionChannelSqlTests
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [DeepSeekFast, ChatGpt], SiteTargetsScope.Monitoring));
             Assert.Contains(view.Items, i => i.Engine == "deepseek");
 
-            var closed = await channels.SetAsync("api", false, null, Guid.NewGuid());
+            var closed = await channels.SetAsync("api", false, null, TestAudit.Actor(Guid.NewGuid()), null);
             Assert.False(closed.Enabled);
             Assert.True(closed.AffectedBrands >= 1);
             Assert.Contains(CollectionChannelSwitch.Api, (await visibility.GetExclusionAsync()).DisabledChannels);
@@ -64,11 +64,11 @@ public sealed class CollectionChannelSqlTests
             Assert.Equal((CollectionChannelRules.DisabledCode, 400), (refused.Code, refused.StatusCode));
             Assert.Equal(view.ConfigVersion, (await store.GetSiteTargetsAsync(tenant, site)).ConfigVersion);
 
-            await channels.SetAsync("api", true, null, Guid.NewGuid());
+            await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
             var restored = Assert.Single((await store.GetSiteTargetsAsync(tenant, site)).Items, i => i.Engine == "deepseek");
             Assert.True(restored.Enabled);
         }
-        finally { await channels.SetAsync("api", true, null, Guid.NewGuid()); }
+        finally { await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
     }
 
     [CollectionChannelMySqlFact(requiresDevice: true)]
@@ -76,7 +76,7 @@ public sealed class CollectionChannelSqlTests
     {
         var cs = ConnectionString("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION");
         var database = new MySqlDatabase(cs);
-        var channels = new CollectionChannelStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
         var desktop = new SiteTargetWrite("cloro", "google-ai-overview");
@@ -90,7 +90,7 @@ public sealed class CollectionChannelSqlTests
         Assert.Equal(["desktop", "android"], team.Cells.Select(c => c.Device));
         try
         {
-            var closed = await channels.SetAsync("cloro_android", false, null, actor);
+            var closed = await channels.SetAsync("cloro_android", false, null, TestAudit.Actor(actor), null);
             Assert.True(closed.AffectedBrands > 0);
             var siteView = await store.GetSiteTargetsAsync(tenant, site);
             Assert.Equal("desktop", Assert.Single(siteView.Items, c => c.Enabled).Device);
@@ -105,7 +105,7 @@ public sealed class CollectionChannelSqlTests
                 new(saved.ConfigVersion, [defaultAndroid with { Engine = "google-ai-mode" }])));
             Assert.Equal(("CHANNEL_DISABLED", 400), (teamError.Code, teamError.StatusCode));
         }
-        finally { await channels.SetAsync("cloro_android", true, null, actor); }
+        finally { await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null); }
         var restored = (await store.GetSiteTargetsAsync(tenant, site)).Items.Where(t => t.Enabled).ToArray();
         Assert.Equal(2, restored.Length);
         Assert.Equal(2, restored.Select(t => t.TargetKey).Distinct().Count());
@@ -120,7 +120,7 @@ public sealed class CollectionChannelSqlTests
         // closed api / app targets do); its slot trims Android at run time. Only Android targets new to a plan are refused.
         var cs = ConnectionString("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION");
         var database = new MySqlDatabase(cs);
-        var channels = new CollectionChannelStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var schedules = new CollectionScheduleStore(database);
         var management = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
@@ -135,7 +135,7 @@ public sealed class CollectionChannelSqlTests
         var actor = Guid.NewGuid();
         try
         {
-            await channels.SetAsync("cloro_android", false, null, actor);
+            await channels.SetAsync("cloro_android", false, null, TestAudit.Actor(actor), null);
             var create = await Assert.ThrowsAsync<CollectorStoreException>(() => schedules.CreateAsync(
                 new(tenant, site, "refused", "daily", null, "09:00", "UTC", both)));
             Assert.Equal(("CHANNEL_DISABLED", 400), (create.Code, create.StatusCode));
@@ -184,7 +184,7 @@ public sealed class CollectionChannelSqlTests
         }
         finally
         {
-            await channels.SetAsync("cloro_android", true, null, actor);
+            await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null);
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE,next_slot_at=NULL WHERE site_id=UUID_TO_BIN(@site);",
                 ("@site", site.ToString()));
         }
@@ -196,7 +196,7 @@ public sealed class CollectionChannelSqlTests
         var cs = ConnectionString("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION");
         var database = new MySqlDatabase(cs);
         var management = new ManagementStore(database);
-        var channels = new CollectionChannelStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var schedules = new CollectionScheduleStore(database);
         var (tenant, site) = await SeedAsync(cs);
         var actor = Guid.NewGuid();
@@ -218,7 +218,7 @@ public sealed class CollectionChannelSqlTests
             """, ("@site", site.ToString()), ("@tenant", tenant.ToString()), ("@schedule", main.Id.ToString()));
         try
         {
-            await channels.SetAsync("cloro_android", false, null, actor);
+            await channels.SetAsync("cloro_android", false, null, TestAudit.Actor(actor), null);
             Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new(1991, 1, 15, 9, 2, 0, TimeSpan.Zero), 1));
             var slot = Assert.Single(await schedules.GetPendingSlotsAsync(100), s => s.ScheduleId == main.Id);
             Assert.True(await schedules.ProcessSlotAsync(slot, new CloroVisibilityStore(database)));
@@ -247,7 +247,7 @@ public sealed class CollectionChannelSqlTests
         }
         finally
         {
-            await channels.SetAsync("cloro_android", true, null, actor);
+            await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null);
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE,next_slot_at=NULL WHERE id=UUID_TO_BIN(@id);",
                 ("@id", main.Id.ToString()));
         }
@@ -259,11 +259,11 @@ public sealed class CollectionChannelSqlTests
         var cs = ConnectionString("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION");
         var database = new MySqlDatabase(cs);
         var management = new ManagementStore(database);
-        var channels = new CollectionChannelStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var schedules = new CollectionScheduleStore(database);
         var (tenant, site) = await SeedAsync(cs);
         var actor = Guid.NewGuid();
-        await channels.SetAsync("cloro_android", true, null, actor);
+        await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null);
         var prompt = await management.CreatePromptAsync(tenant, site, new PromptWrite("device slot over limit"));
         var web = new SiteTargetWrite("cloro", "google-ai-mode", Country: "US", Locale: "en-US");
         var countries = "US GB CA DE FR JP KR CN TW HK SG AU NZ IT ES AT CH BE IE NL".Split(' ');
@@ -325,7 +325,7 @@ public sealed class CollectionChannelSqlTests
     {
         var cs = ConnectionString("JOGEOAI_CLORO_DEVICE_TEST_CONNECTION");
         var database = new MySqlDatabase(cs);
-        var channels = new CollectionChannelStore(database);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
         var google = new SiteTargetWrite("cloro", "google-ai-mode", Country: "DE", Locale: "de-DE", Enabled: false);
@@ -342,7 +342,7 @@ public sealed class CollectionChannelSqlTests
         var actor = Guid.NewGuid();
         try
         {
-            await channels.SetAsync("cloro_android", false, null, actor);
+            await channels.SetAsync("cloro_android", false, null, TestAudit.Actor(actor), null);
             var current = await store.GetPromptAsync(tenant, site, prompt.PromptId);
             Assert.Equal([chatKey], current!.TargetKeys);
             var page = await store.ListPromptsAsync(tenant, site, null, null, null, 10);
@@ -351,7 +351,7 @@ public sealed class CollectionChannelSqlTests
                 new(ExpectedVersion: checked((int)current.ConfigVersion), TargetKeys: [DeepSeekKey]));
             Assert.Equal([DeepSeekKey], changed.TargetKeys);
         }
-        finally { await channels.SetAsync("cloro_android", true, null, actor); }
+        finally { await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null); }
         var restored = await store.GetPromptAsync(tenant, site, prompt.PromptId);
         Assert.Equal(new[] { androidKey, DeepSeekKey }.Order(StringComparer.Ordinal), restored!.TargetKeys);
         Assert.DoesNotContain(androidKey, (await EnabledAsync(cs, site)).Keys);
@@ -360,17 +360,17 @@ public sealed class CollectionChannelSqlTests
     [CollectionChannelMySqlFact]
     public async Task AdminWritesRefuseUnknownChannelsAndStaleVersions()
     {
-        var channels = new CollectionChannelStore(new MySqlDatabase(ConnectionString()));
-        var notFound = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("web", false, null, Guid.NewGuid()));
+        var channels = new CollectionChannelStore(new MySqlDatabase(ConnectionString()), TestAudit.Writer);
+        var notFound = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("web", false, null, TestAudit.Actor(Guid.NewGuid()), null));
         Assert.Equal((CollectionChannelRules.ChannelNotFoundCode, 404), (notFound.Code, notFound.StatusCode));
         var list = await channels.ListAsync();
         Assert.Equal([CollectionChannelSwitch.Api, CollectionChannelSwitch.App], list.Items.Take(2).Select(i => i.Channel));
         var app = list.Items.Single(i => i.Channel == CollectionChannelSwitch.App);
         var stale = (app.UpdatedAt ?? DateTimeOffset.UtcNow).AddSeconds(-1);
-        var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("app", app.Enabled, stale, Guid.NewGuid()));
+        var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("app", app.Enabled, stale, TestAudit.Actor(Guid.NewGuid()), null));
         Assert.Equal((CollectionChannelRules.VersionConflictCode, 409), (conflict.Code, conflict.StatusCode));
         // Re-sending the current state with the current version changes nothing (no new audit stamp).
-        var same = await channels.SetAsync("app", app.Enabled, app.UpdatedAt, Guid.NewGuid());
+        var same = await channels.SetAsync("app", app.Enabled, app.UpdatedAt, TestAudit.Actor(Guid.NewGuid()), null);
         Assert.Equal(app.UpdatedAt, same.UpdatedAt);
     }
 

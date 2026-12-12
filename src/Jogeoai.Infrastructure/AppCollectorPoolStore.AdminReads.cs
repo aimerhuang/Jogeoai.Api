@@ -178,15 +178,27 @@ public sealed partial class AppCollectorPoolStore
                 WHERE channel = '{AppChannel}' AND region = 'cn' ORDER BY platform_code, version DESC;
                 """, cancellationToken))
             .GroupBy(row => row[0], StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
+        // 075: each platform's deep-thinking switch and its usable bindings that declared the answer-mode switch (the bindings a
+        // switched-on platform hands its tasks to). Before 075 every platform reads as switched off with no such binding.
+        var modes = new Dictionary<string, (bool Control, int Capable)>(StringComparer.Ordinal);
+        if (await AppChannelSchema.HasAnswerModeControlAsync(connection, null, cancellationToken))
+            foreach (var row in await QueryRowsAsync(connection, null, """
+                    SELECT p.platform_code, p.answer_mode_control,
+                           (SELECT COUNT(*) FROM collector_app_bindings b WHERE b.platform_code = p.platform_code AND b.answer_mode_control = 1
+                              AND b.status = 'active' AND b.approved_at IS NOT NULL AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE)
+                    FROM collector_app_platform_states p;
+                    """, cancellationToken, ("@offline", AppPoolRules.BindingOfflineMinutes)))
+                modes[row[0]] = (Flag(row[1]), Int(row[2]));
         var result = new List<AppPlatformStateView>();
         foreach (var platform in AppChannelDefinition.Platforms)
         {
             var (available, reason) = EntryState(entries.GetValueOrDefault(platform.Code, []));
+            var (control, capable) = modes.GetValueOrDefault(platform.Code);
             // A missing gate row reads as the column defaults (the lease path creates it the same way).
             if (states.TryGetValue(platform.Code, out var state))
                 result.Add(new AppPlatformStateView(platform.Code, platform.DisplayName, Int(state[1]), AppAdminSql.IntOrNull(state[2]),
                     ParseIsoOrNull(state[3]), Flag(state[4]), ParseIsoOrNull(state[5]), AppAdminSql.Text(state[6]), available, reason,
-                    !available && reason == AppUnavailableReasons.EmulatorRejected));
+                    !available && reason == AppUnavailableReasons.EmulatorRejected) { AnswerModeControl = control, AnswerModeCapableBindings = capable });
             else
                 result.Add(new AppPlatformStateView(platform.Code, platform.DisplayName, 0, null, null, false, null, null, available, reason,
                     !available && reason == AppUnavailableReasons.EmulatorRejected));

@@ -6,8 +6,11 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">官网文章存储。</param>
 /// <param name="options">站点配置（Blog:SiteUrl、Blog:StylesheetUrl）。</param>
+/// <param name="rankings">已发布公开榜单的只读数据源（sitemap 用）；为空时 sitemap 只有博客部分。</param>
+/// <param name="logger">日志；可为空。</param>
 [ApiController, AllowAnonymous, ApiExplorerSettings(IgnoreApi = true)]
-public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptions> options) : ControllerBase
+public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptions> options,
+    IPublicRankingPublishedReader? rankings = null, ILogger<BlogPagesController>? logger = null) : ControllerBase
 {
     private const string PageCache = "public, max-age=300";
     private const string HtmlType = "text/html; charset=utf-8";
@@ -104,7 +107,7 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
         return File(stream, image.ContentType);
     }
 
-    /// <summary>sitemap.xml：首页、/blog 与全部已发布文章，带 lastmod。</summary>
+    /// <summary>sitemap.xml：首页、/blog 与全部已发布文章（带 lastmod），以及已发布的公开榜单页面。榜单读取失败时只输出博客部分。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("/sitemap.xml")]
     public async Task<IActionResult> Sitemap(CancellationToken cancellationToken)
@@ -112,7 +115,17 @@ public sealed class BlogPagesController(IBlogStore store, IOptions<BlogSiteOptio
         var entries = await store.ListSitemapAsync(cancellationToken);
         Response.Headers.CacheControl = PageCache;
         var categories = await store.ListVisibleCategoriesAsync(cancellationToken);
-        return Content(BlogPageRenderer.RenderSitemap(options.Value, entries, categories), "application/xml; charset=utf-8");
+        IReadOnlyList<PublicRankingCatalogEntry>? ranked = null;
+        if (rankings is not null)
+        {
+            try { ranked = await rankings.ListAsync(cancellationToken); }
+            // 表不存在时读取方已视同没有已发布的期；其他错误（如数据库暂时不可用）不能让博客部分的 sitemap 失败。
+            catch (Exception exception) when (exception is not OperationCanceledException)
+            {
+                logger?.LogWarning(exception, "读取公开榜单失败，sitemap 只输出博客部分。");
+            }
+        }
+        return Content(BlogPageRenderer.RenderSitemap(options.Value, entries, categories, ranked), "application/xml; charset=utf-8");
     }
 
     /// <summary>robots.txt：允许抓取，禁止 /api/、/admin、/check/，指向 sitemap。</summary>

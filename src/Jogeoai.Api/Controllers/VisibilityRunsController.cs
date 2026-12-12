@@ -259,6 +259,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="runId">运行标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}"), ProducesResponseType<VisibilityRunSummary>(200), ProducesResponseType(404)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult<VisibilityRunSummary>> Get(Guid runId, CancellationToken cancellationToken)
     {
         Guid tenantId;
@@ -290,6 +291,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="requiredWebExecutor">可选，只接受 android_browser，仅返回历史上显式要求安卓浏览器执行的国内网页运行（安卓网页采集已于 2026-12-11 下线，只读）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("/api/v1/sites/{siteId:guid}/visibility-runs"), ProducesResponseType<CursorPage<VisibilityRunSummary>>(200)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult<CursorPage<VisibilityRunSummary>>> ListSiteRuns(Guid siteId, [FromQuery] string? status,
         [FromQuery] string? provider, [FromQuery(Name = "from")] DateTimeOffset? from,
         [FromQuery(Name = "to")] DateTimeOffset? to, [FromQuery] string? cursor, [FromQuery] int limit = 50,
@@ -306,6 +308,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="engine">可选的引擎（Cloro 引擎、doubao、deepseek、qwen、zhipu_qingyan、kimi 或 tencent_yuanbao）；App 周期运行按平台代码筛选。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}/checks"), ProducesResponseType<CursorPage<VisibilityCheckView>>(200)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult> Checks(Guid runId, [FromQuery] string? cursor, [FromQuery] int limit = 50,
         [FromQuery] string? provider = null, [FromQuery] string? status = null, [FromQuery] string? engine = null,
         CancellationToken cancellationToken = default)
@@ -390,12 +393,10 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     // Only a forWrite resolution refuses viewers: they may read runs but not create one.
     private Guid Tenant(bool forWrite = false)
     {
-        var tenantId = tenantContext.Resolve(HttpContext);
-        if (forWrite && SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-                .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active")?.Role
-                .Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
+        var access = tenantContext.RequireAccess(HttpContext);
+        if (forWrite && access.IsViewer)
             throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权创建采集运行。", 403);
-        return tenantId;
+        return access.TenantId;
     }
 }
 

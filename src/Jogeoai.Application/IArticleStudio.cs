@@ -9,7 +9,7 @@ public interface IArticleStudioService
     /// <param name="tenantId">租户标识。</param>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="userId">当前用户标识。</param>
-    /// <param name="canWrite">当前角色是否可写；只读角色不创建素材预览。</param>
+    /// <param name="canWrite">本次请求是否可写（不是只读角色，且团队未被冻结）；不可写时不创建素材预览。</param>
     /// <param name="promptId">选中的监测问题；为空时只返回列表。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<ArticleStudioPrepareView> PrepareAsync(Guid tenantId, Guid siteId, Guid userId, bool canWrite, Guid? promptId,

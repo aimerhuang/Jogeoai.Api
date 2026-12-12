@@ -129,7 +129,9 @@ public enum AppLeaseEmptyReason
     [JsonStringEnumMemberName("platform_unavailable")]
     PlatformUnavailable,
 
-    /// <summary>此刻有任务只因为所属租户的可用积分不够一次检测（10 积分）而没有被领取，并且没有别的任务可以领取。</summary>
+    /// <summary>
+    /// 此刻有任务只因为所属租户的可用积分不够一次检测（快速回答 10 积分，深度思考 15 积分）而没有被领取，并且没有别的任务可以领取。
+    /// </summary>
     [JsonStringEnumMemberName("credit_insufficient")]
     CreditInsufficient,
 }
@@ -182,6 +184,13 @@ public enum AppFailureCode
     /// <summary>采集超时：绑定状态不变；任务重新排队，累计 3 次后终态。</summary>
     [JsonStringEnumMemberName("collection_timeout")]
     CollectionTimeout,
+
+    /// <summary>
+    /// 没能把 App 切到任务要求的回答模式（answerMode），或在界面上确认不了（迁移 075）：只能在发题前（phase 为 pre_send）上报，没有发题；
+    /// 绑定状态不变，任务重新排队，计入这台设备对这条任务的一次未发题尝试（同一设备最多 3 次），预留的积分不结算。
+    /// </summary>
+    [JsonStringEnumMemberName("answer_mode_unconfirmed")]
+    AnswerModeUnconfirmed,
 }
 
 /// <summary>App 回答的引用来源读取状态。</summary>

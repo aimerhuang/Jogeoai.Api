@@ -29,6 +29,10 @@ builder.Services.AddOptions<FreeCheckOptions>().Bind(builder.Configuration.GetSe
 builder.Services.AddSingleton<IFreeCheckStore, FreeCheckStore>();
 builder.Services.AddSingleton<IFreeCheckReportService, FreeCheckReportService>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
+// 统一后台审计日志（迁移 072）：订阅 / 积分 / 两个开关 Store 在写事务内经 AdminAuditWriter 追加记录；/api/v1/admin/audit-logs 只读查询。
+// 未迁移时写操作照常执行并记警告日志，查询接口返回 503 ADMIN_AUDIT_SCHEMA_NOT_MIGRATED。
+builder.Services.AddSingleton<AdminAuditWriter>();
+builder.Services.AddSingleton<IAdminAuditStore, AdminAuditStore>();
 // 采集模型的全系统可见性开关（迁移 057）：后台 /api/v1/admin/model-visibility 读写；未迁移时读取视同全部启用、管理接口返回 503。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
@@ -90,7 +94,36 @@ builder.Services.AddSingleton<IMcpTokenStore, McpTokenStore>();
 builder.Services.Configure<SubscriptionOptions>(builder.Configuration.GetSection("Subscription"));
 builder.Services.AddSingleton<ISubscriptionStore, SubscriptionStore>();
 builder.Services.Configure<RegistrationEmailOptions>(builder.Configuration.GetSection("Email"));
-builder.Services.AddSingleton<IRegistrationEmailSender, RegistrationEmailSender>();
+// 注册验证邮件与密码重置邮件共用一个 SMTP 发送器实例（配置节 Email）。
+builder.Services.AddSingleton<RegistrationEmailSender>();
+builder.Services.AddSingleton<IRegistrationEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
+builder.Services.AddSingleton<IPasswordResetEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
+// 后台用户管理（/api/v1/admin/users，仅系统管理员）与管理员触发的密码重置（迁移 073）。重置链接的站点地址 Auth:PasswordReset:SiteUrl
+// 没有默认值：未配置或无效时发送重置链接返回 503 PASSWORD_RESET_NOT_CONFIGURED。未执行 073 时两个重置接口返回 503，其余接口照常。
+builder.Services.AddOptions<PasswordResetOptions>().Bind(builder.Configuration.GetSection(PasswordResetOptions.SectionName));
+builder.Services.AddSingleton<IAdminUserStore, AdminUserStore>();
+builder.Services.AddSingleton<IPasswordResetStore, PasswordResetStore>();
+// 后台租户管理（/api/v1/admin/tenants）与全局品牌目录（/api/v1/admin/sites），仅系统管理员；没有新增迁移。冻结 / 恢复只改 tenants.status，
+// 写操作在同一事务内写后台审计（迁移 072，未迁移时照常执行并记警告）。App 开放名单取本进程的 Collector:AppTenantIds。
+builder.Services.AddSingleton<IAdminTenantStore, AdminTenantStore>();
+builder.Services.AddSingleton<IAdminSiteDirectoryStore, AdminSiteDirectoryStore>();
+// 系统管理员的跨租户只读视角（/api/v1/admin/view-sessions，迁移 077）：视图会话的创建、续期与结束，同事务写审计（072）。只在 API 注册，
+// Worker 不读写这张表。未执行 077 时两个接口返回 503 ADMIN_VIEW_SCHEMA_NOT_MIGRATED，不带只读请求头的请求不受影响。
+builder.Services.AddSingleton<IAdminViewSessionStore, AdminViewSessionStore>();
+// 后台任务监控（/api/v1/admin/monitoring，仅系统管理员，只读）：没有迁移；概览与时隙汇总在本实例内缓存（10 / 60 / 30 秒）。
+builder.Services.AddSingleton<IAdminMonitoringStore, AdminMonitoringStore>();
+// 公开榜单（迁移 076）：后台榜单管理的配置读写、各期状态流转与命中片段抽查；写操作在同一事务内写后台审计。
+// 未迁移时这些操作返回 503 PUBLIC_RANKING_SCHEMA_NOT_MIGRATED。配置节 PublicRanking 与 Worker 共用，取值无效时应用不启动。
+builder.Services.AddOptions<PublicRankingOptions>().Bind(builder.Configuration.GetSection(PublicRankingOptions.SectionName))
+    .Validate(options => options.IsValid(), "PublicRanking 配置无效：时区、采集时刻（HH:mm）、等待小时数、样本量门槛、申诉邮箱或限流取值超出范围。")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IPublicRankingAdminStore, PublicRankingAdminStore>();
+// 后台「来源域名审核」（迁移 078）：Worker 每日识别的未分类引用域名，系统管理员审核通过后写入来源域名字典。
+builder.Services.AddSingleton<ICitationDomainCandidateAdminStore, CitationDomainCandidateStore>();
+builder.Services.AddSingleton<IPublicRankingCollector, PublicRankingCollector>();
+// 公开榜单页面（/rankings 下的 HTML 与 sitemap 的榜单部分）：只读已发布的期，进程内缓存不超过 60 秒；未迁移时页面 404、sitemap 只有博客部分。
+builder.Services.AddMemoryCache();
+builder.Services.AddSingleton<IPublicRankingPublishedReader, PublicRankingPublishedReader>();
 // 采集接口限流阈值（Collector:RateLimit:PermitPerMinute，缺省 600）：不是不小于 1 的整数时在这里抛出，应用不启动。
 var collectorPermitPerMinute = CollectorRateLimit.ParsePermitPerMinute(builder.Configuration);
 var activationPermitPerMinute = CollectorRateLimit.ParseActivationPermitPerMinute(builder.Configuration);
@@ -100,10 +133,12 @@ builder.Services.AddRateLimiter(options =>
     options.OnRejected = RateLimitRejection.WriteAsync;
     options.AddPolicy("registration-email", context => PerClientIp(context, 20, TimeSpan.FromHours(1)));
     options.AddPolicy("registration", context => PerClientIp(context, 30, TimeSpan.FromMinutes(10)));
+    options.AddPolicy("password-reset-confirm", context => PerClientIp(context, 20, TimeSpan.FromMinutes(10)));
     options.AddPolicy(BrandRecognitionRateLimit.Policy, BrandRecognitionRateLimit.Partition);
     options.AddPolicy(PromptSuggestionsRateLimit.Policy, PromptSuggestionsRateLimit.Partition);
     options.AddMcpTokenPolicy();
     options.AddFreeCheckPolicies();
+    options.AddPublicRankingPolicies();
     // /internal/collector 下的全部接口（含 health）按客户端 IP 限流；分区键是转发头中间件处理后的 Connection.RemoteIpAddress。
     // 没有启用受信转发头，或处理后的地址仍是受信代理（网关没有给出客户端地址）时不限流，见 CollectorRateLimit.LimitedClient。
     options.AddCollectorInternalPolicy(collectorPermitPerMinute);
@@ -239,6 +274,9 @@ app.UseCors("Frontend");
 // session into the request context and never trusts a client-supplied user ID.
 // /internal 与 /mcp 不使用用户会话：中间件对这两个前缀直接放行，不查 auth_sessions。
 app.UseMiddleware<SessionAuthenticationMiddleware>();
+// 系统管理员只读视角（迁移 077）：为带 X-Admin-View-Tenant-Id 的请求算出视图会话状态，放行或拒绝由默认会话策略的第三个要求决定。
+// 不带该请求头时不读库、不写状态。必须紧跟会话中间件、位于 UseAuthorization 之前；漏挂时只读视角一律被拒绝，不会放行。
+app.UseMiddleware<AdminViewContextMiddleware>();
 // /mcp 只认 MCP 令牌（清除会话身份后按令牌哈希校验，失败直接 401）；必须在限流之前，限流才能按令牌分区。其他路径不经过此中间件。
 app.UseMcpTokenAuthentication();
 app.UseRateLimiter(); // 品牌识别按已解析的真实会话用户分区，不能按未验证的租户头分区。

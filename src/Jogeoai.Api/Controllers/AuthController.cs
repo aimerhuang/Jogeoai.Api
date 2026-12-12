@@ -125,6 +125,7 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
     /// <summary>读取当前会话用户及其有效租户成员关系。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("me"), ProducesResponseType<AuthUserView>(200), ProducesResponseType(401)]
+    [AdminViewReadable(AdminViewArea.Account)]
     public IActionResult Me(CancellationToken cancellationToken)
     {
         _ = cancellationToken;

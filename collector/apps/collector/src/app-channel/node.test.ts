@@ -1,4 +1,8 @@
-import { appPlatformCodeSchema, appResultSubmissionSchema } from "@aivc/contracts";
+import {
+  appBindingReportRequestSchema,
+  appPlatformCodeSchema,
+  appResultSubmissionSchema,
+} from "@aivc/contracts";
 import { randomUUID } from "node:crypto";
 import { rm } from "node:fs/promises";
 import type { AppDeviceDetailState, AppLeasedTask, AppResultSubmission } from "@aivc/contracts";
@@ -1344,6 +1348,148 @@ describe("App collector node (serve)", () => {
     }
   });
 
+  it.each([{ answerMode: "deep" }, { answerMode: "fast" }, { answerMode: null }, {}] as const)(
+    "hands the answer mode of a task to the attempt and submits the mode it confirmed: %o",
+    async (overrides) => {
+      const bindings = resolved();
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane(bindings);
+        cp.queue.push(taskFor(bindings[0]!, overrides));
+        const requests: AttemptRequest[] = [];
+        await node(
+          {
+            controlPlane: cp,
+            store,
+            attempt: recordingAttempt(
+              store,
+              (request) =>
+                request.answerMode
+                  ? { answerMode: { requested: request.answerMode, confirmed: true } }
+                  : {},
+              requests,
+            ),
+          },
+          () => cp.results.length > 0,
+        );
+        const mode = "answerMode" in overrides ? overrides.answerMode : null;
+        expect(requests).toHaveLength(1);
+        expect(cp.results).toHaveLength(1);
+        expect(appResultSubmissionSchema.safeParse(cp.results[0]).success).toBe(true);
+        if (mode) {
+          expect(requests[0]!.answerMode).toBe(mode);
+          expect(cp.results[0]!.confirmedAnswerMode).toBe(mode);
+        } else {
+          // Null or absent: the attempt and the result are what they were before modes existed.
+          expect(requests[0]).not.toHaveProperty("answerMode");
+          expect(cp.results[0]).not.toHaveProperty("confirmedAnswerMode");
+        }
+      } finally {
+        await store.close();
+      }
+    },
+  );
+
+  it.each(["record", "no_record"] as const)(
+    "reports an unconfirmed answer mode before the send and submits nothing: %s",
+    async (evidence) => {
+      const bindings = resolved();
+      const store = await EvidenceStore.open(await evidenceDirectory(created));
+      try {
+        const cp = new FakeControlPlane(bindings);
+        const task = taskFor(bindings[0]!, { answerMode: "deep" });
+        cp.queue.push(task);
+        const withRecord = recordingAttempt(store, () => ({
+          status: "failed",
+          failureCode: "answer_mode_unconfirmed",
+          phase: "pre_send",
+          sentAt: null,
+          completedAt: null,
+          answerText: null,
+          citations: [],
+          screenshot: null,
+          answerMode: { requested: "deep", confirmed: false },
+        }));
+        await node(
+          {
+            controlPlane: cp,
+            store,
+            attempt:
+              evidence === "record"
+                ? withRecord
+                : // The contract lost its modes: the adapter makes no attempt and keeps no record.
+                  async () => ({
+                    answerId: null,
+                    status: "failed",
+                    failureCode: "answer_mode_unconfirmed",
+                    phase: "pre_send",
+                  }),
+          },
+          () => cp.routes("failures").length > 0,
+        );
+        expect(cp.routes("failures")[0]).toEqual({
+          nodeId: NODE,
+          bindingId: task.bindingId,
+          failureCode: "answer_mode_unconfirmed",
+          phase: "pre_send",
+          sendState: "not_sent",
+          task: { taskId: task.id, leaseVersion: 1 },
+        });
+        expect(cp.routes("sent")).toHaveLength(0);
+        expect(cp.results).toHaveLength(0);
+        expect(await store.readTaskState(task.id)).toMatchObject({
+          state: "reported",
+          sendState: "not_sent",
+        });
+      } finally {
+        await store.close();
+      }
+    },
+  );
+
+  it("reports the answer-mode control only for the bindings whose contract declares the modes", async () => {
+    type Report = { bindings: { platformCode: string; answerModeControl?: boolean }[] };
+    const bindings = resolved();
+    const capable = new FakeControlPlane(bindings);
+    await node(
+      {
+        controlPlane: capable,
+        store: memoryStore(),
+        attempt: async () => {
+          throw new Error("no task is queued");
+        },
+        answerModeControl: async (binding) => binding.platformCode === "doubao",
+      },
+      () => capable.routes("bindings/report").length > 0,
+    );
+    const report = capable.routes<Report>("bindings/report")[0]!;
+    expect(appBindingReportRequestSchema.safeParse(report).success).toBe(true);
+    expect(report.bindings.map((item) => item.platformCode)).toEqual([
+      "doubao",
+      "kimi",
+      "doubao",
+      "kimi",
+    ]);
+    for (const item of report.bindings)
+      if (item.platformCode === "doubao") expect(item.answerModeControl).toBe(true);
+      else expect(item).not.toHaveProperty("answerModeControl");
+
+    // A node that is given no such check reports the body it always did.
+    const plain = new FakeControlPlane(bindings);
+    await node(
+      {
+        controlPlane: plain,
+        store: memoryStore(),
+        attempt: async () => {
+          throw new Error("no task is queued");
+        },
+      },
+      () => plain.routes("bindings/report").length > 0,
+    );
+    for (const item of plain.routes<Report>("bindings/report")[0]!.bindings)
+      expect(item).not.toHaveProperty("answerModeControl");
+  });
+
   it("reports a classified failure with the task and its phase, mapped to the control plane's code", async () => {
     const bindings = resolved();
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -2048,6 +2194,31 @@ describe("mapping to the control plane", () => {
     expect(controlPlaneFailureCode("app_contract_unverified")).toBe("contract_unverified");
     expect(controlPlaneFailureCode("recording_failed")).toBe("collection_timeout");
     expect(controlPlaneFailureCode("challenge_required")).toBe("challenge_required");
+    expect(controlPlaneFailureCode("answer_mode_unconfirmed")).toBe("answer_mode_unconfirmed");
+  });
+  it("submits the confirmed answer mode of a record, and none where none was confirmed", () => {
+    const context = {
+      nodeId: NODE,
+      taskId: randomUUID(),
+      leaseVersion: 1,
+      revision: "r",
+      now: new Date(),
+    };
+    const record = recordFixture({ citations: [], citationsStatus: "absent" });
+    expect(resultSubmission(record, context)).not.toHaveProperty("confirmedAnswerMode");
+    for (const requested of ["fast", "deep"] as const) {
+      const body = resultSubmission(
+        { ...record, answerMode: { requested, confirmed: true } },
+        context,
+      );
+      expect(body.confirmedAnswerMode).toBe(requested);
+      expect(appResultSubmissionSchema.safeParse(body).success).toBe(true);
+      // The observed state of the finished screen is passed on as it was, not derived from it.
+      expect(body.searchState?.deepThinking).toBe("unknown");
+    }
+    expect(
+      resultSubmission({ ...record, answerMode: { requested: "deep", confirmed: false } }, context),
+    ).not.toHaveProperty("confirmedAnswerMode");
   });
   it.each([
     { queries: null, availability: "unknown" },

@@ -192,6 +192,7 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <param name="request">检索问题、范围和过滤器。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("sites/{siteId:guid}/knowledge/search"), ProducesResponseType<KnowledgeSearchResponse>(200)]
+    [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
     public Task<IActionResult> Search(Guid siteId, [FromBody] KnowledgeSearchRequest request, CancellationToken cancellationToken)
         => Execute(async () => Ok(await retrieval.SearchAsync(Tenant(), siteId, request, cancellationToken)));
 
@@ -281,11 +282,10 @@ public sealed class KnowledgeController(IKnowledgeStore store, IKnowledgeRetriev
     /// <summary>写操作使用的租户解析：已登录的 viewer 成员拒绝写入；开发环境的匿名 X-Tenant-Id 兼容桥保持不变。</summary>
     private Guid WriterTenant()
     {
-        var tenant = Tenant();
-        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships.FirstOrDefault(item => item.TenantId == tenant);
-        if (membership?.Role.Equals("viewer", StringComparison.OrdinalIgnoreCase) == true)
+        var access = tenantContext.RequireAccess(HttpContext);
+        if (access.IsViewer)
             throw new CollectorStoreException("KNOWLEDGE_FORBIDDEN", "当前角色无权修改知识库资料。", 403);
-        return tenant;
+        return access.TenantId;
     }
     private static object NotFoundBody() => new { error = new { code = "RESOURCE_NOT_FOUND", message = "资料不存在。" } };
     private static string SafeDownloadName(string fileName) => fileName.Replace('"', '_').Replace('\r', '_').Replace('\n', '_');

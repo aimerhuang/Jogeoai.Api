@@ -24,7 +24,7 @@ public sealed record AppPlatformEstimate(string Engine, long WeeklyCapacity, lon
 /// <param name="Targets">草稿中已启用的 App 单元格数。</param>
 /// <param name="WeeklyChecks">App 渠道每周检测次数：通过检查的提问数 × 单元格频率的每周次数（按配置的全部需求计算，不受平台容量限制）。
 /// 容量不足时排不到的部分见 Platforms 的 ExpectedUncollected。</param>
-/// <param name="WeeklyCredits">App 渠道每周积分：WeeklyChecks × 单价。App 按实际采到的检测扣费，排不到或未采到的检测释放预占，实际扣费可能低于此值。</param>
+/// <param name="WeeklyCredits">App 渠道每周积分：每个单元格的每周检测次数 × 该单元格的单价（快速回答 10，开启深度思考 15）。App 按实际采到的检测扣费，排不到或未采到的检测释放预占，实际扣费可能低于此值。</param>
 /// <param name="ExcludedPrompts">不进入 App 渠道的启用提问（只数平台范围包含至少一个草稿 App 单元格的提问），按原因码汇总，按原因码排序；没有时为空列表。</param>
 /// <param name="Platforms">草稿中每个已启用 App 单元格所在平台的容量，按目录顺序排列。</param>
 /// <param name="FirstResultAt">预计首次结果时间（UTC）：草稿 App 单元格里预计排得到检测的那些，按各自频率下一个到期的 App 时隙

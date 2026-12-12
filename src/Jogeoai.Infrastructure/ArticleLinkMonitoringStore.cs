@@ -40,12 +40,16 @@ public sealed class ArticleLinkMonitoringStore(
     public async Task<IReadOnlyList<(Guid TenantId, Guid SiteId)>> ListSitesAsync(CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
+        // 只取状态为 active 且未删除的租户：冻结期间不做引用发现，恢复后从水位继续。
         var rows = await RowsAsync(connection, null, """
-            SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(id) FROM sites
-            WHERE status='active' AND tenant_id<>UUID_TO_BIN(@freeCheckTenant) AND tenant_id<>UUID_TO_BIN(@verificationTenant)
-            ORDER BY created_at, id;
+            SELECT BIN_TO_UUID(s.tenant_id), BIN_TO_UUID(s.id) FROM sites s
+            JOIN tenants t ON t.id=s.tenant_id AND t.status='active' AND t.deleted_at IS NULL
+            WHERE s.status='active' AND s.tenant_id<>UUID_TO_BIN(@freeCheckTenant) AND s.tenant_id<>UUID_TO_BIN(@verificationTenant)
+              AND s.tenant_id<>UUID_TO_BIN(@publicRankingTenant)
+            ORDER BY s.created_at, s.id;
             """, cancellationToken, ("@freeCheckTenant", FreeCheckDefinition.TenantId.ToString()),
-            ("@verificationTenant", CollectorVerificationDefinition.TenantId.ToString()));
+            ("@verificationTenant", CollectorVerificationDefinition.TenantId.ToString()),
+            ("@publicRankingTenant", PublicRankingDefinition.TenantId.ToString()));
         return rows.Select(row => (Guid.Parse(row[0]), Guid.Parse(row[1]))).ToArray();
     }
 
@@ -185,9 +189,11 @@ public sealed class ArticleLinkMonitoringStore(
     public async Task<int> OpenRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
+        // 只为状态为 active 且未删除的租户开轮（开轮会预留积分）；冻结期间不开新轮，已开的轮次仍由 SettleRoundsAsync 结算。
         var sites = await RowsAsync(connection, null, $"""
             SELECT BIN_TO_UUID(s.tenant_id), BIN_TO_UUID(s.id), COALESCE(b.time_zone,'UTC')
             FROM sites s
+            JOIN tenants t ON t.id=s.tenant_id AND t.status='active' AND t.deleted_at IS NULL
             LEFT JOIN site_brand_settings b ON b.site_id=s.id AND b.tenant_id=s.tenant_id
             WHERE s.status='active' AND (@site IS NULL OR s.id=UUID_TO_BIN(@site)) AND EXISTS (
                 SELECT 1 FROM content_publication_links p

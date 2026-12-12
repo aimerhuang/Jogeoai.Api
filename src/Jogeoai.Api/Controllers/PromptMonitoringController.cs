@@ -9,8 +9,9 @@ public sealed class PromptMonitoringController(IPromptMonitoringService monitori
     public Task<ActionResult<PromptMonitoringView>> Start(Guid siteId, CancellationToken cancellationToken)
         => Monitoring(siteId, true, cancellationToken);
 
-    /// <summary>查询真实监控进度和下次执行时间。</summary>
+    /// <summary>查询真实监控进度和下次执行时间。系统管理员的只读视角下只读出已保存的计划与进度（不对账、不建计划、不插入时隙），计费信息为空。</summary>
     [HttpGet, ProducesResponseType<PromptMonitoringView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<ActionResult<PromptMonitoringView>> Get(Guid siteId, CancellationToken cancellationToken)
         => Monitoring(siteId, false, cancellationToken);
 
@@ -23,30 +24,32 @@ public sealed class PromptMonitoringController(IPromptMonitoringService monitori
     /// <param name="request">新增问题数与平台范围。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("estimate"), ProducesResponseType<PromptMonitoringEstimateView>(200)]
+    [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
     public async Task<ActionResult<PromptMonitoringEstimateView>> Estimate(Guid siteId, [FromBody] PromptMonitoringEstimateRequest request,
         CancellationToken cancellationToken) => await Query(() =>
     {
-        var tenantId = tenants.Resolve(HttpContext);
+        var access = tenants.RequireAccess(HttpContext);
         // Same write boundary as ManagementController.TenantForWrite: viewers cannot create prompts, nor see the shared balance.
-        if (IsViewer(tenantId)) throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改提问。", 403);
-        return monitoring.EstimateAsync(tenantId, siteId, request, cancellationToken);
+        if (access.IsViewer) throw new CollectorStoreException("CONTENT_FORBIDDEN", "当前角色无权修改提问。", 403);
+        return monitoring.EstimateAsync(access.TenantId, siteId, request, cancellationToken);
     });
 
     private async Task<ActionResult<PromptMonitoringView>> Monitoring(Guid siteId, bool start, CancellationToken ct) => await Query(async () =>
     {
-        var tenantId = tenants.Resolve(HttpContext);
-        var viewer = IsViewer(tenantId);
+        var access = tenants.RequireAccess(HttpContext);
+        var viewer = access.IsViewer;
         // Viewers may read monitoring state but must not create a plan or
         // trigger the first billable run through the shared POST lifecycle.
-        var result = start && !viewer ? await monitoring.EnsureAsync(tenantId, siteId, ct) : await monitoring.GetAsync(tenantId, siteId, ct);
+        // The administrator's read-only view (F4.1) never reconciles: no selection update, no App plan, no instant slot —
+        // even if the POST got past the entry layer. Ordinary viewers keep the existing lazy reconcile on GET.
+        var result = access.IsAdminView
+            ? await monitoring.ReadAsync(access.TenantId, siteId, ct)
+            : start && !viewer
+                ? await monitoring.EnsureAsync(access.TenantId, siteId, ct) : await monitoring.GetAsync(access.TenantId, siteId, ct);
         // Prompt monitoring remains readable to viewers, but the shared
         // team balance and credit settlement details follow the same
         // visibility boundary as /credits. Do not turn the redaction into
         // a zero value because zero is a meaningful balance.
         return viewer ? result with { Billing = null } : result;
     });
-
-    private bool IsViewer(Guid tenantId) => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-        .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active")?.Role
-        .Equals("viewer", StringComparison.OrdinalIgnoreCase) == true;
 }

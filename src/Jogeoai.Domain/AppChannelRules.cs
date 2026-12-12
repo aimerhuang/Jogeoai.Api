@@ -122,13 +122,21 @@ public static class AppFailureRules
         AppFailureCode.ContractUnverified => AppBindingStopReason.ContractUnverified,
         AppFailureCode.VersionMismatch => AppBindingStopReason.VersionMismatch,
         AppFailureCode.DeviceOffline => AppBindingStopReason.DeviceOffline,
-        AppFailureCode.RateLimited or AppFailureCode.AppCrashed or AppFailureCode.CollectionTimeout => null,
+        AppFailureCode.RateLimited or AppFailureCode.AppCrashed or AppFailureCode.CollectionTimeout or AppFailureCode.AnswerModeUnconfirmed => null,
         _ => throw new ArgumentOutOfRangeException(nameof(code), code, null),
     };
 
     /// <summary>
+    /// 该失败码是否只能在发题前（pre_send）上报：没能确认回答模式（<see cref="AppFailureCode.AnswerModeUnconfirmed"/>）时采集端不发题，
+    /// 其他阶段的同一失败码按请求不合法拒绝（400 INVALID_FAILURE）。
+    /// </summary>
+    /// <param name="code">失败码。</param>
+    public static bool PreSendOnly(AppFailureCode code) => code == AppFailureCode.AnswerModeUnconfirmed;
+
+    /// <summary>
     /// 该失败是否计入任务的失败次数。绑定级原因（需要登录、需要人工验证、频率受限、App 拒绝模拟器、契约与版本问题、设备离线）不计入：
     /// 任务重新排队、不退避，等待其他绑定或该绑定恢复，直到截止（总 PRD AC-C11）。App 崩溃、采集超时计入。
+    /// 没能确认回答模式说的是这台设备上 App 的状态，不是任务本身，不计入。
     /// </summary>
     /// <param name="code">失败码。</param>
     public static bool CountsTowardTaskFailures(AppFailureCode code) => code switch
@@ -136,7 +144,7 @@ public static class AppFailureRules
         AppFailureCode.AppCrashed or AppFailureCode.CollectionTimeout => true,
         AppFailureCode.LoginRequired or AppFailureCode.ChallengeRequired or AppFailureCode.RateLimited
             or AppFailureCode.EmulatorRejected or AppFailureCode.ContractChanged or AppFailureCode.ContractUnverified
-            or AppFailureCode.VersionMismatch or AppFailureCode.DeviceOffline => false,
+            or AppFailureCode.VersionMismatch or AppFailureCode.DeviceOffline or AppFailureCode.AnswerModeUnconfirmed => false,
         _ => throw new ArgumentOutOfRangeException(nameof(code), code, null),
     };
 }

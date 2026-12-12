@@ -281,7 +281,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                     reader.GetString(7), Utc(reader.GetDateTime(8)), reader.GetString(9)) : null;
             }
             if (due is null) return materialized;
-            if (!await IsSiteActiveAsync(connection, tx, due.TenantId, due.SiteId, cancellationToken))
+            // Three states (tenant freeze, design 6.1): an active brand of an active tenant is planned as before; a frozen
+            // tenant leaves one skipped slot per due nominal time and the plan stays enabled, so it resumes by itself after the
+            // tenant is restored; anything else (archived brand, disabled or deleted tenant) still disables the plan for good.
+            var gate = await ReadSiteGateAsync(connection, tx, due.TenantId, due.SiteId, cancellationToken);
+            if (gate == SiteGate.Inactive)
             {
                 await using var disable = Command(connection, tx,
                     "UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL, version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);");
@@ -301,7 +305,15 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             var planSelection = due.SelectionJson;
             string? skip = null;
             string? slotMessage = null;
-            if (PromptMonitoringIdentity.SlotKind(due.Name) is { } kind)
+            // A frozen tenant's slot is never planned: no selection is computed, the plan snapshot and version stay as they are
+            // (slotSelection / planSelection keep the stored snapshot), and only next_slot_at moves on below.
+            var frozen = gate == SiteGate.TenantFrozen;
+            if (frozen)
+            {
+                skip = TenantFreeze.Code;
+                slotMessage = TenantFreeze.SlotMessage;
+            }
+            if (!frozen && PromptMonitoringIdentity.SlotKind(due.Name) is { } kind)
             {
                 var previous = ReadSelection(due.SelectionJson);
                 // A night slot follows the main plan's membership (legacy activation keys) and sample count.
@@ -353,7 +365,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             }
             // App plan or App evening plan slot (design 4.1): planned by its own rules and never by the main / night branch
             // above. A skipped slot is final; a due slot stays pending for ProcessSlotAsync, which never builds an API run for it.
-            if (PromptMonitoringIdentity.AppSlotKind(due.Name) is { } appKind)
+            if (!frozen && PromptMonitoringIdentity.AppSlotKind(due.Name) is { } appKind)
             {
                 (slotSelection, skip, unmatchedPrompts) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
                     AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken, appKind);
@@ -544,13 +556,25 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             bool created;
             try
             {
-                var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx,
-                    new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
-                        requeueCancelled && PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCycleRules.IsInstantSlotKey(keyPart)),
-                    AppOpen(tenantId),
-                    enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
-                await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
-                created = cycle.RunId is not null;
+                // Tenant freeze (design 6.3): the App cycle run is created in this transaction and never goes through
+                // CloroVisibilityStore.CreateRunAsync, so the tenant is read here. A shared lock is enough: the freeze takes the
+                // row exclusively, so either it committed first and this slot is skipped, or it waits for this slot. It is the
+                // last row lock of the slot transaction, where inserting the run already takes the tenant row through its foreign key.
+                if (await IsTenantFrozenForSlotAsync(connection, tx, tenantId, cancellationToken))
+                {
+                    await FinishAsync("skipped", null, TenantFreeze.Code, TenantFreeze.SlotMessage);
+                    created = false;
+                }
+                else
+                {
+                    var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx,
+                        new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
+                            requeueCancelled && PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCycleRules.IsInstantSlotKey(keyPart)),
+                        AppOpen(tenantId),
+                        enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
+                    await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
+                    created = cycle.RunId is not null;
+                }
             }
             finally
             {
@@ -652,10 +676,13 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 SlotRemovalCounts.Between(selection, preflight.Selection), DroppedProviders(selection, preflight.Selection));
             return true;
         }
-        catch (CollectorStoreException exception) when (exception.StatusCode is 400 or 402 or 404 or 409)
+        catch (CollectorStoreException exception) when (exception.StatusCode is 400 or 402 or 404 or 409
+            || exception.Code == TenantFreeze.Code)
         {
             // The recorded skip is terminal. Returning normally lets the worker clear any earlier retry state.
-            await FinishAsync("skipped", null, exception.Code, exception.Message);
+            // A frozen tenant (403 from CreateRunAsync, which reserved nothing) keeps the slot wording, not the write-rejection one.
+            await FinishAsync("skipped", null, exception.Code,
+                exception.Code == TenantFreeze.Code ? TenantFreeze.SlotMessage : exception.Message);
             return false;
         }
         finally
@@ -888,7 +915,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
     {
         var level = status != "skipped" || code is AutomaticMonitoringSelection.NotDueCode
             or AutomaticMonitoringSelection.AlreadyCollectedCode or "MONITORING_ACTIVATION_PENDING"
-            or "INITIAL_RUN_ALREADY_EXECUTED" or "SCHEDULE_DISABLED" ? LogLevel.Information : LogLevel.Warning;
+            or "INITIAL_RUN_ALREADY_EXECUTED" or "SCHEDULE_DISABLED" or TenantFreeze.Code ? LogLevel.Information : LogLevel.Warning;
         log?.Log(level, "采集时隙 {SlotId} {LocalSlotKey}，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleId} {ScheduleName}，状态 {Status} 原因 {ReasonCode}，剔除目标 {RemovedTargets} 提问 {RemovedPrompts} 检测 {RemovedChecks}，Provider {Providers}",
             slot.Id, slot.LocalKey, slot.TenantId, slot.SiteId, slot.PlanId, slot.PlanName, status, code,
             removed.Targets, removed.Prompts, removed.Checks, providers);
@@ -1115,9 +1142,11 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         return keys.All(found.Contains);
     }
 
+    // Read gate (plan list, selection ownership): a frozen tenant stays readable. The write paths that reach this through
+    // EnsureSelectionOwnerAsync have already taken LockActiveSiteAsync, which accepts an active tenant only.
     private static async Task EnsureSiteAsync(MySqlConnection connection, MySqlTransaction? tx, Guid tenantId, Guid siteId, CancellationToken ct)
     {
-        if (!await IsSiteActiveAsync(connection, tx, tenantId, siteId, ct))
+        if (!await IsSiteReadableAsync(connection, tx, tenantId, siteId, ct))
             throw new CollectorStoreException("RESOURCE_NOT_FOUND", "租户或站点不存在或未启用。", 404);
     }
 
@@ -1176,13 +1205,34 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         return await sql.ExecuteScalarAsync(ct) is not null;
     }
 
-    private static async Task<bool> IsSiteActiveAsync(MySqlConnection connection, MySqlTransaction? tx,
+    private enum SiteGate { Active, TenantFrozen, Inactive }
+
+    // Materialization only (plain read, no lock): an active brand of an active tenant continues; an active brand of a frozen
+    // tenant gets a skipped TENANT_FROZEN slot and keeps its plan; anything else (archived or missing brand, any other tenant
+    // status, deleted tenant) disables the plan for good, as before the tenant freeze. Reads use IsSiteReadableAsync instead.
+    private static async Task<SiteGate> ReadSiteGateAsync(MySqlConnection connection, MySqlTransaction? tx,
+        Guid tenantId, Guid siteId, CancellationToken ct)
+    {
+        await using var sql = Command(connection, tx, """
+            SELECT t.status FROM sites s JOIN tenants t ON t.id=s.tenant_id
+            WHERE s.id=UUID_TO_BIN(@site) AND s.tenant_id=UUID_TO_BIN(@tenant)
+              AND s.status='active' AND t.deleted_at IS NULL LIMIT 1;
+            """);
+        sql.Parameters.AddWithValue("@site", siteId.ToString());
+        sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        var status = (string?)await sql.ExecuteScalarAsync(ct);
+        if (string.Equals(status, TenantStatuses.Active, StringComparison.Ordinal)) return SiteGate.Active;
+        return TenantStatuses.IsFrozen(status) ? SiteGate.TenantFrozen : SiteGate.Inactive;
+    }
+
+    // Read paths: an active brand whose tenant is active or frozen (a frozen tenant keeps every read).
+    private static async Task<bool> IsSiteReadableAsync(MySqlConnection connection, MySqlTransaction? tx,
         Guid tenantId, Guid siteId, CancellationToken ct)
     {
         await using var sql = Command(connection, tx, """
             SELECT 1 FROM sites s JOIN tenants t ON t.id=s.tenant_id
             WHERE s.id=UUID_TO_BIN(@site) AND s.tenant_id=UUID_TO_BIN(@tenant)
-              AND s.status='active' AND t.status='active' AND t.deleted_at IS NULL LIMIT 1;
+              AND s.status='active' AND t.status IN ('active','frozen') AND t.deleted_at IS NULL LIMIT 1;
             """);
         sql.Parameters.AddWithValue("@site", siteId.ToString());
         sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -1196,6 +1246,17 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             "SELECT status FROM sites WHERE id=UUID_TO_BIN(@site) FOR SHARE;");
         sql.Parameters.AddWithValue("@site", siteId.ToString());
         return string.Equals((string?)await sql.ExecuteScalarAsync(ct), "active", StringComparison.Ordinal);
+    }
+
+    // App slot only: shared lock on the tenant row, taken after the site, slot and schedule locks of the slot transaction.
+    // Only 'frozen' answers true; any other status (and a missing row) keeps the slot on its existing path.
+    private static async Task<bool> IsTenantFrozenForSlotAsync(MySqlConnection connection, MySqlTransaction tx,
+        Guid tenantId, CancellationToken ct)
+    {
+        await using var sql = Command(connection, tx,
+            "SELECT status FROM tenants WHERE id=UUID_TO_BIN(@tenant) FOR SHARE;");
+        sql.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        return TenantStatuses.IsFrozen((string?)await sql.ExecuteScalarAsync(ct));
     }
 
     private static CollectionScheduleView ReadView(MySqlDataReader reader, Guid siteId) => new(

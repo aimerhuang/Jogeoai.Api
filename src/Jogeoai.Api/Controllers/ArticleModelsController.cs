@@ -9,6 +9,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="store">文章模型存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/article-models")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class ArticleModelsController(IArticleModelStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>按优先级（数字越小越先调用，同值按创建时间）列出全部文章写作模型，不含 API Key。</summary>

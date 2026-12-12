@@ -160,8 +160,13 @@ public sealed record AppNodeCredential(string NodeId, string Token);
 /// <param name="InstalledAppVersion">设备上已装的 App 版本，最多 64 个字符。</param>
 /// <param name="AndroidVersion">Android 版本，最多 32 个字符。</param>
 /// <param name="Health">ok，或除 disabled_by_operator 之外的停止原因。</param>
+/// <param name="AnswerModeControl">
+/// 该设备上该平台的界面契约是否声明了回答模式切换（快速 / 深度思考），可省略；采集端只在为 true 时发送，省略或 null 按 false 处理。
+/// 每次上报都以本次取值为准（之后一次不带它的上报会把能力置回 false）。只有能力为 true 的绑定才会在平台开关已打开的平台上领到带
+/// answerMode 的任务（迁移 075；未迁移时忽略）。
+/// </param>
 public sealed record AppBindingReport(string? DeviceId, string? PlatformCode, string? AccountLabel, string? AppPackage,
-    string? ReviewedAppVersion, string? InstalledAppVersion, string? AndroidVersion, string? Health);
+    string? ReviewedAppVersion, string? InstalledAppVersion, string? AndroidVersion, string? Health, bool? AnswerModeControl = null);
 
 /// <summary>一个节点的绑定上报。</summary>
 /// <param name="NodeId">令牌对应的节点。</param>
@@ -229,9 +234,14 @@ public sealed record AppLeaseCommand(string NodeId, Guid BindingId, int LeaseSec
 /// <param name="LeaseVersion">租约版本。</param>
 /// <param name="LeaseExpiresAt">租约截止时间。</param>
 /// <param name="BindingId">持有租约的绑定。</param>
+/// <param name="AnswerMode">
+/// 任务要求的回答模式（collector_tasks.required_answer_mode，迁移 075）：fast 或 deep 时采集端必须在发题前把 App 切到该模式并在界面上确认；
+/// 为空时不控制模式（平台开关为 0 的快速任务、迁移 075 之前的全部任务）。
+/// </param>
 public sealed record AppLeasedTask(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid SiteId, string PlatformCode,
     string PlatformEntryCode, Guid PromptId, string QuestionText, string Region, string Language, string Channel,
-    int PromptRuleVersion, DateTimeOffset DeadlineAt, int LeaseVersion, DateTimeOffset LeaseExpiresAt, Guid BindingId);
+    int PromptRuleVersion, DateTimeOffset DeadlineAt, int LeaseVersion, DateTimeOffset LeaseExpiresAt, Guid BindingId,
+    AnswerMode? AnswerMode = null);
 
 /// <summary>领取结果：领到任务时只有 <paramref name="Task"/>；没有领到时给出原因和建议的重试间隔。</summary>
 /// <param name="Task">领到的任务；没有时为空。</param>

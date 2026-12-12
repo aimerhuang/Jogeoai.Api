@@ -183,10 +183,12 @@ describe("record schema", () => {
     // Optional: the reason a record's evidence is unusable, and how the sources of a collected
     // answer were read (absent on failures and on records written before v1.1), list by list
     // where the contract declares several source lists; the leased task of a control_plane record;
-    // the screen where a read of links stopped because its list did not move.
+    // the screen where a read of links stopped because its list did not move; the answer mode a
+    // leased task named.
     expect(Object.keys(appRecordSchema.shape).sort()).toEqual(
       [
         ...fields,
+        "answerMode",
         "evidenceIssue",
         "citationsStatus",
         "citationsPartial",
@@ -324,10 +326,41 @@ describe("record schema", () => {
     ] satisfies Partial<AppRecord>[])
       expect(appRecordSchema.safeParse({ ...preSend, ...overrides }).success).toBe(false);
     expect(appRecordSchema.safeParse({ ...postSend, sentAt: null }).success).toBe(false);
+    // Every class but one can end an attempt after the send: an answer mode that was not
+    // confirmed means the question was never sent.
     for (const code of appFailureCodeSchema.options)
       expect(appRecordSchema.safeParse({ ...postSend, failureCode: code }).success, code).toBe(
-        true,
+        code !== "answer_mode_unconfirmed",
       );
+    expect(
+      appRecordSchema.safeParse({ ...preSend, failureCode: "answer_mode_unconfirmed" }).success,
+    ).toBe(true);
+  });
+  it("keeps the answer mode a task named, and never a send in a mode that was not confirmed", () => {
+    const task = { taskId: "0b9c3c5e-c4a1-11f0-9a3b-0242ac120002", leaseVersion: 1 };
+    const leased = recordFixture({ sampleClass: "control_plane", task });
+    const withMode = (answerMode: unknown) =>
+      appRecordSchema.safeParse({ ...leased, answerMode }).success;
+    expect(withMode({ requested: "deep", confirmed: true })).toBe(true);
+    expect(withMode({ requested: "fast", confirmed: true })).toBe(true);
+    // The fixture was sent.
+    expect(withMode({ requested: "deep", confirmed: false })).toBe(false);
+    expect(withMode({ requested: "other", confirmed: true })).toBe(false);
+    expect(withMode({ requested: "deep" })).toBe(false);
+    expect(withMode({ requested: "deep", confirmed: true, marker: "x" })).toBe(false);
+    const unsent = {
+      ...leased,
+      status: "failed",
+      failureCode: "answer_mode_unconfirmed",
+      phase: "pre_send",
+      sentAt: null,
+      completedAt: null,
+      answerText: null,
+      citations: [],
+      searchState: null,
+      answerMode: { requested: "deep", confirmed: false },
+    };
+    expect(appRecordSchema.safeParse(unsent).success).toBe(true);
   });
   it("accepts evidence_incomplete only after a send and without a failure class", () => {
     const incomplete = recordFixture({

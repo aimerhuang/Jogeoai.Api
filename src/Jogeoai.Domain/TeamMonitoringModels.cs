@@ -6,8 +6,11 @@ namespace Jogeoai.Domain;
 /// <param name="AnswerMode">回答模式；省略为该 Provider 的默认模式（见目录 defaultAnswerMode）。不受支持返回 400 ANSWER_MODE_UNSUPPORTED。</param>
 /// <param name="Frequency">采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。取值无效返回 400 FREQUENCY_INVALID；
 /// 迁移 055 未部署时，every_three_days（3天1次），以及 App 单元格 weekly 以外的频率（含省略时的 daily），保存返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
-/// App 单元格（provider=app_collector，engine 为平台代码，answerMode 只能为 fast 或省略）同样接受这五种频率，省略为 daily；
-/// 同步到品牌时固定为 CN / zh-CN，不取品牌的地区。</param>
+/// App 单元格（provider=app_collector，engine 为平台代码）同样接受这五种频率，省略为 daily；同步到品牌时固定为 CN / zh-CN，不取品牌的地区。
+/// App 单元格的 answerMode 省略或为 fast 表示快速回答，deep 表示开启深度思考：每个平台仍只有一个 App 单元格，只有目录中该平台的
+/// supportedAnswerModes 含 deep 时才能新开启，否则返回 400 ANSWER_MODE_UNSUPPORTED（已保存为 deep 的单元格仍被接受，可以取消）；
+/// 迁移 075 未部署时提交 deep 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。同步到跟随品牌时带上回答模式；平台不再开放深度思考期间，
+/// 尚未开启深度思考的品牌按快速回答同步。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record TeamMonitoringCellWrite(string Provider, string Engine, AnswerMode? AnswerMode = null,
     MonitoringFrequency Frequency = MonitoringFrequency.Daily,
@@ -17,7 +20,7 @@ public sealed record TeamMonitoringCellWrite(string Provider, string Engine, Ans
 /// <param name="Provider">API 回答 Provider。</param>
 /// <param name="Engine">模型（引擎）标识。</param>
 /// <param name="DisplayName">模型显示名称（与目录 displayName 相同）。</param>
-/// <param name="AnswerMode">实际回答模式（已按 Provider 默认模式解析，不为空）。</param>
+/// <param name="AnswerMode">实际回答模式（已按 Provider 默认模式解析，不为空）。App 单元格开启了深度思考时为 deep，否则为 fast。</param>
 /// <param name="Frequency">采集频率。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record TeamMonitoringCellView(string Provider, string Engine, string DisplayName, AnswerMode AnswerMode,
@@ -66,7 +69,8 @@ public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, 
 /// <summary>保存团队默认监控配置的请求；保存后在同一事务内同步到所有跟随的启用品牌。</summary>
 /// <param name="ExpectedVersion">当前团队默认配置版本（从未保存过时为 0）；不一致返回 409 CONFIG_VERSION_CONFLICT。</param>
 /// <param name="Cells">新的完整单元格集合，1–20 个：为空返回 400 MONITORING_TARGETS_REQUIRED，超过 20 个返回 400 MONITORING_TOO_LARGE，
-/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 单元格不计入这 20 个（每个平台最多一个 App 单元格）。
+/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 单元格不计入这 20 个（每个平台最多一个 App 单元格，
+/// 同一平台的 fast 与 deep 同时提交也是 DUPLICATE_TARGET）。
 /// 已保存的、属于全系统停用模型的单元格保存时原样保留，也计入这 20 个：合计超过时返回 400 MONITORING_TOO_LARGE，文案说明保留的隐藏单元格数。</param>
 public sealed record TeamMonitoringConfigWrite(uint ExpectedVersion, IReadOnlyList<TeamMonitoringCellWrite> Cells);
 

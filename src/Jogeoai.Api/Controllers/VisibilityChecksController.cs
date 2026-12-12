@@ -10,6 +10,7 @@ public sealed class VisibilityChecksController(ICloroVisibilityStore store, IAna
     /// <param name="snapshotToken">可选的分析快照令牌。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{checkId:guid}"), ProducesResponseType<CloroVisibilityCheckView>(200), ProducesResponseType(400), ProducesResponseType(404)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> Get(Guid checkId, [FromQuery] string? snapshotToken, CancellationToken cancellationToken) => Found(async () =>
     {
         var tenantId = tenantContext.Resolve(HttpContext);

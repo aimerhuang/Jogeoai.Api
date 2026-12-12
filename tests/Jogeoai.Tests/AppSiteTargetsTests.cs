@@ -47,7 +47,7 @@ public sealed partial class AppSiteTargetsTests
             Assert.True(normalized.App);
             Assert.False(normalized.Eligible);
         }
-        // fast is the only mode and folds away; provider, engine, country and locale are canonicalized before the key is computed.
+        // fast is the default mode and folds away; provider, engine, country and locale are canonicalized before the key is computed.
         var loose = ManagementStore.NormalizeTarget(new SiteTargetWrite(" APP_Collector ", " DouBao ", " APP ", "cn", "zh-cn", false,
             AnswerMode.Fast, MonitoringFrequency.Weekly));
         Assert.Equal(new SiteTargetWrite("app_collector", "doubao", "app", "CN", "zh-CN", false, null, MonitoringFrequency.Weekly), loose.Write);
@@ -87,10 +87,10 @@ public sealed partial class AppSiteTargetsTests
         Assert.Equal(("TARGET_NOT_ALLOWED", 400), Code(Rejects(omitted)));
     }
 
-    // Matrix row 2: only fast.
+    // Matrix row 2: fast or deep thinking (AppSiteTargetsTests.Deep.cs); nothing else.
     [Theory]
-    [InlineData(AnswerMode.Deep)]
     [InlineData((AnswerMode)7)]
+    [InlineData((AnswerMode)(-1))]
     public void OtherAnswerModesAreUnsupported(AnswerMode mode)
     {
         var exception = Rejects(App(mode: mode));

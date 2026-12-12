@@ -132,7 +132,7 @@ internal sealed class EditorSqlFixture
         Database = new MySqlDatabase(connection);
         management = new ManagementStore(Database);
         var knowledge = new KnowledgeStore(Database, null!, null!, null!);
-        Store = new ContentStore(Database, management, new CreditStore(Database), DispatchProxy.Create<IResearchStore, StudioProxy>(),
+        Store = new ContentStore(Database, management, new CreditStore(Database, TestAudit.Writer), DispatchProxy.Create<IResearchStore, StudioProxy>(),
             null!, knowledge, knowledge, new ArticleProductResolver(new BrandKnowledgeItemStore(Database), new KnowledgeProductStore(Database, knowledge, management)));
     }
 

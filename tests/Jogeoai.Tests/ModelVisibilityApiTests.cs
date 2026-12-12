@@ -170,6 +170,8 @@ public sealed class ModelVisibilityApiTests
         internal List<string> Calls { get; } = [];
         internal Exception? Failure { get; set; }
         internal (string Engine, bool Enabled, DateTimeOffset? Expected, Guid Actor)? LastSet { get; private set; }
+        internal AdminActor? LastActor { get; private set; }
+        internal string? LastReason { get; private set; }
 
         public Task<ModelVisibilityListView> ListAsync(CancellationToken cancellationToken = default)
         {
@@ -178,12 +180,14 @@ public sealed class ModelVisibilityApiTests
             return Task.FromResult(new ModelVisibilityListView(ModelCatalog.All.Select(m => View(m, true)).ToArray()));
         }
 
-        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-            CancellationToken cancellationToken = default)
+        public Task<ModelVisibilityView> SetAsync(string engine, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+            string? reason, CancellationToken cancellationToken = default)
         {
             Calls.Add(nameof(SetAsync));
             if (Failure is not null) throw Failure;
-            LastSet = (engine, enabled, expectedUpdatedAt, actor);
+            LastActor = actor;
+            LastReason = reason;
+            LastSet = (engine, enabled, expectedUpdatedAt, actor.UserId);
             return Task.FromResult(View(ModelCatalog.TryGet(engine)!, enabled));
         }
 

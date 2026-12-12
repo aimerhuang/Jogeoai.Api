@@ -100,6 +100,8 @@ public sealed partial class ManagementStore
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         // 锁顺序：tenants -> tenant_onboarding -> sites。租户级锁让套餐品牌上限校验与写入串行化（设计 §5.2）。
         var tenant = await LockTenant(connection, transaction, tenantId, cancellationToken);
+        // 冻结的租户不能建品牌：在租户行锁内读取状态，与冻结事务互斥（冻结同样先锁这一行）。
+        if (tenant is not null && TenantStatuses.IsFrozen(tenant[0])) throw TenantFreeze.Error();
         if (tenant is null || tenant[0] != "active") throw Error("RESOURCE_NOT_FOUND", "租户不存在。", 404);
         // 在所有可变前置条件和名额检查之前重放，最后一个可用名额上的网络重试也能成功。
         if (request.SiteId is null && request.CreationRequestId is { } creationRequestId)

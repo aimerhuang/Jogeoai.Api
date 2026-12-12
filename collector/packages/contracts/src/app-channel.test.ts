@@ -193,6 +193,67 @@ describe("App-channel control-plane contract (contract.md §9)", () => {
     expect(invalid({ screenshotSha256: "xyz" })).toBe(false);
     expect(invalid({ idempotencyKey: "short" })).toBe(false);
   });
+  it("carries the answer mode as optional fields that an older peer can leave out", () => {
+    const lease = (answerMode?: unknown) =>
+      appLeaseResponseSchema.safeParse({
+        task: answerMode === undefined ? leasedTask : { ...leasedTask, answerMode },
+        reason: null,
+        retryAfterSeconds: null,
+      });
+    // Absent or null: the mode is not controlled.
+    expect(lease().data?.task?.answerMode).toBeUndefined();
+    expect(lease(null).data?.task?.answerMode).toBeNull();
+    expect(lease("fast").data?.task?.answerMode).toBe("fast");
+    expect(lease("deep").data?.task?.answerMode).toBe("deep");
+    expect(lease("search").success).toBe(false);
+
+    const item = {
+      deviceId: "AI_Apps_4KB",
+      platformCode: "doubao",
+      accountLabel: "doubao-a",
+      appPackage: "com.larus.nova",
+      reviewedAppVersion: "15.7.0",
+      installedAppVersion: null,
+      androidVersion: "15",
+      health: "ok",
+    };
+    const report = (extra: Record<string, unknown>) =>
+      appBindingReportRequestSchema.safeParse({
+        nodeId: "n",
+        collectorBuildRevision: "r",
+        bindings: [{ ...item, ...extra }],
+      });
+    expect(report({}).data?.bindings[0]).toEqual(item);
+    expect(report({ answerModeControl: true }).data?.bindings[0]?.answerModeControl).toBe(true);
+    expect(report({ answerModeControl: false }).success).toBe(true);
+    expect(report({ answerModeControl: "yes" }).success).toBe(false);
+    expect(report({ answerModes: ["deep"] }).success).toBe(false);
+
+    expect(appResultSubmissionSchema.parse(validResult)).not.toHaveProperty("confirmedAnswerMode");
+    const result = (confirmedAnswerMode: unknown) =>
+      appResultSubmissionSchema.safeParse({ ...validResult, confirmedAnswerMode });
+    expect(result("deep").data?.confirmedAnswerMode).toBe("deep");
+    expect(result("fast").data?.confirmedAnswerMode).toBe("fast");
+    expect(result("unknown").success).toBe(false);
+    expect(result(null).success).toBe(false);
+  });
+  it("reports an unconfirmed answer mode only before the send", () => {
+    const body = {
+      nodeId: "n",
+      bindingId: BINDING,
+      failureCode: "answer_mode_unconfirmed",
+      task: { taskId: TASK, leaseVersion: 1 },
+    };
+    const valid = (patch: Record<string, unknown>) =>
+      appFailureRequestSchema.safeParse({ ...body, ...patch }).success;
+    expect(valid({ phase: "pre_send", sendState: "not_sent" })).toBe(true);
+    expect(valid({ phase: "post_send", sendState: "unknown" })).toBe(false);
+    expect(
+      valid({ phase: "post_send", sendState: "sent", sentAt: "2026-11-18T00:00:00.000Z" }),
+    ).toBe(false);
+    // Not a state of a binding: it always belongs to a task.
+    expect(valid({ phase: "probe", task: undefined })).toBe(false);
+  });
   it("estimates sizes like the control plane: bytes plus commas and colons", () => {
     // {"a":"x,y"} is 11 bytes with one colon and one comma.
     expect(estimatedJsonBytes({ a: "x,y" })).toBe(13);

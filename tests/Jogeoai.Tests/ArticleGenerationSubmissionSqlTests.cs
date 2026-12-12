@@ -169,7 +169,7 @@ public sealed class ArticleGenerationSubmissionSqlTests
             var knowledge = new KnowledgeStore(database, null!, null!, null!);
             var research = DispatchProxy.Create<IResearchStore, ProviderStub>();
             Provider = (ProviderStub)research;
-            Store = new ContentStore(database, management, new CreditStore(database), research, null!, knowledge, knowledge,
+            Store = new ContentStore(database, management, new CreditStore(database, TestAudit.Writer), research, null!, knowledge, knowledge,
                 new ArticleProductResolver(new BrandKnowledgeItemStore(database), new KnowledgeProductStore(database, knowledge, management)));
         }
 

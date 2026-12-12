@@ -11,7 +11,8 @@ namespace Jogeoai.Infrastructure;
 /// （事务内直读）把它与 057 模型开关合成一个 <see cref="CollectionExclusion"/>；这里的写入使同一进程缓存失效。
 /// </summary>
 /// <param name="database">业务数据库。</param>
-public sealed class CollectionChannelStore(MySqlDatabase database) : ICollectionChannelStore
+/// <param name="audit">后台审计写入（开关实际变化时在同一事务内追加一条记录，迁移 072）。</param>
+public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWriter audit) : ICollectionChannelStore
 {
     /// <summary>不走缓存，直接读当前已关闭的渠道（可在调用方事务内使用；普通一致性读，不加锁）；未迁移时为空集合。</summary>
     internal static async Task<IReadOnlyList<CollectionChannelSwitch>> ReadDisabledChannelsAsync(MySqlConnection connection,
@@ -42,9 +43,11 @@ public sealed class CollectionChannelStore(MySqlDatabase database) : ICollection
     }
 
     /// <inheritdoc />
-    public async Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-        CancellationToken cancellationToken = default)
+    public async Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+        string? reason, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(actor);
+        var auditReason = AdminAuditReason.NormalizeOptional(reason);
         if (!CollectionChannelRules.TryParseSwitchable(channel, out var parsed))
             throw new CollectorStoreException(CollectionChannelRules.ChannelNotFoundCode, "采集渠道不存在。", 404);
         var code = CollectionChannelRules.Code(parsed);
@@ -79,9 +82,15 @@ public sealed class CollectionChannelStore(MySqlDatabase database) : ICollection
                     """, connection, transaction);
                 write.Parameters.AddWithValue("@channel", code);
                 write.Parameters.AddWithValue("@enabled", enabled);
-                write.Parameters.AddWithValue("@actor", actor.ToString());
+                write.Parameters.AddWithValue("@actor", actor.UserId.ToString());
                 await write.ExecuteNonQueryAsync(cancellationToken);
             }
+            // A missing row means enabled: submitting the effective current value is not a change and is not audited.
+            var effective = current ?? true;
+            if (effective != enabled)
+                await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.CollectionChannelSet,
+                    AdminAuditTargetTypes.FeatureFlag, code, null, auditReason, new FeatureFlagAuditSummary(effective),
+                    new FeatureFlagAuditSummary(enabled)), cancellationToken);
             await transaction.CommitAsync(cancellationToken);
         }
         // Shared process cache with the model switches (one exclusion read for every reader of this process).

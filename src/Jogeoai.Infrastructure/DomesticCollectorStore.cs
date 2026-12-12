@@ -56,9 +56,12 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
         // Serialize tenant-scoped idempotency across domestic and Cloro Run
         // creators. Without the tenant lock, concurrent providers could both
         // miss the existing key and surface a raw duplicate-key error.
-        await QuerySingleAsync(connection, transaction,
-            "SELECT id FROM tenants WHERE id = UUID_TO_BIN(@tenant_id) FOR UPDATE;",
+        var tenant = await QuerySingleAsync(connection, transaction,
+            "SELECT status FROM tenants WHERE id = UUID_TO_BIN(@tenant_id) FOR UPDATE;",
             cancellationToken, ("@tenant_id", command.TenantId.ToString()));
+        // A frozen tenant creates no run, read under the tenant lock the freeze itself takes (same rule as
+        // CloroVisibilityStore.CreateRunAsync). Any other status, or a missing row, is not checked here, as before.
+        if (tenant is not null && TenantStatuses.IsFrozen(tenant[0])) throw TenantFreeze.Error();
 
         // Any registered API answer provider (cloro, doubao_api, deepseek_api) owns its run through CloroVisibilityStore;
         // only runs without such engines belong to the domestic collector.

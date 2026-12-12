@@ -29,7 +29,9 @@ public sealed partial class ManagementStore
     /// 团队单元格的纯函数校验（与品牌目标保存同一套 Provider / 引擎 / 回答模式 / 频率规则）：为空 400 MONITORING_TARGETS_REQUIRED；
     /// 超过 20 个 400 MONITORING_TOO_LARGE（<paramref name="enforceMonitoringLimit"/> 为 false 时不检查，用于影响预估）；
     /// 非可监控 Provider 或引擎不属于 Provider 400 TARGET_NOT_ALLOWED；同一 provider + engine + 模式重复 400 DUPLICATE_TARGET。
-    /// App 单元格（app_collector，fast，五种频率任一）不计入 20 个与 30 个的上限，另有上限：App 平台数。
+    /// App 单元格（app_collector，五种频率任一）不计入 20 个与 30 个的上限，另有上限：App 平台数。App 单元格的回答模式是它的属性
+    /// （fast 或 deep，deep 表示开启深度思考），每个平台仍然只能有一个 App 单元格：同一平台的 fast 与 deep 同时提交是 DUPLICATE_TARGET。
+    /// 平台是否开放深度思考需要目录，见 <see cref="EnsureAppDeepAllowed"/>。
     /// </summary>
     internal static NormalizedTeamCell[] ValidateTeamCells(IReadOnlyList<TeamMonitoringCellWrite>? cells, bool enforceMonitoringLimit = true)
     {
@@ -48,10 +50,12 @@ public sealed partial class ManagementStore
             if (cell is null) throw Error("INVALID_TARGETS", "单元格不能为空。", 400);
             if (MonitoringProviders.IsApp(cell.Provider))
             {
-                // An App cell is the App target on its fixed surface (CN / zh-CN / app): fast only, any of the five frequencies.
+                // An App cell is the App target on its fixed surface (CN / zh-CN / app): any of the five frequencies, fast
+                // (stored as the empty default) or deep thinking (stored as "deep").
                 var app = NormalizeTarget(new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode,
                     AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency, cell.Device));
-                result.Add(new(app.Write.Provider, app.Write.Engine, null, AppChannelDefinition.DefaultAnswerMode, app.Write.Frequency));
+                result.Add(new(app.Write.Provider, app.Write.Engine, app.StoredMode,
+                    app.Write.AnswerMode ?? AppChannelDefinition.DefaultAnswerMode, app.Write.Frequency));
                 continue;
             }
             var definition = AnswerProviderDefinition.TryGet(cell.Provider)
@@ -62,8 +66,9 @@ public sealed partial class ManagementStore
             result.Add(new(normalized.Write.Provider, normalized.Write.Engine, normalized.StoredMode,
                 AnswerModeSchema.ParseStored(normalized.StoredMode) ?? definition.DefaultAnswerMode, normalized.Write.Frequency, normalized.Write.Device));
         }
-        if (result.Select(c => (c.Provider, c.Engine, c.StoredMode, c.Device)).Distinct().Count() != result.Count)
-            throw Error("DUPLICATE_TARGET", "同一模型、设备和回答模式不可重复。", 400);
+        // One App cell per platform: its mode is an attribute of the cell, so fast and deep of one platform are the same cell.
+        if (result.Select(c => (c.Provider, c.Engine, MonitoringProviders.IsApp(c.Provider) ? null : c.StoredMode, c.Device)).Distinct().Count() != result.Count)
+            throw Error("DUPLICATE_TARGET", "同一模型、设备和回答模式不可重复（App 每个平台只能有一个单元格）。", 400);
         return result.ToArray();
     }
 
@@ -73,9 +78,13 @@ public sealed partial class ManagementStore
     /// （豆包、DeepSeek、PackyAPI）始终取其固定地区。结果全部启用，按单元格顺序排列。
     /// App 单元格固定为 CN / zh-CN / app，不取品牌的地区和语言；目录里该平台的 App 入口已不可用时跳过该单元格，
     /// 除非品牌已经启用了它（<paramref name="enabledAppEngines"/>，design 3.4：已启用的目标保留）。
+    /// App 单元格带着自己的回答模式下发。深度的单元格遇到目录里未开放深度思考的平台（单元格保存之后平台开关被关闭）时，
+    /// 只有已经启用且为深度的品牌（<paramref name="deepAppEngines"/>）保持深度，其他品牌按快速回答下发：
+    /// 与品牌保存同一条规则——未开放的平台从不新开启深度，已经是深度的保留。
     /// </summary>
     internal static SiteTargetWrite[] MaterializeCells(IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<ExistingTargetRow> existing,
-        string brandLocale, IReadOnlyList<CollectionTargetView>? catalog, IReadOnlySet<string>? enabledAppEngines = null)
+        string brandLocale, IReadOnlyList<CollectionTargetView>? catalog, IReadOnlySet<string>? enabledAppEngines = null,
+        IReadOnlySet<string>? deepAppEngines = null)
     {
         var result = new SiteTargetWrite[cells.Count];
         var skipped = false;
@@ -86,15 +95,20 @@ public sealed partial class ManagementStore
             {
                 // A platform whose App entry became unavailable after the default was saved is not handed to brands that do
                 // not have it yet (unavailable platforms are never newly enabled). A brand that already has it enabled keeps it.
-                if (catalog?.FirstOrDefault(c => MonitoringProviders.IsApp(c.Provider) && c.Engine == cell.Engine)
-                    is { Availability: not "available" } && enabledAppEngines?.Contains(cell.Engine) != true)
+                var appRow = catalog?.FirstOrDefault(c => MonitoringProviders.IsApp(c.Provider) && c.Engine == cell.Engine);
+                if (appRow is { Availability: not "available" } && enabledAppEngines?.Contains(cell.Engine) != true)
                 {
                     skipped = true;
                     continue;
                 }
+                // Deep thinking is never newly switched on for a brand on a platform that does not offer it (any more): such a
+                // brand gets the platform as fast. A brand whose target is already deep keeps it.
+                var mode = cell.Mode == AnswerMode.Deep && appRow is not null
+                    && appRow.SupportedAnswerModes?.Contains(AnswerMode.Deep) != true && deepAppEngines?.Contains(cell.Engine) != true
+                    ? AppChannelDefinition.DefaultAnswerMode : cell.Mode;
                 // App cells never take the brand's region or locale: the App surface is fixed.
                 result[i] = new SiteTargetWrite(cell.Provider, cell.Engine, AppChannelDefinition.CaptureMode,
-                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.Mode, cell.Frequency, cell.Device);
+                    AppChannelDefinition.Country, AppChannelDefinition.Locale, true, mode, cell.Frequency, cell.Device);
                 continue;
             }
             var definition = AnswerProviderDefinition.TryGet(cell.Provider)!;
@@ -161,10 +175,14 @@ public sealed partial class ManagementStore
     // A stored cell or target row as a normalized cell; null for a provider that is no longer registered.
     private static NormalizedTeamCell? StoredCell(string provider, string engine, string? storedMode, string frequency, string? device)
     {
-        // App cells and App target rows have no stored mode (fast only); an unreadable frequency reads as weekly (historical rows).
+        // App cells and App target rows store no mode for fast and "deep" for deep thinking; an unreadable frequency reads as
+        // weekly (historical rows).
         if (MonitoringProviders.IsApp(provider))
-            return new(provider, engine, null, AppChannelDefinition.DefaultAnswerMode,
+        {
+            var deep = storedMode == AnswerModeRules.Deep;
+            return new(provider, engine, deep ? AnswerModeRules.Deep : null, deep ? AnswerMode.Deep : AppChannelDefinition.DefaultAnswerMode,
                 MonitoringFrequencyRules.TryParse(frequency, out var appFrequency) ? appFrequency : AppChannelDefinition.DefaultFrequency);
+        }
         if (AnswerProviderDefinition.TryGet(provider) is not { } definition) return null;
         var stored = string.IsNullOrEmpty(storedMode) ? null : storedMode;
         return new(provider, engine, stored, AnswerModeSchema.ParseStored(stored) ?? definition.DefaultAnswerMode,
@@ -275,6 +293,31 @@ public sealed partial class ManagementStore
             .Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
     }
 
+    // The deep App cells of a request or of a default, as (platform, enabled) pairs for the deep-thinking checks.
+    private static (string Engine, bool Enabled)[] DeepAppCells(IEnumerable<NormalizedTeamCell> cells)
+        => cells.Where(c => MonitoringProviders.IsApp(c.Provider) && c.Mode == AnswerMode.Deep).Select(c => (c.Engine, true)).ToArray();
+
+    // Deep thinking on the App cells of a team default (PUT and estimate; after EnsureInCatalog): 503 before 075, 400 for a
+    // cell that newly switches it on for a platform that does not offer it. A deep cell already in the saved default is kept.
+    // Requests without a deep App cell read nothing here.
+    private Task EnsureTeamDeepAllowedAsync(Guid tenantId, IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog,
+        CancellationToken cancellationToken)
+        => EnsureAppDeepAllowedAsync(database, DeepAppCells(cells), catalog, async connection =>
+            !await TeamMonitoringSchema.IsMigratedAsync(connection, null, cancellationToken)
+                ? new HashSet<string>(StringComparer.Ordinal)
+                : (await Rows(connection, null,
+                        "SELECT engine FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant) AND provider = @provider AND answer_mode = @deep;",
+                        cancellationToken, ("@tenant", tenantId.ToString()), ("@provider", AppChannelDefinition.Provider), ("@deep", AnswerModeRules.Deep)))
+                    .Select(row => row[0]).ToHashSet(StringComparer.Ordinal), cancellationToken);
+
+    // The brand's App targets that are enabled and already deep. Only read when the cells carry deep thinking for a platform
+    // that does not offer it (MaterializeCells then keeps deep for exactly these); every other brand runs no extra query.
+    private static async Task<IReadOnlySet<string>?> BrandDeepAppEnginesIfNeededAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog,
+        CancellationToken cancellationToken)
+        => DeepUnofferedAppEngines(DeepAppCells(cells), catalog).Length == 0 ? null
+            : await EnabledDeepAppEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken);
+
     /// <inheritdoc />
     public async Task<TeamMonitoringConfigView> GetTeamMonitoringConfigAsync(Guid tenantId, CancellationToken cancellationToken = default)
     {
@@ -335,6 +378,7 @@ public sealed partial class ManagementStore
         var cells = requested.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         EnsureInCatalog(cells, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, cells, catalog, cancellationToken) : null);
+        await EnsureTeamDeepAllowedAsync(tenantId, cells, catalog, cancellationToken);
         var affected = new List<Guid>();
         await using (var connection = database.CreateConnection())
         {
@@ -473,7 +517,8 @@ public sealed partial class ManagementStore
         // platform becoming unavailable.
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken) : null;
-        var normalized = MaterializeCells(cells, existing, site[4], catalog, enabledApps).Select(NormalizeTarget).ToArray();
+        var deepApps = await BrandDeepAppEnginesIfNeededAsync(connection, transaction, tenantId, siteId, cells, catalog, cancellationToken);
+        var normalized = MaterializeCells(cells, existing, site[4], catalog, enabledApps, deepApps).Select(NormalizeTarget).ToArray();
         await ApplySiteTargetsAsync(connection, transaction, tenantId, siteId, normalized, SiteTargetsScope.Monitoring, today, migrated,
             appOpen, exclusion, rejectNewlyEnabledHidden: false, cancellationToken);
     }
@@ -502,7 +547,9 @@ public sealed partial class ManagementStore
         if (existing.Any(r => r.Enabled)) return null;
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
-        return MaterializeCells(cells, existing, brand[2], await TargetCatalogAsync(exclusion, cancellationToken, tenantId), enabledApps);
+        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
+        return MaterializeCells(cells, existing, brand[2], catalog, enabledApps,
+            await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, cells, catalog, cancellationToken));
     }
 
     /// <inheritdoc />
@@ -516,6 +563,7 @@ public sealed partial class ManagementStore
             .Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         EnsureInCatalog(normalized, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, normalized, catalog, cancellationToken) : null);
+        await EnsureTeamDeepAllowedAsync(tenantId, normalized, catalog, cancellationToken);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await TeamMonitoringSchema.RequireAsync(connection, null, cancellationToken);
@@ -537,7 +585,8 @@ public sealed partial class ManagementStore
             var existing = await ExistingTargetsAsync(connection, null, tenantId, siteId, false, cancellationToken);
             var enabledApps = normalized.Any(c => MonitoringProviders.IsApp(c.Provider))
                 ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
-            result.Add(new(siteId, row[1], MaterializeCells(normalized, existing, row[2], catalog, enabledApps), teamTooLarge));
+            var deepApps = await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, normalized, catalog, cancellationToken);
+            result.Add(new(siteId, row[1], MaterializeCells(normalized, existing, row[2], catalog, enabledApps, deepApps), teamTooLarge));
         }
         return result;
     }

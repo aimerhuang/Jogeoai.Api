@@ -41,7 +41,7 @@ public sealed partial class AppChannelDefinitionTests
         AssertNames<AppLeaseEmptyReason>("no_task", "binding_stopped", "binding_cooldown", "binding_interval", "binding_quota", "device_busy",
             "device_offline", "device_cooldown", "platform_interval", "platform_daily_cap", "platform_paused", "platform_unavailable", "credit_insufficient");
         AssertNames<AppFailureCode>("login_required", "challenge_required", "rate_limited", "emulator_rejected", "contract_changed",
-            "contract_unverified", "version_mismatch", "device_offline", "app_crashed", "collection_timeout");
+            "contract_unverified", "version_mismatch", "device_offline", "app_crashed", "collection_timeout", "answer_mode_unconfirmed");
         AssertNames<AppCitationsStatus>("read", "absent", "unreadable", "not_declared");
         AssertNames<AppVisibleState>("on", "off", "unknown");
         AssertNames<AppDailyReportDeliveryStatus>("not_configured", "sent", "failed");
@@ -81,10 +81,13 @@ public sealed partial class AppChannelDefinitionTests
     [InlineData(AppFailureCode.DeviceOffline, AppBindingStopReason.DeviceOffline, false)]
     [InlineData(AppFailureCode.AppCrashed, null, true)]
     [InlineData(AppFailureCode.CollectionTimeout, null, true)]
+    [InlineData(AppFailureCode.AnswerModeUnconfirmed, null, false)]
     public void FailureCodesFollowTheContractTable(AppFailureCode code, AppBindingStopReason? stops, bool countsTowardFailures)
     {
         Assert.Equal(stops, AppFailureRules.BindingStopReason(code));
         Assert.Equal(countsTowardFailures, AppFailureRules.CountsTowardTaskFailures(code));
+        // Only answer_mode_unconfirmed is pre-send only (12-12-app-answer-mode-deep).
+        Assert.Equal(code == AppFailureCode.AnswerModeUnconfirmed, AppFailureRules.PreSendOnly(code));
         // A failure that stops the binding carries the same wire name as the stop reason it produces.
         if (stops is { } reason) Assert.Equal(AppContractNames.ToStorage(code), AppContractNames.ToStorage(reason));
     }
@@ -111,9 +114,12 @@ public sealed partial class AppChannelDefinitionTests
 
     // ---- 049 的 CHECK 约束与种子（把 SQL 文件当文本读，不连数据库）----
 
-    private static string Migration049()
+    private static string Migration049() => Migration("049_app_channel.sql");
+
+    // A migration (or rollback) file as text, without its comments.
+    private static string Migration(string relative)
     {
-        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../db/migrations/049_app_channel.sql"));
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../db/migrations", relative));
         Assert.True(File.Exists(path), $"找不到 migration：{path}");
         return Regex.Replace(File.ReadAllText(path), @"--[^\r\n]*", "");
     }
@@ -145,18 +151,42 @@ public sealed partial class AppChannelDefinitionTests
         Assert.Equal("not_configured", AppContractNames.ToStorage(AppDailyReportDeliveryStatus.NotConfigured));
         Assert.Contains("status VARCHAR(16) NOT NULL DEFAULT 'active'", sql);
 
-        // Failure codes share collector_attempts.error_code with the web collector: every App code must be allowed,
-        // and every value 049 added must be an App failure code.
-        var failureCodes = CheckValues(sql, "ck_collector_attempts_failure_code");
-        Assert.All(AppContractNames.All<AppFailureCode>(), code => Assert.Contains(code, failureCodes));
+        // Failure codes share collector_attempts.error_code with the web collector. The constraint in force is the last definition:
+        // 049 widened 035's, and 075 widened 049's by answer_mode_unconfirmed. Every App failure code must be allowed by it, and every
+        // value 049 and 075 added must be an App failure code.
+        var at049 = CheckValues(sql, "ck_collector_attempts_failure_code");
         string[] webCodes =
         [
             "login_required", "region_restricted", "challenge_required", "rate_limited", "page_contract_changed",
             "page_contract_unverified", "collection_timeout", "browser_failed", "operator_archived",
         ];
-        AssertSameSet(failureCodes.Except(webCodes), AppContractNames.All<AppFailureCode>().Except(webCodes));
         AssertSameSet(["emulator_rejected", "contract_changed", "contract_unverified", "version_mismatch", "device_offline", "app_crashed"],
-            failureCodes.Except(webCodes));
+            at049.Except(webCodes));
+        var effective = CheckValues(Migration("075_app_answer_mode_control.sql"), "ck_collector_attempts_failure_code");
+        Assert.Equal([.. at049, AppContractNames.ToStorage(AppFailureCode.AnswerModeUnconfirmed)], effective);
+        Assert.All(AppContractNames.All<AppFailureCode>(), code => Assert.Contains(code, effective));
+        AssertSameSet(effective.Except(webCodes), AppContractNames.All<AppFailureCode>().Except(webCodes));
+    }
+
+    // 075 keeps 049's clause word for word (the pairing condition, the name, every value) and only appends the new value; its
+    // rollback puts 049's clause back exactly.
+    [Fact]
+    public void Migration075WidensTheFailureCodeCheckOfMigration049AndItsRollbackRestoresIt()
+    {
+        static string Clause(string sql)
+        {
+            var match = Regex.Match(sql, @"ADD CONSTRAINT ck_collector_attempts_failure_code CHECK \(.*?\)\)\);", RegexOptions.Singleline);
+            Assert.True(match.Success);
+            return Regex.Replace(match.Value, @"\s+", " ");
+        }
+        var original = Clause(Migration049());
+        Assert.Equal(original.Replace("'app_crashed')));", "'app_crashed', 'answer_mode_unconfirmed')));", StringComparison.Ordinal),
+            Clause(Migration("075_app_answer_mode_control.sql")));
+        var rollback = Migration("rollback/075_app_answer_mode_control_rollback.sql");
+        Assert.Equal(original, Clause(rollback));
+        // The guards keep both scripts replayable.
+        Assert.Contains("check_clause LIKE '%answer_mode_unconfirmed%') THEN", Regex.Replace(Migration("075_app_answer_mode_control.sql"), @"\s+", " "));
+        Assert.Contains("error_code = 'answer_mode_unconfirmed'", rollback);
     }
 
     [Fact]

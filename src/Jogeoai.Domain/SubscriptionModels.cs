@@ -173,8 +173,10 @@ public sealed record RedeemPlanCodeRequest(string Code);
 /// <param name="Months">兑换后的时长（月），1–36。</param>
 /// <param name="Quantity">生成数量，1–500。</param>
 /// <param name="ExpiresAt">卡密兑换截止时间；null 表示不限。</param>
-/// <param name="Note">备注，最多 200 字符。</param>
-public sealed record PlanCodeBatchRequest(string PlanCode, int Months, int Quantity, DateTimeOffset? ExpiresAt = null, string? Note = null);
+/// <param name="Note">备注，最多 200 字符；会显示在卡密列表中。</param>
+/// <param name="Reason">操作原因（可选），最多 500 字符，只写入后台审计记录；与备注是两个字段。</param>
+public sealed record PlanCodeBatchRequest(string PlanCode, int Months, int Quantity, DateTimeOffset? ExpiresAt = null, string? Note = null,
+    string? Reason = null);
 
 /// <summary>卡密批次。</summary>
 /// <param name="BatchId">批次标识。</param>
@@ -233,9 +235,10 @@ public sealed record AssignSubscriptionRequest(string PlanCode, int? Months, Dat
 /// <param name="DailyMonitoringLimit">日级监控频次（仅展示）。</param>
 /// <param name="EngineCount">AI 引擎数量（仅展示）。</param>
 /// <param name="Features">功能标记（仅展示）。</param>
+/// <param name="Reason">修改原因（可选），最多 500 字符，写入后台审计记录。</param>
 public sealed record SubscriptionPlanUpdate(string? Name = null, string? Tagline = null, bool? Recommended = null, bool? Enabled = null,
     PlanLimitsView? Limits = null, decimal? SignupCredits = null, decimal? MonthlyCredits = null, int? DailyMonitoringLimit = null,
-    int? EngineCount = null, PlanFeaturesView? Features = null);
+    int? EngineCount = null, PlanFeaturesView? Features = null, string? Reason = null);
 
 /// <summary>套餐上限校验失败（409 PLAN_LIMIT_EXCEEDED），携带前端提示升级所需的结构化字段。</summary>
 public sealed class PlanLimitExceededException(string planCode, string planName, PlanLimitKind limit, int limitValue, int currentValue)

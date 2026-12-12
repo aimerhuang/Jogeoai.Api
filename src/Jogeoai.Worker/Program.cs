@@ -66,6 +66,8 @@ builder.Services.AddSingleton<ICloroKeyPool>(serviceProvider => serviceProvider.
 builder.Services.AddSingleton<IAnswerProviderSettingsStore, AnswerProviderSettingsStore>();
 builder.Services.AddSingleton<IResearchStore, ResearchStore>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
+// 统一后台审计日志（迁移 072）：Worker 不调用后台写方法，但订阅 / 积分 / 开关 Store 的构造函数依赖 AdminAuditWriter，不注册会启动失败。
+builder.Services.AddSingleton<AdminAuditWriter>();
 // 采集模型的全系统可见性（迁移 057）：Worker 的时隙与 App 计划在事务内直接读表剔除已禁用的模型；与 API 必须同批发布。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：Worker 的时隙与 App 计划经 ModelVisibilityStore 在事务内直接读表剔除已关闭渠道；与 API 必须同批发布。
@@ -176,6 +178,14 @@ if (!researchOnly && !reputationOnly)
         builder.Services.AddSingleton<IArticleLinkMonitoringStore, ArticleLinkMonitoringStore>();
         if (builder.Configuration.GetValue<bool?>("ArticleLinkMonitoring:Enabled") ?? true)
             builder.Services.AddHostedService<ArticleLinkMonitoringWorker>();
+        // 未分类引用域名每日识别（迁移 078）：每天 CitationDomains:Classifier:LocalTime（默认 03:00 Asia/Shanghai）统计近 30 天的
+        // 未分类引用域名并调用通用模型给出建议，只写候选表，管理员审核通过后才写入字典。appsettings 默认启用，配置节缺失时关闭；
+        // 回滚：置 CitationDomains__Classifier__Enabled=false 后重启 Worker，已有候选与字典规则保留。078 未迁移时记一条警告并跳过。
+        builder.Services.Configure<CitationDomainClassificationOptions>(builder.Configuration.GetSection(CitationDomainClassificationOptions.Section));
+        builder.Services.AddSingleton<ICitationDomainCandidateStore, CitationDomainCandidateStore>();
+        builder.Services.AddSingleton<ICitationDomainClassifier, OpenAiCitationDomainClassifier>();
+        if (builder.Configuration.GetValue<bool?>($"{CitationDomainClassificationOptions.Section}:Enabled") ?? false)
+            builder.Services.AddHostedService<CitationDomainClassificationWorker>();
     }
     builder.Services.AddHostedService<CloroTaskWorker>();
     // 豆包任务与 Cloro 任务同属监控采集；Doubao:Worker:Enabled=false 时跳过，便于回滚。
@@ -194,6 +204,14 @@ if (!researchOnly && !reputationOnly)
     builder.Services.AddHostedService<CollectionScheduleWorker>();
     // App 渠道的截止处理（design 4.3）与创建 App 周期任务的计划 Worker 注册在一起，完整模式和 MonitoringOnly 模式都运行。
     builder.Services.AddHostedService<AppDeadlineWorker>();
+    // 公开榜单（迁移 076）：每 5 分钟到点建新一期、发起采集并计算；PublicRanking:Worker:Enabled 默认 false（不注册）。
+    // 表不存在时记一条警告并停止本任务，其他后台任务不受影响。配置无效（时区、采集时刻、门槛）时启动失败。与 API 必须同批发布。
+    builder.Services.AddOptions<PublicRankingOptions>().Bind(builder.Configuration.GetSection(PublicRankingOptions.SectionName))
+        .Validate(options => options.IsValid(), "PublicRanking 配置无效：时区、采集时刻（HH:mm）、等待小时数、样本量门槛、申诉邮箱或限流取值超出范围。")
+        .ValidateOnStart();
+    builder.Services.AddSingleton<IPublicRankingCollector, PublicRankingCollector>();
+    if (builder.Configuration.GetValue<bool?>($"{PublicRankingOptions.SectionName}:Worker:Enabled") ?? false)
+        builder.Services.AddHostedService<PublicRankingWorker>();
     builder.Services.AddHostedService<AnalysisWorker>();
     if (builder.Configuration.GetValue<bool?>("Reputation:Worker:Enabled") ?? false)
         builder.Services.AddHostedService<ReputationSentimentWorker>();

@@ -78,11 +78,11 @@ public sealed class SubscriptionWorkerTests
         public Task<IReadOnlyList<SubscriptionPlanView>> ListPlansAsync(Guid? tenantId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<TenantSubscriptionView> GetAsync(Guid tenantId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<TenantSubscriptionView> RedeemAsync(Guid tenantId, Guid userId, string code, string clientIp, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<TenantSubscriptionView> AssignAsync(Guid tenantId, Guid actorUserId, AssignSubscriptionRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<TenantSubscriptionView> AssignAsync(Guid tenantId, AdminActor actor, AssignSubscriptionRequest request, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<AdminTenantSubscriptionView> GetForAdminAsync(Guid tenantId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, Guid actorUserId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, Guid actorUserId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, AdminActor actor, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, AdminActor actor, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PlanCodePage> ListCodesAsync(Guid? batchId, string? status, string? planCode, string? cursor, int limit, CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, Guid actorUserId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, AdminActor actor, string? reason, CancellationToken cancellationToken = default) => throw new NotSupportedException();
     }
 }

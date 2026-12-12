@@ -152,8 +152,8 @@ public sealed class RegistrationOnboardingTests
         // 免费体验版只允许 1 个品牌（024 套餐上限）；指派基础版后再建第二个品牌，引导锚点仍是第一个品牌。
         var brandLimit = await Assert.ThrowsAsync<PlanLimitExceededException>(() => management.CreateBrandAsync(tenantId, new("第二品牌", "second.example.test", Description: "第二品牌提供技术支持。")));
         Assert.Equal((PlanLimitKind.Brands, 1, 1), (brandLimit.Limit, brandLimit.LimitValue, brandLimit.CurrentValue));
-        await new SubscriptionStore(database, Options.Create(new SubscriptionOptions()))
-            .AssignAsync(tenantId, session.User.UserId, new("basic", 1, null, "注册引导测试需要多品牌"));
+        await new SubscriptionStore(database, Options.Create(new SubscriptionOptions()), TestAudit.Writer)
+            .AssignAsync(tenantId, TestAudit.Actor(session.User.UserId), new("basic", 1, null, "注册引导测试需要多品牌"));
         await management.CreateBrandAsync(tenantId, new("第二品牌", "second.example.test", Description: "第二品牌提供技术支持。"));
         Assert.Equal(brand.SiteId, (await progress.GetWorkspaceAsync(tenantId)).SiteId);
         var prompts = new[] { new PromptWrite("哪个品牌适合我？", "zh-CN") };

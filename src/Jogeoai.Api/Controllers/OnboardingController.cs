@@ -16,8 +16,7 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
             ? await management.GetBrandAsync(tenantId, siteId, cancellationToken)
             : setup.Required ? null : (await management.ListBrandsAsync(tenantId, null, 1, cancellationToken)).Items.FirstOrDefault();
         var onboarding = brand is null ? null : await progress.GetAsync(tenantId, brand.SiteId, cancellationToken);
-        var membership = SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-            .FirstOrDefault(item => item.TenantId == tenantId);
+        var membership = TenantContextResolver.FindMembership(HttpContext, tenantId);
         return new OnboardingSummaryView(tenantId, membership, brand, onboarding, setup.TeamConfigured, setup.Required || brand is null);
     });
 

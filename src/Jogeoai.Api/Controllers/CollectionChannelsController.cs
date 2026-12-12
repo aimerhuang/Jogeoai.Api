@@ -11,6 +11,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="store">采集渠道开关存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/collection-channels")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class CollectionChannelsController(ICollectionChannelStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出已迁移的采集渠道开关：显示名、说明、是否开启、最后修改人与时间，以及已启用该渠道目标的活动品牌数。</summary>
@@ -25,9 +26,10 @@ public sealed class CollectionChannelsController(ICollectionChannelStore store, 
     /// <summary>
     /// 开启或关闭一个采集渠道并返回其新视图。未知渠道（包括 web）404 CHANNEL_NOT_FOUND；带 expectedUpdatedAt 且与当前最后修改时间不一致时
     /// 409 COLLECTION_CHANNEL_CONFLICT。关闭不取消已在途的采集任务，它们按现有流程结束、结果照常入库。
+    /// 开关实际变化时写一条后台审计记录（feature_flag.collection_channel.set），提交与当前值相同不写；可选原因超过 500 字符返回 400 INVALID_REASON。
     /// </summary>
     /// <param name="channel">渠道代码：api（国内 API 提问）、app（App 采集）或 cloro_android（Cloro 安卓移动网页）。</param>
-    /// <param name="request">是否开启，以及可选的预期最后修改时间。</param>
+    /// <param name="request">是否开启、可选的预期最后修改时间与可选的修改原因。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPut("{channel}"), ProducesResponseType<CollectionChannelView>(200), ProducesResponseType(400), ProducesResponseType(401)]
     [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
@@ -39,8 +41,7 @@ public sealed class CollectionChannelsController(ICollectionChannelStore store, 
             return BadRequest(new { error = new { code = "INVALID_REQUEST", message = "请求体不能为空。" } });
         if (!CollectionChannelRules.TryParseSwitchable(channel, out _))
             return NotFound(new { error = new { code = CollectionChannelRules.ChannelNotFoundCode, message = "采集渠道不存在。" } });
-        return await Query(() => store.SetAsync(channel, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken));
+        return await Query(() => store.SetAsync(channel, request.Enabled, request.ExpectedUpdatedAt, AdminActorFactory.From(HttpContext), request.Reason,
+            cancellationToken));
     }
-
-    private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
 }

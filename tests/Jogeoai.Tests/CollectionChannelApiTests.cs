@@ -182,6 +182,8 @@ public sealed class CollectionChannelApiTests
         internal List<string> Calls { get; } = [];
         internal Exception? Failure { get; set; }
         internal (string Channel, bool Enabled, DateTimeOffset? Expected, Guid Actor)? LastSet { get; private set; }
+        internal AdminActor? LastActor { get; private set; }
+        internal string? LastReason { get; private set; }
 
         public Task<CollectionChannelListView> ListAsync(CancellationToken cancellationToken = default)
         {
@@ -190,12 +192,14 @@ public sealed class CollectionChannelApiTests
             return Task.FromResult(new CollectionChannelListView(CollectionChannelRules.Switchable.Select(c => View(c, true)).ToArray()));
         }
 
-        public Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, Guid actor,
-            CancellationToken cancellationToken = default)
+        public Task<CollectionChannelView> SetAsync(string channel, bool enabled, DateTimeOffset? expectedUpdatedAt, AdminActor actor,
+            string? reason, CancellationToken cancellationToken = default)
         {
             Calls.Add(nameof(SetAsync));
             if (Failure is not null) throw Failure;
-            LastSet = (channel, enabled, expectedUpdatedAt, actor);
+            LastActor = actor;
+            LastReason = reason;
+            LastSet = (channel, enabled, expectedUpdatedAt, actor.UserId);
             CollectionChannelRules.TryParseSwitchable(channel, out var parsed);
             return Task.FromResult(View(parsed, enabled));
         }

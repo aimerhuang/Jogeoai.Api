@@ -97,11 +97,13 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
 
     /// <summary>模型监控摘要：检测数、可见率、采集耗时和质量水位。</summary>
     [HttpGet("monitoring/summary"), ProducesResponseType<MonitoringSummaryView>(200)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringSummary(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.MonitoringSummaryAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
 
     /// <summary>模型监控卡片：模型身份、状态、样本和采集耗时。</summary>
     [HttpGet("monitoring/models"), ProducesResponseType<IReadOnlyList<MonitoringModelView>>(200)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringModels(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.MonitoringModelsAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
 
@@ -110,6 +112,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("monitoring/records"), ProducesResponseType<MonitoringRecordPage>(200)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringRecords(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -141,6 +144,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [HttpGet("monitoring/task-status"), ProducesResponseType<MonitoringTaskStatusView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringTaskStatus(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -157,6 +161,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringAnswerDetail(Guid siteId, Guid checkId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -197,44 +202,62 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [HttpGet("analytics/reputation"), ProducesResponseType<ReputationSummaryView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Reputation(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.ReputationAsync(Tenant(), siteId, AllSourcesFilter("view"), Snapshot(), One("view"), cancellationToken));
 
     /// <summary>品牌概览：KPI、趋势、竞品和提问分组使用同一分析快照；分组按提问当前所属的提问分组统计，「未分组」在最后。</summary>
     [HttpGet("analytics/brand-dashboard"), ProducesResponseType<BrandDashboardView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> BrandDashboard(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.BrandDashboardAsync(Tenant(), siteId,
             AllSourcesFilter("parentSnapshotToken", "compareWindow"), Snapshot(), cancellationToken));
 
+    /// <summary>
+    /// 可见度分析矩阵：监测问题 × 平台（Provider + 引擎 + 采集模式）。每格为所选范围内单条回答曝光分与名次的平均值（与回答记录列表行同一口径），
+    /// 附逐日代表回答（当天最近一条，checkId 可在回答记录中打开）；列为当前启用的监控目标与范围内有回答的平台。
+    /// 采集失败与未采集的检测不计入；「采集中」是此刻排队或执行的检测，与时间范围无关。筛选参数与品牌概览相同。
+    /// </summary>
+    [HttpGet("analytics/prompt-matrix"), ProducesResponseType<PromptMatrixView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
+    public Task<IActionResult> PromptMatrix(Guid siteId, CancellationToken cancellationToken)
+        => Found(async () => await queries.PromptMatrixAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
+
     /// <summary>品牌概览提问分组（按提问当前所属分组统计，「未分组」在最后），按稳定游标分页。</summary>
     [HttpGet("analytics/brand-dashboard/breakdowns"), ProducesResponseType<AnalyticsPage<BrandDashboardGroup>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> BrandDashboardBreakdowns(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.BrandDashboardBreakdownsAsync(Tenant(), siteId,
             AllSourcesFilter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>概览：统一 C/N/M 指标、趋势、引擎分布与前期对比。</summary>
     [HttpGet("analytics/overview"), ProducesResponseType<OverviewView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Overview(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.OverviewAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>可见性：支持实际观测和显式最近观测。</summary>
     [HttpGet("analytics/visibility"), ProducesResponseType<VisibilityView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Visibility(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.VisibilityAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>声量卡片、环图、每日趋势及完整主体集合。</summary>
     [HttpGet("analytics/share-of-voice"), ProducesResponseType<ShareOfVoiceView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> ShareOfVoice(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.ShareOfVoiceAsync(Tenant(), siteId, Filter("topN"), Snapshot(), Number("topN", 5), cancellationToken));
 
     /// <summary>按同一快照分页读取包含零提及竞品的全榜。</summary>
     [HttpGet("analytics/share-of-voice/leaderboard"), ProducesResponseType<AnalyticsPage<SubjectShareEntry>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Leaderboard(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.LeaderboardAsync(Tenant(), siteId, Filter("cursor", "limit"),
             Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>稳定分页查询 Prompt 的提及率和自有引用率；默认覆盖 cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector 全部来源，每行对应一个 Prompt 版本与来源（provider|captureMode|evidenceClass）。</summary>
     [HttpGet("analytics/prompts"), ProducesResponseType<AnalyticsPage<PromptPerformanceView>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Prompts(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.PromptsAsync(Tenant(), siteId, AllSourcesFilter("cursor", "limit", "sort", "parentSnapshotToken", "compareWindow"),
             Snapshot(), One("cursor"), Limit(), One("sort"), cancellationToken));
@@ -277,79 +300,93 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
 
     /// <summary>实际搜索词的扩展事件、可用率及引擎比较。</summary>
     [HttpGet("analytics/query-fanout"), ProducesResponseType<FanOutView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOut(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>按事件数列出 Provider 返回的搜索词。</summary>
     [HttpGet("analytics/query-fanout/queries"), ProducesResponseType<AnalyticsPage<FanOutQueryRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOutQueries(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutQueriesAsync(Tenant(), siteId,
             Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>搜索词的 Prompt 变体、词项和 Check 入口。</summary>
     [HttpGet("analytics/query-fanout/queries/{queryHash}"), ProducesResponseType<FanOutQueryDetail>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOutQueryDetail(Guid siteId, string queryHash, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutQueryDetailAsync(Tenant(), siteId, queryHash, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>中英文搜索词项频次与相对 Prompt 的变化。</summary>
     [HttpGet("analytics/query-fanout/terms"), ProducesResponseType<FanOutTermsView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOutTerms(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutTermsAsync(Tenant(), siteId,
             Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>按搜索词或 Prompt 分页下钻贡献 Check。</summary>
     [HttpGet("analytics/query-fanout/evidence"), ProducesResponseType<AnalyticsPage<AnalyticsEvidenceRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOutEvidence(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutEvidenceAsync(Tenant(), siteId, Filter("cursor", "limit", "queryHash", "evidencePromptId"), Snapshot(),
             One("cursor"), Limit(), One("queryHash"), ParseOptionalId("evidencePromptId"), cancellationToken));
 
     /// <summary>外部引用事件、分类分布、日趋势与 Google 内部链接数。</summary>
     [HttpGet("analytics/citations"), ProducesResponseType<CitationsView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Citations(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationsAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>外部引用 URL 榜，可按域名筛选。</summary>
     [HttpGet("analytics/citations/urls"), ProducesResponseType<AnalyticsPage<CitationUrlRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationUrls(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationUrlsAsync(Tenant(), siteId, Filter("cursor", "limit", "domain"), Snapshot(), One("cursor"), Limit(),
             One("domain"), cancellationToken));
 
     /// <summary>外部引用域名榜。</summary>
     [HttpGet("analytics/citations/domains"), ProducesResponseType<AnalyticsPage<CitationDomainRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomains(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationDomainsAsync(Tenant(), siteId,
             Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>单个引用 URL 的分类与原始位置证据。</summary>
     [HttpGet("analytics/citations/urls/{urlHash}"), ProducesResponseType<CitationUrlDetail>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationUrlDetail(Guid siteId, string urlHash, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationUrlDetailAsync(Tenant(), siteId, urlHash, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>一个引用域名的 URL 和原始位置证据。</summary>
     [HttpGet("analytics/citations/domains/{domain}"), ProducesResponseType<CitationDomainDetail>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainDetail(Guid siteId, string domain, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationDomainDetailAsync(Tenant(), siteId, domain, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>与前一等长窗口相比的引用新增、消失、次数和标题变化。</summary>
     [HttpGet("analytics/citations/changes"), ProducesResponseType<CitationChangesView>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationChanges(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationChangesAsync(Tenant(), siteId, Filter("minimumEvents", "declineThreshold", "cursor", "limit"), Snapshot(),
             Number("minimumEvents", 2), DecimalRatio("declineThreshold", 0.5), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>仅引用竞品、没有引用自有域名的 Prompt。</summary>
     [HttpGet("analytics/citations/gaps"), ProducesResponseType<AnalyticsPage<CompetitorCitationGapRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CompetitorCitationGaps(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CompetitorCitationGapsAsync(Tenant(), siteId,
             Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>已解析的 Google 内部搜索与购物链接。</summary>
     [HttpGet("analytics/citations/google-internal"), ProducesResponseType<AnalyticsPage<GoogleInternalRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> GoogleInternal(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.GoogleInternalAsync(Tenant(), siteId,
             Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>按 URL、域名或 Prompt 下钻贡献外部引用的 Check。</summary>
     [HttpGet("analytics/citations/evidence"), ProducesResponseType<AnalyticsPage<AnalyticsEvidenceRow>>(200)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationEvidence(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.CitationEvidenceAsync(Tenant(), siteId, Filter("cursor", "limit", "urlHash", "domain", "evidencePromptId"),
             Snapshot(), One("cursor"), Limit(), One("urlHash"), One("domain"), ParseOptionalId("evidencePromptId"), cancellationToken));

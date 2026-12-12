@@ -2,6 +2,156 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-12 11:32 只重建 API（可见度分析矩阵接口）
+
+- **部署**：经用户确认，只重建 API：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`，Worker 未动（仍是 00:27:49 启动的 `5127e53b3517`）。没有执行迁移，没有改动数据。
+  - 改动前镜像另打标签 `jogeoai-api:pre-prompt-matrix-20261212`（`f9169bfc8c19`）；新镜像 `jogeoai-api:local` = `6ea3a2f22941`，容器 11:32:13 启动。回滚：把旧标签重新标为 `jogeoai-api:local`，再 `up -d --no-build --no-deps api`。
+  - 构建取的是当时的整个工作树：除新增的 `analytics/prompt-matrix` 外，还带上了其他会话未完成的改动（App 深度思考开关、公开榜单、后台监控等）。本机库**未执行 075 / 076**（只读核对：`answer_mode_control` 列 0 个、`public_ranking%` 表 0 张）；源码中 075 按列存在与否降级，076 的接口返回 503 `SchemaNotMigrated`。这些改动本身未在本机核对。
+- **核对**（11:32–11:35）：`/health/live`、`/health/ready` 200；`/openapi/v1.json` 294 个路径，含 `prompt-matrix`；未登录调用该接口 401（重建前 404）；启动后日志无错误。经用户会话在前端 3031 打开「可见度分析」：优联近 30 天 12 个问题、14 个平台（另 7 个无回答平台在前端隐藏），汇总提及率 46.7%、首位率 19.6%、曝光分 37，与 brand-dashboard 一致。
+
+## 2026-12-12 安卓网页采集下线：核对无在途任务，同时重建 API 与 Worker
+
+- **部署**：经用户确认。没有数据库迁移，没有改动任何数据，所以没有做库备份。
+  - 执行前只读预检（00:26，应用账号）：[下线 PRD](remove-android-web-collection-prd.md) 第 4 节的查询返回空；`collector_tasks` 里 `required_web_executor='android_browser'` 的行（含历史）为 0；`collector_android_web_bindings`、`_accounts`、`_attempts`、`_routes` 均为 0 行，`_circuits` 7 行；验证租户下没有任务。其余在途任务：`consumer_app` 72 条 `pending`，`consumer_web`（桌面）10 条 `pending`、4 条 `retryable_failed`，没有 `leased` / `collecting`；`schedule_slots` 没有 `pending`；`tenants` 6 行全部 `active`。
+  - 旧 Worker 容器没有 `AndroidWeb` 环境变量，自 12-11 15:53 启动以来日志里没有安卓相关行；本机没有安卓网页节点进程。没有绑定就不会生成验证题，所以没有执行「旧版 Worker 关验证题并重启、等待约 45 分钟」这一步。
+  - 工作树核对：上一次 `dotnet build`（12-11 23:15）之后 `src`、`db/migrations`、`deploy`、`.local/docker` 没有改动；`db/migrations` 最新仍是 074。
+  - 改动前镜像另打标签 `jogeoai-api:pre-androidweb-removal-20261212`（`ef481b8186b4`）、`jogeoai-worker:pre-androidweb-removal-20261212`（`ec712a094522`）。
+  - 00:26:52 重建并同时重启两个容器：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`。新镜像 `jogeoai-api:local` = `f9169bfc8c19`，`jogeoai-worker:local` = `5127e53b3517`，两个容器同在 00:27:49 启动。构建取的是当时的整个工作树。
+- **核对**（00:28–00:29）：
+  - `/health/live`、`/health/ready` 均为 200，一分半钟后复查仍为 200。
+  - `/openapi/v1.json` 共 272 个路径（重建前 298 个），没有 `android-web` / `web-collection` 路径，没有 `AndroidWeb` 结构；`/api/v1/admin/tenants`、`/api/v1/admin/sites`、`/api/v1/admin/users`、`/api/v1/admin/audit-logs`、`/api/v1/admin/collector-runtime-settings` 都在。
+  - 已下线接口抽查 5 个，均为 404：`POST /internal/collector/android-web/heartbeat`、`GET /internal/collector/android-web/bindings`、`GET /api/v1/admin/web-collection/bindings`、`POST /api/v1/admin/web-collection/bindings/batch`、`GET /api/v1/sites/{siteId}/web-collection/availability`。
+  - 不带会话请求 `GET /api/v1/admin/collector-runtime-settings`、`/api/v1/admin/collector-app/nodes`、`/api/v1/admin/tenants`、`/api/v1/sites`，均为 401。
+  - 两个容器启动后的日志各 18 行，没有 `fail` / `crit` / 异常，没有安卓相关行；Worker 每 30 秒的心跳日志正常。
+  - 重建后复查：在途任务的数量与重建前相同，冻结中的租户仍为 0。
+- **没有核对**：管理员会话下的任何接口与页面（设备管理页、只带心跳间隔的采集参数保存）；真实 App 终端的心跳、领题与发题；历史回答详情与全渠道统计页面；App 告警与每日汇报。本机库没有安卓历史样本，「历史安卓运行仍可读」在本机无从核对。
+
+## 2026-12-11 安卓网页采集下线：代码已合并进工作区，容器未重建
+
+- **代码**：公开仓库提交 `edf2c5f`（下线安卓网页采集）在 23 点前后合并进本机 `Jogeoai.Api` 与采集端工作区，合并基准是上一次公开的 `eb2455f`；本机未公开的 072 / 073 / 租户目录改动保留，074 绑定简化的代码随下线删除。前端 `Jogeoai.web` 同步删除了网页采集相关页面。合并前被改动或删除的文件备份在 `.backups/sync-edf2c5f-20261211/`。
+- **运行态没有变化**（23:35 只读核对）：`jogeoai-local-app-api-1`、`jogeoai-local-app-worker-1` 仍是 15:53:58 启动的容器，镜像 `jogeoai-api:local` = `ef481b8186b4`、`jogeoai-worker:local` = `ec712a094522`；5260 的 `/health/live` 为 200，`/openapi/v1.json` 仍是 298 个路径，其中 26 个是安卓网页相关路径。也就是说本机运行的 API / Worker 还带着安卓网页采集，自动验证题等后台逻辑照旧。
+- **数据库**：没有执行任何迁移或数据改动；066 / 067 / 070 / 071 / 074 的表原样保留。
+- **新构建只做过临时核对**：用工作区的新构建在 5280 端口临时启动 API，`/health/live` 200，OpenAPI 272 个路径、没有安卓网页路径，核对后已停止；没有用新构建跑过 Worker。
+- **重建前要做的事**：按[下线 PRD](remove-android-web-collection-prd.md) 第 4 节，先停宿主机上的安卓网页节点，让当前（旧版）Worker 把在途安卓任务收尾并用只读查询确认，再同时重建 API 与 Worker。这一步当时没有做，已于 12-12 00:27 完成，见上一节。
+
+## 2026-12-11 后台租户与品牌目录：无迁移，同时重建 API 与 Worker
+
+- **部署**：Trellis `12-11-admin-tenant-brand-directory`，经用户确认。没有数据库迁移，所以没有做库备份。
+  - 执行前只读预检（15:52）：`tenants` 6 行全部是 `active`，没有冻结的租户；`collector_tasks` 没有 `leased` / `collecting`（82 条 `pending` 在等采集端领取）；`schedule_slots` 没有 `pending`；最早的下一个计划时隙是 12-12 09:01（北京时间）。
+  - 工作树核对：上一次重建（09:48）之后改过的 `src` 源码文件共 58 个，全部属于本任务；`db/migrations` 最新仍是 074。
+  - 改动前镜像另打标签 `jogeoai-api:pre-m3-20261211`（`2b499b1dcebd`）、`jogeoai-worker:pre-m3-20261211`（`9242087c4d94`）。
+  - 15:53 重建并同时重启两个容器：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`。新镜像 `jogeoai-api:local` = `ef481b8186b4`，`jogeoai-worker:local` = `ec712a094522`，两个容器同在 15:53:58 启动。构建取的是当时的整个工作树。
+- **核对**：
+  - `/health/live`、`/health/ready` 均为 200；两个容器启动后的日志里没有 `fail` / `crit` / 异常，Worker 每 30 秒的心跳日志正常。
+  - `/openapi/v1.json` 共 298 个路径，含 `/api/v1/admin/tenants`、`/api/v1/admin/tenants/{tenantId}`、`…/status`、`…/members`、`…/members/{userId}` 和 `/api/v1/admin/sites`。
+  - 不带会话请求这 6 个接口（3 个写接口带了请求体、租户标识是不存在的占位 GUID），均返回 401 `AUTHENTICATION_REQUIRED`。
+- **管理员会话只读核对**（17:52–17:54，用户在 3001 预览里登录系统管理员账号；请求经 3001 的开发代理转到 5260，耗时含代理）：
+  - `GET /api/v1/admin/tenants?limit=50`：连续 5 次均为 200，耗时 54.6 / 11.8 / 9.1 / 14.2 / 10.5 毫秒；返回 6 条，全部 `active`，`nextCursor` 为空。
+  - `GET /api/v1/admin/tenants/{tenantId}`：同一租户连续 5 次均为 200，耗时 34.4 / 13.8 / 9.8 / 9.6 / 8.9 毫秒。另取一个有所有者和套餐的租户，200（33 毫秒），成员数、品牌数、可用积分、预占积分与列表里同一租户的值一致。不存在的租户标识返回 404 `TENANT_NOT_FOUND`。
+  - `GET /api/v1/admin/sites?limit=50`：连续 5 次均为 200，耗时 35.6 / 15.0 / 14.2 / 17.2 / 15.7 毫秒；返回 9 条，分属 6 个租户，其中 7 条有最近采集时间，`nextCursor` 为空。
+  - `memberEmail` 格式不合法时返回 400 `INVALID_QUERY`。
+  - 与主库只读计数对照：`tenants` 6 行全部 `active`，`sites` 9 行全部 `active`，每个租户的品牌数、活跃成员数与列表返回一致。
+  - 前端页面（只读）：`/admin/tenants` 显示 6 行；打开一个租户的详情抽屉，详情请求 200，基础信息、订阅与配额、积分、成员、旗下品牌、特性各分区正常显示；`/admin/sites` 显示 9 行。页面没有报错，没有点任何操作按钮。
+  - 核对之后：冻结中的租户仍为 0，`admin_audit_events` 里没有 `tenant.*` 行，API 日志没有错误。
+  - 数据量只有 6 个租户、9 个品牌，这些耗时不能说明数据量大时的表现。
+- **真实冻结 → 恢复**（18:11–18:15，经用户同意，对象是用户登录账号所在的团队；冻结和恢复都通过 3001 预览里的后台页面操作）：
+  - 冻结前基线：两个不会改动数据的对照写请求（修改不存在的标签、删除不存在的 MCP 令牌）分别返回 400 `CONFIG_VERSION_REQUIRED` 和 404 `MCP_TOKEN_NOT_FOUND`；会话里的团队状态是 `active`。
+  - 18:11:12 在租户详情抽屉点「冻结团队」并填写原因：`PUT /api/v1/admin/tenants/{tenantId}/status` 返回 200，抽屉显示「已冻结」和冻结时间、原因、操作人。
+  - 冻结期间：两个对照写请求都返回 403 `TENANT_FROZEN`（「团队已被冻结，暂时无法进行修改，请联系客服」）；`GET /api/v1/sites`、`GET /api/v1/credits` 仍为 200；`GET /api/v1/auth/me` 里的 `tenantStatus` 变为 `frozen`；租户列表按 `status=frozen` 筛选只返回这一个团队；操作人自己就在被冻结的团队里，后台接口照常可用。
+  - 租户侧页面：打开 `/overview`，顶部出现横幅「当前团队已被冻结，暂时只能查看，无法进行修改。如需恢复请联系客服。」，页面的 32 个读取请求全部成功；后台页面不显示横幅。
+  - 18:15:08 点「恢复团队」并填写原因：返回 200。恢复后对照写请求回到 400 / 404，`tenantStatus` 回到 `active`，详情里的冻结信息为空，冻结筛选返回 0 条。
+  - 主库只读快照对比（冻结前 / 冻结中 / 恢复后）：`tenants.status` 依次是 `active`、`frozen`、`active`；该团队 5 个采集计划（4 个启用）的启用状态、版本和下次时隙时间没有变化，时隙没有新增；带 `tenant_id` 的 88 张表里，行数有变化的只有 `admin_audit_events`（+2）、`analytics_snapshots`（4 → 10）、`analytics_snapshot_projections`（1 → 2）。后两张表的新行来自冻结期间打开概览页（投影的创建时间是 18:12:22），是读取请求触发的分析缓存。
+  - 审计：`tenant.freeze`（18:11:12）和 `tenant.unfreeze`（18:15:08）各一条，`before` / `after` 只有 `status`；`GET /api/v1/admin/audit-logs` 按该团队筛选能查到这两条。
+  - 冻结窗口约 4 分钟，其间没有到期的时隙（下一个是 12-12 09:01），API 与 Worker 日志没有错误。
+- **未验证**：
+  - 非管理员会话的 403。
+  - 成员调整的真实写入（改角色、停用、恢复、加入成员）：只有隔离库测试。
+  - 冻结期间到期的时隙被跳过、恢复后从下一个时隙继续、低频 App 目标恢复后补采一次、MCP 令牌在冻结期间不可用（该团队没有令牌）、在途任务在冻结期间的结算：窗口内都没有发生，仍然只有隔离库测试。
+  - 前端：成员操作的写入、在租户侧页面里真实提交一次写操作之后的提示，没有在本机 5260 上核对过。页面在重建之后才实现（`Jogeoai.web` 的 `/admin/tenants`、`/admin/sites`、冻结横幅），17:10 复核 `vue-tsc -b` 通过、7 个相关测试文件 167 个用例通过。
+- **清理**（20:55，列出对象后经用户确认）：本任务建的 6 个隔离测试库 `jogeoai_admin_tenants_test`、`jogeoai_stage1_20260926`、`jogeoai_app_channel_test_m3`、`jogeoai_answer_mode_m3`、`jogeoai_content_test_m3`、`jogeoai_subscription_20261019` 已先收回应用账号的授权再删除。删除后核对：6 个库都不存在，授权没有残留；主库 `jogeoai` 和其他测试库未受影响。重跑这些 SQL 测试前要先重建并迁移。
+- **回滚**：
+  - 先确认没有冻结中的租户（`SELECT COUNT(*) FROM tenants WHERE status = 'frozen'`，当前为 0）；有的话先逐个恢复。
+  - 把 `pre-m3-20261211` 的两个镜像重新标为 `:local`，再 `up -d --no-build`。没有结构回滚。
+
+## 2026-12-11 网页采集绑定简化：执行 074，重建 API 与 Worker
+
+- **部署**：Trellis `12-11-web-collection-binding-simplify`，经用户确认。
+  - 执行前只读预检：没有暂停中的平台（`collector_android_web_circuits.paused_at` 全为空）；`pause_source` 列不存在；审计目标类型白名单为原来的 9 项；`collector_android_web_bindings` 0 行；没有 `leased` / `collecting` 的采集任务。
+  - 09:46 用 root 全库备份到 `.backups/jogeoai-db-pre-074-20261211-094634.sql.gz`（69 MB，权限 600）。
+  - 改动前镜像另打标签 `jogeoai-api:pre-074-20261211`（`c58cedcec741`）、`jogeoai-worker:pre-074-20261211`（`6d9157ad8c6e`）。
+  - 用应用账号、utf8mb4 对 `jogeoai` 执行 [074](../db/migrations/074_android_web_batch_admin.sql)，无报错。核对结果：
+    - `pause_source` 列为 `varchar`、可空；CHECK `ck_android_web_circuit_pause_source` 在；
+    - 审计白名单已含 `collector`，原有 5 条审计记录不变；
+    - 没有残留存储过程。
+  - 09:48 重建并同时重启两个容器：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`。新镜像 `jogeoai-api:local` = `2b499b1dcebd`，`jogeoai-worker:local` = `9242087c4d94`。构建取的是当时的整个工作树。
+- **核对**：
+  - `/health/live`、`/health/ready` 均为 200；两个容器启动后的日志里没有错误或异常。
+  - `/openapi/v1.json` 共 292 个路径，含 `bindings/batch` 与 `platforms/{platform}/paused`。
+  - 不带会话请求矩阵、批量和平台暂停接口，均返回 401 `AUTHENTICATION_REQUIRED`。
+- **未验证**：
+  - 系统管理员会话下的真实接口：3001 预览没有登录会话（可能被同主机 3028 夹具预览的会话 cookie 覆盖），用户决定跳过这次只读核对。
+  - 批量与平台暂停的真实写入：本机网页绑定为 0 行，只有隔离库测试作证。
+  - 新前端没有连真实 API。
+  - 采集端未升级，`undeclaredSites` 没有真实终端上报。
+- **清理**：12-11 经用户同意，删除了隔离库 `jogeoai_android_web_test_1211` 及应用账号在该库上的授权，以及采集端改动前的临时副本 `/tmp/collector-orig-1211/`。`jogeoai_android_web_test_shared` 不是本次新建的，保留。
+- **回滚**：
+  - 先恢复管理员暂停的平台（当前没有）。
+  - 把 `pre-074-20261211` 的两个镜像重新标为 `:local`，再 `up -d --no-build`。
+  - 结构回滚执行 `db/migrations/rollback/074_android_web_batch_admin_rollback.sql`：审计表里已有 `collector` 行时，只删 `pause_source`，保留审计白名单。
+
+## 2026-12-11 设置新密码：真实邮件端到端（到改密为止）
+
+- **过程**：经用户同意，测试账号由用户指定（普通启用账号，不是发信的管理员）。08:53（北京时间）管理员在本机 3000 前端的后台发送重置邮件（审计记录的 User-Agent 为浏览器），用户从邮件链接打开 `/reset-password` 并设置新密码。前端是本机 vite（3000，代理到 5260），API 镜像仍是 `c58cedcec741`，没有重建。
+- **只读 SQL 核对**（`jogeoai`；没有读取令牌哈希或密码哈希）：
+  - `auth_password_resets` 中该账号只有这一行：登记后约 1.9 秒标记送达，送达后约 41 秒标记已使用，未作废，有效期正好 1800 秒。
+  - 账号仍为 `active`。`auth_users.updated_at` 与已使用时间相差不到 1 毫秒，符合改密和标记已使用在同一事务内完成。
+  - `admin_audit_events` 有一条 `user.password_reset.send`：`after_json` 只有 `expiresAt`，没有原因、邮箱或令牌。用户自己确认改密不写审计，这里也没有对应记录。
+  - API 容器的全部日志中没有 `reset-password#`、`#token=` 或该邮箱。验收期间没有 4203 警告，日志里唯一一条是下文重建后用无效令牌做匿名核对时留下的。
+- **没有验证**：
+  - 用新密码重新登录：用户决定不做，重置后该账号没有新会话。
+  - 改密时吊销会话：账号当时没有有效会话（唯一一条旧会话 11-13 已吊销），「吊销全部会话」仍只有隔离库测试和夹具作证。
+  - 用户浏览器里片段被清掉、成功提示与跳转登录页：只在夹具预览中核对过。
+
+## 2026-12-11 后台用户管理：执行 073，只重建 API
+
+- **部署**：Trellis `12-10-admin-user-management`，经用户确认。
+  - 预检：`jogeoai` 中没有 `auth_password_resets`，`admin_audit_events`（072）和 `auth_login_throttle`（045）都已存在。073 只新建一张空表、不改已有数据，所以没有做全库备份。
+  - 00:00 用应用账号、utf8mb4 执行 [073](../db/migrations/073_auth_password_resets.sql)。结果：8 列，4 个索引，排序规则 `utf8mb4_0900_ai_ci`；辅助存储过程已删除，表内 0 行。
+  - 重建前确认：自上次构建（12-10 11:38）以来改过的源码只有本次改动。
+  - 旧镜像另打标签 `jogeoai-api:pre-073-20261211`（`d173777eab2c`）。只重建了 API：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`，新镜像 `jogeoai-api:local` = `c58cedcec741`。
+  - Worker 容器没有重建：它不调用这些接口。
+  - 容器是 Development 环境，重置链接的站点地址取 `appsettings.Development.json` 里的 `http://localhost:3000`。
+- **重建后核对**：
+  - `/health/live`、`/health/ready` 都是 200，启动日志无错误。
+  - 匿名 `GET /api/v1/admin/users` 返回 401。
+  - 匿名确认接口：无效令牌返回 400 `PASSWORD_RESET_TOKEN_INVALID`，带 `Cache-Control: no-store`；短密码返回 400 `INVALID_PASSWORD`。日志 4203 只有 `reason=token_invalid` 和 IP。
+- **只读核对**（`jogeoai-web` 预览，3001 被另一个 vite 占用所以落在 3002；浏览器已带系统管理员会话；只发 GET 请求）：
+  - 列表 4 个用户，全部 active，1 个系统管理员，0 个锁定，3 个有最近活跃时间，按注册时间倒序。
+  - `limit=1` 两页是不同用户。`isSystemAdmin=true&status=active` 返回 1 个。用大写搜索词能搜到自己。
+  - 详情：30 个有效会话中恰好 1 个标为当前会话；会话字段不含令牌或哈希，整个响应里没有 `hash` / `pbkdf2` 字样；频控为 0，没有重置记录，MCP 令牌数为 0。
+  - 错误码：`INVALID_LIMIT`、`INVALID_CURSOR`、`INVALID_STATUS`、不存在的用户 404 `USER_NOT_FOUND`、非法 GUID 返回框架 400。
+- **未做**：没有对真实账号执行任何写操作（禁用 / 踢下线 / 解锁 / 授权），也没有发真实重置邮件，用户决定等前端「设置新密码」页完成后再做。写操作只有隔离库测试作为证据。
+- 隔离库 `jogeoai_admin_users_test` 按用户要求保留到前端完成。
+
+## 2026-12-10 后台审计日志：执行 072，只重建 API
+
+- **部署**：Trellis `12-10-admin-audit-log`（已归档），经用户确认。测试库已于同日删除。
+  - 预检：`jogeoai` 中没有 `admin_audit_events`，071 已执行。072 只新建一张表、不改动已有数据，所以没有做全库备份。
+  - 11:39 用应用账号、utf8mb4 执行 [072](../db/migrations/072_admin_audit_events.sql)。表的排序规则为 `utf8mb4_0900_ai_ci`，7 个索引都已建好。
+  - 重建前确认：自上次构建（12-10 00:11）以来改过的源码只有本次审计改动。
+  - 旧镜像另打标签 `jogeoai-api:pre-072-20261210`（`9fcb504267ca`）。只重建了 API：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`，新镜像 `jogeoai-api:local` = `d173777eab2c`。
+  - Worker 容器没有重建，仍是 070/071 时的镜像：它不调用这些后台写操作。
+- **重建后核对**：`/health/live`、`/health/ready` 都是 200，启动日志无错误，匿名请求 `/api/v1/admin/audit-logs` 返回 401。
+- **端到端**（3001 预览，用户以系统管理员身份登录）：
+  - 生成 1 张 basic 卡密的批次 `a269f056…`，再作废这张卡密 `e6c31f97…`。审计表恰好新增 2 条记录（`plan_code.batch_create`、`plan_code.revoke`），操作人、原因、UA、before/after 都正确。
+  - 响应里找不到卡密明文、去掉连字符的明文和末 4 位。
+  - 不带请求体再次作废返回 200，没有新增审计记录。
+  - 筛选条件（动作码、操作人、目标、时间区间）、`limit=1` 翻页（第 2 页的 `nextCursor` 为 null），以及 `INVALID_LIMIT`、`INVALID_CURSOR`、`INVALID_TARGET_TYPE`、`INVALID_TIME_RANGE` 都符合预期。
+  - 记录的 `clientIp` 是 `172.25.0.1`：本机经 Docker 端口转发进来，`ForwardedHeaders` 没有配置受信代理，记录的就是网桥网关地址。服务器上要拿到真实 IP，需要按授权规范配置受信代理。
+  - 剩下的 5 个动作（指派订阅、改套餐、发积分、两个开关）这次没有在本机发起真实操作，只有隔离库 SQL 测试作为证据。
+- **残留**：批次 `a269f056…` 里有一张已作废的卡密，备注为“审计端到端验证（已作废）”；审计表里有 2 条验证记录。按只追加的约定，这些记录不删除。
+- **回滚**：把 `jogeoai-api:pre-072-20261210` 重新打成 `:local` 标签，执行 `up -d --no-build --no-deps api`。表可以保留，旧代码不读写它；如需删表，先备份再执行回滚脚本。
+
 ## 2026-12-10 网页采集免登记与跨品牌共享：执行 070 / 071，重建 API 与 Worker
 
 - **部署**：Trellis `12-09-zero-touch-web-onboarding`，经用户确认。

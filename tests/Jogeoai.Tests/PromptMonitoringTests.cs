@@ -503,6 +503,8 @@ public sealed class PromptMonitoringTests
         }
         public Task<PromptMonitoringView> EnsureAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => Execute(tenantId, siteId, true);
         public Task<PromptMonitoringView> GetAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => Execute(tenantId, siteId, false);
+        // 只读视角的纯读不在本类的用例里；被调用即说明成员请求走错了路径。
+        public Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<MonitoringTargetsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, MonitoringTargetsEstimateRequest request,

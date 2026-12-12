@@ -112,6 +112,33 @@ public sealed partial class AppCollectorPoolStore : IAppCollectorAdminStore
     }
 
     /// <inheritdoc />
+    public Task<bool> SetPlatformAnswerModeControlAsync(string platformCode, bool enabled, AdminActor actor, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(actor);
+        var platform = AppAdminSql.RequirePlatform(platformCode);
+        return InTransactionAsync(async (c, t, ct) =>
+        {
+            await AppChannelSchema.RequireAnswerModeControlAsync(c, t, ct);
+            // The platform row lock orders this switch with the leases of the platform (binding → platform → task).
+            await LockPlatformAsync(c, t, platform, ct);
+            var current = Flag((await QuerySingleAsync(c, t,
+                "SELECT answer_mode_control FROM collector_app_platform_states WHERE platform_code = @platform;", ct, ("@platform", platform)))![0]);
+            if (current == enabled) return Done(false);
+            await ExecuteAsync(c, t, """
+                UPDATE collector_app_platform_states SET answer_mode_control = @enabled, updated_at = UTC_TIMESTAMP(6)
+                WHERE platform_code = @platform;
+                """, ct, ("@enabled", enabled), ("@platform", platform));
+            // Same two records as the sibling platform switches: the App event (like platform_paused) and, from 072, the admin audit.
+            await InsertEventAsync(c, t, new AppEvent("answer_mode_control_changed", Operator(actor.UserId), PlatformCode: platform,
+                Detail: new { from = current, to = enabled }), ct);
+            if (audit is not null)
+                await audit.AppendAsync(c, t, new AdminAuditEntry(actor, AdminAuditActions.AppAnswerModeControlSet, AdminAuditTargetTypes.FeatureFlag,
+                    platform, null, null, new FeatureFlagAuditSummary(current), new FeatureFlagAuditSummary(enabled)), ct);
+            return Done(true);
+        }, cancellationToken);
+    }
+
+    /// <inheritdoc />
     public Task<bool> SetPlatformLimitsAsync(string platformCode, int minIntervalSeconds, int? dailyCap, Guid? operatorUserId,
         CancellationToken cancellationToken = default)
     {

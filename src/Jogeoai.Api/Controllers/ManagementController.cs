@@ -80,11 +80,13 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <param name="limit">每页数量，范围 1–100。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("sites"), ProducesResponseType<CursorPage<BrandView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Sites([FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
         => Run(() => store.ListBrandsAsync(Tenant(), cursor, limit, cancellationToken));
 
     /// <summary>查询品牌配置。</summary>
     [HttpGet("sites/{siteId:guid}"), ProducesResponseType<BrandView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> GetSite(Guid siteId, CancellationToken cancellationToken)
         => Execute(async () => OkOrNotFound(await store.GetBrandAsync(Tenant(), siteId, cancellationToken), "工作区不存在。"));
 
@@ -99,6 +101,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <param name="limit">每页数量，范围 1–100。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("sites/{siteId:guid}/competitors"), ProducesResponseType<CursorPage<CompetitorView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Competitors(Guid siteId, [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
         => Run(() => store.ListCompetitorsAsync(Tenant(), siteId, cursor, limit, cancellationToken));
 
@@ -118,6 +121,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <param name="limit">每页数量，范围 1–100。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("sites/{siteId:guid}/tags"), ProducesResponseType<CursorPage<TagView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Tags(Guid siteId, [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
         => Run(() => store.ListTagsAsync(Tenant(), siteId, cursor, limit, cancellationToken));
 
@@ -133,6 +137,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
 
     /// <summary>按搜索词和标签稳定分页查询 Prompt。</summary>
     [HttpGet("sites/{siteId:guid}/prompts"), ProducesResponseType<CursorPage<PromptView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Prompts(Guid siteId, [FromQuery] string? search, [FromQuery] Guid? tagId,
         [FromQuery] string? cursor, [FromQuery] int limit = 50, [FromQuery] Guid? groupId = null,
         [FromQuery] bool ungrouped = false, CancellationToken cancellationToken = default)
@@ -141,6 +146,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
 
     /// <summary>分页列出现有 Prompt 的分组，并返回筛选后的未分组数量。</summary>
     [HttpGet("sites/{siteId:guid}/prompt-groups"), ProducesResponseType<PromptGroupPage>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> PromptGroups(Guid siteId, [FromQuery] string? search, [FromQuery] Guid? tagId,
         [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
         => Run(() => store.ListPromptGroupsAsync(Tenant(), siteId, search, tagId, cursor, limit, cancellationToken));
@@ -158,6 +164,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
 
     /// <summary>读取品牌 Prompt 的全量数量摘要，不受当前列表筛选影响。</summary>
     [HttpGet("sites/{siteId:guid}/prompts/summary"), ProducesResponseType<PromptSummaryView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> PromptSummary(Guid siteId, CancellationToken cancellationToken)
         => Run(() => store.SummarizePromptsAsync(Tenant(), siteId, cancellationToken));
 
@@ -181,6 +188,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
 
     /// <summary>查询 Prompt 当前内容、版本、分类及标签。</summary>
     [HttpGet("sites/{siteId:guid}/prompts/{promptId:guid}"), ProducesResponseType<PromptView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> GetPrompt(Guid siteId, Guid promptId, CancellationToken cancellationToken)
         => Execute(async () => OkOrNotFound(await store.GetPromptAsync(Tenant(), siteId, promptId, cancellationToken, includeAppEligibility: true),
             "Prompt 不存在。"));
@@ -261,15 +269,22 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 查询 Provider 采集目标目录和能力（含每个 Provider 支持的回答模式 supportedAnswerModes 与默认模式 defaultAnswerMode）。
     /// App 渠道的目标行（channel = app）只对已开放 App 渠道的团队返回；未开放的团队看不到这些行，保存 App 目标返回 400 TARGET_NOT_ALLOWED。
+    /// App 目标行的 supportedAnswerModes 按平台给出：该平台已开放深度思考时为 [fast, deep]，并带上 deepThinkingExtraCredits
+    /// （开启深度思考时每条回答加收的积分）；否则为 [fast]，不返回该字段。
     /// 国外模型（Cloro）在设置停用、未配置、key 额度全部用完或全部失效时为 unavailable，unavailableReason.code 分别为
     /// CLORO_DISABLED、CLORO_NOT_CONFIGURED、CLORO_KEYS_EXHAUSTED、CLORO_KEYS_INVALID；仅因限流短暂冷却时仍为 available。
     /// </summary>
     [HttpGet("collection-targets"), ProducesResponseType<IReadOnlyList<CollectionTargetView>>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> TargetCatalog(CancellationToken cancellationToken)
         => Run(() => store.GetTargetCatalogAsync(cancellationToken, Tenant()));
 
-    /// <summary>查询品牌的采集目标，含每个目标的回答模式、采集频率与频率锚点；同一模型的快速回答与深度思考是两个目标。</summary>
+    /// <summary>
+    /// 查询品牌的采集目标，含每个目标的回答模式、采集频率与频率锚点；同一模型的快速回答与深度思考是两个目标。
+    /// App 目标（provider=app_collector）每个平台只有一个，开启了深度思考时 answerMode 为 deep。
+    /// </summary>
     [HttpGet("sites/{siteId:guid}/targets"), ProducesResponseType<SiteTargetsView>(200)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Targets(Guid siteId, CancellationToken cancellationToken)
         => Run(() => store.GetSiteTargetsAsync(Tenant(), siteId, cancellationToken));
 
@@ -278,6 +293,9 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// 回答模式不受支持返回 400 ANSWER_MODE_UNSUPPORTED；频率无效返回 400 FREQUENCY_INVALID；目标（含回答模式）重复返回 400 DUPLICATE_TARGET；
     /// 启用的每日监控目标超过 20 个返回 400 MONITORING_TOO_LARGE；版本不一致返回 409 CONFIG_VERSION_CONFLICT；
     /// 使用非默认回答模式或非 daily 频率而迁移 047 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED；
+    /// App 目标（provider=app_collector）的 answerMode 为 deep 表示开启深度思考（同一个目标，目标键不变）：该平台未开放深度思考
+    /// （目录行的 supportedAnswerModes 不含 deep）时新开启返回 400 ANSWER_MODE_UNSUPPORTED，保存前已经开启的目标仍可保存、可以取消；
+    /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
     /// 使用 every_three_days（3天1次），或 App 目标（provider=app_collector）使用 weekly 以外的频率（含省略频率时的 daily），
     /// 而迁移 055 未部署时返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
     /// 保存成功后品牌变为单独配置（followsTeamDefault = false），不再接收团队默认监控配置的变更；可通过 POST targets/follow-default 恢复跟随。
@@ -291,6 +309,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// 国内网页采集目标不变），目标配置版本加 1，followsTeamDefault 变为 true；之后团队默认配置的变更会自动同步到该品牌。
     /// 团队从未保存过默认配置时按主品牌（团队内最早创建的启用品牌）当前启用的监控单元格替换，主品牌没有启用的监控单元格时按系统基线
     /// （ChatGPT 快速回答 1次/天）替换，与 GET /team/monitoring-config 显示的单元格相同。权限同保存品牌目标（所有者、管理员、成员；只读成员 403）。
+    /// App 单元格的「开启深度思考」一并替换；平台已不再开放深度思考时，品牌已经开启的保持深度，否则按快速回答替换。
     /// 版本不一致返回 409 CONFIG_VERSION_CONFLICT；品牌已归档返回 404 RESOURCE_NOT_FOUND；迁移 048 未部署返回 503 TEAM_MONITORING_SCHEMA_NOT_MIGRATED。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>

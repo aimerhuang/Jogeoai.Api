@@ -34,7 +34,7 @@ public sealed class SubscriptionApiTests
         {
             (await f.Admin.CreateBatch(new("basic", 3, 5), default)).Result,
             (await f.Admin.ListCodes(null, null, null, null, 50, default)).Result,
-            (await f.Admin.RevokeCode(id, default)).Result,
+            (await f.Admin.RevokeCode(id, null, default)).Result,
             (await f.Admin.GetTenantSubscription(id, default)).Result,
             (await f.Admin.AssignTenantSubscription(id, new("basic", 1, null, "test"), default)).Result,
             (await f.Admin.UpdatePlan("basic", new(Recommended: true), default)).Result,
@@ -273,6 +273,8 @@ public sealed class SubscriptionApiTests
         internal List<(string Method, Guid TenantId)> Calls { get; } = [];
         internal Exception? Failure { get; set; }
         internal Guid? LastActor { get; private set; }
+        internal AdminActor? LastAdminActor { get; private set; }
+        internal string? LastReason { get; private set; }
         internal string? LastCode { get; private set; }
         internal string? LastIp { get; private set; }
 
@@ -295,21 +297,22 @@ public sealed class SubscriptionApiTests
             LastActor = userId; LastCode = code; LastIp = clientIp;
             return Task.FromResult(Record(nameof(RedeemAsync), tenantId, View(tenantId)));
         }
-        public Task<TenantSubscriptionView> AssignAsync(Guid tenantId, Guid actorUserId, AssignSubscriptionRequest request, CancellationToken cancellationToken = default)
+        public Task<TenantSubscriptionView> AssignAsync(Guid tenantId, AdminActor actor, AssignSubscriptionRequest request, CancellationToken cancellationToken = default)
         {
-            LastActor = actorUserId;
+            (LastActor, LastAdminActor) = (actor.UserId, actor);
             return Task.FromResult(Record(nameof(AssignAsync), tenantId, View(tenantId)));
         }
         public Task<AdminTenantSubscriptionView> GetForAdminAsync(Guid tenantId, CancellationToken cancellationToken = default)
             => Task.FromResult(Record(nameof(GetForAdminAsync), tenantId, new AdminTenantSubscriptionView(View(tenantId), [])));
-        public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, Guid actorUserId, CancellationToken cancellationToken = default)
+        public Task<SubscriptionPlanView> UpdatePlanAsync(string code, SubscriptionPlanUpdate update, AdminActor actor, CancellationToken cancellationToken = default)
         {
-            LastActor = actorUserId;
+            (LastActor, LastAdminActor, LastReason) = (actor.UserId, actor, update.Reason);
             return Task.FromResult(Record(nameof(UpdatePlanAsync), Guid.Empty, Plan));
         }
-        public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, Guid actorUserId, CancellationToken cancellationToken = default)
+        public Task<PlanCodeBatchResult> CreateCodeBatchAsync(PlanCodeBatchRequest request, AdminActor actor, CancellationToken cancellationToken = default)
         {
-            LastActor = actorUserId;
+            var actorUserId = actor.UserId;
+            (LastActor, LastAdminActor, LastReason) = (actorUserId, actor, request.Reason);
             var codes = Enumerable.Range(0, request.Quantity).Select(_ => PlanCodeFormat.Generate()).ToArray();
             return Task.FromResult(Record(nameof(CreateCodeBatchAsync), Guid.Empty, new PlanCodeBatchResult(
                 new PlanCodeBatchView(Guid.NewGuid(), request.PlanCode, request.Months, request.Quantity, request.ExpiresAt, request.Note,
@@ -317,9 +320,9 @@ public sealed class SubscriptionApiTests
         }
         public Task<PlanCodePage> ListCodesAsync(Guid? batchId, string? status, string? planCode, string? cursor, int limit, CancellationToken cancellationToken = default)
             => Task.FromResult(Record(nameof(ListCodesAsync), Guid.Empty, new PlanCodePage([], null)));
-        public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, Guid actorUserId, CancellationToken cancellationToken = default)
+        public Task<PlanCodeView> RevokeCodeAsync(Guid codeId, AdminActor actor, string? reason, CancellationToken cancellationToken = default)
         {
-            LastActor = actorUserId;
+            (LastActor, LastAdminActor, LastReason) = (actor.UserId, actor, reason);
             return Task.FromResult(Record(nameof(RevokeCodeAsync), Guid.Empty, new PlanCodeView(codeId, Guid.NewGuid(), "basic", 3, "NPQR",
                 PlanCodeStatus.Revoked, null, null, null, null, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)));
         }

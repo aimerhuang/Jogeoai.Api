@@ -10,6 +10,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="store">模型可见性存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
 [ApiController, Route("api/v1/admin/model-visibility")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class ModelVisibilityController(IModelVisibilityStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>列出 13 个采集模型的可见性：分组、顺序、是否启用、最后修改人与时间，以及已启用该模型目标的活动品牌数。</summary>
@@ -24,9 +25,10 @@ public sealed class ModelVisibilityController(IModelVisibilityStore store, IRese
     /// <summary>
     /// 启用或禁用一个模型并返回其新视图。未知模型 404 MODEL_NOT_FOUND；带 expectedUpdatedAt 且与当前最后修改时间不一致时
     /// 409 MODEL_VISIBILITY_CONFLICT。禁用不取消已在途的采集任务，它们按现有流程结束、结果照常入库。
+    /// 开关实际变化时写一条后台审计记录（feature_flag.model_visibility.set），提交与当前值相同不写；可选原因超过 500 字符返回 400 INVALID_REASON。
     /// </summary>
     /// <param name="engine">引擎代码，如 ernie、doubao、chatgpt。</param>
-    /// <param name="request">是否启用，以及可选的预期最后修改时间。</param>
+    /// <param name="request">是否启用、可选的预期最后修改时间与可选的修改原因。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPut("{engine}"), ProducesResponseType<ModelVisibilityView>(200), ProducesResponseType(400), ProducesResponseType(401)]
     [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(409), ProducesResponseType(503)]
@@ -38,8 +40,7 @@ public sealed class ModelVisibilityController(IModelVisibilityStore store, IRese
             return BadRequest(new { error = new { code = "INVALID_REQUEST", message = "请求体不能为空。" } });
         if (ModelCatalog.TryGet(engine) is null)
             return NotFound(new { error = new { code = ModelVisibilityRules.ModelNotFoundCode, message = "模型不存在。" } });
-        return await Query(() => store.SetAsync(engine, request.Enabled, request.ExpectedUpdatedAt, Actor(), cancellationToken));
+        return await Query(() => store.SetAsync(engine, request.Enabled, request.ExpectedUpdatedAt, AdminActorFactory.From(HttpContext), request.Reason,
+            cancellationToken));
     }
-
-    private Guid Actor() => SessionAuthenticationMiddleware.GetContext(HttpContext)!.User.UserId;
 }

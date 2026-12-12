@@ -174,8 +174,8 @@ public sealed partial class AppAnalyticsSqlTests
         {
             var actor = Guid.NewGuid();
             foreach (var channel in channels)
-                await new CollectionChannelStore(w.Rig.Database).SetAsync(channel[0]!, false, null, actor);
-            await new ModelVisibilityStore(w.Rig.Database).SetAsync("doubao", false, null, actor);
+                await new CollectionChannelStore(w.Rig.Database, TestAudit.Writer).SetAsync(channel[0]!, false, null, TestAudit.Actor(actor), null);
+            await new ModelVisibilityStore(w.Rig.Database, TestAudit.Writer).SetAsync("doubao", false, null, TestAudit.Actor(actor), null);
             var historical = await w.Analytics.OverviewAsync(w.Tenant, w.Site, all, null);
             Assert.Equal(original.Metrics.Visibility, historical.Metrics.Visibility);
             var old = await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, null);
@@ -189,8 +189,8 @@ public sealed partial class AppAnalyticsSqlTests
             var reopened = await w.Analytics.ReputationAsync(w.Tenant, w.Site, all, historical.Meta.SnapshotToken, null);
             Assert.Equal(allSentiment.Metrics, reopened.Metrics);
             foreach (var channel in channels)
-                await new CollectionChannelStore(w.Rig.Database).SetAsync(channel[0]!, true, null, actor);
-            await new ModelVisibilityStore(w.Rig.Database).SetAsync("doubao", true, null, actor);
+                await new CollectionChannelStore(w.Rig.Database, TestAudit.Writer).SetAsync(channel[0]!, true, null, TestAudit.Actor(actor), null);
+            await new ModelVisibilityStore(w.Rig.Database, TestAudit.Writer).SetAsync("doubao", true, null, TestAudit.Actor(actor), null);
             Assert.Equal(old.Metrics, (await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, old.Meta.SnapshotToken)).Metrics);
             var legacyAfterEnable = await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, null);
             Assert.Equal(2L, legacyAfterEnable.SourceGroups!.Values.Sum(v => v.Metrics.EligibleChecks));

@@ -42,11 +42,11 @@ public sealed class ArticleRefineSqlTests
         Assert.Equal(1, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='reserve' AND refine_operation_id IS NOT NULL;"));
         Assert.Equal(1, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='capture' AND refine_operation_id IS NOT NULL AND amount=0;"));
 
-        var usage = await new CreditStore(f.Database).UsageAsync(f.Tenant, null, new CreditUsageRequest(TimeZone: "UTC"));
+        var usage = await new CreditStore(f.Database, TestAudit.Writer).UsageAsync(f.Tenant, null, new CreditUsageRequest(TimeZone: "UTC"));
         var refine = Assert.Single(usage.Totals);
         Assert.Equal((CreditUsageType.ArticleRefine, 40m, 1), (refine.Type, refine.Credits, refine.Count));
         Assert.Equal(CreditUsageType.ArticleRefine, usage.Latest!.Type);
-        var member = await new CreditStore(f.Database).UsageAsync(f.Tenant, f.User, new CreditUsageRequest(TimeZone: "UTC"));
+        var member = await new CreditStore(f.Database, TestAudit.Writer).UsageAsync(f.Tenant, f.User, new CreditUsageRequest(TimeZone: "UTC"));
         Assert.Equal(40m, member.TotalCredits);
     }
 

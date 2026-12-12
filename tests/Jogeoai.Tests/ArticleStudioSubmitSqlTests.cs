@@ -124,7 +124,7 @@ public sealed class ArticleStudioSubmitSqlTests
             var database = new MySqlDatabase(connection);
             management = new ManagementStore(database);
             var knowledge = new KnowledgeStore(database, null!, null!, null!);
-            Store = new ContentStore(database, management, new CreditStore(database), DispatchProxy.Create<IResearchStore, StudioProxy>(),
+            Store = new ContentStore(database, management, new CreditStore(database, TestAudit.Writer), DispatchProxy.Create<IResearchStore, StudioProxy>(),
                 null!, knowledge, knowledge, new ArticleProductResolver(new BrandKnowledgeItemStore(database), new KnowledgeProductStore(database, knowledge, management)));
         }
 

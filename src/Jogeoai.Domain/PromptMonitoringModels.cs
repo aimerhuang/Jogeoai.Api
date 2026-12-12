@@ -117,7 +117,8 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// </summary>
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
 /// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（每2天1次按 3.5、每3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
-/// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价。</param>
+/// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价；草稿含开启深度思考的 App 单元格时，这些单元格的检测按每次 15 积分计
+/// （见 Channels 中 App 的 weeklyCredits）。</param>
 /// <param name="NextSlotChecks">下一轮时隙（凌晨 00:05 与早上 09:01 中较近者，品牌时区）按采集频率过滤后的实际检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
 /// <param name="Cells">已启用且可参与每日监控的单元格明细，按目标键排序。</param>
@@ -126,7 +127,7 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// <param name="Blockers">阻止保存或采集的原因码：MONITORING_TOO_LARGE（启用单元格超过 20 个、提问超过 200 个或一轮全部单元格到期时超过 1000 次检测）、
 /// MONITORING_TARGETS_REQUIRED（没有启用可监控的单元格，或提问平台范围与启用单元格没有交集；草稿启用了 App 目标且 App 渠道会采集到提问时不报告）、
 /// ANSWER_MODE_UNSUPPORTED（Provider 当前全局配置无法按该回答模式采集，例如豆包非 messages 模式下的快速回答）。</param>
-/// <param name="UnitPrice">每次检测的积分单价。</param>
+/// <param name="UnitPrice">每次检测的基础积分单价（10）；App 开启深度思考的检测每次另加 5，不体现在这个字段。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="NextSlotAt">下一轮时隙的 UTC 时间。</param>
 /// <param name="NextSlotKind">下一轮时隙种类：main（09:01）或 night（00:05，仅在存在 2次/天 单元格时参与比较）。</param>

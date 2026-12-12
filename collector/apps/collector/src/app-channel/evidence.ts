@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  appAnswerModeSchema,
   appControlPlaneFailureCodeSchema,
   appQueryAvailabilitySchema,
   platformCodeSchema,
@@ -263,6 +264,14 @@ export const appRecordSchema = z
     // holds the lists one after the other, every source naming its list, and `citationsStatus`
     // is the state of all of them taken together.
     citationLists: z.array(citationListSchema).min(2).max(3).optional(),
+    // Only where the leased task named an answer mode: that mode, and whether the App was
+    // confirmed in it up to the send (its marker seen after switching, the other mode's marker
+    // not seen right before the send tap). `searchState.deepThinking` stays what the finished
+    // answer screen showed and is not used for this.
+    answerMode: z
+      .object({ requested: appAnswerModeSchema, confirmed: z.boolean() })
+      .strict()
+      .optional(),
     searchState: searchStateSchema.nullable(),
     // Evidence, each with its hash. `video` is null when recording is switched off.
     video: videoEvidenceSchema.nullable(),
@@ -295,6 +304,11 @@ export const appRecordSchema = z
       issue("scheduledAt", "requires a local trial");
     if (record.citationFailureCause !== undefined && record.failureCode !== "citation_incomplete")
       issue("citationFailureCause", "requires a citation_incomplete failure");
+    // A question is never sent in a mode that was asked for and not confirmed.
+    if (record.answerMode && !record.answerMode.confirmed && record.sentAt !== null)
+      issue("answerMode", "must be confirmed before the question is sent");
+    if (record.failureCode === "answer_mode_unconfirmed" && record.phase !== "pre_send")
+      issue("phase", "an unconfirmed answer mode fails before the send");
     if (record.video && record.video.file !== `${record.answerId}.mp4`)
       issue("video", "file name must be the answer ID");
     if ((record.citationsStatus === "unreadable") !== (record.citationsIssue !== undefined))

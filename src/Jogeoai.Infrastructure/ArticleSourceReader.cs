@@ -132,7 +132,7 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
                     await buffer.WriteAsync(bytes.AsMemory(0, read), timeout.Token);
                     if (buffer.Length > MaxBytes) return Failed(url, current, redirects, "SOURCE_TOO_LARGE", "网页内容超过大小限制。");
                 }
-                var text = Encoding.UTF8.GetString(buffer.ToArray());
+                var text = DecodeBody(buffer.ToArray(), response.Content.Headers.ContentType?.CharSet);
                 // Regex work holds a read slot: each match has RegexTimeouts.MatchTimeout and all replacements share one budget.
                 var deadline = new TextProcessingDeadline(TextProcessingBudget);
                 var title = ExtractTitle(text, deadline);
@@ -270,6 +270,43 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
             || titleText.Contains("sign in", StringComparison.OrdinalIgnoreCase)
             || titleText.Contains("access denied", StringComparison.OrdinalIgnoreCase)) return true;
         return body.Length < 4_000 && LoginOrScriptChallenge.IsMatch(body);
+    }
+
+    private static readonly Regex MetaCharset = new(
+        "<meta\\b[^>]*?charset\\s*=\\s*[\"']?\\s*([A-Za-z0-9_\\-]+)", RegexOptions.IgnoreCase | RegexOptions.Compiled, RegexTimeouts.MatchTimeout);
+
+    static ArticleSourceReader() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+
+    /// <summary>
+    /// 按响应头的 charset 解码，缺省时看文档前 4KB 的 &lt;meta charset&gt;；BOM 优先。GB2312 / GBK 按超集 GB18030 解码；
+    /// 未知或无法识别的编码按 UTF-8 处理（与之前的行为一致）。
+    /// </summary>
+    /// <param name="bytes">响应体。</param>
+    /// <param name="headerCharset">Content-Type 中的 charset。</param>
+    internal static string DecodeBody(byte[] bytes, string? headerCharset)
+    {
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF) return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        var name = headerCharset?.Trim().Trim('"', '\'');
+        if (string.IsNullOrEmpty(name))
+        {
+            var head = Encoding.ASCII.GetString(bytes, 0, Math.Min(bytes.Length, 4096));
+            try
+            {
+                var match = MetaCharset.Match(head);
+                if (match.Success) name = match.Groups[1].Value;
+            }
+            catch (RegexMatchTimeoutException) { name = null; }
+        }
+        return ResolveEncoding(name).GetString(bytes);
+    }
+
+    private static Encoding ResolveEncoding(string? name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return Encoding.UTF8;
+        var normalized = name.Trim().ToLowerInvariant();
+        if (normalized is "gb2312" or "gbk" or "gb18030" or "x-gbk" or "cp936") normalized = "gb18030";
+        try { return Encoding.GetEncoding(normalized); }
+        catch (ArgumentException) { return Encoding.UTF8; }
     }
 
     private static string? ExtractTitle(string html, TextProcessingDeadline deadline)

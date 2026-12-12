@@ -59,6 +59,9 @@ export interface NodeOptions {
   // Every binding of the file; only enabled ones are reported and worked.
   bindings: readonly ResolvedBinding[];
   inspector: Pick<DeviceInspector, "scanDevices" | "onlineDevices">;
+  // Whether the reviewed contract of the binding's platform declares `answerModes`, asked anew
+  // for every binding report. Absent: no binding reports the control, as before it existed.
+  answerModeControl?: (binding: ResolvedBinding) => Promise<boolean>;
   attempt: AttemptRunner;
   revision: string;
   // Stop request: no new lease; the attempt in flight finishes, or is aborted after `graceMs`.
@@ -113,6 +116,7 @@ export function controlPlaneFailureCode(code: AppFailureCode): AppControlPlaneFa
     case "citation_incomplete":
     case "collection_timeout":
       return "collection_timeout";
+    case "answer_mode_unconfirmed":
     case "app_crashed":
     case "login_required":
     case "challenge_required":
@@ -193,6 +197,9 @@ export function resultSubmission(
     },
     app: { package: record.package, version: record.appVersion },
     screenshotSha256: record.screenshot?.sha256 ?? null,
+    // Only for a task that named an answer mode, and only the mode the attempt confirmed on
+    // screen before the send. A record without it submits the body it always did.
+    ...(record.answerMode?.confirmed ? { confirmedAnswerMode: record.answerMode.requested } : {}),
   };
 }
 
@@ -387,7 +394,13 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     }
   };
   const reportBindings = async () => {
-    const items = enabled.map((binding) => ({
+    // The field is sent only where it is true, so a node whose contracts declare no answer
+    // modes reports the body it always did.
+    const declares = options.answerModeControl;
+    const modeControl = declares
+      ? await Promise.all(enabled.map((binding) => declares(binding)))
+      : [];
+    const items = enabled.map((binding, index) => ({
       deviceId: binding.device.id,
       platformCode: binding.platformCode,
       accountLabel: binding.accountLabel,
@@ -399,6 +412,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         samples.get(binding.device.id)?.state === "ready"
           ? ("ok" as const)
           : ("device_offline" as const),
+      ...(modeControl[index] ? { answerModeControl: true } : {}),
     }));
     try {
       const generation = disableGeneration;
@@ -981,6 +995,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         onSent: () => undefined,
         answerId,
         task: { taskId: task.id, leaseVersion: task.leaseVersion },
+        // Null or absent: the control plane does not ask for a mode.
+        ...(task.answerMode ? { answerMode: task.answerMode } : {}),
       });
     } finally {
       heartbeatStop.abort();

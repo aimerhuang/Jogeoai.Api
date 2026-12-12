@@ -28,7 +28,7 @@ public interface ICreditStore
     Task<bool> ReleaseAsync(Guid tenantId, Guid reservationId, string reason,
         CancellationToken cancellationToken = default);
 
-    /// <summary>系统管理员为租户幂等入账。</summary>
+    /// <summary>系统管理员为租户幂等入账；新入账时在同一事务内写一条后台审计记录，外部流水号重放不写。</summary>
     Task<CreditLedgerEntryView> GrantAsync(Guid tenantId, decimal amount, string externalReference,
-        Guid actorUserId, string reason, CancellationToken cancellationToken = default);
+        AdminActor actor, string reason, CancellationToken cancellationToken = default);
 }

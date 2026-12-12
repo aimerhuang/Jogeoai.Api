@@ -8,6 +8,7 @@ public sealed class SubscriptionController(ISubscriptionStore store, TenantConte
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("plans"), ProducesResponseType<IReadOnlyList<SubscriptionPlanView>>(200), ProducesResponseType(401), ProducesResponseType(403)]
     [ProducesResponseType(503)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Plans(CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.ListPlansAsync(RequireUser().TenantId, cancellationToken)));
 
@@ -15,6 +16,7 @@ public sealed class SubscriptionController(ISubscriptionStore store, TenantConte
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("subscription"), ProducesResponseType<TenantSubscriptionView>(200), ProducesResponseType(401), ProducesResponseType(403)]
     [ProducesResponseType(404), ProducesResponseType(503)]
+    [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Current(CancellationToken cancellationToken)
         => Execute(async () => Ok(await store.GetAsync(RequireUser().TenantId, cancellationToken)));
 

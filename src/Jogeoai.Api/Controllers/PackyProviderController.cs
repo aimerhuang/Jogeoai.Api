@@ -6,6 +6,7 @@ namespace Jogeoai.Api.Controllers;
 /// 千问 / 智谱清言的来源是全部检索结果（只有 URL）；Kimi 的来源是一轮搜索的检索结果（带标题）；元宝渠道不返回检索结果，只有模型打开过的网页。
 /// </summary>
 [ApiController, Route("api/v1/providers/packy/{channel}")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class PackyProviderController(
     IAnswerProviderSettingsStore settingsStore,
     IPackyAnswerClient client,

@@ -276,7 +276,7 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         return email;
     }
 
-    private static string ValidatePassword(string value)
+    internal static string ValidatePassword(string value)
     {
         if (string.IsNullOrEmpty(value) || value.Length is < 8 or > 128)
             throw new CollectorStoreException("INVALID_PASSWORD", "密码长度必须为 8–128 个字符。", 400);
@@ -292,7 +292,7 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         return displayName;
     }
 
-    private static string HashPassword(string password)
+    internal static string HashPassword(string password)
     {
         var salt = RandomNumberGenerator.GetBytes(PasswordSaltBytes);
         var hash = Rfc2898DeriveBytes.Pbkdf2(password, salt, PasswordIterations,
@@ -319,13 +319,13 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         catch (ArgumentException) { return false; }
     }
 
-    private static string CreateToken()
+    internal static string CreateToken()
     {
         var bytes = RandomNumberGenerator.GetBytes(32);
         return Convert.ToBase64String(bytes).Replace('+', '-').Replace('/', '_').TrimEnd('=');
     }
 
-    private static string TokenHash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
+    internal static string TokenHash(string token) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(token))).ToLowerInvariant();
 
     private static async Task<(string Token, DateTimeOffset ExpiresAt)> CreateSessionAsync(MySqlConnection connection,
         MySqlTransaction? transaction, Guid userId, SessionMetadata metadata, CancellationToken cancellationToken)
@@ -378,10 +378,10 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         MySqlTransaction? transaction, Guid userId, CancellationToken cancellationToken)
     {
         await using var command = new MySqlCommand("""
-            SELECT BIN_TO_UUID(m.tenant_id), t.name, m.role, m.status
+            SELECT BIN_TO_UUID(m.tenant_id), t.name, m.role, m.status, t.status
             FROM tenant_members m JOIN tenants t ON t.id = m.tenant_id
             WHERE m.user_id = UUID_TO_BIN(@user) AND m.status = 'active'
-              AND t.status = 'active' AND t.deleted_at IS NULL
+              AND t.status IN ('active','frozen') AND t.deleted_at IS NULL
             ORDER BY m.created_at, m.tenant_id;
             """, connection, transaction);
         command.Parameters.AddWithValue("@user", userId.ToString());
@@ -389,7 +389,7 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         var memberships = new List<TenantMembershipView>();
         while (await reader.ReadAsync(cancellationToken))
             memberships.Add(new TenantMembershipView(Guid.Parse(reader.GetString(0)), reader.GetString(1),
-                reader.GetString(2), reader.GetString(3)));
+                reader.GetString(2), reader.GetString(3), reader.GetString(4)));
         return memberships;
     }
 
@@ -406,10 +406,10 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
                    u.email, u.display_name, u.status, COALESCE(u.is_system_admin, FALSE)
             FROM auth_sessions s JOIN auth_users u ON u.id = s.user_id
             WHERE s.token_hash = @token_hash LIMIT 1;
-            SELECT BIN_TO_UUID(m.tenant_id), t.name, m.role, m.status
+            SELECT BIN_TO_UUID(m.tenant_id), t.name, m.role, m.status, t.status
             FROM tenant_members m JOIN tenants t ON t.id = m.tenant_id
             WHERE m.user_id = (SELECT user_id FROM auth_sessions WHERE token_hash = @token_hash)
-              AND m.status = 'active' AND t.status = 'active' AND t.deleted_at IS NULL
+              AND m.status = 'active' AND t.status IN ('active','frozen') AND t.deleted_at IS NULL
             ORDER BY m.created_at, m.tenant_id;
             """, connection);
         command.Parameters.AddWithValue("@token_hash", TokenHash(token));
@@ -423,7 +423,7 @@ public sealed partial class IdentityStore(MySqlDatabase database, IRegistrationE
         if (await reader.NextResultAsync(cancellationToken))
             while (await reader.ReadAsync(cancellationToken))
                 memberships.Add(new TenantMembershipView(Guid.Parse(reader.GetString(0)), reader.GetString(1),
-                    reader.GetString(2), reader.GetString(3)));
+                    reader.GetString(2), reader.GetString(3), reader.GetString(4)));
         return (row, memberships);
 
         static DateTimeOffset? Utc(MySqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal)

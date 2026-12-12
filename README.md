@@ -12,6 +12,86 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## 未分类引用来源每日识别与后台审核（迁移 078；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 078，5260 API / Worker 未重建，未调用真实模型）
+
+「引用来源」里字典（034 / 056 的 `citation_domain_types`）没有覆盖的域名一律显示「未分类」。新增 `CitationDomainClassificationWorker`：每天 `CitationDomains:Classifier:LocalTime`（默认 03:00，Asia/Shanghai；当天错过则启动后补跑）统计近 30 天全平台成功回答的引用域名，按引用域名汇总同一套全局规则（不看单个品牌的冻结主域）找出未分类且被 ≥2 个回答引用的域名，写入候选表 `citation_domain_candidates`；再按引用数从多到少（每天最多 200 个）读取首页（复用 `ArticleSourceReader` 的出站校验，先 https 后 http）与被引用文章标题，调用「功能模型 → 通用模型」的配置与模型给出类别、规则域名、置信度与理由。**Worker 只写候选表，不写字典**；系统管理员在后台 `api/v1/admin/citation-domain-candidates`（前端「来源域名审核」）通过后才写入字典（`source = 'daily_review'`），对所有团队生效（用户 2026-12-12 决定：先审核再生效）。
+
+- 候选状态：待识别、待审核、无法识别（首页与被引用标题都拿不到、或模型输出无效，满 3 次）、已通过、已驳回（90 天内不再入队）、已被覆盖（审核通过的上级规则或字典另行补充让它有了类别）。命中 056 暂缓的「无类别字典行」的域名也会入队，通过时只补 `website_category`，不改规则域名、子域覆盖与站点粗类。
+- 审核：规则域名必须是该域名本身或其上级域名（上级必须覆盖子域），不能是公共后缀；字典已有同名规则时 409，不覆盖已审核的规则。批量通过只能用模型建议，整批一个事务。每个写操作带 `expectedVersion` 并写审计（目标类型 `citation_domain`，078 加入白名单）。站点粗类审为媒体平台的会进入内容详情「推荐渠道」（既有口径）。
+- 生效：新签发的引用分析快照立即使用新规则（字典摘要变化），旧快照翻页按既有规则返回 409 `SNAPSHOT_REFRESH_REQUIRED`；推荐渠道走 10 分钟字典缓存。
+- 顺带修正：`ArticleSourceReader` 按响应头或 `<meta charset>` 解码，GB2312 / GBK 网页不再乱码（文章资料读取同样受益）。
+- 回滚：`CitationDomains__Classifier__Enabled=false` 后重启 Worker 即停止识别；已写入字典的规则保留。表结构回滚见 `db/migrations/rollback/078_citation_domain_candidates_rollback.sql`（有 `daily_review` 规则或 `citation_domain` 审计时保留对应 CHECK）。
+- 发布顺序：先执行 078（应用账号、utf8mb4），再**同时**发布 API 与 Worker，最后发布前端。未迁移时后台接口 503 `CITATION_DOMAIN_CANDIDATE_SCHEMA_NOT_MIGRATED`，Worker 记一条警告并跳过。
+- 已验证：`dotnet build Jogeoai.slnx`；不连库的 `CitationDomainCandidateRulesTests`、`CitationDomainClassificationWorkerTests`、`AdminCitationDomainCandidatesApiTests`；隔离库 `jogeoai_citation_candidates_test`（临时容器，已执行 001–078，078 重放一次）上的 `CitationDomainCandidateSqlTests` 8 项，以及受影响的 `ArticleSource*`、`AdminAuditApiTests`、`CitationDomainProjectionTests`、`CitationDomainApiTests`、`RecommendedChannelTests`；在本机库上只读核对了全平台引用计数查询（约 9.2 万条引用事件，约 250 ms）与标题查询走 `(release_id, domain)` 索引。**未验证**：真实模型调用与真实首页抓取、Worker 实际定时运行、真实后台页面。Trellis 任务 `12-12-citation-domain-daily-classify`。
+
+## 公开行业品牌榜（迁移 076；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 076，5260 未重建，未调用真实平台、未发布任何一期）
+
+免登录的 `/rankings`（后端输出 HTML）：内部榜单租户每周经国内 API 渠道的 6 个平台采集一组中立问题，按榜单自己的品牌名单、别名与排除词计算提及次数、提及率、平均提及排名，每期由系统管理员在后台 `api/v1/admin/public-rankings`（前端「榜单管理」）确认后发布，可以下线。公开页面只读已发布快照，按 IP 限流，进 sitemap。不读任何客户租户的数据。首份问题集与品牌名单已于 2026-12-12 审定（尚未录入），页面文案待法务审阅。发布顺序：先执行 076，再同时发布 API / Worker（`PublicRanking__Worker__Enabled=true`），网关转发 `/rankings`，配置申诉邮箱，最后发布前端。配置、回滚与未验证项见[公开行业品牌榜说明](docx/public-geo-brand-ranking.md)，需求见 [PRD](docx/public-geo-brand-ranking-prd.md)。
+
+## 系统管理员跨租户只读视角（迁移 077；2026-12-12，后端源码、定向单测与隔离库 SQL 测试，前端源码、定向测试与内存夹具走查；本机 `jogeoai` 已执行 077、5260 已重建，在一个真实租户上走查了进入、逐页查看、退出与审计；真实后端上的写请求拒绝、多标签页与网关透传未核对；未发布）
+
+系统管理员不加入客户团队，就能按 viewer 口径读取任意租户的监控、分析和配置：
+
+- `POST /api/v1/admin/view-sessions`（`{ tenantId, siteId?, reason }`，原因必填）创建或续期一条固定 60 分钟的视图会话；`POST /api/v1/admin/view-sessions/{viewSessionId}/end` 结束自己的会话。仅系统管理员可用，带不带只读头结果相同。
+- 之后给租户侧的放行接口带 `X-Admin-View-Tenant-Id: <租户 ID>`（不能同时带 `X-Tenant-Id`）。放行清单 57 个 GET（品牌与配置、监控、分析（含 2026-12-12 补登记的 `analytics/prompt-matrix`）、`auth/me`），逐个用 `[AdminViewReadable]` 登记，由测试对账；写请求一律 403 `ADMIN_VIEW_READ_ONLY`，未登记的接口 403 `ADMIN_VIEW_NOT_AVAILABLE`。文章、知识库、内容图片、积分不在一期范围内。
+- 三层只读护栏：授权阶段拒绝写方法和未登记接口；成员关系与角色统一经 `TenantContextResolver` 取得，只读视角角色恒为 viewer；`prompt-monitoring` 在只读视角下不对账。进入、续期、主动结束写后台审计（`impersonation.view_start` / `impersonation.view_end`，续期带 `renewedFrom`）。
+
+发布：用应用账号以 utf8mb4 执行 077，再发布 API；Worker 不受影响。发布前核对网关透传 `X-Admin-View-Tenant-Id`，再重新生成前端类型并发布前端。未迁移时两个接口和到达读库一步的带头请求返回 503 `ADMIN_VIEW_SCHEMA_NOT_MIGRATED`，不带这个请求头的请求不受影响。
+
+现状：构建通过；隔离库 `jogeoai_admin_view_test` 上 077 执行、重放、回滚、再执行通过；合并定向测试组 742 项通过、1 项与本任务无关的已知失败（`TenantFreezeEndpointTests.ExemptWriteEndpointsMatchTheReviewedList`，别的会话新增的豁免未登记）、2 项缺公开榜单 SQL 连接而跳过；独立安全检查没有发现越权或业务写入。放行清单的写入核对：补充的 5 个接口逐个读到 SQL，其余 51 个按方法名脚本检索，不是编译器级调用图。本机运行态（2026-12-12）：公开品牌榜会话经用户逐项同意，在开发库 `jogeoai` 用应用账号、utf8mb4 执行了 076 和 077（075、078 未执行），15:37:40 同时重建 API / Worker，健康检查 200，OpenAPI 303 个路径。之后经用户同意从后台租户详情进入 ulinktek 走查（3001 → 5260，管理员会话）：11 个页面共 65 个请求全部 200，全部只带 `X-Admin-View-Tenant-Id`、没有 `X-Tenant-Id`；`prompt-monitoring` 只有 GET；带只读头请求 `/credits` 与 `/admin/monitoring/overview` 得 403 `ADMIN_VIEW_NOT_AVAILABLE`，带不存在的租户 ID 得 404 `TENANT_NOT_FOUND`（同时证明本机 vite 代理透传请求头）；退出后审计有 `impersonation.view_start`（含原因）与 `impersonation.view_end`；走查前后该租户的轮次、检测、时隙、计划、积分账本与预占的计数和最大时间完全相同。没有验证：真实后端上带只读头的写请求（自动审批拒绝对真实租户发 POST，只有隔离库与进程内测试证据），没有逐个请求 57 个放行接口，未登录调用两个新接口的 401、续期与到期没有在真实运行态核对，服务器网关透传未核对，性能未核对，未发布。接口、判定表、放行清单、已知限制与回滚见 [跨租户只读视角说明](docx/admin-cross-tenant-view.md)。
+
+前端（`Jogeoai.web`，Trellis `12-12-admin-view-frontend`，2026-12-12 源码完成）：后台租户详情抽屉和品牌目录行有「只读查看」，填写原因后创建会话，在新标签页以 viewer 口径打开租户侧页面；只读状态只存在该标签页的 sessionStorage，业务请求只带 `X-Admin-View-Tenant-Id`；顶栏下方有不可关闭的只读横幅（剩余时间、退出）；文章、知识库、引导和后台页面隐藏并拦截；到期弹「续期 / 退出」；审计日志页 `impersonation` 显示「只读视角」。提问页的可写判断同时收紧，真实 viewer 成员也不能再点 7 类写入口，监控状态只用 GET 读取。已验证：15 个定向测试文件 353 条、`npm run build`、内存夹具走查 20 项（含夹具上 vite 代理透传请求头）。接口类型已于 2026-12-12 按本机 5260 的 OpenAPI 重新生成并改为引用生成类型。2026-12-12 在 3001 连真实后端走查了从租户详情进入、横幅、11 个页面、清单外读取被拒、退出与审计（见上一段）。没有验证：普通浏览器里的多标签页行为、到期后退出与复制标签页未走查，从品牌目录进入时是否选中目标品牌未在真实后端核对。前端说明见 `Jogeoai.web` README「当前功能入口」，前端部分的现状见 [跨租户只读视角说明](docx/admin-cross-tenant-view.md)「前端」。
+
+## 后台任务监控：全平台任务大盘与计划时隙（无迁移；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 5260 已重建，管理员会话下真实接口与任务大盘页面核对过一次；执行计划与生产量级性能未核对；未发布）
+
+系统管理员不进入租户就能看全平台的采集情况。新增 4 个只读接口，仅系统管理员可用，不写审计：
+
+- `GET /api/v1/admin/monitoring/overview`：实时的排队中、执行中、分析中，进行中的轮次与租户；`today` / `24h` / `7d` 窗口的已完成、失败、未采集、成功率和失败原因 Top 10。两部分都按 Provider × 模型分组，带 api / app / web 渠道标签。`part=live` 只返回实时部分。
+- `GET /api/v1/admin/monitoring/runs`：轮次列表，按状态、租户、品牌、Provider、失败率、卡住时长、时间范围筛选。
+- `GET /api/v1/admin/monitoring/schedule-slots`：某一天（北京时间）的计划时隙，9 种执行结果，带当天全量汇总（计划类型 × 执行结果、跳过原因分布、异常租户、逾期计划数）。
+- `GET /api/v1/admin/monitoring/overdue-schedules`：逾期 15 分钟以上仍未生成时隙的计划。
+
+口径与品牌目录的「今日检测数」、租户侧「任务透视」相同，但不套用模型显示开关和渠道开关；系统租户默认不计入。跳过原因不在「正常跳过」名单（4 个码，唯一出处 `AdminMonitoringRules.NormalSkipCodes`）里的时隙算异常。
+
+发布：**没有数据库迁移**；先 API，再前端，Worker 不需要发布。执行计划核对按用户决定延后到发布前，超过阈值再单独出索引迁移。
+
+现状：构建通过；隔离库 `jogeoai_admin_monitoring_test` 上定向测试 196 项全部通过、无跳过；前端 `Jogeoai.web` 的「任务监控」页（`/admin/monitoring`）vitest 27 项与 `npm run build` 通过，内存夹具走查通过；接口响应类型已于 2026-12-12 按本机 5260 的 OpenAPI 重新生成并改为生成类型的别名。本机运行态（2026-12-12，5260 于 15:37:40 用当前完整源码重建，3001 预览连 5260，管理员会话）：概览 `today` 约 10 ms、`7d` 约 6 ms、轮次 9 ms、时隙 9 ms，都是 200；不含系统租户时概览的已完成 37 / 失败 12 / 未采集 72 / 排队 82 / 执行中 0 与品牌目录（剔除 3 个系统租户）逐项相等；打开系统租户开关后出现公开榜单系统租户的 API 轮次；「任务大盘」页签的状态条、此刻、时间窗口与分组、失败原因正常渲染；逾期计划 0 条。没有验证：未登录 401 与非管理员 403 的真实请求，轮次、时隙两个页签的渲染与筛选，执行计划与生产量级耗时（本机数据量小，耗时不能外推）。接口、口径、执行结果判定表、名单理由、缓存与已知限制见 [后台任务监控说明](docx/admin-monitoring-overview.md)。
+
+## 后台租户与全局品牌目录管理（无迁移；2026-12-11，源码、定向单测与隔离库 SQL 测试；本机 5260 的 API / Worker 已同时重建，核对了健康检查、OpenAPI、未登录 401、管理员会话下的三个只读接口，并在一个真实团队上做过一次冻结再恢复；成员调整未在真实接口上执行；前端页面已实现，成员操作未连真实后端）
+
+系统管理员可以在后台查找租户和品牌，并冻结 / 恢复租户、调整租户成员。新增 6 个接口，全部仅系统管理员可用：
+
+- `GET /api/v1/admin/tenants`：租户分页列表。可按名称、租户 ID、成员邮箱、状态、生效套餐、到期情况、是否开放 App 渠道筛选；每行带所有者、套餐与到期状态、积分、品牌 / 提问 / 成员的用量与上限、近 7 天检测数。
+- `GET /api/v1/admin/tenants/{tenantId}`：租户详情，包括成员、订阅与配额、积分、旗下品牌、已开启的特性；冻结中的租户带冻结时间、原因和操作人。
+- `PUT /api/v1/admin/tenants/{tenantId}/status`：冻结 / 恢复租户。
+- `PATCH /api/v1/admin/tenants/{tenantId}/members/{userId}`：改成员角色，或停用 / 恢复成员。
+- `POST /api/v1/admin/tenants/{tenantId}/members`：把已有注册用户加入租户。
+- `GET /api/v1/admin/sites`：全局品牌目录。每行带所属租户、每日监控状态、今日检测数（北京时间自然日，5 个数字）、最近采集时间和近 24 小时失败标记。
+
+冻结是只读冻结：
+- 成员照常登录和查看，会话里的成员关系带 `tenantStatus=frozen`。
+- 租户侧写接口统一返回 403 `TENANT_FROZEN`，MCP 令牌被拒。拦截挂在默认会话策略上，新增的租户侧写接口默认被覆盖；豁免清单由 `TenantFreezeEndpointTests` 逐条对账。
+- 冻结期间到期的自动监控时隙记为 `skipped`（说明码 `TENANT_FROZEN`），计划保持启用；在途任务照常跑完并结算。
+- 恢复后从下一个到期时隙继续，不自动补采。
+
+成员操作保护最后一个所有者和用户最后一条可用的成员关系；停用成员时同事务吊销其在该租户创建的 MCP 令牌，恢复后不还原。三个写接口写入后台审计（目标类型 `tenant`，6 个 `tenant.*` 动作码）。
+
+发布：**没有数据库迁移**。API 与 Worker 必须**同时**发布，两者都发布完成之前不要冻结任何租户：旧 Worker 会把冻结租户的到期计划永久停用，旧 API 会让其成员无法登录。回退代码之前先把所有冻结的租户恢复。审计表（072）缺失时写操作照常并记警告，详情没有冻结信息。
+
+现状：前端页面（`Jogeoai.web` 的 `/admin/tenants`、`/admin/sites` 和租户侧「团队已冻结」横幅）已实现；真实后端上核对过两个列表页和租户详情抽屉的只读显示、通过页面完成的一次冻结与恢复、租户侧的冻结横幅，成员操作只有前端测试与夹具预览。本机 2026-12-11 15:53 已用新代码同时重建 5260 的 API / Worker，核对了健康检查、OpenAPI 与未登录 401；17:52 用系统管理员会话核对了租户列表、租户详情、品牌目录三个只读接口（6 个租户、9 个品牌，耗时都在 60 毫秒以内，数据量大时没有测）；18:11–18:15 经用户同意在一个真实团队上做了一次冻结再恢复：冻结期间租户侧写请求返回 403 `TENANT_FROZEN`、读取照常，恢复后状态还原，采集计划没有变化，留下 `tenant.freeze` / `tenant.unfreeze` 两条审计。成员调整只有隔离库测试；冻结期间的时隙跳过仍只有隔离库测试（窗口内没有到期的时隙）；非管理员的 403 没有在真实接口上核对。已确认的口径：频率低于每天的 App 目标，到期时隙在冻结期被跳过的，恢复后最多采集一次当前周期（2026-12-11 确认，AC13 已按此改写）。接口、规则、豁免清单与已知限制见 [后台租户与品牌目录说明](docx/admin-tenant-directory.md)。
+
+## 后台用户管理（迁移 073；2026-12-10，源码、定向单测与隔离库 SQL 测试；2026-12-11 本机已执行 073 并重建 API，核对了只读接口，并在用户指定账号上真实跑通一次重置邮件到改密；其余写操作未在本机验证）
+
+系统管理员可以在 `/api/v1/admin/users` 下查询用户列表与详情、禁用 / 启用账号（禁用时同事务吊销全部会话、该用户创建的 MCP 令牌和未使用的重置链接）、踢下线、解除登录锁定、触发邮件一次性重置链接、授予 / 撤销系统管理员。任何时刻至少保留一个启用状态的系统管理员，并发下同样成立。用户通过免登录的 `POST /api/v1/auth/password-reset/confirm` 设置新密码。全部写操作写入后台审计（目标类型 `user`）。
+
+发布：用应用账号以 utf8mb4 执行 073，配置 `PASSWORD_RESET_SITE_URL`（`Auth__PasswordReset__SiteUrl`，没有默认值），再发布 API；Worker 不受影响。未迁移时只有两个重置接口返回 503。前端 `Jogeoai.web` 的 `/admin/users` 和 `/reset-password` 已于 2026-12-11 实现，经夹具核对；真实环境只核对了只读接口和一次重置邮件端到端（未用新密码重新登录）。接口、规则与回滚见 [后台用户管理说明](docx/admin-user-management.md)。
+
+## 后台审计日志（迁移 072；2026-12-10，隔离库 SQL 测试；本机已执行 072 并重建 API，卡密批次与作废两条真实留痕已核对）
+
+系统管理员的 7 个后台写操作在同一业务事务内追加到 `admin_audit_events`：卡密批次、作废卡密、指派订阅、修改套餐、发积分、模型显示开关、采集渠道开关。查询接口为 `GET /api/v1/admin/audit-logs`，可按操作人、动作码、租户、目标、时间区间筛选，按写入顺序倒序游标分页。before/after 只记白名单字段，不记卡密明文、末 4 位或任何凭据；幂等重放和无变化的提交不记录。除指派订阅和发积分外，其余 5 个接口新增可选 `reason`（最多 500 字符）。
+
+发布：用应用账号以 utf8mb4 执行 072，再发布 API；Worker 随下次发布带上依赖注册。未迁移时写操作照常成功并记警告，查询返回 503 `ADMIN_AUDIT_SCHEMA_NOT_MIGRATED`。动作码表、字段与回滚见 [后台审计日志说明](docx/admin-audit-log.md)。
+
 ## API 提速、内存与代码压缩（2026-12-07，源码与本机实测；本机 5260 的 API 容器已于 20:23 重建为新代码，Worker 未重建）
 
 Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v1/swagger.json` 与 `/openapi/v1.json` 逐项相同，没有数据库迁移。
@@ -39,18 +119,21 @@ Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v
 - **没有动的部分**：模型生成时间、回答稳定窗口、平台间隔和 API 一侧每台虚机 100 秒的冷却都没有改，单条任务从发题到拿到回答的耗时预计没有明显变化。
 - **代码量**：目标未达成，已决定不再继续。源码 16,841 → 16,906 行（+0.39%）。采集端重复度只有 1.5%–2.5%，也没有死代码。
 
-## 安卓网页采集下线（2026-12-11，工作区源码与沙箱验证；未提交、未部署）
+## 安卓网页采集下线（2026-12-11 源码与沙箱、夹具验证；2026-12-12 本机已重建 API / Worker；其他环境未部署）
 
-需求、修正与发布顺序见[下线 PRD](docx/remove-android-web-collection-prd.md) 与[审计意见](docx/remove-android-web-collection-prd-audit.md)。管理前端 `Jogeoai.web` 尚未同步，见下方「前端待办」。
+需求、修正与发布顺序见[下线 PRD](docx/remove-android-web-collection-prd.md) 与[审计意见](docx/remove-android-web-collection-prd-audit.md)。后端与采集端的改动已在公开仓库（提交 `edf2c5f`），同日合并进本机工作区；管理前端 `Jogeoai.web` 已在源码中同步，见下方「前端」。本机已于 2026-12-12 00:27 核对无在途安卓任务后同时重建 API / Worker，见下方「本机重建」；其他环境还没有执行下面的发布顺序。
 
 - **已删除**：API 的 `/internal/collector/android-web/*`、`/api/v1/admin/web-collection/*`、`/api/v1/sites/{siteId}/web-collection/*` 全部安卓网页接口；Worker 的自动验证题（`AndroidWebVerificationWorker`）与 `AppDeadlineWorker` 里的安卓截止扫描；App 告警与每日汇报里的 `androidWebAlerts`；配置节 `AndroidWeb`（留在配置里也不再读取）；采集端 `collector:android-web:*` 命令、`android-web/` 目录与跨系统前台锁脚本；`scripts/submit-android-web-run.ps1`。
 - **建单**：`POST /api/v1/visibility-runs` 仍接受 `requiredWebExecutor` 字段，但任何值都返回 400 `INVALID_WEB_EXECUTOR`，不会被当成桌面网页单。
 - **保留**：066 / 067 / 070 / 071 的表与历史数据不回滚；历史安卓运行的回答、引用、来源读取状态和执行进度照常可读（不再计算排队等待原因）；`GET /api/v1/sites/{siteId}/visibility-runs?requiredWebExecutor=android_browser` 仍可筛出历史安卓运行；验证租户 `e01a0710-0000-4000-8000-000000000071` 继续被分析入队、全渠道统计和文章监控排除；桌面入口继续用 `AndroidRunTask` 排除历史安卓任务。
+- **074 绑定简化**：2026-12-11 本地完成、尚未公开的批量处理（`POST /api/v1/admin/web-collection/bindings/batch`）、平台暂停（`PUT /api/v1/admin/web-collection/platforms/{platform}/paused`）、绑定归类与心跳 `undeclaredSites` 随安卓网页采集一并删除。迁移 074 的脚本与已执行库里的结构（熔断表 `pause_source`、审计目标类型 `collector`）保留，不回滚；需求留档见[绑定简化 PRD](docx/web-collection-binding-simplify-prd.md)。
 - **App 领题**：同一模拟器的设备行锁（`collector_app_devices … FOR UPDATE`）保留，前提从「067 已安装」改为「053 已安装」（原来加锁的库现在仍加锁），只去掉了对浏览器占用的检查。
 - **采集参数**：`PUT /api/v1/admin/collector-runtime-settings` 的 `webProbeIntervalSeconds` 改为可省略，省略时保留库内原值；读取接口、068 表和下发给采集端的 `runtime` 形状不变，网页探测间隔不再参与任何判定。
 - **发布顺序**：先停所有宿主机的 `collector:android-web:serve` 进程和计划任务；旧版 Worker 设置 `AndroidWeb:Verification:Enabled=false` 并重启，不再手动发起安卓建单，等旧版 Worker 把在途安卓任务收尾（最多约 45 分钟）；用下线 PRD 第 4 节的只读查询确认没有在途任务后，**同时**发布 API 与 Worker，最后发布前端。新版代码没有任何路径能收尾残留的安卓任务，这一步不能跳过。
 - **验证范围**：`dotnet build Jogeoai.slnx` 0 错误；定向测试 219 项通过、48 项需隔离 MySQL 而跳过（含 App 领题与采集参数的 SQL 用例）。采集端 `tsc`、`eslint`、构建通过，单元测试 1232 项中 1231 项通过；未通过的 `tests/perf/app-read-budget.test.ts` 由工作区里此前未提交的 `app-channel/` 改动引起，与本次无关。真实 API、Worker、宿主机未验证。
-- **前端待办**（`Jogeoai.web`）：删除设备管理页「网页采集」标签及组件；「采集参数」只保留心跳间隔，保存时不再提交 `webProbeIntervalSeconds`；删除提问管理页「发起网页采集」与 `web-collection/availability` 预检；`/prompts/web-runs` 和回答详情保留历史安卓样本的只读展示；按新的 OpenAPI 重新生成类型并同步 README。
+- **本机合并后的验证**（2026-12-11，合并了本机未公开的 072 / 073 / 租户目录改动之后）：`dotnet build Jogeoai.slnx` 0 错误。定向测试两组：第一组（建单权限、采集参数、App 领题 / 告警 / 汇报 / 截止、租户冻结、审计等）265 项通过、73 项需隔离 MySQL 而跳过；第二组（后台接口、接口文档、鉴权等）334 项通过、81 项跳过、1 项失败——`TeamApiDocumentationTests.TeamAndUsageRoutesAreDocumentedInChineseWithNewSchemas` 仍按 4 个用量分类断言，而代码已有 `article_refine`，合并前的公开版本就是如此，与下线无关，未处理。采集端 `tsc` 通过，受影响文件 `eslint` 通过，App 渠道 / 网页适配器 / 心跳 / 性能测试 28 个文件 682 项通过。用新构建在 5280 端口临时启动 API：`/health/live` 200，OpenAPI 272 个路径，没有安卓网页路径和 `AndroidWeb` 结构，核对后已停止。SQL 用例、真实 Worker、宿主机未验证。
+- **本机重建**（2026-12-12，经用户确认）：重建前只读核对，本机 `jogeoai` 库里没有任何 `android_browser` 任务（含历史），安卓网页的绑定、账号、尝试、路由四张表都是 0 行，本机没有安卓网页节点进程，旧 Worker 自启动以来没有安卓相关日志，所以没有需要等待排空的任务；也没有 `leased` / `collecting` 任务和冻结的租户。00:27 用 `docker compose … up -d --build api worker` 同时重建并重启两个容器，改动前的镜像另打标签 `pre-androidweb-removal-20261212`。核对：`/health/live`、`/health/ready` 均 200；`/openapi/v1.json` 272 个路径，没有安卓网页路径和 `AndroidWeb` 结构；原 `/internal/collector/android-web/*`、`/api/v1/admin/web-collection/*`、`/api/v1/sites/{siteId}/web-collection/*` 抽查 5 个均为 404；未登录请求采集参数、终端列表、租户列表、品牌列表均为 401；两个容器启动后的日志没有 `fail` / `crit` / 异常，也没有安卓相关行，Worker 每 30 秒的心跳日志正常。没有核对：管理员会话下的设备管理页与采集参数保存、真实 App 终端的心跳与领题、历史回答与统计页面。详见[本机状态核对](docx/local-state-verification.md)。
+- **前端**（`Jogeoai.web`，2026-12-11 源码已同步，未发布）：删除设备管理页「网页采集」页签及其组件；「采集参数」只保留心跳间隔，保存时不再提交 `webProbeIntervalSeconds`；删除提问管理页「发起网页采集」与 `web-collection/availability` 预检；`/prompts/web-runs` 列表和运行详情页连同入口、路由一并删除（用户 2026-12-11 的决定，与下线 PRD 3.5 的「保留只读展示」不同），回答详情里历史安卓样本的「网页 · 安卓浏览器」标记和「来源读取」状态保留；审计日志页去掉 `web_binding.*`、`web_platform.*` 的动作名；类型按新构建的 OpenAPI 重新生成。验证：`vue-tsc -b`、`npm run build` 通过，全量 `vitest` 69 个文件 1265 项通过；在夹具预览（3024 / 5294，`jogeoai-web-fixture-devices`）走查了设备页两个页签、只含心跳的采集参数保存（请求体只有 `heartbeatIntervalSeconds` 与 `expectedUpdatedAt`）、提问页无网页采集入口、`/prompts/web-runs` 为 404、回答详情的安卓样本标记。没有连新版真实 API 验证。
 
 ## App、API 与网页全渠道统计（2026-12-03）
 
@@ -60,7 +143,7 @@ Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v
 
 ## Cloro 网页端与手机 App（安卓）（062 / 063）
 
-Google AI Overview 和 AI Mode 支持在同一模型下分别配置桌面和移动网页，每条检测 10 积分。指标默认合并两种设备，可按设备筛选。系统管理员可单独关闭 Cloro 安卓。2026-12-02 已完成隔离库迁移、计费与分析测试，以及前端构建和浏览器夹具验收。
+Google AI Overview 和 AI Mode 支持在同一模型下分别配置桌面和移动网页，每条检测 10 积分。指标默认合并两种设备，后端接口仍可按设备筛选。系统管理员可单独关闭 Cloro 安卓。前端去除网页采集与精简筛选（2026-12-12，只在 `Jogeoai.web` 源码中实现，尚未发布）：报表只按全渠道口径、不发 `device`，监控配置与提问范围忽略安卓行，后台不再展示安卓开关；发布前必须先在旧版前端关闭「Cloro 手机 App（安卓）」，见[源需求](docx/frontend-remove-web-collection-filter-slim-prd.md)。2026-12-02 已完成隔离库迁移、计费与分析测试，以及前端构建和浏览器夹具验收。
 
 部署顺序为备份并执行 062 → 同时发布 API 与 Worker → 发布新前端 → 经授权为两个引擎执行真实安卓冒烟 → 提前通知受影响团队检测数、积分和趋势口径变化 → 执行 063 自动启用 → 核对首个到期时隙。上线前应核对余额、每轮 20 目标 / 1000 检测上限和 Cloro 并发。2026-12-02 本机共享库已备份并执行 062，22:18 同时重启 API 与 Worker，目录读到两个安卓目标。12-03 核对 063 回填表仍不存在。两引擎的真实付费冒烟、上线通知、首个到期时隙与真实账单仍待核实。[设备说明与回滚](docx/cloro-device.md)
 
@@ -657,7 +740,12 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
   - 缺 070 时采集接口照常走上线前逻辑，心跳响应 `webProtocol: 1`，新的全局接口返回 503 `ANDROID_WEB_SHARED_SCHEMA_NOT_MIGRATED`。
   - 回滚：先执行 `rollback/070_android_web_shared_bindings_rollback_data.sql`（路由 `on` → `pilot`）再部署旧版 API 与 Worker；结构回滚 `rollback/070_android_web_shared_bindings_rollback.sql`、`rollback/071_android_web_verification_tenant_rollback.sql` 先检查没有终端上报的绑定、定向任务和验证运行再动手。
   - 2026-12-11 安卓网页采集下线后：使用这两份迁移的代码已删除，表与历史数据保留，不执行上述回滚；071 的验证租户继续被统计排除。见上文「安卓网页采集下线」。
+- `077_admin_view_sessions.sql`（系统管理员跨租户只读视角，Trellis `12-12-admin-view-backend`；2026-12-12 在隔离库 `jogeoai_admin_view_test` 上执行、重放、回滚、再执行；同日由公开品牌榜会话经用户同意用应用账号、utf8mb4 在本机 `jogeoai` 执行；其他运行库均未执行）只新建 `admin_view_sessions`，不改已有表，无前置迁移；应用账号即可执行，须加 `--default-character-set=utf8mb4`。先迁移，再发布 API（Worker 不受影响）。未执行时两个视图会话接口和带 `X-Admin-View-Tenant-Id` 的请求（在不读库的 401 / 403 / 400 之后）返回 503 `ADMIN_VIEW_SCHEMA_NOT_MIGRATED`。回滚见 `db/migrations/rollback/077_admin_view_sessions_rollback.sql`（删表，审计记录保留）。见上文「系统管理员跨租户只读视角」。
 - `008_auth_brand_onboarding.sql` 新增邮箱密码用户、可撤销会话、租户成员、品牌引导进度、全局研究 Provider 配置和异步品牌研究任务，并为站点增加报告标题与子域名开关。`009_system_admin_provider_access.sql` 再增加默认关闭的系统管理员标记，`010_research_provider_plaintext_credential.sql` 将 Provider 凭据切换为明文列并写入默认 OpenAI 配置；三份 migration 均需手动执行，只有数据库显式授权的系统管理员可以修改全局 Provider。
+
+## 可见度分析矩阵（2026-12-12）
+
+`GET /api/v1/sites/{siteId}/analytics/prompt-matrix`（筛选参数同 `brand-dashboard`，返回 `PromptMatrixView`）供前端「可见度分析」页：列为当前启用的监控目标与范围内有回答的平台（`provider|engine|captureMode`，App → 网页 → API），行为范围内有回答或正在采集的监测问题（按提问分组顺序，「未分组」在最后）。每格的 `exposure` / `ranking` 是范围内单条回答曝光分与名次（与回答记录列表行同一函数 `CheckBrandMetrics`）的平均值，`days[]` 为每个当地日期当天最近一条回答的 `checkId`，用于跳到回答记录；`state` 区分 mentioned、not_mentioned、pending（分析中）、running（排队或执行中、范围内尚无回答）、no_data、not_configured。采集失败与未采集不计入；`summary` 的提及率、首位率、曝光分与品牌概览同口径，平均排名按单条名次平均。纯新增接口，无 migration，Worker 不涉及。实现见 `PromptMatrixProjector`（Domain）与 `AnalyticsQueryStore.PromptMatrix.cs`。已验证：`PromptMatrixProjectorTests` 3/3（因同时有其他未完成改动，仅在只引用 Domain 的隔离测试工程中运行）；临时实例的 OpenAPI 已用于重新生成前端类型。2026-12-12 用当前工作树的临时实例（5269，连本机库，核对后已停止）在真实品牌近 30 天数据上核对：12 个问题 × 21 个平台，响应约 0.6 秒；summary 的提及率、首位率、曝光分与 brand-dashboard 完全一致（1239 条合格回答）；抽查格子的逐日名次 / 曝光分与回答详情一致；「采集中」标记与 task-status 的排队数吻合；前端点格子跳到回答记录当天回答正常。本机 5260 API 已于 2026-12-12 11:32 重建上线，见[本机状态核对](docx/local-state-verification.md)。已知现象：网页采集下线后仍启用的 domestic_collector 目标会成为整列「暂无回答」。
 
 ## 品牌概览首位 / 前三提及率（2026-11-02）
 

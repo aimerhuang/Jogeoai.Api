@@ -19,13 +19,14 @@ public sealed class CollectionCoverageController(ICollectionCoverageService cove
     /// <response code="404">品牌不存在、已归档或不属于当前团队（RESOURCE_NOT_FOUND）。</response>
     [HttpGet("collection-coverage"), ProducesResponseType<CollectionCoverageView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult<CollectionCoverageView>> Get(Guid siteId, CancellationToken cancellationToken) => await Query(async () =>
     {
-        var tenantId = tenants.Resolve(HttpContext);
-        var view = await coverage.GetAsync(tenantId, siteId, cancellationToken);
+        var access = tenants.RequireAccess(HttpContext);
+        var view = await coverage.GetAsync(access.TenantId, siteId, cancellationToken);
         // Viewers read the coverage but not credit figures, the same boundary as the prompt-monitoring billing view. Null, never
         // zero: zero is a meaningful amount.
-        return !IsViewer(tenantId) ? view : view with
+        return !access.IsViewer ? view : view with
         {
             Api = view.Api is null ? null : view.Api with { EstimatedBackfillCredits = null },
             App = view.App is null ? null : view.App with { EstimatedBackfillCredits = null },
@@ -58,8 +59,4 @@ public sealed class CollectionCoverageController(ICollectionCoverageService cove
         TenantWriteAccess.Require(HttpContext, tenantId, message: "当前角色为只读，无权发起补采。");
         return coverage.BackfillAsync(tenantId, siteId, idempotencyKey, cancellationToken);
     });
-
-    private bool IsViewer(Guid tenantId) => SessionAuthenticationMiddleware.GetContext(HttpContext)?.User.Memberships
-        .FirstOrDefault(item => item.TenantId == tenantId && item.Status == "active")?.Role
-        .Equals("viewer", StringComparison.OrdinalIgnoreCase) == true;
 }

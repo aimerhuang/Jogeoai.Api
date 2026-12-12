@@ -209,6 +209,16 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     }
 
     /// <inheritdoc />
+    // Pure read for the administrator's read-only view: GetAsync without either reconcile step (no selection update,
+    // no App plan, no instant slot).
+    public async Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default)
+    {
+        await RequireBrand(tenantId, siteId, cancellationToken);
+        var schedule = await FindSchedule(tenantId, siteId, cancellationToken);
+        return await View(tenantId, siteId, schedule, cancellationToken);
+    }
+
+    /// <inheritdoc />
     public Task SyncAppPlanAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default)
         => ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
 
@@ -272,6 +282,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var appTargets = normalized.Where(t => t.App).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
         ManagementStore.EnsureAppTargetsAllowed(appTargets, catalog, appOpen, appOpen
             ? await ManagementStore.EnabledAppEnginesIfNeededAsync(database, tenantId, siteId, appTargets, catalog, cancellationToken) : null);
+        // Same deep-thinking rule as PUT /targets: 503 before 075, 400 for newly switching it on for a platform that does not
+        // offer it (a target the brand already has deep does not fail the estimate). Drafts without a deep App target read nothing.
+        await ManagementStore.EnsureAppDeepAllowedAsync(database, ManagementStore.DeepAppTargets(normalized), catalog,
+            connection => ManagementStore.EnabledDeepAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken), cancellationToken);
         foreach (var target in normalized)
             if (!catalog.Any(c => c.Provider == target.Write.Provider && c.Engine == target.Write.Engine))
                 throw new CollectorStoreException("TARGET_NOT_ALLOWED", "目标不在 Provider 目录中。", 400);
@@ -296,8 +310,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var planZone = await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(connection, transaction, tenantId, siteId, cancellationToken);
         // implement 8.1: the App part is only read for a draft with an enabled App cell (an open tenant after 049, see the
         // check above); every other draft runs exactly the reads it ran before and gets the API estimate unchanged.
+        // The App write carries Deep when the draft switches deep thinking on (fast is stored as null): the cell is priced by it.
         var appDraftCells = normalized.Where(t => t.App && t.Write.Enabled)
-            .Select(t => (t.Write.Engine, t.Write.Frequency)).ToArray();
+            .Select(t => (t.Write.Engine, t.Write.Frequency, Mode: t.Write.AnswerMode ?? AnswerMode.Fast)).ToArray();
         var appEngines = appDraftCells.Select(cell => cell.Engine).ToArray();
         AppMonitoringEstimate.BrandPrompts? appPrompts = null;
         AppCapacityQuery.Snapshot? appCapacity = null;
@@ -314,7 +329,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         {
             appPrompts = await AppMonitoringEstimate.BrandPromptsAsync(connection, transaction, tenantId, siteId, cancellationToken);
             appStored = await AppMonitoringPlan.TargetsAsync(connection, transaction, tenantId, siteId, cancellationToken);
-            foreach (var (engine, frequency) in appDraftCells)
+            foreach (var (engine, frequency, _) in appDraftCells)
                 appAnchors[engine] = appStored.FirstOrDefault(target => target.Value.Engine == engine) is { Anchor: { } stored } kept
                     && (kept.Frequency == frequency || !MonitoringFrequencyRules.IsAnchored(frequency)) ? stored : today;
             // Platforms on which the current App cycle already queued something that its draft frequency still counts (for a
@@ -341,7 +356,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         // App plan (11-27-app-first-cycle-now).
         var appCells = appDraftCells.Select(cell => new AppMonitoringEstimate.AppCell(cell.Engine, appAnchors[cell.Engine],
             !appStored.Any(target => target.Value.Engine == cell.Engine && target.Anchor is not null) || !appCovered.Contains(cell.Engine),
-            cell.Frequency)).ToArray();
+            cell.Frequency, cell.Mode)).ToArray();
         return AppMonitoringEstimate.Combine(estimate, appPrompts, appCells,
             (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone);
     }

@@ -32,11 +32,11 @@ public sealed class ContentImagesController(IContentImageService images, TenantC
     public Task<IActionResult> Read(Guid imageId, CancellationToken cancellationToken)
         => Execute(async () =>
         {
-            var identity = SessionAuthenticationMiddleware.GetContext(HttpContext)
+            _ = SessionAuthenticationMiddleware.GetContext(HttpContext)
                 ?? throw new CollectorStoreException("AUTHENTICATION_REQUIRED", "请先登录。", 401);
             var image = await images.FindAsync(imageId, cancellationToken);
             var requestedTenant = Request.Headers["X-Tenant-Id"].FirstOrDefault();
-            var activeTenants = identity.User.Memberships.Where(m => m.Status == "active").Select(m => m.TenantId);
+            var activeTenants = TenantContextResolver.Memberships(HttpContext).Where(m => m.Status == "active").Select(m => m.TenantId);
             if (image is null || !CanRead(activeTenants, requestedTenant, image.TenantId)
                 || await images.OpenAsync(image, cancellationToken) is not { } stream)
                 return NotFound(new { error = new { code = "RESOURCE_NOT_FOUND", message = "图片不存在。" } });

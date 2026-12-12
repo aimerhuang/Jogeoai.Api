@@ -27,6 +27,11 @@ export const appPlatformCodeSchema = z.enum([
 ]);
 export type AppPlatformCode = z.infer<typeof appPlatformCodeSchema>;
 
+// The answer mode a task may name (Jogeoai.Api task 12-12-app-answer-mode-deep): `deep` asks with
+// the App's deep thinking on, `fast` with it off. Either is confirmed on screen before the send.
+export const appAnswerModeSchema = z.enum(["fast", "deep"]);
+export type AppAnswerMode = z.infer<typeof appAnswerModeSchema>;
+
 // §9.2: why a binding is stopped. The collector may report all but `disabled_by_operator`.
 export const appBindingStopReasonSchema = z.enum([
   "device_offline",
@@ -80,6 +85,10 @@ export const appBindingReportItemSchema = z
     installedAppVersion: z.string().max(64).nullable(),
     androidVersion: z.string().max(32).nullable(),
     health: appBindingHealthSchema,
+    // true: the reviewed contract of this platform declares `answerModes`, so this binding can
+    // put the App in a named answer mode and confirm it. Left out otherwise, which the control
+    // plane reads as false.
+    answerModeControl: z.boolean().optional(),
   })
   .strict();
 export const appDeviceDetailStateSchema = z.enum([
@@ -182,6 +191,9 @@ export const appLeasedTaskSchema = z.object({
   leaseVersion: z.number().int().positive(),
   leaseExpiresAt: instant,
   bindingId: id,
+  // The mode the App must be confirmed in before the question is sent. Absent or null: the mode
+  // is not controlled and the question is asked in whatever mode the App is in.
+  answerMode: appAnswerModeSchema.nullable().optional(),
 });
 export type AppLeasedTask = z.infer<typeof appLeasedTaskSchema>;
 // In the control plane's order of evaluation.
@@ -254,6 +266,9 @@ export const appControlPlaneFailureCodeSchema = z.enum([
   "device_offline",
   "app_crashed",
   "collection_timeout",
+  // The task named an answer mode and the App could not be confirmed in it. Only ever reported
+  // as `pre_send`: the question was not sent.
+  "answer_mode_unconfirmed",
 ]);
 export type AppControlPlaneFailureCode = z.infer<typeof appControlPlaneFailureCodeSchema>;
 export const appFailureRequestSchema = z
@@ -286,6 +301,10 @@ export const appFailureRequestSchema = z
   .refine((v) => (v.sendState === "sent") === (v.sentAt !== undefined), {
     path: ["sentAt"],
     message: "set only for a confirmed send",
+  })
+  .refine((v) => v.failureCode !== "answer_mode_unconfirmed" || v.phase === "pre_send", {
+    path: ["phase"],
+    message: "an unconfirmed answer mode is reported before the send only",
   });
 export type AppFailureRequest = z.infer<typeof appFailureRequestSchema>;
 export const appFailureResponseSchema = z.object({
@@ -399,6 +418,9 @@ export const appResultSubmissionSchema = z
       .string()
       .regex(/^[0-9a-fA-F]{64}$/u)
       .nullable(),
+    // Sent when the task named an answer mode: the mode whose marker was seen on screen before
+    // the send tap. Not derived from `searchState.deepThinking`, which stays an observation.
+    confirmedAnswerMode: appAnswerModeSchema.optional(),
   })
   .strict()
   .superRefine((value, context) => {

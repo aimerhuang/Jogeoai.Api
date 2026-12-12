@@ -11,6 +11,16 @@ public interface IPromptMonitoringService
     /// <summary>读取当前计划与真实执行进度，不创建任务。</summary>
     Task<PromptMonitoringView> GetAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 纯读：只读出已保存的计划与执行进度，不对账（不更新主计划的选择与监控目标）、不建计划（含 App 计划）、不插入时隙（含 App 即时时隙）。
+    /// 供系统管理员的只读视角使用；返回结构与 <see cref="GetAsync"/> 相同，内容是对账之前已保存的状态。
+    /// </summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="siteId">品牌标识。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <exception cref="CollectorStoreException">品牌不存在或已归档时为 404 RESOURCE_NOT_FOUND。</exception>
+    Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default);
+
     /// <summary>预估新增问题后每轮检测与积分（与每日监控预留同一矩阵），只读，不创建计划或任务。</summary>
     Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
         CancellationToken cancellationToken = default);

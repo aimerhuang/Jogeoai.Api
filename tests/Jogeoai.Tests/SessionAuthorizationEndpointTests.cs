@@ -41,6 +41,8 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AuthController", "Register"),
         ("AuthController", "Login"),
         ("AuthController", "Logout"),
+        // 用户凭管理员发送的一次性重置链接设置新密码：此时用户没有会话；由链接令牌认证，并按客户端 IP 单独限流（password-reset-confirm）。
+        ("PasswordResetController", "Confirm"),
         ("HealthController", "Live"),
         ("FreeCheckController", "Availability"),
         ("FreeCheckController", "Create"),
@@ -74,6 +76,12 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AppCollectorController", "Heartbeat"),
         ("AppCollectorController", "Failure"),
         ("AppCollectorController", "Result"),
+        // 公开榜单页面（/rankings 下，迁移 076）：对所有访客相同的只读 HTML，只读已发布的结果，按 IP 限流（public-ranking-read）。
+        ("PublicRankingPagesController", "Index"),
+        ("PublicRankingPagesController", "Latest"),
+        ("PublicRankingPagesController", "LatestPlatform"),
+        ("PublicRankingPagesController", "Week"),
+        ("PublicRankingPagesController", "WeekPlatform"),
     ];
 
     private readonly Guid tenant = Guid.NewGuid();
@@ -135,6 +143,12 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         var session = program.IndexOf("app.UseMiddleware<SessionAuthenticationMiddleware>();", StringComparison.Ordinal);
         var authorization = program.IndexOf("app.UseAuthorization();", StringComparison.Ordinal);
         Assert.True(session >= 0 && authorization > session, "UseAuthorization 必须位于会话中间件之后。");
+        // 只读视角的状态中间件：紧跟会话中间件之后（读会话身份）、位于 UseAuthorization 之前（授权要求读它的状态），且只注册一次。
+        const string adminViewCall = "app.UseMiddleware<AdminViewContextMiddleware>();";
+        var adminView = program.IndexOf(adminViewCall, StringComparison.Ordinal);
+        Assert.True(adminView > session && adminView < authorization,
+            "AdminViewContextMiddleware 必须位于会话中间件之后、UseAuthorization 之前。");
+        Assert.Equal(adminView, program.LastIndexOf(adminViewCall, StringComparison.Ordinal));
 
         // 受信转发头必须是第一个中间件：之后的 CORS、会话、限流分区与 HTTPS 重定向才会读到处理后的客户端 IP 与协议。
         // 按行判断，只看真正的语句：被注释掉的调用不算数；带缩进的调用（位于 if 等代码块内）不算“无条件的第一个”。
@@ -188,7 +202,10 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
     {
         var templates = production.ControllerEndpoints().Select(item => Template(item.Endpoint)).ToArray();
         Assert.DoesNotContain(templates, template => template.Contains("question-groups", StringComparison.OrdinalIgnoreCase));
-        Assert.DoesNotContain(templates, template => template.Contains("/questions", StringComparison.OrdinalIgnoreCase));
+        // 2026-11-07 下线的是客户侧 /sites/{siteId}/questions*（authorization.md 第 5 节）。只匹配这个形态：
+        // 后台公开榜单的问题集 api/v1/admin/public-rankings/{rankingId}/questions 不是被下线的接口。
+        Assert.DoesNotContain(templates, template => System.Text.RegularExpressions.Regex.IsMatch(template,
+            @"sites/\{[^}]+\}/questions", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
         Assert.DoesNotContain(templates, template => template.Contains("knowledge/links", StringComparison.OrdinalIgnoreCase));
     }
 
@@ -211,6 +228,10 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         { "GET", "/api/v1/admin/blog-articles" },
         { "POST", "/api/v1/admin/blog-articles" },
         { "POST", "/api/v1/admin/blog-articles/{guid}/publish" },
+        { "GET", "/api/v1/admin/monitoring/overview" },
+        { "GET", "/api/v1/admin/monitoring/runs" },
+        { "GET", "/api/v1/admin/monitoring/schedule-slots" },
+        { "GET", "/api/v1/admin/monitoring/overdue-schedules" },
     };
 
     [Theory]

@@ -20,6 +20,14 @@ public sealed partial class AppCollectorPoolStore
 
     /// <inheritdoc />
     public Task<AppFailureResult> ReportFailureAsync(AppFailureCommand command, CancellationToken cancellationToken = default)
+    {
+        // answer_mode_unconfirmed: the App could not be put in (or shown to be in) the task's answer mode, so nothing was sent.
+        if (AppFailureRules.PreSendOnly(command.FailureCode) && command.Phase != CollectorPhase.PreSend)
+            throw new CollectorStoreException("INVALID_FAILURE", $"{AppContractNames.ToStorage(command.FailureCode)} 只能在发题前（pre_send）上报。", 400);
+        return ReportFailureCoreAsync(command, cancellationToken);
+    }
+
+    private Task<AppFailureResult> ReportFailureCoreAsync(AppFailureCommand command, CancellationToken cancellationToken)
         => InTransactionAsync(async (c, t, ct) =>
         {
             await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
@@ -94,8 +102,10 @@ public sealed partial class AppCollectorPoolStore
             if (task is not null && command.Task is { } reportedTask)
             {
                 // The send state is validated and kept on the attempt row: it drives the device cooldown and the audit trail,
-                // not the task's fate. A report without one (an old node) is recorded as unknown.
-                var state = command.SendState ?? "unknown";
+                // not the task's fate. A report without one (an old node) is recorded as unknown; answer_mode_unconfirmed is
+                // pre-send by definition (only a node that knows it sends it), so without one it is recorded as not sent: it
+                // counts towards that device's AppPoolRules.MaxNotSentAttemptsPerDevice and does not keep the device away for good.
+                var state = command.SendState ?? (AppFailureRules.PreSendOnly(command.FailureCode) ? "not_sent" : "unknown");
                 if (state is not ("not_sent" or "sent" or "unknown") || (state == "sent") != command.SentAt.HasValue
                     || state == "not_sent" && command.Phase != CollectorPhase.PreSend
                     || command.SendState is "sent" or "unknown" && command.Phase != CollectorPhase.PostSend)
@@ -123,7 +133,12 @@ public sealed partial class AppCollectorPoolStore
                         AppNotCollectedRules.Resolve(task.FailureCount + 1, task.LastBlockReason, code), ct);
                 await AppCollectionStore.UpdateRunStatusAsync(c, t, task.RunId, ct);
                 disposition = terminal ? CollectorTaskDisposition.Failed : CollectorTaskDisposition.Requeued;
-                await ExecuteAsync(c, t, """
+                // Every failure writes its collector_attempts row (the 24h activity and the daily report count them). The CHECK
+                // ck_collector_attempts_failure_code allows answer_mode_unconfirmed from migration 075 on (its last step); on a database
+                // without it (where no task ever carries a required mode, so a collector has no reason to send it) that one failure keeps
+                // its record on the device attempt row, the task and the failure_reported event only.
+                if (command.FailureCode != AppFailureCode.AnswerModeUnconfirmed || await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct))
+                    await ExecuteAsync(c, t, """
                     INSERT INTO collector_attempts (id, tenant_id, collector_task_id, lease_version, node_id, region, event_kind,
                         error_code, app_binding_id, created_at)
                     SELECT UUID_TO_BIN(@attempt), tenant_id, id, @version, @node, region, 'failed', @code, UUID_TO_BIN(@binding), UTC_TIMESTAMP(6)

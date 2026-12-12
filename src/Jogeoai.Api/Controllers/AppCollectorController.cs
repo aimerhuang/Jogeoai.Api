@@ -18,6 +18,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 以及被拒绝的绑定和原因；一条被拒绝不影响其余各条。
     /// 新登记的绑定默认在配额内自动批准。关闭自动批准时和已有的待批准绑定一样，需要运营恢复。
     /// 节点已登记的不同设备数达到上限（默认 4 台）时，新设备的绑定出现在 rejected 里，code 为 device_limit_exceeded，不会被登记。
+    /// 每条绑定可带 answerModeControl（合约声明了回答模式切换时为 true），每次上报覆盖上一次的取值，省略即为 false。
     /// </summary>
     [HttpPost("bindings/report"), RequestSizeLimit(CollectorRequestLimits.AppBindingReport), ProducesResponseType<AppBindingReportResponse>(200)]
     public Task<ActionResult<AppBindingReportResponse>> ReportBindings([FromBody] AppBindingReportRequest request,
@@ -32,7 +33,10 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
                 { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices, Runtime = result.Runtime };
         }, cancellationToken);
 
-    /// <summary>为一个绑定领取至多一条 App 任务；没有领到时 task 为 null，并给出原因和建议的重试间隔。</summary>
+    /// <summary>
+    /// 为一个绑定领取至多一条 App 任务；没有领到时 task 为 null，并给出原因和建议的重试间隔。任务的 answerMode 不为 null 时，
+    /// 采集端必须先切到并确认该回答模式；只有声明了 answerModeControl 的绑定、且平台的深度思考开关已打开时才会领到这样的任务。
+    /// </summary>
     [HttpPost("leases"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppLeaseResponse>(200)]
     public Task<ActionResult<AppLeaseResponse>> Lease([FromBody] AppLeaseRequest request, CancellationToken cancellationToken)
         => Run(request.NodeId, async nodeId =>
@@ -76,6 +80,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 上报分类失败：立即释放租约，按失败码处理绑定（停止或冷却）、任务（重新排队或终态）和平台（暂停或入口不可用）。
     /// 响应里的 cooldownUntil 是处理后绑定仍在生效的冷却截止时间；任务终态时它预留的积分随即释放。
     /// 还没有被运营批准的绑定的上报不生效：响应是绑定的当前状态，带任务时 taskDisposition 为 stale。
+    /// answer_mode_unconfirmed 只能在 pre_send 上报（其他阶段 400 INVALID_FAILURE）：绑定状态不变，任务重新排队，记为这台设备的一次未发题尝试，不扣积分。
     /// </summary>
     [HttpPost("failures"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppFailureResponse>(200)]
     public Task<ActionResult<AppFailureResponse>> Failure([FromBody] AppFailureRequest request, CancellationToken cancellationToken)
@@ -95,6 +100,8 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             }
             if ((phase == CollectorPhase.Probe) != (task is null))
                 throw new CollectorStoreException("INVALID_FAILURE", "probe 阶段的失败不带 task；pre_send 与 post_send 必须带 task。", 400);
+            if (AppFailureRules.PreSendOnly(failureCode) && phase != CollectorPhase.PreSend)
+                throw new CollectorStoreException("INVALID_FAILURE", $"{request.FailureCode} 只能在发题前（pre_send）上报。", 400);
             if (task is null && (request.SendState is not null || request.SentAt.HasValue)
                 || request.SendState is not (null or "sent" or "not_sent" or "unknown")
                 || request.SendState == "not_sent" && phase != CollectorPhase.PreSend
@@ -110,8 +117,9 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// <summary>
     /// 提交一条采集结果。节点必须持有任务的当前租约，否则返回 stale（只保留审计记录，sampleId 为 null）。
     /// 同一任务同一 idempotencyKey：内容相同返回 duplicate，不同返回 409 RESULT_IDEMPOTENCY_CONFLICT。
-    /// 回答与提问原文相同（忽略空白）返回 400 ECHO_ANSWER；校验或上限不满足返回 400 INVALID_RESULT；任务不存在返回 404 TASK_NOT_FOUND。
-    /// 接受后该检测扣 10 积分；没有 URL 的引用不进入引用表，只随回答保存。绑定和账号代号由控制面从租约取，不在请求里。
+    /// 回答与提问原文相同（忽略空白）返回 400 ECHO_ANSWER；任务带要求的回答模式而 confirmedAnswerMode 缺失或不同返回 400 ANSWER_MODE_MISMATCH
+    /// （两者都不入库、不扣积分）；校验或上限不满足返回 400 INVALID_RESULT；任务不存在返回 404 TASK_NOT_FOUND。
+    /// 接受后该检测结算领取时预留的积分（快速 10、深度思考 15）；没有 URL 的引用不进入引用表，只随回答保存。绑定和账号代号由控制面从租约取，不在请求里。
     /// </summary>
     [HttpPost("results"), RequestSizeLimit(CollectorRequestLimits.AppResult), ProducesResponseType<AppResultResponse>(200)]
     public Task<ActionResult<AppResultResponse>> Result([FromBody] AppResultRequest request, CancellationToken cancellationToken)
@@ -141,12 +149,19 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             throw Invalid("searchState 的 webSearch 与 deepThinking 必须是 on、off 或 unknown。");
         if (request.Device is not { } device || request.App is not { } app) throw Invalid("device 与 app 必须提供。");
         if (request.Citations is { } submitted && submitted.Any(citation => citation is null)) throw Invalid("citations 不能包含空项。");
+        AnswerMode? confirmed = request.ConfirmedAnswerMode switch
+        {
+            null => null,
+            AnswerModeRules.Fast => AnswerMode.Fast,
+            AnswerModeRules.Deep => AnswerMode.Deep,
+            _ => throw Invalid("confirmedAnswerMode 必须是 fast 或 deep。"),
+        };
         return new AppResultCommand(nodeId, taskId, request.LeaseVersion, request.IdempotencyKey ?? "", request.CollectorBuildRevision ?? "",
             sentAt, completedAt, request.AnswerText ?? "",
             (request.Citations ?? []).Select(citation => new AppResultCitation(citation.Title, citation.Site, citation.Url, citation.List)).ToArray(),
             citationsStatus, request.CitationsIssue, webSearch, deepThinking, request.SearchState?.SearchQueries,
             device.DeviceId ?? "", device.AndroidVersion ?? "", device.Abi, app.Package ?? "", app.Version ?? "", request.ScreenshotSha256,
-            request.SearchState?.QueryAvailability, request.CitationsPartial);
+            request.SearchState?.QueryAvailability, request.CitationsPartial, confirmed);
     }
 
     /// <summary>
@@ -201,7 +216,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 
     private static AppTaskResponse ToResponse(AppLeasedTask task) => new(task.Id, task.TenantId, task.RunId, task.CheckId, task.SiteId,
         task.PlatformCode, task.PlatformEntryCode, task.PromptId, task.QuestionText, task.Region, task.Language, task.Channel,
-        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId);
+        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId, task.AnswerMode);
 
     /// <summary>ISO 8601 UTC，毫秒精度并以 Z 结尾。</summary>
     private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
@@ -288,9 +303,13 @@ public sealed record AppLeaseResponse(AppTaskResponse? Task, AppLeaseEmptyReason
 /// <param name="LeaseVersion">租约版本。</param>
 /// <param name="LeaseExpiresAt">租约截止时间（ISO 8601 UTC，以 Z 结尾）。</param>
 /// <param name="BindingId">持有租约的绑定。</param>
+/// <param name="AnswerMode">
+/// 要求的回答模式：fast 或 deep 时必须在发题前把 App 切到该模式并在界面上确认，确认不了就不发题，上报 answer_mode_unconfirmed（pre_send）；
+/// 结果提交时带上 confirmedAnswerMode。为 null 时不控制模式，按原来的流程提问。只有最近一次绑定上报声明了 answerModeControl 的绑定才会领到非 null 的任务。
+/// </param>
 public sealed record AppTaskResponse(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid BrandProjectId, string PlatformCode,
     string PlatformEntryCode, Guid QuestionVersionId, string QuestionText, string Region, string Language, string Channel,
-    int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId);
+    int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId, AnswerMode? AnswerMode = null);
 
 /// <summary>App 任务的续租请求。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
@@ -302,7 +321,7 @@ public sealed record AppHeartbeatRequest(string? NodeId, string? TaskId, int Lea
 /// <summary>App 采集器的分类失败上报。probe 阶段不带 task；pre_send / post_send 必须带 task。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">发生失败的绑定，必须属于该节点。</param>
-/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout。</param>
+/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout、answer_mode_unconfirmed（没能切到或确认任务要求的回答模式，只能与 pre_send 同时出现）。</param>
 /// <param name="Phase">阶段：probe、pre_send、post_send。</param>
 /// <param name="Task">失败时持有的租约任务。</param>
 /// <param name="SendState">任务失败的发送状态；not_sent 仅发送前，sent 或 unknown 仅发送后。</param>
@@ -337,10 +356,14 @@ public sealed record AppFailureResponse(AppBindingStatus BindingStatus, AppBindi
 /// <param name="App">采集时的 App 信息。</param>
 /// <param name="ScreenshotSha256">完成截图文件的 SHA-256（64 位十六进制）；截图本身不上传。没有截图时为 null。</param>
 /// <param name="CitationsPartial">采集端已知仅上报部分来源时为 true；旧端默认 false。</param>
+/// <param name="ConfirmedAnswerMode">
+/// 发题前在界面上确认过的回答模式：fast 或 deep，可省略。任务带 answerMode 时必须提供且与之相同，否则返回 400 ANSWER_MODE_MISMATCH，
+/// 结果不入库、不扣积分（这次租约到期后按一次失败的尝试处理）；任务的 answerMode 为 null 时忽略。其他取值返回 400 INVALID_RESULT。
+/// </param>
 public sealed record AppResultRequest(string? NodeId, string? TaskId, int LeaseVersion, string? IdempotencyKey, string? CollectorBuildRevision,
     DateTimeOffset? SentAt, DateTimeOffset? CompletedAt, string? AnswerText, IReadOnlyList<AppResultCitationRequest>? Citations,
     string? CitationsStatus, string? CitationsIssue = null, AppResultSearchStateRequest? SearchState = null, AppResultDeviceRequest? Device = null,
-    AppResultAppRequest? App = null, string? ScreenshotSha256 = null, bool CitationsPartial = false);
+    AppResultAppRequest? App = null, string? ScreenshotSha256 = null, bool CitationsPartial = false, string? ConfirmedAnswerMode = null);
 
 /// <summary>App 回答里的一条引用来源，只含界面上展示的内容。</summary>
 /// <param name="Title">可选来源标题，最多 512 个字符。只显示站点名或可用链接时可留空。</param>

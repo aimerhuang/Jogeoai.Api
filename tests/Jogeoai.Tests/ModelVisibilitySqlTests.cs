@@ -30,7 +30,7 @@ public sealed class ModelVisibilitySqlTests
     {
         var cs = ConnectionString();
         var database = new MySqlDatabase(cs);
-        var visibility = new ModelVisibilityStore(database);
+        var visibility = new ModelVisibilityStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site, _) = await SeedAsync(cs);
         try
@@ -39,7 +39,7 @@ public sealed class ModelVisibilitySqlTests
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [DeepSeekFast, ChatGpt], SiteTargetsScope.Monitoring));
             Assert.Contains(view.Items, i => i.Engine == "deepseek");
 
-            var disabled = await visibility.SetAsync("deepseek", false, null, Guid.NewGuid());
+            var disabled = await visibility.SetAsync("deepseek", false, null, TestAudit.Actor(Guid.NewGuid()), null);
             Assert.False(disabled.Enabled);
             Assert.Contains("deepseek", await visibility.GetDisabledEnginesAsync());
             // Hidden from the brand view and from the catalog, still stored and enabled.
@@ -60,13 +60,13 @@ public sealed class ModelVisibilitySqlTests
             Assert.Equal((ModelVisibilityRules.DisabledCode, 400), (refused.Code, refused.StatusCode));
             Assert.Equal(view.ConfigVersion, (await store.GetSiteTargetsAsync(tenant, site)).ConfigVersion);
 
-            await visibility.SetAsync("deepseek", true, null, Guid.NewGuid());
+            await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null);
             view = await store.GetSiteTargetsAsync(tenant, site);
             var restored = Assert.Single(view.Items, i => i.Engine == "deepseek");
             Assert.True(restored.Enabled);
             Assert.Equal(MonitoringFrequency.Daily, restored.Frequency);
         }
-        finally { await visibility.SetAsync("deepseek", true, null, Guid.NewGuid()); }
+        finally { await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
     }
 
     [ModelVisibilityMySqlFact]
@@ -74,7 +74,7 @@ public sealed class ModelVisibilitySqlTests
     {
         var cs = ConnectionString();
         var database = new MySqlDatabase(cs);
-        var visibility = new ModelVisibilityStore(database);
+        var visibility = new ModelVisibilityStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site, prompt) = await SeedAsync(cs);
         try
@@ -86,17 +86,17 @@ public sealed class ModelVisibilitySqlTests
                 TargetKeys: [ChatGptKey, DeepSeekKey]));
             Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), scoped.TargetKeys!);
 
-            await visibility.SetAsync("deepseek", false, null, Guid.NewGuid());
+            await visibility.SetAsync("deepseek", false, null, TestAudit.Actor(Guid.NewGuid()), null);
             var hidden = (await store.GetPromptAsync(tenant, site, prompt))!;
             Assert.Equal([ChatGptKey], hidden.TargetKeys!);
             // Saving the visible scope keeps the stored hidden key.
             await store.UpdatePromptAsync(tenant, site, prompt, new PromptPatch(ExpectedVersion: (int)hidden.ConfigVersion, TargetKeys: [ChatGptKey]));
             Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), await ScopeKeysAsync(cs, prompt));
 
-            await visibility.SetAsync("deepseek", true, null, Guid.NewGuid());
+            await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null);
             Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), (await store.GetPromptAsync(tenant, site, prompt))!.TargetKeys!);
         }
-        finally { await visibility.SetAsync("deepseek", true, null, Guid.NewGuid()); }
+        finally { await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
     }
 
     private static async Task<(Guid Tenant, Guid Site, Guid Prompt)> SeedAsync(string cs)

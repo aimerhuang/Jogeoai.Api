@@ -8,6 +8,8 @@ public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService
     /// 预估监控目标草稿保存后的每周与下一轮检测次数、积分；只计算，不保存目标、不创建计划或任务。
     /// 草稿校验与保存站点目标（PUT /targets）相同：回答模式不受支持返回 400 ANSWER_MODE_UNSUPPORTED，频率无效返回 400 FREQUENCY_INVALID，
     /// 目标（含回答模式）重复返回 400 DUPLICATE_TARGET；启用单元格超过 20 个不返回 400，而是在 blockers 中报告 MONITORING_TOO_LARGE。
+    /// App 目标开启深度思考（answerMode=deep）的校验也与保存相同：平台未开放时新开启返回 400 ANSWER_MODE_UNSUPPORTED，
+    /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
     /// 只有已启用且可参与每日监控的目标计入预估，国内网页采集目标与停用目标被忽略。
     /// 下一轮取品牌时区凌晨 00:05（仅存在 2次/天 单元格时）与早上 09:01 中较近的时隙，并按采集频率过滤；余额不足只体现在 shortfall。viewer 返回 403。
     /// </summary>
@@ -15,6 +17,7 @@ public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService
     /// <param name="request">监控目标草稿。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("estimate"), ProducesResponseType<MonitoringTargetsEstimateView>(200)]
+    [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
     public async Task<ActionResult<MonitoringTargetsEstimateView>> Estimate(Guid siteId, [FromBody] MonitoringTargetsEstimateRequest request,
         CancellationToken cancellationToken) => await Query(() =>
     {

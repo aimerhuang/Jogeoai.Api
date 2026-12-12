@@ -17,6 +17,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummary(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -34,6 +35,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummaryDomains(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -51,6 +53,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummaryEvidence(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -68,6 +71,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummaryUrls(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -85,6 +89,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummaryDetail(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
@@ -101,6 +106,7 @@ public sealed partial class AnalyticsController
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(409)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> CitationDomainSummaryUrlPrompts(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {

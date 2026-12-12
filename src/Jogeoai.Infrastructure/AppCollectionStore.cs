@@ -48,7 +48,10 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     /// <item>Platforms without an enabled consumer_app entry produce no check. Nothing left → APP_PLATFORM_UNAVAILABLE.</item>
     /// <item>One run, one run target per collected platform, one pending check and one pending consumer_app task per pair.
     /// Each task's deadline is its platform's next due App slot under the platform target's current frequency and anchor
-    /// (<see cref="AppCycleRules.SlotDeadlineUtc"/>; weekly: slot + 7 days, unchanged); the run audit keeps the latest one.</item>
+    /// (<see cref="AppCycleRules.SlotDeadlineUtc"/>; weekly: slot + 7 days, unchanged); the run audit keeps the latest one.
+    /// Each check's answer mode is its platform target's current mode (fast, or deep when the target has deep thinking
+    /// switched on) and each task's required mode follows <see cref="AppAnswerModeControl.RequiredMode"/>; both are read
+    /// live here, like the frequency, and never rewritten on tasks that already exist.</item>
     /// </list>
     /// No provider task, no credit reservation, no credit item and no ledger entry is written. The excluded prompts and
     /// their reasons are stored in the run's <c>selection_snapshot</c> under <c>$.app</c>.
@@ -125,7 +128,10 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
             audit = node.ToJsonString(Web);
         }
         var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
-        var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, ct);
+        // The mode of each platform's target and the platform switches as they are now (design 2.4): with every switch off
+        // and no deep target this is "fast, no required mode", exactly what was written before migration 075.
+        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, modes, ct);
         var removed = new SlotRemovalCounts(selection.Targets.Count - pairs.Select(p => p.TargetKey).Distinct().Count(),
             selection.PromptIds.Count - pairs.Select(p => p.PromptId).Distinct().Count(), MonitoringMatrix.CountChecks(selection) - pairs.Length);
         return removed == default ? new(runId, null, null)
@@ -134,10 +140,12 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
 
     private sealed record AppRunWrite(string Tenant, string Site, string Key, string RequestedBy, DateTime CreatedAt, string Audit);
 
-    // Both scheduled and free checks must write the same snapshots, targets and collector task fields.
+    // Both scheduled and free checks must write the same snapshots, targets and collector task fields. This is the only place
+    // that inserts App checks and consumer_app collector tasks (regular, evening, instant and backfill slots, and the free
+    // check), so the answer mode of the check and the required mode of the task are decided here for all of them.
     private static async Task<Guid> InsertAppRunAsync(MySqlConnection c, MySqlTransaction t, AppRunWrite run,
         CollectionScheduleSelection selection, PairPlan plan, IReadOnlyList<int> ranks, Func<string, DateTimeOffset> deadlineOf,
-        CancellationToken ct)
+        AppAnswerModeControl.TaskModes modes, CancellationToken ct)
     {
         var runId = Guid.NewGuid();
         var (tenant, site, key, requestedBy, now, audit) = run;
@@ -190,17 +198,19 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
                 ("@locale", AppChannelDefinition.Locale), ("@country", AppChannelDefinition.Country),
                 ("@target", runTargets[pairs[i].TargetIndex].ToString()), ("@version_id", prompt[2].Length == 0 ? null : prompt[2]),
                 ("@tags", prompt[5]), ("@branded", prompt[3]), ("@source", prompt[4]), ("@config_version", configVersion),
-                ("@answer_mode", AnswerModeRules.ToStorage(AppChannelDefinition.DefaultAnswerMode)), ("@now", now));
+                ("@answer_mode", AnswerModeRules.ToStorage(modes.CheckMode(engine))), ("@now", now));
             // The question is the prompt text as it is: no prefix, no rewrite, no trimming.
-            await ExecuteAsync(c, t, """
-                INSERT INTO collector_tasks (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region, language,
-                    channel, question_snapshot, status, next_attempt_at, deadline_at, fair_rank, prompt_rule_version, created_at, updated_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@run), UUID_TO_BIN(@check), UUID_TO_BIN(@entry),
-                    @platform, 'cn', @language, @channel, @question, 'pending', @now, @deadline, @rank, @rule, @now, @now);
-                """, ct, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenant), ("@run", runId.ToString()), ("@check", checkId.ToString()),
+            // required_answer_mode exists from migration 075 on; before it the statement is the one it always was.
+            object[] task = [("@id", Guid.NewGuid().ToString()), ("@tenant", tenant), ("@run", runId.ToString()), ("@check", checkId.ToString()),
                 ("@entry", entries[engine].ToString()), ("@platform", engine), ("@language", AppChannelDefinition.Locale),
                 ("@channel", AppChannelDefinition.CollectorChannel), ("@question", prompt[1]), ("@now", now),
-                ("@deadline", deadlineOf(engine).UtcDateTime), ("@rank", ranks[i]), ("@rule", AppPromptRules.RuleVersion));
+                ("@deadline", deadlineOf(engine).UtcDateTime), ("@rank", ranks[i]), ("@rule", AppPromptRules.RuleVersion)];
+            await ExecuteAsync(c, t, $"""
+                INSERT INTO collector_tasks (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region, language,
+                    channel, question_snapshot, status, next_attempt_at, deadline_at, fair_rank, prompt_rule_version{(modes.Migrated ? ", required_answer_mode" : "")}, created_at, updated_at)
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@run), UUID_TO_BIN(@check), UUID_TO_BIN(@entry),
+                    @platform, 'cn', @language, @channel, @question, 'pending', @now, @deadline, @rank, @rule{(modes.Migrated ? ", @required_mode" : "")}, @now, @now);
+                """, ct, modes.Migrated ? [.. task, ("@required_mode", modes.RequiredMode(engine))] : task);
         }
         return runId;
     }

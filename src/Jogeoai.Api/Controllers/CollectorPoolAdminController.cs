@@ -5,6 +5,7 @@ namespace Jogeoai.Api.Controllers;
 /// 只保存非敏感元数据；label 是运维别名，不得填写手机号、邮箱或账号名。每个写操作都追加一条健康事件。
 /// </summary>
 [ApiController, Route("api/v1/admin/collector-pool")]
+[TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
 public sealed class CollectorPoolAdminController(ICollectorSessionPoolStore store, IResearchStore adminStore) : JogeoaiController
 {
     /// <summary>按账号列出状态、配额与近 1 / 24 小时领取、成功、验证码指标。</summary>

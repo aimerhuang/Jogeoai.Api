@@ -190,7 +190,8 @@ public sealed record CollectionBackfillPlatformSkip(string Engine, string Reason
 /// <param name="DeadlineAt">补采任务的截止时间（本周期结束，UTC）；没有插入时隙时为空。</param>
 /// <param name="SkippedPlatforms">没有排队的平台及原因。</param>
 /// <param name="ReasonCode">未补采或没有可补组合的原因码：NOTHING_TO_BACKFILL、SCHEDULED_SLOT_PENDING、APP_CHANNEL_NOT_OPEN、MONITORING_NOT_STARTED、
-/// MONITORING_PAUSED、CREDIT_INSUFFICIENT 或其他业务错误码；已排队时为空。</param>
+/// MONITORING_PAUSED、CREDIT_INSUFFICIENT、TENANT_FROZEN（只在重放时出现：补采时隙排队之后、后台展开之前团队被冻结，该时隙已被跳过；
+/// 团队恢复后换一个幂等键即可重新补采）或其他业务错误码；已排队时为空。</param>
 /// <param name="Message">面向用户的中文说明。</param>
 /// <param name="Replayed">是否按同一幂等键返回了之前插入的补采时隙。</param>
 public sealed record CollectionBackfillAppResult(CollectionBackfillAppStatus Status, Guid? SlotId, int PairCount, decimal EstimatedCredits,

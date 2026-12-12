@@ -229,7 +229,11 @@ public sealed record TagView(Guid TagId, string Name, string Status, uint Versio
 /// <param name="Locale">采集语言标识。</param>
 /// <param name="Enabled">是否启用。</param>
 /// <param name="AnswerMode">回答模式（快速回答 / 深度思考）；省略表示 Provider 默认模式（见目录 defaultAnswerMode），旧客户端行为不变。
-/// 必须属于目录中该 Provider 的 supportedAnswerModes，否则返回 400 ANSWER_MODE_UNSUPPORTED。同一模型的两种模式是两个不同的目标。</param>
+/// 必须属于目录中该 Provider 的 supportedAnswerModes，否则返回 400 ANSWER_MODE_UNSUPPORTED。同一模型的两种模式是两个不同的目标。
+/// App 目标（provider=app_collector）不同：每个平台只有一个目标，回答模式是它的属性，省略或 fast 为快速回答，deep 为开启深度思考
+/// （目标键不变，同一平台重复提交返回 400 DUPLICATE_TARGET）。只有目录中该平台的 supportedAnswerModes 含 deep 时才能新开启深度思考，
+/// 否则返回 400 ANSWER_MODE_UNSUPPORTED；保存前已经开启深度思考的目标仍被接受，可以随时取消。迁移 075 未部署时，App 目标提交 deep
+/// 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。</param>
 /// <param name="Frequency">每日监控采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。
 /// 取值无效返回 400 FREQUENCY_INVALID；迁移 055 未部署时，every_three_days（3天1次），以及 App 目标 weekly 以外的频率（含省略时的 daily）
 /// 返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
@@ -257,7 +261,7 @@ public enum SiteTargetsScope
 /// <summary>替换站点目标集合时携带当前版本。</summary>
 /// <param name="ExpectedVersion">必填的当前目标配置版本；不一致返回 409 CONFIG_VERSION_CONFLICT。</param>
 /// <param name="Targets">新的完整目标集合（scope 范围内）；启用的每日监控目标最多 20 个，超过返回 400 MONITORING_TOO_LARGE；同一目标（含回答模式）重复返回 400 DUPLICATE_TARGET。
-/// App 目标不占这 20 个名额（每个平台最多一个 App 目标）；单次请求最多 30 个非 App 目标。</param>
+/// App 目标不占这 20 个名额（每个平台最多一个 App 目标，快速回答与深度思考是同一个目标）；单次请求最多 30 个非 App 目标。</param>
 /// <param name="Scope">替换范围：all（默认，替换全部目标）或 monitoring（只替换可参与每日监控的目标，保留国内网页采集目标）。</param>
 public sealed record SiteTargetsWrite(uint ExpectedVersion, IReadOnlyList<SiteTargetWrite> Targets,
     SiteTargetsScope Scope = SiteTargetsScope.All);
@@ -285,9 +289,11 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="SearchQueryCapability">搜索词能力。</param>
 /// <param name="TargetKey">采集目标键（Provider、引擎、模式、国家与语言的稳定摘要），提问平台范围 targetKeys 使用该值。</param>
 /// <param name="MonitoringEligible">该 Provider 是否可参与定时监控（API 回答 Provider 走每日监控，App 目标按自己的采集频率走 App 计划）；国内网页采集目标为 false。是否启用见 Enabled。</param>
-/// <param name="SupportedAnswerModes">该 Provider 支持的回答模式，按界面列顺序排列；不支持的模式在弹窗中显示为「—」。未注册的 Provider（如国内网页采集）为 [fast]。</param>
+/// <param name="SupportedAnswerModes">该 Provider 支持的回答模式，按界面列顺序排列；不支持的模式在弹窗中显示为「—」。未注册的 Provider（如国内网页采集）为 [fast]。
+/// App 目标按平台给出：该平台已开放深度思考时为 [fast, deep]，否则为 [fast]（迁移 075 未部署时全部为 [fast]）。</param>
 /// <param name="DefaultAnswerMode">Provider 默认回答模式（等于引入回答模式前的实际采集行为，例如豆包、元宝为 deep）；写入时省略 answerMode 即为该模式。</param>
-/// <param name="AnswerMode">站点目标的实际回答模式（已按默认模式解析，不为空）；目录项为空。</param>
+/// <param name="AnswerMode">站点目标的实际回答模式（已按默认模式解析，不为空）；目录项为空。App 目标开启了深度思考时为 deep，
+/// 即使该平台之后不再开放深度思考也如实返回（此时 supportedAnswerModes 不含 deep，该目标在取消深度思考之前不会被采集）。</param>
 /// <param name="Frequency">站点目标的采集频率；目录项为空。</param>
 /// <param name="FrequencyAnchor">只读：每2天1次 / 每3天1次 / 1次/周 的锚点日期（监控计划时区的本地日期，没有监控计划时为品牌时区），
 /// 目标新启用或频率改为这三种之一时写为当天；目录项及未设置时为空。
@@ -296,6 +302,8 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="FixedFrequency">固定的采集频率，非空时表示该目标的频率不可修改。目前所有目标都为空（App 目标也支持全部五种频率）；保留字段以兼容旧客户端。</param>
 /// <param name="UnavailableReason">不可用且原因已知时的原因：App 目标为平台的 App 入口被停用；国外模型（Cloro）目录项为停用、未配置、额度已用完或凭证失效（CLORO_*）。可用或原因未知时为空。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
+/// <param name="DeepThinkingExtraCredits">App 目标开启深度思考时，每条回答在基础价格之外加收的积分（目前为 5）。只有该平台已开放深度思考
+/// （supportedAnswerModes 含 deep）的 App 行返回，其余行省略。</param>
 public sealed record CollectionTargetView(Guid? TargetId, string Provider, string Engine, string DisplayName,
     string CaptureMode, string EvidenceClass, string Country, string Locale, bool Enabled,
     string Availability, string AnswerCapability, string CitationCapability, string SearchQueryCapability,
@@ -304,7 +312,8 @@ public sealed record CollectionTargetView(Guid? TargetId, string Provider, strin
     AnswerMode? AnswerMode = null, MonitoringFrequency? Frequency = null, DateOnly? FrequencyAnchor = null,
     CollectionChannel? Channel = null, MonitoringFrequency? FixedFrequency = null,
     CollectionTargetUnavailableReason? UnavailableReason = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] decimal? DeepThinkingExtraCredits = null);
 
 /// <summary>采集目标不可用的原因。</summary>
 /// <param name="Code">稳定的原因码，例如 APP_CONTENT_UNREADABLE（App 内容无法读取）、APP_EMULATOR_REJECTED（App 拒绝在模拟器上运行）。</param>
