@@ -1704,6 +1704,7 @@ describe("source failures", () => {
       status: "failed",
       failureCode: "citation_incomplete",
       phase: "post_send",
+      failureCause: "citation_list_unreadable",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({
@@ -2157,6 +2158,7 @@ describe("sources behind the tool steps of an answer", () => {
       status: "failed",
       failureCode: "citation_incomplete",
       phase: "post_send",
+      failureCause: "citation_url_missing",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
@@ -3035,6 +3037,7 @@ describe("several source lists of one answer", () => {
       status: "failed",
       failureCode: "citation_incomplete",
       phase: "post_send",
+      failureCause: "citation_url_missing",
     });
     const [record] = await h.records();
     expect(record).toMatchObject({ answerText: ANSWER, citationsStatus: "read" });
@@ -6591,6 +6594,7 @@ describe("answer mode of a leased task", () => {
       status: "failed",
       failureCode: "answer_mode_unconfirmed",
       phase: "pre_send",
+      failureCause: "answer_mode_marker_missing",
     });
     expect(h.app.thinkingTaps).toBe(1);
     await expectNothingSent(h);
@@ -6662,6 +6666,7 @@ describe("answer mode of a leased task", () => {
       status: "failed",
       failureCode: "answer_mode_unconfirmed",
       phase: "pre_send",
+      failureCause: "answer_modes_undeclared",
     });
     expect(h.drivers.opened).toHaveLength(0);
     expect(await h.records()).toEqual([]);

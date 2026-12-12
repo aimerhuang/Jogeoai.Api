@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { AppControlPlane, AppControlPlaneError } from "./control-plane.ts";
-import { AppControlPlaneClient, controlPlaneUrlProblem } from "./control-plane.ts";
+import { AppControlPlaneClient, controlPlaneUrlProblem, waitTimeoutMs } from "./control-plane.ts";
 
 const BINDING = "6f1f5f2a-2b8e-4a53-9d36-1c4f0d0e8a11";
 const config = {
@@ -188,6 +188,87 @@ describe("App control-plane client", () => {
       status: 429,
       retryAfterMs: 17000,
     });
+  });
+  it("posts the terminal heartbeat and the candidate wait, the wait with its own timeout", async () => {
+    const timeouts = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const heartbeat = fakeFetch(200, {
+        runtime: { heartbeatIntervalSeconds: 180, webProbeIntervalSeconds: 120 },
+        resync: true,
+      });
+      const heartbeatBody = {
+        nodeId: "n",
+        runId: "test-run-00000001",
+        collectorBuildRevision: "r",
+        uptimeSeconds: 12,
+        heartbeatIntervalSeconds: 180,
+        inventoryRevision: "0123456789abcdef",
+      };
+      expect(
+        await new AppControlPlaneClient(config, heartbeat.request).terminalHeartbeat(
+          heartbeatBody,
+          signal,
+        ),
+      ).toEqual({
+        runtime: { heartbeatIntervalSeconds: 180, webProbeIntervalSeconds: 120 },
+        resync: true,
+      });
+      expect(heartbeat.seen[0]!.url).toBe(
+        "http://127.0.0.1:5260/internal/collector/app/terminal/heartbeat",
+      );
+      expect(JSON.parse(String(heartbeat.seen[0]!.init.body))).toEqual(heartbeatBody);
+      expect(timeouts).toHaveBeenLastCalledWith(config.timeoutMs);
+
+      const wait = fakeFetch(200, { candidates: [] });
+      const waitBody = {
+        nodeId: "n",
+        runId: "test-run-00000001",
+        capabilityVersion: "candidate-wait-v1" as const,
+        waitSeconds: 25,
+        capacity: 2,
+        unavailable: [{ deviceId: "AI_Apps_4KB", platformCode: null }],
+      };
+      expect(
+        await new AppControlPlaneClient(config, wait.request).waitForCandidates(waitBody, signal),
+      ).toEqual({ candidates: [] });
+      expect(wait.seen[0]!.url).toBe("http://127.0.0.1:5260/internal/collector/app/tasks/wait");
+      expect(JSON.parse(String(wait.seen[0]!.init.body))).toEqual(waitBody);
+      // waitSeconds + 10 s, not the 1 s ordinary request timeout of this client.
+      expect(timeouts).toHaveBeenLastCalledWith(35_000);
+      expect(waitTimeoutMs(5)).toBe(15_000);
+    } finally {
+      timeouts.mockRestore();
+    }
+  });
+  it("classifies a 404 of the wait-mode routes as rejected, the server having the switch off", async () => {
+    const off = fakeFetch(404, { error: { code: "NOT_FOUND", message: "" } });
+    const client = new AppControlPlaneClient(config, off.request);
+    await expect(
+      client.waitForCandidates(
+        {
+          nodeId: "n",
+          runId: "test-run-00000001",
+          capabilityVersion: "candidate-wait-v1",
+          waitSeconds: 25,
+          capacity: 1,
+          unavailable: [],
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "rejected", status: 404 });
+    await expect(
+      client.terminalHeartbeat(
+        {
+          nodeId: "n",
+          runId: "test-run-00000001",
+          collectorBuildRevision: "r",
+          uptimeSeconds: 0,
+          heartbeatIntervalSeconds: 60,
+          inventoryRevision: "0123456789abcdef",
+        },
+        signal,
+      ),
+    ).rejects.toMatchObject({ kind: "rejected", status: 404 });
   });
   it("refuses the Mock and fixture queues and URLs with credentials", () => {
     expect(controlPlaneUrlProblem("http://127.0.0.1:5260")).toBeUndefined();

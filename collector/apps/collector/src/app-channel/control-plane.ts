@@ -14,6 +14,10 @@ import {
   appResultSubmissionSchema,
   appSentRequestSchema,
   appSentResponseSchema,
+  appTaskWaitRequestSchema,
+  appTaskWaitResponseSchema,
+  appTerminalHeartbeatRequestSchema,
+  appTerminalHeartbeatResponseSchema,
   type AppFailureRequest,
   type AppFailureResponse,
   type AppLeaseResponse,
@@ -32,6 +36,10 @@ export type LeaseRequest = z.input<typeof appLeaseRequestSchema>;
 export type HeartbeatRequest = z.input<typeof appHeartbeatRequestSchema>;
 export type SentRequest = z.input<typeof appSentRequestSchema>;
 export type SentResponse = z.infer<typeof appSentResponseSchema>;
+export type TerminalHeartbeatRequest = z.input<typeof appTerminalHeartbeatRequestSchema>;
+export type TerminalHeartbeatResponse = z.infer<typeof appTerminalHeartbeatResponseSchema>;
+export type TaskWaitRequest = z.input<typeof appTaskWaitRequestSchema>;
+export type TaskWaitResponse = z.infer<typeof appTaskWaitResponseSchema>;
 
 export interface AppControlPlane {
   reportBindings(body: BindingReportRequest, signal: AbortSignal): Promise<BindingReportResponse>;
@@ -46,6 +54,13 @@ export interface AppControlPlane {
   reportSent(body: SentRequest, signal: AbortSignal): Promise<SentResponse>;
   reportFailure(body: AppFailureRequest, signal: AbortSignal): Promise<AppFailureResponse>;
   submitResult(body: AppResultSubmission, signal: AbortSignal): Promise<AppResultResponse>;
+  // Wait mode v1. Optional so that a control plane without them is simply never asked; a 404
+  // from either means the server has the switch off.
+  terminalHeartbeat?(
+    body: TerminalHeartbeatRequest,
+    signal: AbortSignal,
+  ): Promise<TerminalHeartbeatResponse>;
+  waitForCandidates?(body: TaskWaitRequest, signal: AbortSignal): Promise<TaskWaitResponse>;
 }
 
 // `unavailable`: network error, timeout, 5xx, or a body that is not the agreed shape — retry later.
@@ -73,6 +88,8 @@ export interface AppControlPlaneConfig {
 }
 
 const MAX_RESPONSE_BYTES = 2_000_000;
+// The HTTP timeout of one candidate wait (contract §3: at least waitSeconds + 10 s).
+export const waitTimeoutMs = (waitSeconds: number) => (waitSeconds + 10) * 1_000;
 // Covers Date's truncation to seconds, a server Date lagging by about a second, and the send tap.
 const LEASE_DEADLINE_MARGIN_MS = 3_000;
 
@@ -120,6 +137,27 @@ export class AppControlPlaneClient implements AppControlPlane {
   submitResult(body: AppResultSubmission, signal: AbortSignal) {
     return this.post("results", appResultSubmissionSchema, body, appResultResponseSchema, signal);
   }
+  terminalHeartbeat(body: TerminalHeartbeatRequest, signal: AbortSignal) {
+    return this.post(
+      "terminal/heartbeat",
+      appTerminalHeartbeatRequestSchema,
+      body,
+      appTerminalHeartbeatResponseSchema,
+      signal,
+    );
+  }
+  // A long poll: its own timeout of the server's wait plus 10 seconds, not the ordinary request
+  // timeout (contract §3).
+  waitForCandidates(body: TaskWaitRequest, signal: AbortSignal) {
+    return this.post(
+      "tasks/wait",
+      appTaskWaitRequestSchema,
+      body,
+      appTaskWaitResponseSchema,
+      signal,
+      waitTimeoutMs(body.waitSeconds),
+    );
+  }
 
   private async post<I, O>(
     route: string,
@@ -127,8 +165,10 @@ export class AppControlPlaneClient implements AppControlPlane {
     body: unknown,
     responseSchema: z.ZodType<O>,
     parent: AbortSignal,
+    timeoutMs?: number,
   ): Promise<O> {
-    return (await this.exchange(route, requestSchema, body, responseSchema, parent)).data;
+    return (await this.exchange(route, requestSchema, body, responseSchema, parent, timeoutMs))
+      .data;
   }
 
   private exchange<I, O>(
@@ -137,9 +177,10 @@ export class AppControlPlaneClient implements AppControlPlane {
     body: unknown,
     responseSchema: z.ZodType<O>,
     parent: AbortSignal,
+    timeoutMs = this.config.timeoutMs,
   ) {
     return postAppRoute(
-      this.config,
+      { ...this.config, timeoutMs },
       this.request,
       route,
       requestSchema,

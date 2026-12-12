@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  APP_CAPABILITY,
   appBindingReportRequestSchema,
   appBindingReportResponseSchema,
   appFailureRequestSchema,
   appLeaseRequestSchema,
   appLeaseResponseSchema,
   appResultSubmissionSchema,
+  appTaskWaitRequestSchema,
+  appTaskWaitResponseSchema,
+  appTerminalHeartbeatRequestSchema,
+  appTerminalHeartbeatResponseSchema,
   estimatedJsonBytes,
 } from "./index.ts";
 
@@ -253,6 +258,106 @@ describe("App-channel control-plane contract (contract.md §9)", () => {
     ).toBe(false);
     // Not a state of a binding: it always belongs to a task.
     expect(valid({ phase: "probe", task: undefined })).toBe(false);
+  });
+  it("carries the failure detail and the two unfolded codes of failure-detail-v1", () => {
+    const body = {
+      nodeId: "n",
+      bindingId: BINDING,
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+      sendState: "sent",
+      sentAt: "2026-11-18T00:00:00.000Z",
+      task: { taskId: TASK, leaseVersion: 1 },
+    };
+    const valid = (patch: Record<string, unknown>) =>
+      appFailureRequestSchema.safeParse({ ...body, ...patch }).success;
+    expect(valid({})).toBe(true);
+    expect(valid({ failureDetail: "citation_url_missing" })).toBe(true);
+    expect(valid({ failureDetail: "other" })).toBe(true);
+    expect(valid({ failureDetail: "screen text" })).toBe(false);
+    expect(
+      valid({
+        failureCode: "recording_failed",
+        phase: "pre_send",
+        sendState: "not_sent",
+        sentAt: undefined,
+      }),
+    ).toBe(true);
+    expect(
+      valid({ phase: "probe", sendState: undefined, sentAt: undefined, task: undefined }),
+    ).toBe(false);
+  });
+  it("reads the wait-mode capabilities, heartbeat and candidate wait (wait mode v1)", () => {
+    const report = {
+      dispatchProtocol: "device-v1",
+      bindings: [],
+      rejected: [],
+    };
+    expect(appBindingReportResponseSchema.parse(report).capabilities).toBeUndefined();
+    expect(
+      appBindingReportResponseSchema.parse({
+        ...report,
+        capabilities: [APP_CAPABILITY.candidateWait, "future-v9"],
+      }).capabilities,
+    ).toEqual(["candidate-wait-v1", "future-v9"]);
+    const heartbeat = {
+      nodeId: "n",
+      runId: "00000000-0000-4000-8000-000000000001",
+      collectorBuildRevision: "r",
+      uptimeSeconds: 10,
+      heartbeatIntervalSeconds: 180,
+      inventoryRevision: "0123456789abcdef",
+    };
+    expect(appTerminalHeartbeatRequestSchema.parse(heartbeat)).toEqual(heartbeat);
+    for (const patch of [
+      { inventoryRevision: "0123456789ABCDEF" },
+      { inventoryRevision: "0123" },
+      { runId: "short" },
+      { extra: true },
+    ])
+      expect(appTerminalHeartbeatRequestSchema.safeParse({ ...heartbeat, ...patch }).success).toBe(
+        false,
+      );
+    expect(appTerminalHeartbeatResponseSchema.parse({ runtime: null })).toEqual({
+      runtime: null,
+      resync: false,
+    });
+    const wait = {
+      nodeId: "n",
+      runId: heartbeat.runId,
+      capabilityVersion: "candidate-wait-v1",
+      waitSeconds: 25,
+      capacity: 2,
+      unavailable: [
+        { deviceId: "AI_Apps_4KB", platformCode: null },
+        { deviceId: "X", platformCode: "doubao" },
+      ],
+    };
+    expect(appTaskWaitRequestSchema.parse(wait)).toEqual(wait);
+    for (const patch of [
+      { waitSeconds: 26 },
+      { capacity: 65 },
+      { capabilityVersion: "candidate-wait-v2" },
+      { unavailable: Array(257).fill({ deviceId: "X", platformCode: null }) },
+      { unavailable: [{ deviceId: "X", platformCode: "web" }] },
+    ])
+      expect(appTaskWaitRequestSchema.safeParse({ ...wait, ...patch }).success).toBe(false);
+    // An unknown kind or platform is not a reason to refuse the whole answer.
+    const answer = appTaskWaitResponseSchema.parse({
+      candidates: [
+        { bindingId: BINDING, deviceId: "X", platformCode: "doubao", kind: "lease" },
+        {
+          bindingId: BINDING,
+          deviceId: "X",
+          platformCode: "other",
+          kind: "future",
+          expiresInSeconds: 20,
+        },
+      ],
+      retryAfterSeconds: null,
+    });
+    expect(answer.candidates).toHaveLength(2);
+    expect(appTaskWaitResponseSchema.parse({ candidates: [] }).candidates).toEqual([]);
   });
   it("estimates sizes like the control plane: bytes plus commas and colons", () => {
     // {"a":"x,y"} is 11 bytes with one colon and one comma.

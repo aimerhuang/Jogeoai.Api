@@ -1,3 +1,4 @@
+import { lstat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -17,7 +18,7 @@ import {
 } from "./app-channel/bindings.ts";
 import { checkBindings, type LoginProbe } from "./app-channel/check.ts";
 import { systemCommandRunner, type CommandRunner } from "./app-channel/command.ts";
-import { ContractSource } from "./app-channel/contract.ts";
+import { ContractSource, contractPath } from "./app-channel/contract.ts";
 import { activationRuntime } from "./runtime-intervals.ts";
 import { AppControlPlaneClient } from "./app-channel/control-plane.ts";
 import { DeviceInspector } from "./app-channel/devices.ts";
@@ -28,6 +29,7 @@ import { AppSetupError, type AppSetupIssue } from "./app-channel/failure.ts";
 import { RateGate } from "./app-channel/rate-gate.ts";
 import { ScreenRecorder, assertDiskSpace, disabledScreenRecorder } from "./app-channel/recorder.ts";
 import { runNode } from "./app-channel/node.ts";
+import { createPreflight } from "./app-channel/preflight.ts";
 import { pruneVideos, writeBatchReport, type BatchReport } from "./app-channel/report.ts";
 import { pendingCells, questionHash, runBatch } from "./app-channel/scheduler.ts";
 import { realSleep, type Sleep } from "./app-channel/time.ts";
@@ -525,6 +527,18 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
       bindings,
       inspector,
       answerModeControl: (binding) => contracts.answerModeControl(binding),
+      dispatchMode: env.APP_COLLECTOR_DISPATCH_MODE,
+      // Wait mode: the installed version and contract checks of `prepare`, before a lease.
+      preflight: createPreflight({
+        inspector,
+        contracts,
+        contractStamp: async (platformCode) =>
+          lstat(contractPath(env.APP_COLLECTOR_CONTRACT_DIR, platformCode)).then(
+            (stat) => stat.mtimeMs,
+            () => null,
+          ),
+        now,
+      }),
       attempt: adapter.collect,
       revision,
       stop: options.signal ?? new AbortController().signal,

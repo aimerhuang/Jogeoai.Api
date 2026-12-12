@@ -119,6 +119,9 @@ export interface AttemptOutcome {
   failureCode: AppFailureCode | null;
   phase: AppRecord["phase"];
   evidenceIssue?: EvidenceIssue;
+  // The fixed word of the check that gave `failureCode` (as in `app_attempt_failure_cause` and
+  // `app_attempt_skipped`), never screen text. Absent where the class has no cause word.
+  failureCause?: string;
 }
 export type AttemptRunner = (request: AttemptRequest) => Promise<AttemptOutcome>;
 
@@ -818,7 +821,8 @@ class Screen {
         settled = layout;
       } else settled = undefined;
       await this.dismissPopups();
-      if (this.now().getTime() >= deadline) throw new AppChannelError("collection_timeout");
+      if (this.now().getTime() >= deadline)
+        throw new AppChannelError("collection_timeout", undefined, "completion_deadline");
       await this.pause(this.timings.completionPollMs);
     }
   }
@@ -2824,7 +2828,13 @@ export class AppAdapter {
         failureCode: error.code,
         ...(error.cause !== undefined ? { cause: error.cause } : {}),
       });
-      return { answerId: null, status: "failed", failureCode: error.code, phase: "pre_send" };
+      return {
+        answerId: null,
+        status: "failed",
+        failureCode: error.code,
+        phase: "pre_send",
+        ...(error.cause !== undefined ? { failureCause: error.cause } : {}),
+      };
     }
     const { serial, actual, appVersion, contract, driver } = prepared;
     const screen = new Screen(
@@ -2870,16 +2880,18 @@ export class AppAdapter {
       if (failureCode === "app_crashed") await screen.closeCrashedApp();
       await screen.leave(failureCode);
       if (failureCode === undefined) throw error;
-      this.log({
-        event: "app_attempt_skipped",
-        ...identity,
+      const cause =
+        error instanceof AppChannelError
+          ? (error.cause ?? null)
+          : `driver_${(error as DriverError).kind}`;
+      this.log({ event: "app_attempt_skipped", ...identity, failureCode, cause });
+      return {
+        answerId: null,
+        status: "failed",
         failureCode,
-        cause:
-          error instanceof AppChannelError
-            ? (error.cause ?? null)
-            : `driver_${(error as DriverError).kind}`,
-      });
-      return { answerId: null, status: "failed", failureCode, phase: "pre_send" };
+        phase: "pre_send",
+        ...(cause !== null ? { failureCause: cause } : {}),
+      };
     }
 
     const answerId = request.answerId ?? this.newAnswerId();
@@ -2931,6 +2943,7 @@ export class AppAdapter {
       request.answerMode !== undefined
         ? { answerMode: { requested: request.answerMode, confirmed: progress.answerModeConfirmed } }
         : {};
+    let failureCause: string | null = null;
     const finish = async (record: AppRecord): Promise<AttemptOutcome> => {
       await store.writeRecord({ ...record, finishedAt: timestampPair(this.now()) });
       this.log({
@@ -2952,6 +2965,7 @@ export class AppAdapter {
         failureCode: record.failureCode,
         phase: record.phase,
         ...(record.evidenceIssue ? { evidenceIssue: record.evidenceIssue } : {}),
+        ...(record.failureCode !== null && failureCause !== null ? { failureCause } : {}),
       };
     };
 
@@ -3009,19 +3023,21 @@ export class AppAdapter {
         const seen = failure === "app_contract_changed" ? await screen.blockingState() : undefined;
         if (seen) failure = seen.code;
         // Which check gave the class; fixed words only, never text read from the screen.
-        if (failure !== null)
+        if (failure !== null) {
+          failureCause = seen
+            ? (seen.cause ?? null)
+            : error instanceof AppChannelError
+              ? (error.cause ?? null)
+              : `driver_${(error as DriverError).kind}`;
           this.log({
             event: "app_attempt_failure_cause",
             ...identity,
             answerId,
             failureCode: failure,
-            cause: seen
-              ? (seen.cause ?? null)
-              : error instanceof AppChannelError
-                ? (error.cause ?? null)
-                : `driver_${(error as DriverError).kind}`,
+            cause: failureCause,
             ...driverDetail(error),
           });
+        }
       }
       if (failure === "collection_timeout" && progress.sentAt && progress.answerText === null)
         progress.answerText = await screen.partialAnswer(sentText);

@@ -159,7 +159,78 @@ export const appBindingReportResponseSchema = z.object({
     .array(z.object({ deviceId: z.string().nullable(), code: z.string() }))
     .optional(),
   runtime: collectorRuntimeSchema,
+  // Wait mode v1 (Jogeoai.Api 12-12-app-collector-idle-dispatch, contract §1). Absent: none.
+  // Unknown words are kept and ignored.
+  capabilities: z.array(z.string().max(64)).max(64).optional(),
 });
+
+// ---- Wait mode v1: capability words, terminal heartbeat, candidate wait (contract §1–§3)
+
+export const APP_CAPABILITY = {
+  candidateWait: "candidate-wait-v1",
+  terminalHeartbeat: "terminal-heartbeat-v1",
+  failureDetail: "failure-detail-v1",
+} as const;
+const runIdSchema = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u);
+
+// POST terminal/heartbeat: keeps the node and its approved bindings seen without a device scan.
+export const appTerminalHeartbeatRequestSchema = z
+  .object({
+    nodeId,
+    runId: runIdSchema,
+    collectorBuildRevision: z.string().trim().min(1).max(128),
+    uptimeSeconds: z.number().int().min(0).max(31_536_000),
+    heartbeatIntervalSeconds: z.number().int().min(1).max(86_400),
+    // First 16 lowercase hex characters of the SHA-256 of the reported binding inventory.
+    inventoryRevision: z.string().regex(/^[0-9a-f]{16}$/u),
+  })
+  .strict();
+export const appTerminalHeartbeatResponseSchema = z.object({
+  runtime: collectorRuntimeSchema,
+  // true: the control plane wants a full `bindings/report` now (unknown run or inventory).
+  resync: z.boolean().optional().default(false),
+});
+
+export const appCandidateKindSchema = z.enum(["lease", "recheck"]);
+export type AppCandidateKind = z.infer<typeof appCandidateKindSchema>;
+// POST tasks/wait: one long-poll per terminal; a hint is not a lease.
+export const appTaskWaitRequestSchema = z
+  .object({
+    nodeId,
+    runId: runIdSchema,
+    capabilityVersion: z.literal(APP_CAPABILITY.candidateWait),
+    waitSeconds: z.number().int().min(1).max(25),
+    capacity: z.number().int().min(0).max(64),
+    unavailable: z
+      .array(
+        z
+          .object({
+            deviceId: z.string().trim().min(1).max(128),
+            // null: the whole device.
+            platformCode: appPlatformCodeSchema.nullable(),
+          })
+          .strict(),
+      )
+      .max(256),
+  })
+  .strict();
+export const appTaskWaitResponseSchema = z.object({
+  // `kind` and `platformCode` are read loosely: an unknown value drops that one hint, not the
+  // whole response.
+  candidates: z
+    .array(
+      z.object({
+        bindingId: id,
+        deviceId: z.string().min(1).max(128),
+        platformCode: z.string().min(1).max(64),
+        kind: z.string().min(1).max(32),
+        expiresInSeconds: z.number().int().nonnegative().nullable().optional(),
+      }),
+    )
+    .max(64),
+  retryAfterSeconds: z.number().int().nonnegative().nullable().optional(),
+});
+export type AppTaskWaitResponse = z.infer<typeof appTaskWaitResponseSchema>;
 
 // ---- §9.3 POST leases
 
@@ -269,8 +340,31 @@ export const appControlPlaneFailureCodeSchema = z.enum([
   // The task named an answer mode and the App could not be confirmed in it. Only ever reported
   // as `pre_send`: the question was not sent.
   "answer_mode_unconfirmed",
+  // Only with `failure-detail-v1`: handled like `collection_timeout` but kept apart. Without
+  // the capability both are sent as `collection_timeout`.
+  "citation_incomplete",
+  "recording_failed",
 ]);
 export type AppControlPlaneFailureCode = z.infer<typeof appControlPlaneFailureCodeSchema>;
+// `failure-detail-v1`: which check produced the class, from a closed list (Jogeoai.Api
+// 12-12-app-collector-wait-api design §5). A cause word outside the list is sent as `other`.
+export const appFailureDetailSchema = z.enum([
+  "required_view_missing",
+  "selector_ambiguous",
+  "answer_container_missing",
+  "conversation_not_empty",
+  "composer_readback_differs",
+  "clipboard_unchanged",
+  "citation_list_unreadable",
+  "citation_list_partial",
+  "citation_limit",
+  "citation_url_unusable",
+  "citation_url_missing",
+  "completion_deadline",
+  "platform_declined",
+  "other",
+]);
+export type AppFailureDetail = z.infer<typeof appFailureDetailSchema>;
 export const appFailureRequestSchema = z
   .object({
     nodeId,
@@ -280,6 +374,7 @@ export const appFailureRequestSchema = z
     sendState: appSendStateSchema.optional(),
     sentAt: utcInstant.optional(),
     task: z.object({ taskId: id, leaseVersion: z.number().int().positive() }).strict().optional(),
+    failureDetail: appFailureDetailSchema.optional(),
   })
   .strict()
   .refine((value) => (value.phase === "probe") === (value.task === undefined), {
@@ -305,7 +400,13 @@ export const appFailureRequestSchema = z
   .refine((v) => v.failureCode !== "answer_mode_unconfirmed" || v.phase === "pre_send", {
     path: ["phase"],
     message: "an unconfirmed answer mode is reported before the send only",
-  });
+  })
+  .refine(
+    (v) =>
+      (v.failureCode !== "citation_incomplete" && v.failureCode !== "recording_failed") ||
+      v.phase !== "probe",
+    { path: ["phase"], message: "an attempt-level failure always names its task" },
+  );
 export type AppFailureRequest = z.infer<typeof appFailureRequestSchema>;
 export const appFailureResponseSchema = z.object({
   bindingStatus: z.enum(["active", "stopped"]),

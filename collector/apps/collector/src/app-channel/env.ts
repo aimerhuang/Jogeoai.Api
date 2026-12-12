@@ -82,6 +82,11 @@ export const appChannelEnvSchema = z.object({
   // Lease length asked for and renewed by heartbeats every third of it.
   APP_COLLECTOR_LEASE_SECONDS: z.coerce.number().int().min(60).max(900).default(180),
   APP_COLLECTOR_HTTP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
+  // How `serve` takes tasks (task 12-12-app-idle-dispatch-collector). `legacy`: every binding asks
+  // for a lease in turn and the devices are scanned every 15 s. `wait`: one candidate wait per
+  // terminal and a light heartbeat, no device access while idle; used only when the control plane
+  // offers it, otherwise `legacy`.
+  APP_COLLECTOR_DISPATCH_MODE: z.enum(["legacy", "wait"]).default("legacy"),
   APP_COLLECTOR_RECORD_BIT_RATE: z.coerce
     .number()
     .int()

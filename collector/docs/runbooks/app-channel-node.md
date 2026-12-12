@@ -89,6 +89,7 @@ the Appium helper may remain until the next operator or collector takes the lock
 | `APP_COLLECTOR_CONTRACT_DIR`    | yes      | Operator-reviewed contracts.                                                                             |
 | `APP_COLLECTOR_LEASE_SECONDS`   | no       | Default 180 (60–900); renewed every third of it.                                                         |
 | `APP_COLLECTOR_HTTP_TIMEOUT_MS` | no       | Default 15000.                                                                                           |
+| `APP_COLLECTOR_DISPATCH_MODE`   | no       | `legacy` (default) or `wait`. See [Wait mode](#wait-mode).                                               |
 
 `APP_COLLECTOR_NODE_ID` and `APP_COLLECTOR_NODE_TOKEN` are one identity: set both or neither.
 Only one of them is refused at startup (`environment_invalid`). When both are set they are used
@@ -182,7 +183,8 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   the answer is complete. Heartbeats continue renewing the lease during collection.
 - If a read ends with a required URL missing, including after a stop request, the local
   attempt records `citation_incomplete`. The node reports `collection_timeout` with the
-  original send state. The same check applies when replaying an older pending answer.
+  original send state, or `citation_incomplete` with a `failureDetail` once the control plane
+  offers `failure-detail-v1` (see [Wait mode](#wait-mode)). The same check applies when replaying an older pending answer.
   The source rows and link diagnostics remain in local evidence. If a later footnote sheet
   fails, the record keeps the URLs already read from earlier sheets and marks the citation
   evidence partial. A failure report closes this attempt. Lists explicitly marked
@@ -193,6 +195,77 @@ To verify a deployed node on an authorized App run, find the accepted sample ID 
 `app_result_submitted`. Compare the citation count in that sample with the required source
 rows in its local record, and confirm each saved row has a URL. This checks the path through
 storage even when a destination page is unavailable.
+
+## Wait mode
+
+Status 2026-12-12: implemented and covered by tests against a fake control plane and fake devices
+on a virtual clock (`apps/collector/src/app-channel/node.wait.test.ts`). It has not run against a
+real Jogeoai API, a real terminal or a real device.
+
+In the default `legacy` mode every enabled binding asks for a lease in turn and the monitor scans
+the devices every 15 seconds, also while there is nothing to do. With
+`APP_COLLECTOR_DISPATCH_MODE=wait` an idle terminal touches no device: it sends a light
+`terminal/heartbeat` at the heartbeat interval and keeps one `tasks/wait` long poll open, and the
+control plane names a binding when it has a task that binding could take.
+
+**Prerequisites.** The Jogeoai API must offer it: `AppChannel:CandidateWait:Enabled=true` makes
+`bindings/report` answer with the capabilities `candidate-wait-v1` and `terminal-heartbeat-v1`;
+migration 079 adds `failure-detail-v1`. Gateways in front of the API need a read timeout above
+40 seconds for `tasks/wait`. The node picks the mode once, from its first successful report: with
+the switch on and both words offered it logs `app_dispatch_mode` `{ mode: "wait", reason:
+"negotiated" }`; otherwise `{ mode: "legacy", reason: "capability_missing" }` and it works exactly
+as in legacy mode. With the switch off nothing changes and no such line is written.
+
+**What it does.**
+
+- At start: one device scan and one binding report, as before. No further scan.
+- Idle: `app_terminal_heartbeat` once per heartbeat interval (the control plane's `runtime`, 60
+  seconds until it says otherwise) and one wait at a time, held up to 25 seconds by the server.
+  No ADB, Appium, foreground lock, screen, clipboard or `/leases` request.
+- A `lease` hint: only the hinted device is checked: online (`getprop sys.boot_completed`), then
+  the installed App version and the reviewed contract, the same calls the adapter makes before an
+  attempt (the version is remembered for 10 minutes per device and App, and read again after a
+  failure, an offline device or a changed contract file). If a check fails, nothing is leased and
+  that binding is left out of the next waits for 1, 5, then 15 minutes (`app_preflight_failed`
+  with `code` and `retryInSeconds`). If they pass, the foreground lock, `/leases` and the attempt
+  follow exactly as in legacy mode.
+- An offline hinted device: the binding report is sent again from the samples at hand (`health`
+  `device_offline`), and the device is left out of the waits for 1, 2, then 5 minutes
+  (`app_candidate_device_offline`). The control plane later sends a `recheck` hint for it: only
+  the online check runs and the bindings are reported again (`app_candidate_rechecked`).
+- A hint of an unknown kind, or for a binding the last report did not confirm (for example after
+  a lease answered `binding_stopped`), is ignored (`app_candidate_ignored`) and that binding is
+  left out of the waits for 30 seconds; an unconfirmed binding also triggers one binding report.
+- A heartbeat answer with `resync: true` triggers one binding report, without a device scan.
+- Pending sends, results and failure reports are still retried after every heartbeat, without
+  waiting for the next task. A binding with an undelivered login, verification, rate-limit or
+  emulator-refusal failure stays out of the waits until that report was delivered.
+- Unreachable control plane or a 5xx: the wait is repeated after 1, 2, 4 … up to 60 seconds
+  (`app_wait_failed` with `retryInSeconds`); a 429 waits at least as long as `Retry-After`. The
+  node never falls back to asking every binding.
+- Answers and failures are reported as in legacy mode. With `failure-detail-v1`,
+  `citation_incomplete` and `recording_failed` keep their own codes instead of
+  `collection_timeout`, and a failure carries `failureDetail`, a word from a closed list derived
+  from the local cause (`other` when the cause is not on the list).
+
+**Idle log.** After `app_node_started`, `app_bindings_reported` and `app_dispatch_mode`, an idle
+terminal writes one `app_terminal_heartbeat` line per interval and nothing else. Repeated
+`app_wait_failed` or `app_terminal_heartbeat_failed` lines mean the control plane is not answering.
+
+**When the control plane withdraws it.** If a later report no longer offers the two words, or the
+heartbeat or wait route answers 404 (switch turned off), the node logs
+`app_dispatch_mode_downgrade_required` once, takes no new task, keeps sending binding reports at
+the heartbeat interval and delivers what is pending. Restart `serve` to continue; it then picks
+the mode again.
+
+**Rollback.** Set `APP_COLLECTOR_DISPATCH_MODE=legacy` (or remove it) and restart `serve`; the API
+switch can stay on, since the node then never calls the new routes. Turning the API switch off
+alone also works, but nodes in wait mode stop taking tasks until they are restarted. A task state
+file written while `failure-detail-v1` was offered can hold `citation_incomplete`,
+`recording_failed` and a `detail` field that collector builds from before this change cannot read.
+Such a build reads every task state file at start, delivered ones included, and stops with
+`evidence_corrupt` on the first one it cannot read, so delivering the pending reports first is not
+enough: do not install an older build on a node whose evidence directory holds such files.
 
 ## Answer mode (deep thinking)
 

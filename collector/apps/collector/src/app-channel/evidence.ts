@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   appAnswerModeSchema,
   appControlPlaneFailureCodeSchema,
+  appFailureDetailSchema,
   appQueryAvailabilitySchema,
   platformCodeSchema,
 } from "@aivc/contracts";
@@ -540,6 +541,9 @@ export const taskStateSchema = z
         failureCode: appControlPlaneFailureCodeSchema,
         phase: z.enum(["pre_send", "post_send"]),
         pending: z.boolean(),
+        // Only written while `failure-detail-v1` was negotiated, so files of a node without it
+        // stay as they were. Sent only if the capability is still there at delivery.
+        detail: appFailureDetailSchema.optional(),
       })
       .strict()
       .optional(),

@@ -250,6 +250,7 @@ describe("App-channel environment", () => {
       // Control-plane mode (`serve`) only.
       APP_COLLECTOR_LEASE_SECONDS: 180,
       APP_COLLECTOR_HTTP_TIMEOUT_MS: 15_000,
+      APP_COLLECTOR_DISPATCH_MODE: "legacy",
     });
   });
   it("accepts overrides and rejects relative paths and malformed values", () => {
@@ -261,8 +262,10 @@ describe("App-channel environment", () => {
         APP_COLLECTOR_RECORD_SIZE: "540x1200",
         APP_COLLECTOR_RECORD_BIT_RATE: "1000000",
         APP_COLLECTOR_FFPROBE_PATH: "/opt/homebrew/bin/ffprobe",
+        APP_COLLECTOR_DISPATCH_MODE: "wait",
       }),
     ).toMatchObject({
+      APP_COLLECTOR_DISPATCH_MODE: "wait",
       APP_COLLECTOR_RECORD_SCREEN: "on",
       APP_COLLECTOR_EVIDENCE_DIR: "/data/aivc/evidence",
       APP_COLLECTOR_MIN_FREE_GB: 20,
@@ -284,6 +287,7 @@ describe("App-channel environment", () => {
       { APP_COLLECTOR_SCRIPT_REVISION: "bad revision" },
       { APP_COLLECTOR_APPIUM_PORT: "80" },
       { COLLECTOR_TENANT_ID: "not-a-uuid" },
+      { APP_COLLECTOR_DISPATCH_MODE: "poll" },
     ])
       expect(() => loadAppChannelEnv(env)).toThrowError("environment_invalid");
   });
