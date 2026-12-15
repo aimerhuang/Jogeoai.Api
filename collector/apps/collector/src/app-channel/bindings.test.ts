@@ -12,6 +12,7 @@ import {
   parseBindings,
   resolveBindings,
 } from "./bindings.ts";
+import { readManualStops } from "./ldplayer.ts";
 import { AppSetupError } from "./failure.ts";
 import { DEVICE_A, DEVICE_B, bindingsFixture } from "./test-fixtures.ts";
 
@@ -44,6 +45,27 @@ function rejected(mutate: (config: Fixture) => void): string[] {
 }
 
 describe("ownership configuration schema", () => {
+  it("permits only a completely empty explicit serve inventory", async () => {
+    const empty = { version: 1, devices: [], platforms: {}, bindings: [] };
+    const path = await bindingsFile(empty);
+    await expect(loadBindingsFile(path)).rejects.toMatchObject({ code: "bindings_invalid" });
+    const opt = { allowEmptyTerminalInventory: true };
+    expect((await loadBindingsFile(path, opt)).config).toEqual(empty);
+    await expect(
+      loadBindingsFile(await bindingsFile({ ...empty, devices: bindingsFixture().devices }), opt),
+    ).rejects.toMatchObject({ code: "bindings_invalid" });
+  });
+  it("loads LDPlayer manual holds without treating a missing or malformed file as unlocked", async () => {
+    const key = `${DEVICE_A}/doubao`;
+    const path = await bindingsFile({ [key]: "login_required" });
+    expect((await readManualStops(path)).get(key)).toBe("login_required");
+    for (const bad of [
+      path + ".missing",
+      await bindingsFile({ [key]: "ok" }),
+      await bindingsFile("invalid"),
+    ])
+      await expect(readManualStops(bad)).rejects.toMatchObject({ code: "environment_invalid" });
+  });
   it("accepts the fixture and resolves bindings with their device, package and limits", () => {
     const resolved = resolveBindings(parseBindings(bindingsFixture()));
     expect(resolved).toHaveLength(4);

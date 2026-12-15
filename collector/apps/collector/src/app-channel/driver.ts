@@ -210,6 +210,8 @@ export interface DeviceDriver {
   terminateApp(packageName: string): Promise<void>;
   // Package of the focused window; null when it cannot be told.
   foregroundPackage(): Promise<string | null>;
+  // Distinguish an embedded browser from the chat in the same package.
+  foregroundActivity?(): Promise<string | null>;
   beginExternalTab?(browserPackage: string): Promise<ExternalTabObservation | undefined>;
   // Visible views matching every condition, in screen order.
   find(selector: Selector, byPlace?: boolean): Promise<UiElement[]>;
@@ -229,6 +231,8 @@ export interface DeviceDriver {
   // `count` plain swipe gestures (1..MAX_SWIPES_PER_CALL) inside `within`, or the middle of the
   // screen. This is the only way to scroll: no scroll-until-found helper exists.
   swipe(direction: SwipeDirection, count: number, within?: Bounds): Promise<void>;
+  // Native one-shot swipe for embedded chat and popup surfaces that ignore W3C drags.
+  swipeRegionUp?(region: Bounds): Promise<void>;
   back(): Promise<void>;
   home(): Promise<void>;
   // The whole UI hierarchy as XML (see hierarchy.ts). Costly for the App; not for polling.

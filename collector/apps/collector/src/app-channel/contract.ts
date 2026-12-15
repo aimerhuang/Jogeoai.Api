@@ -1,3 +1,4 @@
+import { wenxinSchema } from "./wenxin.ts";
 import { cardsSchema } from "./cards.ts";
 import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
@@ -96,6 +97,7 @@ export function isQuestionBubble(
 }
 
 const answerSchema = z.discriminatedUnion("method", [
+  wenxinSchema,
   z
     .object({
       // Read the text views inside `container` from the exported hierarchy, in screen order.
@@ -156,18 +158,22 @@ const hostSchema = z
 // titles only; a title opens the App's own page without an address bar, whose share sheet has
 // "复制链接"). A source whose link is not got keeps its title, with `url` null and a fixed
 // cause word; the list itself is read as before. Title lists open the title view, and card lists open the matched card.
-const chooserBrowserSchema = z.object({
-  package: packageNameSchema,
-  address: selectorSchema,
-  chooserOption: selectorSchema,
-  chooserSelected: selectorSchema.optional(),
-}).strict();
+const chooserBrowserSchema = z
+  .object({
+    package: packageNameSchema,
+    address: selectorSchema,
+    chooserOption: selectorSchema,
+    chooserSelected: selectorSchema.optional(),
+  })
+  .strict();
 const sharedLinksSchema = z
   .object({
     // Visible while the page a source opened is on screen.
     page: selectorSchema,
     // The page's share control.
     share: selectorSchema,
+    // A reviewed article-loading indicator. Only consulted on retry after a missing copy action.
+    loading: selectorSchema.optional(),
     // "Copy link" in the share sheet.
     copy: selectorSchema,
     // Leaves the page and leads back to the source panel: a control, or the back key.
@@ -191,10 +197,12 @@ const sharedLinksSchema = z
     // `share` until the clipboard is read, and its copy button gives the link. Absent: such a
     // sheet is left with the back key and the source has no link (`share_external`).
     // Exact marker in Android's Open with dialog. Back leaves the source in the App's reader.
-    openWith: z.union([
-      selectorSchema,
-      z.object({ marker: selectorSchema, browser: chooserBrowserSchema }).strict(),
-    ]).optional(),
+    openWith: z
+      .union([
+        selectorSchema,
+        z.object({ marker: selectorSchema, browser: chooserBrowserSchema }).strict(),
+      ])
+      .optional(),
     systemShare: z.object({ package: packageNameSchema, copy: selectorSchema }).strict().optional(),
   })
   .strict();
@@ -203,11 +211,13 @@ export const linksSchema = z.union([
   sharedLinksSchema
     .pick({ page: true, close: true, budgetSeconds: true })
     .extend({
-      browserAddress: chooserBrowserSchema.extend({
-        // Omit when the source row itself opens the reviewed browser or Android chooser.
-        open: selectorSchema.optional(),
-        externalPrompt: selectorSchema.optional(),
-      }).strict(),
+      browserAddress: chooserBrowserSchema
+        .extend({
+          // Omit when the source row itself opens the reviewed browser or Android chooser.
+          open: selectorSchema.optional(),
+          externalPrompt: selectorSchema.optional(),
+        })
+        .strict(),
     })
     .strict(),
 ]);
@@ -227,14 +237,21 @@ const sourcePathSchema = z
     entryAfterQuestion: z.literal(true).optional(),
     // The summary identifies a researched answer. Its inline footnotes open individual source
     // sheets. Android exports the enclosing clickable spans but draws their badges as pixels.
-    inlineFootnotes: z.object({
-      textView: selectorSchema,
-      header: selectorSchema,
-      composer: selectorSchema,
-      diameterPx: z.number().int().min(14).max(64),
-      fill: z.number().int().min(10).max(245),
-      maxWindows: z.number().int().min(2).max(60),
-    }).strict().optional(),
+    inlineFootnotes: z
+      .object({
+        textView: selectorSchema,
+        header: selectorSchema,
+        composer: selectorSchema,
+        // A research summary counts search hits, not inline citations. Its optional
+        // trailing reply action is another clickable span, never a source by itself.
+        searchSummary: z.object({ replyAction: viewSelectorSchema.optional() }).strict().optional(),
+        shape: z.enum(["number", "publisher"]).optional(),
+        diameterPx: z.number().int().min(14).max(64),
+        fill: z.number().int().min(10).max(245),
+        maxWindows: z.number().int().min(2).max(60),
+      })
+      .strict()
+      .optional(),
     // Swipes allowed to bring `entry` on screen when it is not visible after completion, one at
     // a time. An entry at the start of a long answer needs many; one that is not reached within
     // `max` is recorded as "this answer shows no sources". With `stopWhenUnmoved`, that many
@@ -333,8 +350,8 @@ const sourcePathSchema = z
     "needs exactly one of itemTitle and cards",
   )
   .refine(
-    (value) => !value.inlineFootnotes ||
-      (value.itemTitle !== undefined && !value.via && !value.count),
+    (value) =>
+      !value.inlineFootnotes || (value.itemTitle !== undefined && !value.via && !value.count),
     "inlineFootnotes reads individual title sheets",
   )
   // Returning through an intermediate tool screen needs its own navigation rules.
@@ -430,18 +447,52 @@ export const appContractSchema = z
       .strict(),
     // Unrelated dialogs the script may close (an upgrade or first-run guide). Anything else that
     // covers the screen is a contract change.
-    popups: z.array(z.object({ marker: selectorSchema, dismiss: selectorSchema }).strict()).max(10),
+    popups: z
+      .array(
+        z
+          .object({ marker: selectorSchema, dismiss: closeSchema })
+          .strict()
+          .refine(
+            ({ marker, dismiss }) =>
+              !("back" in dismiss) ||
+              (marker.id !== undefined &&
+                (marker.text !== undefined || marker.desc !== undefined) &&
+                (marker.pick ?? "only") === "only"),
+            {
+              path: ["marker"],
+              message: "back needs a unique resource ID with exact text or description",
+            },
+          ),
+      )
+      .max(10),
     newConversation: z
       .object({
         steps: steps.min(1),
+        // Opt in only for a reviewed article toolbar. A toolbar-less reader additionally
+        // requires a reviewed title digest; a generic WebView never authorizes Back.
+        restoreSources: z
+          .object({
+            orphanTitleSha256: z
+              .string()
+              .regex(/^[a-f0-9]{64}$/u)
+              .optional(),
+          })
+          .strict()
+          .optional(),
         // How an empty conversation is recognised after the steps; at least one of the two.
         // `emptyMarker` is a view only an empty conversation shows. Where an App has none (its
         // greeting changes from start to start), `emptyWhenAbsent` lists views that every
         // conversation with a message shows: the conversation is empty when none is visible.
         emptyMarker: selectorSchema.optional(),
+        // A second reviewed welcome layout; still subject to the conversation history checks.
+        alternateEmptyMarker: selectorSchema.optional(),
         emptyWhenAbsent: z.array(selectorSchema).min(1).max(5).optional(),
       })
       .strict()
+      .refine(
+        (value) => !value.alternateEmptyMarker || value.emptyMarker !== undefined,
+        "alternateEmptyMarker needs emptyMarker",
+      )
       .refine(
         (value) => value.emptyMarker !== undefined || value.emptyWhenAbsent !== undefined,
         "needs emptyMarker or emptyWhenAbsent",
@@ -479,6 +530,9 @@ export const appContractSchema = z
           (list) => list.every((step) => "swipe" in step || ("tap" in step && step.optional)),
           "may only hold optional taps and swipes",
         ),
+        // Some Apps expose the last action row underneath a floating composer. A visible
+        // jump-to-bottom control means that row is not yet safe to use.
+        awayFromEnd: selectorSchema.optional(),
         // Present only once generation has ended.
         marker: selectorSchema,
         // While this is visible the answer is not complete, whatever else is.
@@ -535,6 +589,27 @@ export const appContractSchema = z
         contract.answer.method === "copy" &&
         !contract.searchState.queriesNotExposed),
     "processPanel requires a Yuanbao copy contract with disclosed queries",
+  )
+  .refine(
+    (c) =>
+      c.answer.method !== "wenxin"
+        ? c.platformCode !== "ernie"
+        : c.platformCode === "ernie" &&
+          c.package === "com.baidu.newapp" &&
+          c.loggedIn.open.length === 1 &&
+          "tap" in c.loggedIn.open[0]! &&
+          !!c.newConversation.emptyMarker?.text &&
+          !c.newConversation.alternateEmptyMarker &&
+          c.newConversation.steps.some(
+            (step) =>
+              "tap" in step && !step.optional && !step.unless && step.tap.text === "新建对话",
+          ) &&
+          c.blockers.login_required.length > 0 &&
+          (!c.answer.links || c.blockers.challenge_required.length > 0) &&
+          !c.citations &&
+          !c.answerModes &&
+          !c.completion.reveal.length,
+    "Wenxin requires a dedicated contract, explicit new chat, greeting and login guards",
   );
 export type AppContract = z.infer<typeof appContractSchema>;
 
@@ -629,8 +704,8 @@ export function contractRejection(
   return null;
 }
 
-// Differences from the reviewed state that used to refuse the contract. They are only logged
-// (`app_contract_drift`) and the attempt goes on; an empty list means none.
+// Reviewed-state differences are normally logged only. Visual Wenxin contracts
+// require an exact match; the LDPlayer version gate also applies independently.
 export function contractDrift(
   contract: AppContract,
   binding: Pick<ResolvedBinding, "reviewedAppVersion">,
@@ -649,6 +724,8 @@ export function contractDrift(
 }
 
 export interface ContractSourceOptions {
+  // The LDPlayer installation requires an exact installed/reviewed version match.
+  requireReviewedVersion?: boolean;
   load: (platformCode: AppPlatformCode) => Promise<AppContract>;
   log?: (line: Record<string, unknown>) => void;
 }
@@ -660,9 +737,11 @@ export class ContractSource {
   static fromDirectory(
     directory: string,
     log?: (line: Record<string, unknown>) => void,
+    requireReviewedVersion = false,
   ): ContractSource {
     return new ContractSource({
       load: (platformCode) => loadContractFile(directory, platformCode),
+      requireReviewedVersion,
       log,
     });
   }
@@ -689,6 +768,13 @@ export class ContractSource {
             reviewedAppVersion: binding.reviewedAppVersion,
             installedAppVersion: facts.installedAppVersion,
           });
+        if (contract.answer.method === "wenxin" && drift.length)
+          throw new AppChannelError("app_contract_unverified", "pre_send", drift[0]);
+        if (
+          this.options.requireReviewedVersion &&
+          facts.installedAppVersion !== binding.reviewedAppVersion
+        )
+          throw new AppChannelError("app_contract_unverified", "pre_send", "version_mismatch");
         return contract;
       }
       rejection = new ContractRejection(reason);

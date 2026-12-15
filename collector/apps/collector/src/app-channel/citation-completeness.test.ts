@@ -81,6 +81,35 @@ describe("App citation completeness", () => {
     expect(isStorableCitationUrl(item.url!.slice(0, 750))).toBe(true);
   });
 
+  const login = (target: string) =>
+    `https://login.alibaba.com/mini_login.htm?isMobile=true&return_url=${encodeURIComponent(target)}`;
+  const jump = `/_____tmd_____/page/login_jump?rand=a&_lgt_=${"x".repeat(655)}&uuid=b`;
+  const product = "https://chinese.alibaba.com/product-detail/Example-Item-1234567890123.html";
+  const replay = (copied: string) =>
+    prepareAppCitations([{ ...citation(copied), link: { copied, restored: false } }]);
+
+  it("recovers an oversized Alibaba product login jump from recorded copy evidence only", () => {
+    const copied = login(product + jump);
+    expect(replay(copied)).toEqual([{ ...citation(product), list: null }]);
+    expect(() => prepareAppCitations([citation(copied)])).toThrow("citation_incomplete");
+    const short = login(product + jump.replace("x".repeat(655), "x"));
+    expect(replay(short)[0]?.url).toBe(short);
+  });
+
+  it.each([
+    login(product + jump).replace("login.alibaba.com", "login.alibaba.com.example"),
+    login(product + jump) + "&return_url=another",
+    login(product.replace("chinese.alibaba.com", "www.alibaba.com.example") + jump),
+    login(product.replace("chinese", "user@chinese") + jump),
+    login(product.replace("https:", "http:") + jump),
+    login(product.replace("product-detail", "other") + jump),
+    login(product + jump.replace("login_jump", "other")),
+    login(product + jump + "&extra=value"),
+    login(product.replace("Example", "x".repeat(750)) + jump),
+  ])("does not guess a product URL for an unrecognized or oversized target (%#)", (copied) => {
+    expect(() => replay(copied)).toThrow("citation_incomplete");
+  });
+
   it.each([
     null,
     "",

@@ -25,18 +25,18 @@ The attended batches `smoke-v11-20261116` and `full-v11-20261116` recorded 24 va
 samples on 2026-11-16, six each for Doubao, DeepSeek, Tencent Yuanbao and Qwen. Kimi and
 Qingyan were checked in separate batches. The table summarizes the collection and source behavior observed in those trials. [Device trial records](../../.trellis/tasks/11-15-local-emulator-app-collection/research/driver-spike.md)
 
-| Platform        | Status               | Note                                                                                                                                                                                                  |
-| --------------- | -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Doubao          | collected (v1.1)     | answer read from the hierarchy, sources by title; the App appends its own promotion text                                                                                                              |
-| DeepSeek        | collected (v1.1)     | answer by the App's copy control, sources by site and title                                                                                                                                           |
-| Tencent Yuanbao | collected (v1.1)     | answer by copy, sources by site and title                                                                                                                                                             |
-| Qwen            | collected (v1.1)     | answer by copy; contract without a source section (the panel stays blank on the emulator)                                                                                                             |
-| Kimi            | collected (v1.1)     | answer by copy (Markdown text); two source lists: `cited` (the sources entry at the end of the answer) and `search` (web-search results behind the tool steps at its start, with the search keywords) |
-| Zhipu Qingyan   | collected (v1.1)     | answer by copy (plain text; a chart is copied as its source text); sources by title and link, no site name                                                                                            |
-| ERNIE           | disabled, not usable | chat content is not exposed by the App's WebView                                                                                                                                                      |
+| Platform        | Status                                 | Note                                                                                                                                                                                                  |
+| --------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Doubao          | collected (v1.1)                       | answer read from the hierarchy, sources by title; the App appends its own promotion text                                                                                                              |
+| DeepSeek        | collected (v1.1)                       | answer by the App's copy control, sources by site and title                                                                                                                                           |
+| Tencent Yuanbao | collected (v1.1)                       | answer by copy, sources by site and title                                                                                                                                                             |
+| Qwen            | collected (v1.1)                       | answer by copy; contract without a source section (the panel stays blank on the emulator)                                                                                                             |
+| Kimi            | collected (v1.1)                       | answer by copy (Markdown text); two source lists: `cited` (the sources entry at the end of the answer) and `search` (web-search results behind the tool steps at its start, with the search keywords) |
+| Zhipu Qingyan   | collected (v1.1)                       | answer by copy (plain text; a chart is copied as its source text); sources by title and link, no site name                                                                                            |
+| ERNIE           | adapter available, disabled by default | [Wenxin visual reader](#wenxin-visual-reader): plain text via Copy; titles and optional search URLs stay local                                                                                        |
 
-The bindings of ERNIE are disabled in `apps/collector/app-bindings.json` with this finding
-as their reason. Enable one again only together with a reviewed contract.
+The two example ERNIE bindings still describe the old Android 15 trial. They are not
+approval to enable those devices or to reuse another device’s visual profile.
 Zhipu Qingyan was enabled on 2026-11-16 after its smoke (batch `smoke-qingyan-20261116`: one
 question per device, two valid samples; a first attempt was counted as sent without asking
 anything, see "Reviewing a contract" on its composer). It is not part of the 24 samples above.
@@ -95,7 +95,8 @@ script only checks it:
 adb -s emulator-5556 shell cmd alarm set-timezone Asia/Shanghai
 ```
 
-The system language must be `zh-Hans-CN`. An App with its own language setting (Kimi) must be
+The example AVDs use `zh-Hans-CN`. Match the actual language to the reviewed contract.
+If Android reports the literal `null` for `system_locales`, the inspector reads `persist.sys.locale`. An App with its own language setting (Kimi) must be
 switched to Chinese inside the App.
 
 Run batches while the host is otherwise idle. Under host load the Apps start slowly and Android
@@ -127,12 +128,12 @@ Each setting accepts `on` or `off` and defaults to `off`. Set the desired variab
 process environment before starting a trial or resident node. Restart the process after changing
 them. Real-device comparison requires separate approval.
 
-| Variable | Effect when enabled |
-| --- | --- |
-| `APP_COLLECTOR_TARGETED_READS` | Uses native presence checks and binds a source card to a live element immediately before tapping it. |
-| `APP_COLLECTOR_REUSE_SESSION` | Reuses an Appium session on the same device across tasks. Each task verifies the installed App version and gets fresh element handles and screen dimensions. |
-| `APP_COLLECTOR_EARLY_BACK_RETURN` | Continues as soon as the expected screen is visible after Back. Consecutive Back presses stay at least two seconds apart. |
-| `APP_COLLECTOR_SINGLE_ACTIVATION` | Activates the App once before the question when recording is off. With recording on, the recorder starts between the two activations. |
+| Variable                          | Effect when enabled                                                                                                                                          |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `APP_COLLECTOR_TARGETED_READS`    | Uses native presence checks and binds a source card to a live element immediately before tapping it.                                                         |
+| `APP_COLLECTOR_REUSE_SESSION`     | Reuses an Appium session on the same device across tasks. Each task verifies the installed App version and gets fresh element handles and screen dimensions. |
+| `APP_COLLECTOR_EARLY_BACK_RETURN` | Continues as soon as the expected screen is visible after Back. Consecutive Back presses stay at least two seconds apart.                                    |
+| `APP_COLLECTOR_SINGLE_ACTIVATION` | Activates the App once before the question when recording is off. With recording on, the recorder starts between the two activations.                        |
 
 ## Screen recording
 
@@ -194,8 +195,10 @@ attempted; 3 `run` was stopped by a signal.
 
 ## Limits
 
-`collector:app:run` uses the persistent local send ledger to enforce the following defaults
-across restarts.
+`collector:app:run` combines the [terminal send limits](app-channel-node.md#terminal-send-limits)
+(default 300 s per device and 120 s per platform, plus 0–60 s for load spreading) with
+the binding file defaults below. The latest deadline wins. Only dispatch is delayed;
+input timing stays unchanged. Both sets of limits use the persistent send ledger.
 
 | Level                      | Minimum interval | Hourly          | Daily           |
 | -------------------------- | ---------------- | --------------- | --------------- |
@@ -204,13 +207,114 @@ across restarts.
 
 `app-bindings.json` accepts `minIntervalSeconds` (minimum 60 s per binding and 10 s per
 platform), optional `hourlyQuota` and `dailyQuota` per binding, and `dailyCap` per platform.
-For `collector:app:serve`, the API enforces the interval per device. See the
+For `collector:app:serve`, the terminal limits and the API's device interval apply, not this table. See the
 [resident node runbook](app-channel-node.md).
 
 A question counts as sent from the moment before the send tap, also when the attempt then
 fails. A rate-limit notice stops the binding for the rest of that day.
 
+## Wenxin visual reader
+
+`ernie` is opt-in. On 2026-12-15 an attended LDPlayer retest (Wenxin 5.24.0.10)
+used the reader on five existing chats, not a fresh send or a control-plane lease.
+All five answers matched ignoring whitespace (three exactly) and all 85 search titles
+matched in order. Three lists finished the link pass without assistance. The reader
+obtained 19 addresses before any interruption in each list, plus nine on a separate
+continuation after an operator-confirmed return from a site prompt. A verification
+screen stopped another list; two rows were not opened. All 27 previously reviewed
+addresses matched by position, with one additional address. This is not a production
+success rate. The embedded WebView still has no answer nodes.
+
+1. Review `com.baidu.newapp` with a person present. Keep the private `ernie.json` and
+   any images outside Git. Only an exact version and locale match with a non-future
+   review is accepted. Use the actual portrait screenshot dimensions, not the emulator's
+   landscape configuration. The private inventory must use that reviewed version.
+2. `loggedIn.open` is a single tap on the top-left drawer (skip if already open).
+   Require a positive member marker there. `newConversation.steps` taps **新建对话**
+   and should wait for the new-chat title. Declare a literal `emptyMarker.text` greeting,
+   the login blockers, the input and send controls. Old messages, an existing draft, a
+   missing greeting, or a send control outside the composer must not result in a send.
+   Only the default chat mode is supported. Never automate account verification.
+3. `completion.marker` identifies the idle composer control, not the visually similar
+   button one position left during generation. Leave `completion.reveal` empty. Set
+   `answer.method` to `wenxin`, with `width`, `height`, `size` (square crop, 16–80 px),
+   `copy` and `companion` (each `{ x, mask }`), `search` (`left`, `right` exclusive,
+   `height`) and `maxSwipes` (1–30). Crop the copy and adjacent audio glyphs at the
+   same top edge. `x` is the crop's left edge. A mask is the base64 encoding of one
+   byte per pixel, row-major, 1 for mean RGB below 170, 0 otherwise. Review the light
+   search capsule on that same row. Recalibrate after changes to version, theme, size
+   or density. Never commit a production mask or use a fixed answer Y coordinate.
+4. The reader requires a unique row and two stable WebView frames. It tolerates a
+   one-pixel difference between icon baselines, a narrower right-aligned capsule and
+   late favicon updates. It checks the row again before tapping. Only a blank search
+   region skips the panel. Match the count in `搜索网页N条` using overlapping pages;
+   **keep repeated titles in order**. An ambiguous final order or a gap fails the read.
+   The clipboard must change and remain stable; never resend on error.
+5. This is a search list, **not a citation list**. Omit `citations`; the local record
+   uses `citationsStatus=not_declared`. A positive panel reports web search on. The
+   `searchPages` title array remains readable in old and new records. New records also
+   have `searchPageDetails`, one row per original position (1-based). For example:
+
+   ```json
+   { "position": 1, "title": "Example", "url": null, "urlStatus": "missing", "method": null }
+   ```
+
+   A found row has `urlStatus: "found"` and `method: "address_bar"` or `"copy_link"`.
+   Missing means **not obtained**, including unvisited rows. Neither titles nor URLs
+   become citation or query fields in the submission. If actual attributed citations
+   appear, stop and review a new contract.
+
+6. To opt in to opening third-party articles **after** collecting the answer and titles,
+   add `answer.links` in the private contract and review `blockers.challenge_required`
+   (at least one marker required). Omit `links` for no page visits. Start with
+   `{"maxPages":1,"shares":[]}` for native addresses only. `maxPages` bounds the
+   first 1–50 rows; check device and lease time budgets before increasing it. The
+   reader reopens the list, aligns the whole visible sequence, rechecks the position
+   and taps only within the observed row. A non-unique match stops enrichment.
+   It checks the foreground package and `BrowserActivity` before browser actions.
+   Complete native top-bar URLs are read twice, never extracted from article text.
+   Supported paths include Baike items, Sohu articles, Zhihu columns/questions and
+   SMZDM posts. A Baike item must also contain the normalized title in its item name.
+   Reject truncation, sign-in, unknown domains, and stale copies; remove query and
+   fragment from accepted article addresses. No URL is built from the title.
+7. For Baike or Sohu pages without an exposed address, review the page and the
+   website's **复制链接** menu on the target device. Never select a recipient or
+   launch a sharing App. Use two private full-screen PNGs, not resized screenshots.
+   From the collector root, run the following offline helper. Each rectangle is
+   `x,y,width,height` in pixels (16–512 px per side). The first two are the site
+   logo and Share button on the page; the last is Copy Link on the menu. Center
+   the two button rectangles on their respective safe tap targets.
+
+   ```text
+   pnpm exec tsx apps/collector/scripts/wenxin-share-profile.ts <baike|sohu> <page.png> <menu.png> <logo-rect> <share-rect> <copy-rect>
+   ```
+
+   Review and add the output object to `answer.links.shares` (up to four profiles).
+   The helper only prints geometry and SHA-256 hashes of row-major RGBA crops; it
+   neither edits contracts nor contacts a device. Keep profiles and screenshots
+   outside Git. Both page crops must match twice and the menu's Copy Link crop
+   must appear only after the Share tap and match twice. A copied URL must change,
+   settle and belong to the matched site. Unknown layouts yield missing addresses,
+   not blind taps. A blocker, unexpected foreground or unconfirmed return to the
+   list stops the attempt; already captured text and rows stay local for diagnosis.
+
+8. After operator approval, run `collector:app:check` and an attended, one-question
+   `collector:app:run --batch <id> --device <id> --platform ernie --limit 1` using
+   the existing private ledger and an isolated enabled binding, not a second node on
+   a busy device. Verify long and short answers, no-search, search count, repeated new
+   chats and account memory before rollout. The backend seed `ernie.consumer_app` is
+   disabled (`APP_CONTENT_UNREADABLE`); the emulator-rejection restore endpoint does
+   not enable it. Entry approval and node rollout are separate operations. Do not
+   enable the entry if the consumer requires complete citation URLs. To stop a trial,
+   disable its binding without deleting evidence or clearing manual stops.
+
 ## Reviewing a contract
+
+A reviewed guide overlay may declare `dismiss: { "back": true }` only with a unique marker
+that has a resource ID and an exact text or description. The target App must be in front before
+and after the action. A login or verification blocker takes precedence; no generic Back fallback
+is used. If composer read-back differs, the collector waits one lookup interval and checks once
+more before any send intent. It does not retype; a persistent mismatch prevents sending.
 
 A contract describes one App version in one language: how to open a new conversation, the
 composer, what marks a finished answer, how the answer and the sources are read, and which
@@ -226,6 +330,14 @@ only synthetic fixtures.
   holds for a `panel` marker that is only a text: after a failed source read every path's
   panel marker is looked for, and one that also occurs in the answer fails the attempt.
 - Leave a blocker list empty when the screen was never seen. Do not invent markers.
+- For two reviewed welcome layouts on the same App version, declare `newConversation.emptyMarker`
+  and `alternateEmptyMarker`. Either positive marker is sufficient, but every `emptyWhenAbsent`
+  check must still pass. Never use a generic input field as proof of an empty conversation.
+- On Doubao, a collapsed editor may report an ellipsis and padding instead of the full input.
+  After switching from voice to text, tap the reviewed editor in `composer.prepare`. Never
+  bypass text comparison. Declare only the rating dialog's own close control in `popups`;
+  live verification and its agreement screen belong in `blockers.challenge_required`.
+  Roll out the updated reader before installing a private contract with new keys.
 - A notice the App writes in place of an answer goes into `completion.notices`, not into
   `blockers`: `as: "rate_limited"` for an account that gets no more answers today,
   `as: "declined"` for a question the platform did not answer this time (a queue). Notices are
@@ -233,6 +345,23 @@ only synthetic fixtures.
   left in an older conversation never stop a binding. Match the whole notice with `textMatches`
   and `className`, not a word such as "upgrade" that an answer can contain. Kimi 3.1.8 writes
   both kinds as plain text views (11-19).
+- On Qwen, an exact `text` marker on a `declined` notice also rejects a full copied
+  answer equal to that text. A quotation within a longer answer is not an exact match.
+  A mobile login form belongs in `blockers.login_required`, not in `popups`.
+- `newConversation.restoreSources: {}` opts into recovery **before** starting a conversation.
+  The reviewed source page marker and an embedded WebView must both be present. The
+  reader and its panel are closed only by their declared controls. For a reviewed reader
+  that lost its toolbar, `orphanTitleSha256` may hold the SHA-256 of the exact title in
+  UTF-8. Only a nested, non-interactive WebView with that sole label can trigger one Back
+  on a path that declares Back. Never use an arbitrary WebView as a dismissal marker.
+  Keep digests and reviewed contracts private. Upgrade the reader before enabling the key;
+  restore the prior contracts before rolling back the reader.
+- Copying an answer polls up to five times for a nonempty value different from the prior
+  answer and last source link. Yuanbao and Qwen also compare the clipboard immediately before
+  tapping copy. An unchanged value fails the attempt; there is no second send.
+- `completion.awayFromEnd` names a control that is visible while the last row is covered.
+  Configure a matching `completion.reveal` action. A visible completion marker alone then
+  cannot end the scan or authorize a copy, including after the source list was closed.
 - Where the App states the number of sources, declare `citations.count`. A mismatch makes the
   list `unreadable`. For a required citation list this fails the attempt. The number is taken from
   the view's text or, when it has no text, from its content description.
@@ -396,6 +525,12 @@ only synthetic fixtures.
     returns directly to the answer, it checks the enclosing text and badge again before
     reopening the sheet. A `via` path reads panels reached through intermediate tool rows
     and cannot declare `links`.
+  - For an in-App reader, optional `links.loading` identifies its progress indicator. If the
+    share sheet offered no copy control or returned non-link text, the existing retry waits up
+    to two step timeouts (20 s by default) for loading to finish before looking up Share again.
+    A transient empty clipboard is not a new URL. `reopenFromAnswer: {}` allows recovery when
+    the reader returned to the completed answer: the same source entry and original list must
+    match before reading continues. Missing required URLs still fail the sample.
   - A reviewed `links.browserAddress` rule can read the focused address field in the
     declared browser. Its optional `open` selector identifies the article's browser button.
     Omit `open` when tapping the source itself brings up the default browser or Android's
@@ -443,19 +578,19 @@ only synthetic fixtures.
 
 ## Failure classes and what to do
 
-| Class                                      | Meaning                                                          | Action                                                                                                                  |
-| ------------------------------------------ | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| `device_offline`, `device_config_mismatch` | device gone, or time zone/language/version differ                | restart or correct the device, run `check`                                                                              |
-| `app_crashed`                              | App left the foreground or stopped responding                    | usually host load; rerun when idle                                                                                      |
-| `login_required`, `challenge_required`     | the App asks for login or verification                           | do it by hand in the emulator                                                                                           |
-| `rate_limited`                             | the App showed a rate-limit notice                               | binding rests until the next day                                                                                        |
-| `emulator_rejected`                        | the App refuses the emulator                                     | platform is marked unavailable; do not work around it                                                                   |
+| Class                                      | Meaning                                                                | Action                                                                                                                  |
+| ------------------------------------------ | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| `device_offline`, `device_config_mismatch` | device gone, or time zone/language/version differ                      | restart or correct the device, run `check`                                                                              |
+| `app_crashed`                              | App left the foreground or stopped responding                          | usually host load; rerun when idle                                                                                      |
+| `login_required`, `challenge_required`     | the App asks for login or verification                                 | do it by hand in the emulator                                                                                           |
+| `rate_limited`                             | the App showed a rate-limit notice                                     | binding rests until the next day                                                                                        |
+| `emulator_rejected`                        | the App refuses the emulator                                           | platform is marked unavailable; do not work around it                                                                   |
 | `app_contract_unverified`                  | contract missing, dated in the future, or for another version/language | review the contract                                                                                                     |
-| `app_contract_changed`                     | the screen is not what the contract describes                    | the log line `app_attempt_failure_cause` names the check; review with `failure.png`, `ui.xml` and the video if recorded |
-| `citation_incomplete`                      | the required citations could not be submitted in full     | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
-| `collection_timeout`                       | no finished answer within the time limit                         | check `failure.png` and `ui.xml`, and the video if recorded                                                             |
-| `recording_failed`                         | recording is on and the recorder did not start; nothing was sent | check the device                                                                                                        |
-| `answer_mode_unconfirmed`                  | a leased task's answer mode was not confirmed; nothing was sent  | see [Answer mode](app-channel-node.md#answer-mode-deep-thinking); review the contract's `answerModes`                   |
+| `app_contract_changed`                     | the screen is not what the contract describes                          | the log line `app_attempt_failure_cause` names the check; review with `failure.png`, `ui.xml` and the video if recorded |
+| `citation_incomplete`                      | the required citations could not be submitted in full                  | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
+| `collection_timeout`                       | no finished answer within the time limit                               | check `failure.png` and `ui.xml`, and the video if recorded                                                             |
+| `recording_failed`                         | recording is on and the recorder did not start; nothing was sent       | check the device                                                                                                        |
+| `answer_mode_unconfirmed`                  | a leased task's answer mode was not confirmed; nothing was sent        | see [Answer mode](app-channel-node.md#answer-mode-deep-thinking); review the contract's `answerModes`                   |
 
 A `collection_timeout` whose `app_attempt_failure_cause` is `platform_declined` ended early on a
 declared `declined` notice: the platform did not answer, the binding keeps working, and in
@@ -482,12 +617,12 @@ also end as `clipboard_unchanged`.
 
 Each valid record describes how its sources were read in `citationsStatus`.
 
-| Status         | Meaning                                                                                     |
-| -------------- | ------------------------------------------------------------------------------------------- |
-| `read`         | at least one source, and as many as the App states where the contract declares a count      |
-| `absent`       | the answer shows no source entry, or the App states that there are none                     |
+| Status         | Meaning                                                                                            |
+| -------------- | -------------------------------------------------------------------------------------------------- |
+| `read`         | at least one source, and as many as the App states where the contract declares a count             |
+| `absent`       | the answer shows no source entry, or the App states that there are none                            |
 | `unreadable`   | an entry was visible but its list could not be read whole; local evidence may retain observed rows |
-| `not_declared` | the platform's contract has no source section                                        |
+| `not_declared` | the platform's contract has no source section                                                      |
 
 An `unreadable` record carries the cause in `citationsIssue`, and the log has one
 `app_citations_unreadable` line with the same word:
@@ -582,6 +717,27 @@ The source action exposed no copy option, address field or new Android VIEW link
 yielded no original URLs. With this contract and these screens the required citations remain
 in the failed local record. A new contract needs a verified source-address action before
 this route can produce a complete sample.
+
+On Qwen 7.8.7.3135 the settings and new-chat actions moved to the sidebar. Update the private
+contract and binding versions together. The welcome message itself can have a copy action.
+A comparison poll is not a single completed answer: declare its exact prompt as a declined
+notice and a nonempty-history marker. Never select a rating.
+
+The research summary can include the extra word “了”. The detail view lists search hits,
+not necessarily inline citations. A reviewed `inlineFootnotes.searchSummary` contract scans
+from the summary (or the matching question) to the uncovered end of the answer. It may
+distinguish a single reviewed quick-reply object with `replyAction`. Do not tap that action.
+`shape: "publisher"` looks for an icon and site label in a rounded pill (`diameterPx` is
+its height); the default `number` still reads numbered badges. Text and URLs always come
+from the opened native sheets, not from the pixels. A scan finding no inline citations can
+report web search on and citations absent. Unresolved spans, missing sheets and missing
+required URLs still fail the attempt.
+
+In a local review on 2026-12-14 (Pacific time), one answer had a search summary but no
+inline citations. A second answer yielded four titles and publishers. The sheets exposed
+domains, not article URLs. Opening a source or holding its title gave an in-App page with
+only a Back action. This does not verify original URL collection. A domain alone is not
+an article address; do not mark publisher pills as search-only to admit incomplete samples.
 
 For a source read through the clipboard, the local `link` field records the outcome:
 

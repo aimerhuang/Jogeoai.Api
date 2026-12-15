@@ -1,10 +1,10 @@
 import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { APP_COLLECT_EXIT_CODES, runAppCollect } from "./app-collect.ts";
 import { APPROVED_QUESTIONS } from "./approval-guard.ts";
-import { appReadOptions, loadAppChannelEnv } from "./app-channel/env.ts";
+import { appReadOptions, appSendPacing, loadAppChannelEnv } from "./app-channel/env.ts";
 import { EvidenceStore, appRecordSchema, type AppRecord } from "./app-channel/evidence.ts";
 import { MockChatApp, MockDrivers, type MockChatOptions } from "./app-channel/mock-driver.ts";
 import {
@@ -248,10 +248,24 @@ describe("App-channel environment", () => {
       APP_COLLECTOR_RECORD_SIZE: "720x1600",
       APP_COLLECTOR_RECORD_BIT_RATE: 2_000_000,
       // Control-plane mode (`serve`) only.
+      APP_COLLECTOR_DEVICE_INTERVAL_SECONDS: 300,
+      APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS: 120,
+      APP_COLLECTOR_DISPATCH_JITTER_SECONDS: 60,
       APP_COLLECTOR_LEASE_SECONDS: 180,
       APP_COLLECTOR_HTTP_TIMEOUT_MS: 15_000,
-      APP_COLLECTOR_DISPATCH_MODE: "legacy",
+      APP_COLLECTOR_DISPATCH_MODE: "wait",
     });
+  });
+  it("accepts explicit send pacing and allows turning off only the extra jitter", () => {
+    expect(
+      appSendPacing(
+        loadAppChannelEnv({
+          APP_COLLECTOR_DEVICE_INTERVAL_SECONDS: "600",
+          APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS: "240",
+          APP_COLLECTOR_DISPATCH_JITTER_SECONDS: "0",
+        }),
+      ),
+    ).toEqual({ deviceSeconds: 600, platformSeconds: 240, jitterSeconds: 0 });
   });
   it("accepts overrides and rejects relative paths and malformed values", () => {
     expect(
@@ -267,11 +281,11 @@ describe("App-channel environment", () => {
     ).toMatchObject({
       APP_COLLECTOR_DISPATCH_MODE: "wait",
       APP_COLLECTOR_RECORD_SCREEN: "on",
-      APP_COLLECTOR_EVIDENCE_DIR: "/data/aivc/evidence",
+      APP_COLLECTOR_EVIDENCE_DIR: resolve("/data/aivc/evidence"),
       APP_COLLECTOR_MIN_FREE_GB: 20,
       APP_COLLECTOR_RECORD_SIZE: "540x1200",
       APP_COLLECTOR_RECORD_BIT_RATE: 1_000_000,
-      APP_COLLECTOR_FFPROBE_PATH: "/opt/homebrew/bin/ffprobe",
+      APP_COLLECTOR_FFPROBE_PATH: resolve("/opt/homebrew/bin/ffprobe"),
     });
     for (const env of [
       { APP_COLLECTOR_EVIDENCE_DIR: "evidence" },
@@ -287,6 +301,10 @@ describe("App-channel environment", () => {
       { APP_COLLECTOR_SCRIPT_REVISION: "bad revision" },
       { APP_COLLECTOR_APPIUM_PORT: "80" },
       { COLLECTOR_TENANT_ID: "not-a-uuid" },
+      { APP_COLLECTOR_DEVICE_INTERVAL_SECONDS: "99" },
+      { APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS: "9" },
+      { APP_COLLECTOR_DISPATCH_JITTER_SECONDS: "-1" },
+      { APP_COLLECTOR_DISPATCH_JITTER_SECONDS: "3601" },
       { APP_COLLECTOR_DISPATCH_MODE: "poll" },
     ])
       expect(() => loadAppChannelEnv(env)).toThrowError("environment_invalid");

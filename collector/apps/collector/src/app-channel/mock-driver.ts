@@ -1118,6 +1118,10 @@ export class MockChatApp implements MockModel {
     if (packageName === MOCK_PACKAGE) this.running = false;
   }
   back(): void {
+    if (this.popupOpen) {
+      this.popupOpen = false;
+      return;
+    }
     this.settlePanel();
     if (this.view === "chat") this.foregrounded = false;
     else if (this.view === "chooser" || this.view === "openWith") this.view = "page";

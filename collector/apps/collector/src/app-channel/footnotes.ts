@@ -3,15 +3,17 @@ import type { Bounds } from "./hierarchy.ts";
 
 export const decodeFootnoteScreen = (png: Buffer) => PNG.sync.read(png);
 
-// Fit the reviewed round numbered badge inside the bounds of an Android clickable text span.
+// Fit the reviewed numbered or publisher badge inside the bounds of an Android clickable text span.
 // Source text is read from the native sheet the badge opens, never inferred from these pixels.
 export function footnoteCenters(
   image: Pick<PNG, "width" | "height" | "data">,
   region: Bounds,
   diameter: number,
   fill: number,
+  shape: "number" | "publisher" = "number",
 ) {
   const { width, height, data } = image;
+  const publisher = shape === "publisher";
   const centers: { x: number; y: number }[] = [];
   const visited = new Uint8Array(width * height);
   const color = (p: number) => data[p * 4]!;
@@ -60,10 +62,10 @@ export function footnoteCenters(
         h = yMax - yMin + 1;
       if (
         Math.abs(h - diameter) > 2 ||
-        w < h - 2 ||
-        w > h * 1.55 ||
-        queue.length < w * h * 0.55 ||
-        queue.length > w * h * 0.84
+        w < (publisher ? h * 1.9 : h - 2) ||
+        w > h * (publisher ? 9 : 1.55) ||
+        queue.length < w * h * (publisher ? 0.4 : 0.55) ||
+        queue.length > w * h * (publisher ? 0.9 : 0.84)
       )
         continue;
       const cx = Math.round((xMin + xMax) / 2),
@@ -85,6 +87,22 @@ export function footnoteCenters(
         ].some((p) => !isFill(p))
       )
         continue;
+      // Publisher pills carry a small icon and a separate name. Do not tap a plain
+      // text highlight, an empty pill, or a round suggestion arrow.
+      if (publisher) {
+        let icon = 0,
+          label = 0;
+        for (let iy = yMin + 3; iy <= yMax - 3; iy++) {
+          for (let ix = xMin + 3; ix <= xMax - 3; ix++) {
+            const i = (iy * width + ix) * 4;
+            if (ix < xMin + h) {
+              if (Math.min(data[i]!, data[i + 1]!, data[i + 2]!) < fill - 42) icon++;
+            } else if (data[i]! < fill - 55) label++;
+          }
+        }
+        if (icon >= h && label >= h) centers.push({ x: cx, y: cy });
+        continue;
+      }
       let ink = 0;
       for (let iy = cy - Math.floor(h * 0.3); iy <= cy + Math.floor(h * 0.3); iy++)
         for (let ix = cx - Math.floor(w * 0.32); ix <= cx + Math.floor(w * 0.32); ix++)

@@ -8,6 +8,12 @@ This repository runs a control plane and regional collectors for monitoring ques
 | Real Web    | An operator uses a dedicated browser profile and a reviewed page contract. The task guard admits eight platforms. Gemini supports login and readiness probes only. Claude has no native Web adapter. The optional account pool manages several authorized profiles per platform. |
 | Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                |
 
+The [Wenxin App reader](docs/runbooks/app-channel-local.md#wenxin-visual-reader) (`ernie`)
+copies plain-text answers and keeps ordered search titles, including repeated titles.
+An optional second pass reads article addresses from the in-app browser. Missing addresses
+stay null. These search results are local evidence, not citations. The reader requires
+a private visual contract and remains disabled by default.
+
 The Android browser mode (`collector:android-web:*`) was removed on 2026-12-11; the LDPlayer emulators now serve the Android App channel only.
 
 Real accounts require an explicitly authorized run. A login, CAPTCHA or device-verification screen requires an operator.
@@ -37,7 +43,9 @@ when inspecting those conversations. Retrieve the exact historical text with
 - Native Web setup and page review: [Doubao](docs/runbooks/real-doubao-smoke.md), [Ernie](docs/runbooks/real-ernie-smoke.md), [Qingyan](docs/runbooks/real-qingyan-smoke.md), [Qwen](docs/runbooks/real-qwen-smoke.md), [DeepSeek](docs/runbooks/real-deepseek-smoke.md), [Tencent Yuanbao](docs/runbooks/real-yuanbao-smoke.md), [ChatGPT](docs/runbooks/real-chatgpt-smoke.md), [Gemini](docs/runbooks/real-gemini-smoke.md). Kimi uses the shared Web flow and has no separate runbook.
 - [Account pool and challenge cooldown](docs/runbooks/account-pool.md): several accounts per platform, quotas, breaker, the pool supervisor.
 - [App channel on local emulators](docs/runbooks/app-channel-local.md): the `collector:app:*` commands, limits, contracts, failure classes.
-- [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:activate` enrolls a terminal with an administrator code. `collector:app:serve` starts the resident node that leases App tasks from Jogeoai and submits answers. By default every binding asks for a lease in turn; `APP_COLLECTOR_DISPATCH_MODE=wait` lets an idle terminal wait for the control plane to name a binding instead, without touching a device (needs the Jogeoai wait switch and migration 079; see [Wait mode](docs/runbooks/app-channel-node.md#wait-mode)).
+- [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:activate` enrolls a terminal with an administrator code. `collector:app:serve` starts the resident node that leases App tasks from Jogeoai and submits answers. By default `serve` requests [wait mode](docs/runbooks/app-channel-node.md#wait-mode). After one startup scan a negotiated node waits without touching devices. If the API does not advertise both required capabilities the node logs `capability_missing` and uses legacy polling. See [LDPlayer host setup](docs/runbooks/app-channel-node.md#ldplayer-host-setup) before replacing a customized build.
+
+Both App commands apply [terminal send limits](docs/runbooks/app-channel-node.md#terminal-send-limits) before starting new work: by default 300 seconds per device and 120 seconds per platform, plus 0–60 seconds to spread load. Existing server and trial limits still apply.
 
 To run the App node or account pool from compiled JavaScript, build once with `pnpm --filter @aivc/collector build` after installing dependencies or changing the collector. Use `pnpm collector:app:serve:built` or `pnpm collector:pool:built` with the same host setup and configuration as the corresponding source command.
 

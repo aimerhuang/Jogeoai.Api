@@ -1,5 +1,6 @@
 import { bindingKey, type ResolvedBinding } from "./bindings.ts";
 import type { BindingStatus, LedgerEntry } from "./evidence.ts";
+import { SendPacing, type SendPacingOptions } from "./send-pacing.ts";
 import { nextShanghaiMidnight, shanghaiDay } from "./time.ts";
 
 // Two-level send limits (PRD FR-A5, design §7; values changed by KD-21 on 2026-11-17). Every
@@ -13,6 +14,7 @@ const DAY_MS = 24 * HOUR_MS;
 
 export type GateBlock =
   | "rate_limited_today"
+  | "device_min_interval"
   | "binding_min_interval"
   | "binding_hourly_quota"
   | "binding_daily_quota"
@@ -31,17 +33,21 @@ export interface RateGateOptions {
   // `EvidenceStore.readLedger()` and `readBindingStatus()` at startup.
   ledger: readonly LedgerEntry[];
   bindingStatus: BindingStatus;
+  pacing?: SendPacingOptions;
   now?: () => Date;
 }
 
 export class RateGate {
+  private readonly pacing?: SendPacing;
   private readonly sent: { key: string; platformCode: string; at: number }[];
   // Binding key -> Asia/Shanghai day it is stopped for.
   private readonly stoppedDay: Map<string, string>;
   private readonly now: () => Date;
 
   constructor(options: RateGateOptions) {
-    this.sent = options.ledger.map(toSent);
+    if (options.pacing) this.pacing = new SendPacing(options.pacing);
+    this.sent = [];
+    for (const entry of options.ledger) this.noteSent(entry);
     this.stoppedDay = new Map(
       Object.entries(options.bindingStatus.bindings).map(([key, entry]) => [key, entry.day]),
     );
@@ -50,6 +56,7 @@ export class RateGate {
 
   // Mirror of `EvidenceStore.appendLedger`: call it with the same entry once the append resolved.
   noteSent(entry: LedgerEntry): void {
+    this.pacing?.noteSent(entry);
     this.sent.push(toSent(entry));
   }
   // Mirror of `EvidenceStore.markBindingRateLimited`.
@@ -96,6 +103,15 @@ export class RateGate {
       binding.platformLimits.minIntervalSeconds,
       "platform_min_interval",
     );
+
+    if (this.pacing) {
+      const deviceAt = this.pacing.deviceAt(binding.device.id);
+      const platformAt = this.pacing.platformAt(binding.platformCode);
+      if (deviceAt > now.getTime())
+        blocks.push({ reason: "device_min_interval", retryAt: new Date(deviceAt) });
+      if (platformAt > now.getTime())
+        blocks.push({ reason: "platform_min_interval", retryAt: new Date(platformAt) });
+    }
 
     const { hourlyQuota, dailyQuota } = binding.limits;
     if (hourlyQuota !== null && window.ownLastHour.length >= hourlyQuota)

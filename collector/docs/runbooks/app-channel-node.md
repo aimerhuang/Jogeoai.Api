@@ -89,7 +89,7 @@ the Appium helper may remain until the next operator or collector takes the lock
 | `APP_COLLECTOR_CONTRACT_DIR`    | yes      | Operator-reviewed contracts.                                                                             |
 | `APP_COLLECTOR_LEASE_SECONDS`   | no       | Default 180 (60–900); renewed every third of it.                                                         |
 | `APP_COLLECTOR_HTTP_TIMEOUT_MS` | no       | Default 15000.                                                                                           |
-| `APP_COLLECTOR_DISPATCH_MODE`   | no       | `legacy` (default) or `wait`. See [Wait mode](#wait-mode).                                               |
+| `APP_COLLECTOR_DISPATCH_MODE`   | no       | `wait` (default) or `legacy`. See [Wait mode](#wait-mode).                                               |
 
 `APP_COLLECTOR_NODE_ID` and `APP_COLLECTOR_NODE_TOKEN` are one identity: set both or neither.
 Only one of them is refused at startup (`environment_invalid`). When both are set they are used
@@ -145,7 +145,57 @@ A launchd agent restarts it after a crash or reboot. Example
 `launchctl bootstrap gui/$(id -u) <plist>` starts it; `launchctl bootout gui/$(id -u)/com.aivc.app-node`
 stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minutes) before launchd kills the process.
 
+## LDPlayer host setup
+
+The Linux guest on a Windows LDPlayer installation uses `JOGEO_LDPLAYER_HOLDS` (absolute
+path to a private, regular JSON file). Preserve its existing value, the ADB bridge, approved
+contracts, inventory, terminal identity and evidence directory when upgrading. The file is a map
+from `deviceId/platformCode` to `login_required`, `challenge_required` or `emulator_rejected`.
+`serve` reads it at startup and refuses an unreadable or invalid file. Never replace it with an
+empty map to get past a stop. Both dispatch modes respect these holds even if the API replies
+`active`. A person must resolve the issue and update the local file and server before resuming.
+
+With that variable set, the driver uses the guest's fixed host Appium bridge (`10.0.2.2:24723`),
+not a local server. It never stops the shared server or reuses its sessions. The installed
+version must match the binding's reviewed version both before leasing and before opening the App.
+The bridge must be available only to the trusted guest. A normal local installation should leave
+this variable unset. Only `serve` with an explicit inventory path accepts a fully empty inventory
+(`version: 1`, empty `devices`, `bindings` and `platforms`); partial inventories still fail validation.
+
+For an upgrade, verify the old Android Web scheduler is disabled, the old process is gone and
+there are no in-flight Android Web tasks in the target database. Do not delete evidence. Finish
+App deliveries before switching builds. Do not run two resident nodes against the same inventory.
+Check the running revision and the negotiated mode separately; a successful build proves neither.
+
+## Terminal send limits
+
+Both `serve` (wait and legacy) and attended `run` enforce these **additional** limits.
+Set whole seconds in the collector process environment and restart after changing them.
+`app_node_started.pacing` reports the effective settings for `serve`.
+
+| Variable | Default | Range | Applies to |
+| --- | ---: | ---: | --- |
+| `APP_COLLECTOR_DEVICE_INTERVAL_SECONDS` | 300 | 100–86400 | One device across all Apps |
+| `APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS` | 120 | 10–86400 | One platform across all devices of this terminal |
+| `APP_COLLECTOR_DISPATCH_JITTER_SECONDS` | 60 | 0–3600 | Extra seconds from zero to this value; 0 disables only the extra delay |
+
+For each send, both clocks use the same extra delay derived from its random answer ID.
+For example, a 20-second offset blocks the device for 320 seconds and the platform for
+140 seconds. Restoring the ledger from the same evidence directory reproduces that offset.
+The first send on a fresh device and platform has no local delay. This does not coordinate
+separate terminals. Existing server holds, quotas and local stops can only extend the wait.
+
+`serve` waits **before** leasing and admits at most one ongoing lease attempt per platform
+on this terminal. It counts confirmed sends from the tap, treats an uncertain tap as a send
+at failure, and does not count a known pre-send failure. Pending send facts are checked at
+startup as well. A long answer can use up the interval. Heartbeats and outbox delivery
+continue; no App input, screen navigation or device identity is changed. Lower throughput
+can leave tasks pending until their deadline; check queue age after rollout.
+
 ## What happens while it runs
+
+`serve` requests [wait mode](#wait-mode) by default. The periodic device monitor below applies
+only to explicit or negotiated **legacy** operation.
 
 - Every 15 seconds the read-only monitor checks emulator-console AVD names and the boot property of uniquely matched declarations. Once per heartbeat interval it reports all declared devices, including declarations without enabled bindings. It reports changes immediately and serializes overlapping reports.
 - The heartbeat interval comes from the control plane: the activation and every binding report answer with `runtime: { heartbeatIntervalSeconds, webProbeIntervalSeconds }` (Jogeoai migration 068; `webProbeIntervalSeconds` is kept for compatibility and unused since the Android browser mode was removed on 2026-12-11; administrators set it under 设备管理 → 采集参数, 15–300 seconds). A change applies from the next report, without a restart, and is logged once as `collector_runtime_changed`. A value outside 15–300 is ignored and logged once as `collector_runtime_ignored`; the last accepted value stays in force. An API without `runtime` keeps the node at 60 seconds. The value is held in memory: after a restart the node starts at 60 seconds and switches as soon as its first report is answered. The activation prints the `runtime` it received; it does not store it. Each report's `terminal.heartbeatIntervalSeconds` tells the control plane which interval the node actually uses.
@@ -159,8 +209,8 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   spent collecting the answer counts toward the interval. Taking a lease or failing before
   sending does not start the clock. If the send state is unknown the interval starts at the
   failure report; if an attempt ends with no report at all it starts when the lease ran out.
-- A device gets a task when it is online, holds no other task and its interval is over. Binding
-  intervals, platform intervals and daily question quotas are not used for device-v1 dispatch.
+- A device must also be online, hold no other task and pass the [terminal send limits](#terminal-send-limits).
+  The device-v1 API does not use the trial binding file's intervals or daily quotas.
   Switches an operator or a safety stop has set still apply, each to its own binding or
   platform only: a stopped binding, a binding cooling down after a rate limit, a paused platform
   and a disabled platform entry.
@@ -168,9 +218,9 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   can take an ordinary failure again only with confirmed, acknowledged evidence that it
   never sent the question. See [Restart without asking twice](#restart-without-asking-twice).
 - Respect empty leases and their `retryAfterSeconds`. A busy or cooling device cannot switch
-  Apps to start sooner; it does not delay another device. Without the control plane, do not send.
+  Apps to start sooner. The separate platform limit applies even on another device. Without the control plane, do not send.
 - Each answer is submitted with the screenshot hash. If the control plane is unreachable, the answer
-  stays pending in `<evidence>/control-plane/tasks/` and is retried (every report cycle and at
+  stays pending in `<evidence>/control-plane/tasks/` and is retried (on the outbox timer, after reports and at
   stop). A retry waits until the control plane has acknowledged the original device, platform and
   account label in this run. If `app_result_waiting_for_binding` appears after an account change,
   restore the original login and label before retrying. A late answer to an expired lease is
@@ -181,6 +231,12 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   source URL. A reviewed link route opens rows missing an address and renews the link-read
   budget as it collects URLs. A long list can occupy the device for several minutes after
   the answer is complete. Heartbeats continue renewing the lease during collection.
+- If neither the restored address nor the copied link fits, the collector recognizes one
+  oversized Alibaba mobile login redirect. It takes the explicit HTTPS product path on
+  `www.alibaba.com` or `chinese.alibaba.com` from the copied return address, without opening
+  it or forwarding login parameters. The original copy stays in local evidence. The product
+  URL must pass the same storage checks. Unrecognized redirects and unreadable lists still
+  fail if the required evidence is incomplete. This does not resubmit previously failed tasks.
 - If a read ends with a required URL missing, including after a stop request, the local
   attempt records `citation_incomplete`. The node reports `collection_timeout` with the
   original send state, or `citation_incomplete` with a `failureDetail` once the control plane
@@ -188,8 +244,23 @@ stops it. `ExitTimeOut` gives the in-flight question its grace period (10 minute
   The source rows and link diagnostics remain in local evidence. If a later footnote sheet
   fails, the record keeps the URLs already read from earlier sheets and marks the citation
   evidence partial. A failure report closes this attempt. Lists explicitly marked
-  `searchResultsOnly: true` stay out of the submitted citations. For the Qwen 7.7.6.3122
-  device review and local failure evidence, see [Links read by opening sources](app-channel-local.md#links-read-by-opening-sources).
+  `searchResultsOnly: true` stay out of the submitted citations. For the Qwen 7.7.6.3122 and
+  7.8.7.3135 reviews and the distinction between search hits and inline citations, see [Links read by opening sources](app-channel-local.md#links-read-by-opening-sources).
+
+### Doubao answer and source checks
+
+A matching question bubble establishes which conversation was read, not whether the reply
+is relevant. A Doubao subscription or membership price sheet at the start of an unrelated
+reply (renewal terms plus a price) fails after the send, including on outbox replay. The
+local cause is `doubao_unrequested_pricing`; the control plane receives `collection_timeout`
+with the original send state. Only the control plane can schedule a new attempt. This is a
+narrow check for unsolicited plan pricing, not a general relevance score.
+
+For Doubao, if a direct reference entry seen in the answer hierarchy goes missing, the
+collector looks for it again before leaving the question. If the normal scan also misses it,
+the list is `unreadable` (`citation_entry_disappeared`), not `absent`. A reply with no observed
+entry may still be valid. Never copy links from another answer or infer that search was off.
+These checks do not alter previously accepted samples.
 
 To verify a deployed node on an authorized App run, find the accepted sample ID in
 `app_result_submitted`. Compare the citation count in that sample with the required source
@@ -202,19 +273,26 @@ Status 2026-12-12: implemented and covered by tests against a fake control plane
 on a virtual clock (`apps/collector/src/app-channel/node.wait.test.ts`). It has not run against a
 real Jogeoai API, a real terminal or a real device.
 
-In the default `legacy` mode every enabled binding asks for a lease in turn and the monitor scans
+In `legacy` mode every enabled binding asks for a lease in turn and the monitor scans
 the devices every 15 seconds, also while there is nothing to do. With
-`APP_COLLECTOR_DISPATCH_MODE=wait` an idle terminal touches no device: it sends a light
+`APP_COLLECTOR_DISPATCH_MODE=wait` (default) a negotiated idle terminal touches no device: it sends a light
 `terminal/heartbeat` at the heartbeat interval and keeps one `tasks/wait` long poll open, and the
 control plane names a binding when it has a task that binding could take.
 
-**Prerequisites.** The Jogeoai API must offer it: `AppChannel:CandidateWait:Enabled=true` makes
-`bindings/report` answer with the capabilities `candidate-wait-v1` and `terminal-heartbeat-v1`;
-migration 079 adds `failure-detail-v1`. Gateways in front of the API need a read timeout above
-40 seconds for `tasks/wait`. The node picks the mode once, from its first successful report: with
-the switch on and both words offered it logs `app_dispatch_mode` `{ mode: "wait", reason:
-"negotiated" }`; otherwise `{ mode: "legacy", reason: "capability_missing" }` and it works exactly
-as in legacy mode. With the switch off nothing changes and no such line is written.
+**Prerequisites.** Verify the deployed API's `bindings/report` response, not just a release name.
+Both `candidate-wait-v1` and `terminal-heartbeat-v1` must be advertised. `failure-detail-v1` is
+independent. The proposed server switch is `AppChannel:CandidateWait:Enabled`; confirm the
+actual switch and migration on the target server. The .NET controller checked at `596cc41` did
+not expose these two routes and that checkout did not include migration 079. Do not infer the
+state of a remote deployment from it. Gateways need a read timeout above 40 seconds for `tasks/wait`.
+
+On the first successful report the node logs `app_dispatch_mode` with `mode: "wait"` and
+`reason: "negotiated"`, or `mode: "legacy"` and `reason: "capability_missing"`. The latter is
+**not silent**: upgrade/enable the API and restart the node to negotiate again. Explicit `legacy`
+skips negotiation. Check `collector_runtime_changed` and the actual interval on the terminal;
+180 seconds is a rollout target configured by the administrator, not a hard-coded override.
+Changing the terminal heartbeat does not change an active lease renewal or the server's 100-second
+send interval.
 
 **What it does.**
 
@@ -225,7 +303,7 @@ as in legacy mode. With the switch off nothing changes and no such line is writt
 - A `lease` hint: only the hinted device is checked: online (`getprop sys.boot_completed`), then
   the installed App version and the reviewed contract, the same calls the adapter makes before an
   attempt (the version is remembered for 10 minutes per device and App, and read again after a
-  failure, an offline device or a changed contract file). If a check fails, nothing is leased and
+  failure, an offline device, a changed transport or a changed/unreadable contract file). If a check fails, nothing is leased and
   that binding is left out of the next waits for 1, 5, then 15 minutes (`app_preflight_failed`
   with `code` and `retryInSeconds`). If they pass, the foreground lock, `/leases` and the attempt
   follow exactly as in legacy mode.
@@ -237,8 +315,15 @@ as in legacy mode. With the switch off nothing changes and no such line is writt
   a lease answered `binding_stopped`), is ignored (`app_candidate_ignored`) and that binding is
   left out of the waits for 30 seconds; an unconfirmed binding also triggers one binding report.
 - A heartbeat answer with `resync: true` triggers one binding report, without a device scan.
-- Pending sends, results and failure reports are still retried after every heartbeat, without
-  waiting for the next task. A binding with an undelivered login, verification, rate-limit or
+- A hint cannot override a local pause, operator hold, pending failure or stopped binding. A
+  `recheck` may verify an offline device but cannot lease. Admission is checked again after taking
+  the foreground lock, including the hint lifetime.
+- Three consecutive `app_contract_changed` failures before sending on one binding in ten minutes
+  pause that binding for 15 minutes (`app_contract_paused`). This guard is per process; durable
+  cross-device and per-task budgets remain the server's responsibility. It never clears a server stop.
+- Pending sends, results and failures retry on the outbox timer (60 seconds by default) or after
+  a report, even with a longer terminal heartbeat. An idle, drained node does not rescan task
+  history on each heartbeat. A binding with an undelivered login, verification, rate-limit or
   emulator-refusal failure stays out of the waits until that report was delivered.
 - Unreachable control plane or a 5xx: the wait is repeated after 1, 2, 4 … up to 60 seconds
   (`app_wait_failed` with `retryInSeconds`); a 429 waits at least as long as `Retry-After`. The
@@ -258,7 +343,7 @@ heartbeat or wait route answers 404 (switch turned off), the node logs
 the heartbeat interval and delivers what is pending. Restart `serve` to continue; it then picks
 the mode again.
 
-**Rollback.** Set `APP_COLLECTOR_DISPATCH_MODE=legacy` (or remove it) and restart `serve`; the API
+**Rollback.** Set `APP_COLLECTOR_DISPATCH_MODE=legacy` explicitly and restart `serve`; the API
 switch can stay on, since the node then never calls the new routes. Turning the API switch off
 alone also works, but nodes in wait mode stop taking tasks until they are restarted. A task state
 file written while `failure-detail-v1` was offered can hold `citation_incomplete`,
@@ -387,10 +472,13 @@ answer mode and the App could not be confirmed in it. See
 A stopped binding is never resumed automatically, and nothing here permits handling a login,
 CAPTCHA or device verification by automation.
 
-There is no breaker for repeated ordinary failures. If an App's UI changes, that binding keeps
-taking tasks and failing before send until an operator intervenes. The alerts view
-(`GET /api/v1/admin/collector-app/alerts`) and the daily report list a binding whose last three
-attempts all failed before send; disable it by hand. Nothing stops it automatically.
+A `platform_declined` timeout delays new leases for that platform across this terminal's
+local devices for 2, 4, 8, then at most 15 minutes (`app_platform_backoff`). A valid answer
+on that platform or a node restart resets this escalation, not the ledger. This is not a daily quota or an
+account stop. It does not recall leases already in progress or delay other platforms.
+Repeated pre-send contract errors pause the affected binding locally for 15 minutes
+(`app_contract_paused`). Check `GET /api/v1/admin/collector-app/alerts` and the failed UI
+evidence before re-enabling a stopped binding. Do not reset send history to force a retry.
 
 To trace one task, `GET /api/v1/admin/collector-app/tasks/{taskId}/attempts` returns its status
 and outcome and, for every attempt, the device, account label, lease version, send state, send
@@ -412,8 +500,8 @@ A lease that runs out with no report counts as a failed attempt: the API may lea
 another device. Lease expiry is not evidence that no question was sent, so the device's interval
 is counted from the end of that lease.
 
-If a send remains unconfirmed, the device may wait up to 100 seconds after the last possible
-send before taking a different task. Keep the evidence directory on a filesystem supporting
+If a send remains unconfirmed, the server can impose 100 seconds after the last possible
+send. The collector may wait longer under its own limits. Keep the evidence directory on a filesystem supporting
 directory sync. Lease and heartbeat responses supply server time through the HTTP `Date` header.
 The node uses a monotonic deadline for sending and preserves its actual local UTC send timestamp.
 The deadline is 3 seconds before the lease expiry: the header is cut to whole seconds, the
@@ -427,7 +515,11 @@ device-v1. Check each one and resume it by hand.
 
 ## Stopping
 
-SIGINT / SIGTERM stops new leases and gives the question in flight up to 10 minutes to finish.
+SIGINT / SIGTERM stops new leases and blocks new send intents. An already sent question
+keeps its lease renewals and required citation reads during the grace period (10 minutes
+by default). Lease loss and the hard deadline still abort collection. The attended local
+trial can still interrupt its source read on a soft stop. Before maintenance, check for
+in-flight work first; a long citation list may outlast the grace period.
 The node makes a final delivery attempt for pending answers and failure reports. If the API is
 unreachable, keep the evidence directory for the next start; a clean exit alone does not confirm
 that the control plane received a result.

@@ -35,9 +35,32 @@ function incomplete(cause: string): never {
   throw new AppChannelError("citation_incomplete", "post_send", cause);
 }
 
+// A copied Alibaba login jump can exceed the citation column. Only recover the explicit
+// product path from the observed HTTPS wrapper. Never request the URL or forward login data.
+function alibabaProductUrl(copied: string): string | null {
+  if (copied.length <= 750 || copied.length > APP_RESULT_LIMITS.urlChars) return null;
+  const wrapper =
+    /^https:\/\/login\.alibaba\.com\/mini_login\.htm\?isMobile=true&return_url=([^&#\s]+)$/u;
+  const encoded = wrapper.exec(copied)?.[1];
+  if (!encoded) return null;
+  let target: string;
+  try {
+    target = decodeURIComponent(encoded);
+  } catch {
+    return null;
+  }
+  const product =
+    /^https:\/\/((?:www|chinese)\.alibaba\.com)(?::443)?(\/product-detail\/[A-Za-z0-9-]+[_-]\d+\.html)\/_____tmd_____\/page\/login_jump\?rand=[^&#]+&_lgt_=[^&#]+&uuid=[^&#]+$/u;
+  const match = product.exec(target);
+  if (!match) return null;
+  const url = `https://${match[1]}${match[2]}`;
+  return isStorableCitationUrl(url) ? url : null;
+}
+
 export function storableCitationUrl(url: string | null, copied?: string): string | null {
   if (isStorableCitationUrl(url)) return url;
-  return copied && isStorableCitationUrl(copied) ? copied : null;
+  if (!copied) return null;
+  return isStorableCitationUrl(copied) ? copied : alibabaProductUrl(copied);
 }
 
 export function prepareAppCitations(

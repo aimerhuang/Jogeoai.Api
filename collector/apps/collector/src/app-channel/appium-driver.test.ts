@@ -75,6 +75,7 @@ function fakeClient(overrides: Partial<AppiumClient> = {}) {
     async executeScript(script, args) {
       calls.push(["executeScript", script, ...args]);
       if (script === "mobile: getCurrentPackage") return "com.example.chat";
+      if (script === "mobile: getCurrentActivity") return ".BrowserActivity";
       if (script === "mobile: getClipboard") return Buffer.from("合成剪贴板").toString("base64");
       return null;
     },
@@ -323,6 +324,11 @@ describe("Appium driver", () => {
       ["getElementAttribute", "e1", "text"],
     ]);
   });
+  it("observes the in-app browser without starting an activity", async () => {
+    const { driver, calls } = fakeClient();
+    expect(await driver.foregroundActivity()).toBe(".BrowserActivity");
+    expect(calls).toEqual([["executeScript", "mobile: getCurrentActivity", {}]]);
+  });
   it("uses mobile commands by package name, never an Activity name", async () => {
     const { driver, calls } = fakeClient();
     await driver.activateApp("com.example.chat");
@@ -346,6 +352,21 @@ describe("Appium driver", () => {
       ],
     ]);
     expect(JSON.stringify(calls)).not.toMatch(/Activity|startActivity/u);
+  });
+  it("uses one native upward swipe within the reviewed region only when requested", async () => {
+    const { driver, calls } = fakeClient();
+    await driver.swipeRegionUp({ left: 10, top: 200, right: 510, bottom: 800 });
+    expect(calls).toEqual([
+      [
+        "executeScript",
+        "mobile: swipeGesture",
+        { left: 60, top: 290, width: 400, height: 480, direction: "up", percent: 0.52, speed: 760 },
+      ],
+    ]);
+    await expect(
+      driver.swipeRegionUp({ left: 0, top: 20, right: 10, bottom: 0 }),
+    ).rejects.toThrow();
+    expect(calls).toHaveLength(1);
   });
   it("scrolls with a bounded number of plain swipe gestures inside the given area", async () => {
     const { driver, calls } = fakeClient();
@@ -572,6 +593,35 @@ describe("Appium server lifecycle", () => {
     const nowAvailable = await lockDevice(serial);
     expect(nowAvailable).toBeDefined();
     await nowAvailable?.();
+  });
+
+  it("uses the host bridge without starting a server or reusing host sessions", async () => {
+    const serial = randomUUID();
+    const calls: unknown[][] = [];
+    let closed = 0;
+    const drivers = new AppiumDrivers({
+      runner: fakeRunner().runner,
+      externalServer: { hostname: "10.0.2.2", port: 24723 },
+      reuseSession: true,
+      startServer: async () => {
+        throw new Error("unexpected local server");
+      },
+      connect: async (...args) => {
+        calls.push(args);
+        return fakeClient({
+          deleteSession: async () => {
+            closed++;
+          },
+        }).client;
+      },
+    });
+    for (let i = 0; i < 2; i++) {
+      const driver = await drivers.open({ serial, lockedSerial: serial, deviceId: "fixture" });
+      await driver.close();
+    }
+    await drivers.close();
+    expect(calls).toEqual(Array(2).fill([24723, serial, false, "10.0.2.2"]));
+    expect(closed).toBe(2);
   });
 
   it("borrows a resident caller's lock for a fresh session without releasing it", async () => {

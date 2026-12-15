@@ -55,7 +55,7 @@
       "reviewedAppVersion": "5.22.0.10",
       "accountLabel": "ernie-a",
       "enabled": false,
-      "disabledReason": "Stage 0 (research/driver-spike.md, 2026-11-15): the chat content is rendered in the app's own WebView and is not exposed in the accessibility hierarchy, so neither approved read method works."
+      "disabledReason": "The 5.22.0.10 WebView was unreadable (research/driver-spike.md). Requires a new, device-reviewed Wenxin visual contract and explicit approval; see docs/runbooks/app-channel-local.md."
     },
     {
       "device": "AI_Apps_4KB",
@@ -105,7 +105,7 @@
       "reviewedAppVersion": "5.22.0.10",
       "accountLabel": "ernie-b",
       "enabled": false,
-      "disabledReason": "Stage 0 (research/driver-spike.md, 2026-11-15): the chat content is rendered in the app's own WebView and is not exposed in the accessibility hierarchy, so neither approved read method works."
+      "disabledReason": "The 5.22.0.10 WebView was unreadable (research/driver-spike.md). Requires a new, device-reviewed Wenxin visual contract and explicit approval; see docs/runbooks/app-channel-local.md."
     },
     {
       "device": "AI_Apps_4KB_2",

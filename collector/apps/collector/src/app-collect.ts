@@ -23,12 +23,18 @@ import { activationRuntime } from "./runtime-intervals.ts";
 import { AppControlPlaneClient } from "./app-channel/control-plane.ts";
 import { DeviceInspector } from "./app-channel/devices.ts";
 import type { DriverProvider } from "./app-channel/driver.ts";
-import { appReadOptions, loadAppChannelEnv, type AppChannelEnv } from "./app-channel/env.ts";
+import {
+  appReadOptions,
+  appSendPacing,
+  loadAppChannelEnv,
+  type AppChannelEnv,
+} from "./app-channel/env.ts";
 import { EvidenceStore, batchIdSchema, sha256Text } from "./app-channel/evidence.ts";
 import { AppSetupError, type AppSetupIssue } from "./app-channel/failure.ts";
 import { RateGate } from "./app-channel/rate-gate.ts";
 import { ScreenRecorder, assertDiskSpace, disabledScreenRecorder } from "./app-channel/recorder.ts";
 import { runNode } from "./app-channel/node.ts";
+import { readManualStops } from "./app-channel/ldplayer.ts";
 import { createPreflight } from "./app-channel/preflight.ts";
 import { pruneVideos, writeBatchReport, type BatchReport } from "./app-channel/report.ts";
 import { pendingCells, questionHash, runBatch } from "./app-channel/scheduler.ts";
@@ -220,6 +226,8 @@ function driversFor(options: AppCollectOptions, env: AppChannelEnv): DriverProvi
   return (
     options.drivers ??
     new AppiumDrivers({
+      // Fixed QEMU host bridge used by the LDPlayer installation, never a URL from a task.
+      externalServer: env.JOGEO_LDPLAYER_HOLDS ? { hostname: "10.0.2.2", port: 24723 } : undefined,
       runner: options.runner ?? systemCommandRunner,
       env: options.env ?? process.env,
       port: env.APP_COLLECTOR_APPIUM_PORT,
@@ -401,6 +409,7 @@ async function run(options: AppCollectOptions, log: Log): Promise<number> {
     let interrupted = false;
     if (working.length > 0) {
       const gate = new RateGate({
+        pacing: appSendPacing(env),
         ledger: await store.readLedger(),
         bindingStatus: await store.readBindingStatus(),
         now,
@@ -467,7 +476,11 @@ function adapterFor(
           })
         : disabledScreenRecorder(now),
     inspector: parts.inspector,
-    contracts: ContractSource.fromDirectory(env.APP_COLLECTOR_CONTRACT_DIR, parts.log),
+    contracts: ContractSource.fromDirectory(
+      env.APP_COLLECTOR_CONTRACT_DIR,
+      parts.log,
+      Boolean(env.JOGEO_LDPLAYER_HOLDS),
+    ),
     drivers: parts.drivers,
     scriptRevision: parts.revision,
     timings: { completionTimeoutMs: env.APP_COLLECTOR_COLLECTION_TIMEOUT_SECONDS * 1_000 },
@@ -490,8 +503,13 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
     "APP_COLLECTOR_NODE_ID",
     "APP_COLLECTOR_NODE_TOKEN",
   ]);
-  const loaded = await loadBindingsFile(bindingsFilePath(env));
+  const loaded = await loadBindingsFile(bindingsFilePath(env), {
+    allowEmptyTerminalInventory: env.APP_COLLECTOR_BINDINGS_FILE !== undefined,
+  });
   const bindings = resolveBindings(loaded.config);
+  const manualStops = env.JOGEO_LDPLAYER_HOLDS
+    ? await readManualStops(env.JOGEO_LDPLAYER_HOLDS)
+    : undefined;
   const now = options.now ?? (() => new Date());
   const runner = options.runner ?? systemCommandRunner;
   const store = await EvidenceStore.open(env.APP_COLLECTOR_EVIDENCE_DIR);
@@ -503,7 +521,11 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
     const revision = await scriptRevision(env, runner);
     const adapter = adapterFor(options, env, { store, inspector, drivers, revision, log });
     // Reads the same contract files as the adapter, for the answer-mode control of a report.
-    const contracts = ContractSource.fromDirectory(env.APP_COLLECTOR_CONTRACT_DIR, log);
+    const contracts = ContractSource.fromDirectory(
+      env.APP_COLLECTOR_CONTRACT_DIR,
+      log,
+      Boolean(env.JOGEO_LDPLAYER_HOLDS),
+    );
     log({
       event: "app_serve_started",
       nodeId: env.APP_COLLECTOR_NODE_ID,
@@ -527,7 +549,9 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
       bindings,
       inspector,
       answerModeControl: (binding) => contracts.answerModeControl(binding),
+      pacing: appSendPacing(env),
       dispatchMode: env.APP_COLLECTOR_DISPATCH_MODE,
+      manualStops,
       // Wait mode: the installed version and contract checks of `prepare`, before a lease.
       preflight: createPreflight({
         inspector,

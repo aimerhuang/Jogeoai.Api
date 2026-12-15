@@ -211,6 +211,18 @@ describe("device inspection", () => {
     expect(states.get(DEVICE_B)?.serial).toBe("emulator-5558");
     expect(devices.serialOf(DEVICE_B)).toBe("emulator-5558");
   });
+  it("uses the persisted locale only when Android has no system_locales setting", async () => {
+    const { inspector: devices } = inspector([
+      emulatorA({ locales: "null", persistedLocale: "zh-CN" }),
+      emulatorB({ locales: "null" }),
+    ]);
+    const states = await devices.inspectAll();
+    expect(states.get(DEVICE_A)).toMatchObject({
+      actual: { locale: "zh-CN" },
+      mismatches: ["locale"],
+    });
+    expect(states.get(DEVICE_B)?.failure).toBe("device_offline");
+  });
   it("follows a device whose serial changed after an emulator restart", async () => {
     const { inspector: devices } = inspector([
       emulatorA({ serial: "emulator-5560" }),

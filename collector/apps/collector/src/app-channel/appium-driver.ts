@@ -245,6 +245,11 @@ export class AppiumDriver implements DeviceDriver {
     return typeof name === "string" && name !== "" ? name : null;
   }
 
+  async foregroundActivity(): Promise<string | null> {
+    const name = await this.mobile("getCurrentActivity");
+    return typeof name === "string" && name !== "" ? name : null;
+  }
+
   private async observeSourceTab(browserPackage: string) {
     return observeExternalTab(
       {
@@ -580,6 +585,22 @@ export class AppiumDriver implements DeviceDriver {
       await this.sleep(SWIPE_SETTLE_MS);
     }
   }
+  async swipeRegionUp(region: Bounds): Promise<void> {
+    const width = region.right - region.left,
+      height = region.bottom - region.top;
+    if (region.left < 0 || region.top < 0 || width < 16 || height < 16)
+      throw new DriverError("command_failed");
+    await this.mobile("swipeGesture", {
+      left: region.left + Math.floor(width * 0.1),
+      top: region.top + Math.floor(height * 0.15),
+      width: Math.floor(width * 0.8),
+      height: Math.floor(height * 0.8),
+      direction: "up",
+      percent: 0.52,
+      speed: 760,
+    });
+    await this.sleep(SWIPE_SETTLE_MS);
+  }
   async back(): Promise<void> {
     await this.mobile("pressKey", { keycode: KEYCODE_BACK });
   }
@@ -652,11 +673,12 @@ async function connectWebdriverIO(
   port: number,
   serial: string,
   reuseSession: boolean,
+  hostname = "127.0.0.1",
 ): Promise<AppiumClient> {
   // Loaded on first use: `check` without a contract directory and the tests never need it.
   const { remote } = await import("webdriverio");
   const session = await remote({
-    hostname: "127.0.0.1",
+    hostname,
     port,
     path: "/",
     // Its own log lines would carry element text.
@@ -669,9 +691,10 @@ async function connectWebdriverIO(
 }
 
 export interface AppiumDriversOptions extends AppiumServerOptions {
+  externalServer?: { hostname: string; port: number };
   reuseSession?: boolean;
   targetedReads?: boolean;
-  connect?: (port: number, serial: string, reuseSession: boolean) => Promise<AppiumClient>;
+  connect?: typeof connectWebdriverIO;
   startServer?: (options: AppiumServerOptions) => Promise<Pick<AppiumServer, "port" | "stop">>;
 }
 interface CachedSession {
@@ -781,15 +804,19 @@ export class AppiumDrivers implements DriverProvider {
   }): Promise<DeviceDriver> {
     // A server that cannot start is a setup problem and ends the run; a session that cannot be
     // created is the device's problem.
-    const server = await (this.server ??= (this.options.startServer ?? AppiumServer.start)(
-      this.options,
-    ));
+    const external = this.options.externalServer;
+    // Never retain a session on a shared server or manage the host's server lifecycle.
+    const reuseSession = !external && this.options.reuseSession === true;
+    const server =
+      external ??
+      (await (this.server ??= (this.options.startServer ?? AppiumServer.start)(this.options)));
     const connect = async () => {
       try {
         return await (this.options.connect ?? connectWebdriverIO)(
           server.port,
           target.serial,
-          this.options.reuseSession === true,
+          reuseSession,
+          external?.hostname,
         );
       } catch {
         throw new DriverError("unreachable");
@@ -803,7 +830,7 @@ export class AppiumDrivers implements DriverProvider {
     const driver = (client: AppiumClient) =>
       new AppiumDriver(client, this.options.sleep, this.options.targetedReads, true);
     try {
-      if (!this.options.reuseSession) {
+      if (!reuseSession) {
         const client = await connect();
         const native = driver(client);
         const entry: CachedSession = {

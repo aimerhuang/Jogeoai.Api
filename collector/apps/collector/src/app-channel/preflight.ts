@@ -33,7 +33,10 @@ export function createPreflight(parts: PreflightParts): Preflight {
   const now = parts.now ?? (() => new Date());
   const monotonicNow = parts.monotonicNow ?? (() => performance.now());
   // `${deviceId}\0${package}` -> version, when it was read, and the contract's stamp then.
-  const versions = new Map<string, { version: string; at: number; stamp: number | null }>();
+  const versions = new Map<
+    string,
+    { version: string; serial: string; at: number; stamp: number | null }
+  >();
   const failed = (error: unknown): PreflightResult => {
     if (!(error instanceof AppChannelError)) throw error;
     return { ok: false, code: error.code };
@@ -45,7 +48,10 @@ export function createPreflight(parts: PreflightParts): Preflight {
     // An expired entry is only read again when a hint needs it.
     if (
       cached &&
-      (monotonicNow() - cached.at >= PREFLIGHT_VERSION_TTL_MS || cached.stamp !== stamp)
+      (cached.serial !== serial ||
+        stamp === null ||
+        monotonicNow() - cached.at >= PREFLIGHT_VERSION_TTL_MS ||
+        cached.stamp !== stamp)
     )
       cached = undefined;
     if (!cached) {
@@ -62,7 +68,7 @@ export function createPreflight(parts: PreflightParts): Preflight {
       }
       // As `prepare`: an App that is not installed has no usable contract.
       if (!installed || !binding.enabled) return { ok: false, code: "app_contract_unverified" };
-      cached = { version: installed, at: monotonicNow(), stamp };
+      cached = { version: installed, serial, at: monotonicNow(), stamp };
       versions.set(key, cached);
     }
     try {

@@ -1,8 +1,9 @@
 import { lstat, mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PNG } from "pngjs";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AppAdapter,
   DEFAULT_TIMINGS,
@@ -239,6 +240,191 @@ async function syntheticHarness(options: HarnessOptions) {
   });
   return { ...h, records };
 }
+
+describe("stale source recovery and delayed copy", () => {
+  const article = "Synthetic reviewed source";
+  const web = "android.webkit.WebView";
+  const source = (c: ReturnType<typeof referenceContract>) => {
+    c.citations.links = linksFixture();
+    Object.assign(c.newConversation as object, {
+      restoreSources: {
+        orphanTitleSha256: createHash("sha256").update(article).digest("hex"),
+      },
+    });
+  };
+  it.each(["match", "other", "challenge"])(
+    "backs out only from the reviewed orphan article: %s",
+    async (scenario) => {
+      let open = true;
+      const h = await syntheticHarness({
+        recording: "off",
+        app: { citations: [] },
+        contract: source,
+        screen: (s) =>
+          open
+            ? {
+                ...s,
+                nodes: [
+                  {
+                    className: web,
+                    children: [
+                      { className: web, text: scenario === "other" ? "Unknown" : article },
+                    ],
+                  },
+                  ...(scenario === "challenge"
+                    ? [{ id: "com.larus.nova:id/mock_verification" }]
+                    : []),
+                ],
+              }
+            : s,
+      });
+      vi.spyOn(h.app, "back").mockImplementation(() => {
+        open = false;
+      });
+      const outcome = await h.collect();
+      expect(h.driverCalls().filter((m) => m === "back")).toHaveLength(
+        scenario === "match" ? 1 : 0,
+      );
+      expect(h.app.sent).toHaveLength(scenario === "match" ? 1 : 0);
+      if (scenario === "match") expect(outcome.status).toBe("valid");
+      if (scenario === "challenge") expect(outcome.failureCode).toBe("challenge_required");
+    },
+  );
+  it("cancels a declared external prompt, then closes the reviewed source toolbar and panel before send", async () => {
+    let stage = 0;
+    const h = await syntheticHarness({
+      recording: "off",
+      app: { citations: [] },
+      contract: (c) => {
+        source(c);
+        c.popups = [
+          { marker: { text: "Mock external request" }, dismiss: { text: "Mock cancel" } },
+        ];
+        c.citations.links = { ...linksFixture(), close: { desc: "Mock close" } };
+      },
+      screen: (s) =>
+        stage === 3
+          ? s
+          : {
+              ...s,
+              nodes: [
+                [{ text: "Mock external request" }, { text: "Mock cancel", onTap: () => stage++ }],
+                [
+                  { className: web },
+                  { id: "com.larus.nova:id/bullet_container" },
+                  { desc: "Mock close", onTap: () => stage++ },
+                ],
+                [
+                  { id: "com.larus.nova:id/bottom_sheet_title" },
+                  { id: "com.larus.nova:id/bottom_sheet_close", onTap: () => stage++ },
+                ],
+              ][stage]!,
+            },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(stage).toBe(3);
+    expect(h.app.sent).toHaveLength(1);
+  });
+  it.each([true, false])(
+    "checks only the full copied Qwen decline text; quoted=%s",
+    async (quoted) => {
+      const text = "Synthetic busy notification";
+      const h = await syntheticHarness({
+        recording: "off",
+        platformCode: "qwen",
+        app: { citations: [], answer: [quoted ? `A quote: ${text}` : text] },
+        contract: (c) => {
+          c.answer = { method: "copy", copy: { id: "com.larus.nova:id/msg_action_copy" } };
+          c.completion.notices = [
+            {
+              marker: { text, className: "android.widget.TextView", clickable: true },
+              as: "declined",
+            },
+          ];
+        },
+      });
+      const outcome = await h.collect();
+      expect(outcome.status).toBe(quoted ? "valid" : "failed");
+      if (!quoted) expect(outcome.failureCause).toBe("platform_declined");
+    },
+  );
+  it.each([true, false])(
+    "requires an unobscured Qwen action row after scrolling back; jump works=%s",
+    async (works) => {
+      let covered = false;
+      let jumps = 0;
+      const h = await syntheticHarness({
+        recording: "off",
+        platformCode: "qwen",
+        app: { citations: [], answer: ["Whole answer"] },
+        contract: (c) => {
+          c.answer = { method: "copy", copy: { id: "com.larus.nova:id/msg_action_copy" } };
+          c.completion.awayFromEnd = { id: "jump" };
+          c.completion.reveal = [{ tap: { id: "jump" }, optional: true }];
+          c.citations.entrySwipe = { swipe: "down", max: 1 };
+        },
+        screen: (screen) =>
+          covered
+            ? {
+                ...screen,
+                nodes: [
+                  ...screen.nodes,
+                  {
+                    id: "jump",
+                    onTap: () => {
+                      jumps++;
+                      if (works) covered = false;
+                    },
+                  },
+                ],
+              }
+            : screen,
+      });
+      h.hooks.intercept = (method) => {
+        if (method === "swipe") covered = true;
+      };
+      const result = await h.collect();
+      expect(h.app.sent).toHaveLength(1);
+      expect(jumps).toBeGreaterThan(0);
+      if (works) {
+        expect(result.status).toBe("valid");
+        expect(h.records[0]?.answerText).toBe("Whole answer");
+      } else {
+        expect(result.failureCause).toBe("answer_end_not_visible");
+        expect(h.driverCalls()).not.toContain("readClipboard");
+      }
+    },
+  );
+  it.each(["tencent_yuanbao", "qwen"] as const)(
+    "does not submit an old clipboard value on %s",
+    async (platformCode) => {
+      for (const updated of [true, false]) {
+        const h = await syntheticHarness({
+          recording: "off",
+          platformCode,
+          app: { citations: [], answer: ["Fresh sample"] },
+          contract: (c) => {
+            c.answer = { method: "copy", copy: { id: "com.larus.nova:id/msg_action_copy" } };
+          },
+        });
+        const original = h.app.clipboard.bind(h.app);
+        let reads = 0;
+        vi.spyOn(h.app, "clipboard").mockImplementation(() =>
+          ++reads <= 3 || !updated ? "https://example.org/stale" : original(),
+        );
+        const outcome = await h.collect();
+        expect(h.app.sent).toHaveLength(1);
+        if (updated) {
+          expect(outcome.status).toBe("valid");
+          expect(h.records[0]?.answerText).toBe("Fresh sample");
+        } else {
+          expect(outcome.failureCause).toBe("clipboard_unchanged");
+          expect(h.records[0]?.answerText).toBeNull();
+        }
+      }
+    },
+  );
+});
 
 describe("one collection attempt", () => {
   it.each([
@@ -630,6 +816,43 @@ describe("one collection attempt", () => {
       failureCode: "citation_incomplete",
     });
     expect((await h.records())[0]!.citations).toHaveLength(7);
+  });
+
+  it.each([true, false])(
+    "uses only a declared alternate empty screen (declared=%s)",
+    async (declared) => {
+      const h = await harness({
+        platformCode: "doubao",
+        contract: (contract) => {
+          const newConversation = contract.newConversation as Record<string, unknown>;
+          const welcome = newConversation.emptyMarker;
+          Object.assign(newConversation, {
+            emptyMarker: { id: "com.larus.nova:id/other_welcome" },
+            ...(declared ? { alternateEmptyMarker: welcome } : {}),
+            emptyWhenAbsent: [{ id: "com.larus.nova:id/msg_action_regenerate" }],
+          });
+        },
+      });
+      expect((await h.collect()).status).toBe(declared ? "valid" : "failed");
+      expect(h.app.sent).toHaveLength(declared ? 1 : 0);
+    },
+  );
+
+  it("rejects the alternate welcome layout if a history marker is still visible", async () => {
+    const h = await harness({
+      contract: (contract) => {
+        const newConversation = contract.newConversation as Record<string, unknown>;
+        const welcome = newConversation.emptyMarker;
+        Object.assign(newConversation, {
+          emptyMarker: { id: "com.larus.nova:id/other_welcome" },
+          alternateEmptyMarker: welcome,
+          emptyWhenAbsent: [welcome],
+        });
+      },
+    });
+    expect(await h.collect()).toMatchObject({ status: "failed", phase: "pre_send" });
+    expect(h.app.sent).toHaveLength(0);
+    expect(h.logs).toContainEqual(expect.objectContaining({ cause: "conversation_not_empty" }));
   });
 
   it("recognises an empty conversation by the absence of message controls", async () => {
@@ -1329,6 +1552,35 @@ describe("one collection attempt", () => {
     expect((await h.collect()).status).toBe("valid");
   });
 
+  it.each([false, true])(
+    "only backs out of an exact, reviewed guide without a blocker (blocked=%s)",
+    async (blocked) => {
+      const h = await syntheticHarness({
+        recording: "off",
+        app: { popup: true },
+        contract: (c) => {
+          c.popups = [
+            {
+              marker: { id: "com.larus.nova:id/tv_first_guide_title", text: "合成升级引导" },
+              dismiss: { back: true },
+            },
+          ];
+        },
+        screen: (screen) =>
+          blocked
+            ? { ...screen, nodes: [...screen.nodes, { id: "com.larus.nova:id/mock_verification" }] }
+            : screen,
+      });
+      const outcome = await h.collect();
+      if (blocked) {
+        expect(outcome.failureCode).toBe("challenge_required");
+        expect(h.driverCalls()).not.toContain("back");
+      } else {
+        expect(outcome.status).toBe("valid");
+        expect(h.driverCalls()).toContain("back");
+      }
+    },
+  );
   it("closes a declared popup and nothing else", async () => {
     const h = await harness({ app: { popup: true } });
     expect((await h.collect()).status).toBe("valid");
@@ -1551,7 +1803,8 @@ describe("one collection attempt", () => {
         },
       });
       h.hooks.intercept = (method) => {
-        if (method === "readClipboard") copied = true;
+        // A baseline read is not a copy: only hide the toolbar after the mock actually copied.
+        if (method === "readClipboard" && h.app.clipboard()) copied = true;
         if (copied && method === "swipe") swipes++;
       };
       const result = await h.collect();
@@ -3665,6 +3918,67 @@ describe("links of the sources", () => {
     expect(text).not.toContain(LINK_WRAPPER_HOST);
   };
 
+  it.each([
+    ["plain text", false, "summary", true],
+    ["reviewed reply\uFFFC", true, "summary", true],
+    ["unknown\uFFFC", true, "summary", false],
+    ["unknown\uFFFC", false, "summary", false],
+    ["", false, "summary", false],
+    ["no search", false, "question", true],
+    ["no anchor", false, "missing", false],
+  ] as const)(
+    "checks Qwen inline evidence (%s, clickable span=%s, start=%s)",
+    async (text, span, start, ok) => {
+      const h = await syntheticHarness({
+        platformCode: "qwen",
+        recording: "off",
+        app: { citations: start === "summary" ? [{ title: "Search hit" }] : [] },
+        screen: (screen) => ({
+          ...screen,
+          nodes: [
+            { id: "header" },
+            ...(start === "question" ? [{ id: "span", text: QUESTION }] : []),
+            { id: "span", text, hasClickableSpan: span },
+            { id: "space" },
+            { id: "composer" },
+            ...screen.nodes,
+          ],
+        }),
+        contract: (c) => {
+          c.answer = { method: "copy", copy: { id: "com.larus.nova:id/msg_action_copy" } };
+          c.citations.inlineFootnotes = {
+            textView: { id: "span" },
+            header: { id: "header" },
+            composer: { id: "composer" },
+            diameterPx: 27,
+            fill: 219,
+            maxWindows: 2,
+            searchSummary: { replyAction: { text: "reviewed reply\uFFFC" } },
+          };
+        },
+      });
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        driver.screenshotBytes = async () => PNG.sync.write(new PNG({ width: 96, height: 480 }));
+        driver.tapPoint = async () => {
+          throw Error("a reply is not a footnote");
+        };
+        return driver;
+      };
+      const outcome = await h.collect();
+      expect(h.app.sent).toHaveLength(1);
+      if (ok) {
+        expect(outcome.status).toBe("valid");
+        expect(h.records[0]).toMatchObject({
+          citationsStatus: "absent",
+          citations: [],
+          searchState: { webSearch: start === "summary" ? "on" : "unknown" },
+        });
+      } else expect(outcome.failureCode).toBe("citation_incomplete");
+    },
+  );
+
   it.each([false, true])(
     "reads each Qwen footnote sheet and retains its links if a later sheet fails (%s)",
     async (failNext) => {
@@ -3707,6 +4021,7 @@ describe("links of the sources", () => {
             diameterPx: 27,
             fill: 219,
             maxWindows: 2,
+            ...(failNext ? { searchSummary: {} } : {}),
           };
           citations.links = linksFixture();
         },
@@ -4104,6 +4419,22 @@ describe("links of the sources", () => {
     expect(h.app.sent).toEqual([QUESTION]);
   });
 
+  it("keeps the copied login jump as evidence while storing the Alibaba product URL", async () => {
+    const path = "/product-detail/Synthetic-Item_12345678901.html";
+    const target = `https://www.alibaba.com:443${path}/_____tmd_____/page/login_jump?rand=a&_lgt_=${"x".repeat(655)}&uuid=b`;
+    const copied = `https://login.alibaba.com/mini_login.htm?isMobile=true&return_url=${encodeURIComponent(target)}`;
+    const h = await linked(
+      { citations: [{ title: "合成来源", link: copied }] },
+      {},
+      { platformCode: "doubao" },
+    );
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations).toMatchObject([
+      { url: `https://www.alibaba.com${path}`, link: { copied, restored: true } },
+    ]);
+    expect(JSON.stringify(h.logs)).not.toContain("_lgt_");
+  });
+
   it("reads the link of every source, restores it offline and keeps what was copied", async () => {
     const h = await linked({
       // Two rows on screen at a time, so the list is scrolled back and read screen by screen.
@@ -4290,6 +4621,37 @@ describe("links of the sources", () => {
     },
   );
 
+  it.each([true, false])(
+    "waits through an empty clipboard read without accepting the previous source (fresh=%s)",
+    async (fresh) => {
+      const first = "https://example.com/a";
+      const second = "https://example.com/b";
+      const h = await linked(
+        {
+          citations: [
+            { title: "合成甲", link: first },
+            { title: "合成乙", link: second, ...(!fresh ? { copyMisses: Infinity } : {}) },
+          ],
+        },
+        {},
+        { platformCode: "doubao" },
+      );
+      const clipboard = h.app.clipboard.bind(h.app);
+      let reads = 0;
+      h.app.clipboard = () => {
+        if (h.app.pagesOpened.at(-1) === "合成乙" && ++reads === 2) return "";
+        return clipboard();
+      };
+      expect((await h.collect()).status).toBe(fresh ? "valid" : "failed");
+      expect((await h.records())[0]!.citations.map((row) => row.url)).toEqual([
+        first,
+        fresh ? second : null,
+      ]);
+      if (fresh) expect(h.app.pagesOpened).toEqual(["合成甲", "合成乙"]);
+      expect(h.app.sent).toHaveLength(1);
+    },
+  );
+
   it("rejects an unverified clipboard marker", async () => {
     const url = "https://source.example/before";
     const h = await linked({ citations: [{ title: "来源", link: url }] });
@@ -4384,6 +4746,68 @@ describe("links of the sources", () => {
     },
   );
 
+  it("reopens the matching Doubao citation panel after a source returns to the answer", async () => {
+    const links = ["https://example.com/one", "https://example.com/two"];
+    const h = await linked(
+      {
+        pageReturnsToChat: true,
+        citations: links.map((link, i) => ({ title: `合成来源${i}`, link })),
+      },
+      { reopenFromAnswer: {} },
+      { platformCode: "doubao" },
+    );
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect((await h.records())[0]!.citations.map((row) => row.url)).toEqual(links);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
+  it.each([false, true])(
+    "waits for the article on the existing copy retry and bounds a stuck spinner (stuck=%s)",
+    async (stuck) => {
+      let taps = 0;
+      const loader = { id: "com.larus.nova:id/mock_loading" };
+      let readyAt = Infinity;
+      const h = await linked(
+        { citations: [{ title: "合成来源", link: "https://example.com/article" }] },
+        { loading: loader },
+        {
+          platformCode: "doubao",
+          screen: (screen, app): MockScreen => {
+            if (!screen.nodes.some((node) => node.id === "com.larus.nova:id/btn_share"))
+              return screen;
+            if (app.pagesOpened.length === 2 && !stuck && readyAt === Infinity)
+              readyAt = h.clock.now().getTime() + 1500;
+            const loading = h.clock.now().getTime() < readyAt;
+            return {
+              ...screen,
+              nodes: [
+                ...screen.nodes.map((node) =>
+                  node.id !== "com.larus.nova:id/btn_share"
+                    ? node
+                    : {
+                        ...node,
+                        onTap: () => {
+                          taps++;
+                          if (!loading) node.onTap?.();
+                        },
+                      },
+                ),
+                ...(loading ? [loader] : []),
+              ],
+            };
+          },
+        },
+      );
+      expect((await h.collect()).status).toBe(stuck ? "failed" : "valid");
+      expect(h.app.pagesOpened).toHaveLength(2);
+      expect(taps).toBe(2);
+      expect(h.app.sent).toEqual([QUESTION]);
+      expect((await h.records())[0]!.citations[0]!.url).toBe(
+        stuck ? null : "https://example.com/article",
+      );
+    },
+  );
+
   it("reopens a Doubao source once when its share sheet missed both copy taps", async () => {
     const h = await linked(
       { citations: [{ title: "合成来源", link: "https://example.com/retry", copyMisses: 2 }] },
@@ -4431,6 +4855,53 @@ describe("links of the sources", () => {
     expect(await h.collect()).toMatchObject({ status: "failed" });
     expect(summary(h)).toMatchObject({ withUrl: 1, stoppedBy: "page_not_closed" });
     expect((await h.records())[0]!.citations[0]).toMatchObject({ url: "https://example.com/a" });
+  });
+
+  it("drains all mandatory links for an already sent lease during graceful shutdown", async () => {
+    const h = await linked(
+      {
+        citations: [
+          { title: "合成来源一", link: "https://example.com/1" },
+          { title: "合成来源二", link: "https://example.com/2" },
+        ],
+      },
+      {},
+      { platformCode: "doubao" },
+    );
+    const stop = new AbortController();
+    h.hooks.intercept = (method) => {
+      if (method === "readClipboard" && h.app.clipboard() === "https://example.com/1") stop.abort();
+    };
+    expect(
+      await h.collect(undefined, {
+        stopping: stop.signal,
+        task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+        onSendIntent: async () => {},
+        onConfirmedSend: async () => {},
+      }),
+    ).toMatchObject({ status: "valid" });
+    expect(stop.signal.aborted).toBe(true);
+    expect(summary(h)).toMatchObject({ withUrl: 2 });
+    expect(h.app.sent).toHaveLength(1);
+  });
+
+  it("does not send a new leased question once soft stop has arrived", async () => {
+    const h = await harness();
+    const stop = new AbortController();
+    h.hooks.intercept = (method) => {
+      if (method === "setText") stop.abort();
+    };
+    const intent = vi.fn(async () => {});
+    expect(
+      await h.collect(undefined, {
+        stopping: stop.signal,
+        task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+        onSendIntent: intent,
+        onConfirmedSend: async () => {},
+      }),
+    ).toMatchObject({ status: "failed", phase: "pre_send" });
+    expect(intent).not.toHaveBeenCalled();
+    expect(h.app.sent).toHaveLength(0);
   });
 
   it("retains an incomplete source read on a stop request", async () => {
@@ -5685,6 +6156,29 @@ describe("failure classes", () => {
     },
   );
 
+  it("allows one late composer refresh without typing or sending twice", async () => {
+    const h = await harness({ recording: "off" });
+    const open = h.drivers.open.bind(h.drivers);
+    let stale = true;
+    h.drivers.open = async (target) => {
+      const driver = await open(target);
+      const read = driver.readText.bind(driver);
+      driver.readText = async (element) => {
+        const text = await read(element);
+        if (stale && text === QUESTION) {
+          stale = false;
+          return "";
+        }
+        return text;
+      };
+      return driver;
+    };
+    expect((await h.collect()).status).toBe("valid");
+    expect(stale).toBe(false);
+    expect(h.driverCalls().filter((c) => c === "setText")).toHaveLength(1);
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+
   // 2026-12-11: whitespace is not compared on read-back, so a re-spacing composer still sends.
   it("sends when the composer keeps the question with different whitespace", async () => {
     const h = await harness({
@@ -6450,6 +6944,95 @@ describe("notices the App writes in place of an answer", () => {
       phase: "post_send",
     });
     expect(h.gate.decide(h.binding)).not.toMatchObject({ reason: "rate_limited_today" });
+  });
+});
+
+describe("Doubao answer quality", () => {
+  const pricing = "✅ 豆 包\u200b订阅选项\n月卡自动续费 ￥12";
+  const question = "有哪些轻便的户外照明灯？";
+
+  it("rejects a first-party subscription price sheet after exactly one confirmed send", async () => {
+    const h = await syntheticHarness({
+      recording: "off",
+      platformCode: "doubao",
+      question,
+      app: { answer: [pricing], citations: [] },
+    });
+    const confirmed = vi.fn(async () => {});
+    const outcome = await h.collect(undefined, {
+      task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+      onSendIntent: async () => {},
+      onConfirmedSend: confirmed,
+    });
+    expect(outcome).toMatchObject({
+      status: "failed",
+      phase: "post_send",
+      failureCode: "collection_timeout",
+      failureCause: "doubao_unrequested_pricing",
+    });
+    expect(h.app.sent).toEqual([question]);
+    expect(confirmed).toHaveBeenCalledTimes(1);
+    expect(h.records[0]).toMatchObject({ status: "failed", answerText: pricing });
+    expect(JSON.stringify(h.logs)).not.toContain("订阅选项");
+  });
+
+  it.each([
+    ["doubao", "豆包的收费标准是什么？", pricing],
+    ["doubao", "如何取消自动续费？", pricing],
+    ["doubao", question, "可以选用小型露营灯。"],
+    ["doubao", question, `以下为引用的反例：${pricing}`],
+    ["doubao", question, "豆包会员推荐的灯具价格为￥12"],
+    ["kimi", question, pricing],
+  ] as const)("keeps legitimate absent results: %s %s %s", async (platformCode, prompt, answer) => {
+    const h = await syntheticHarness({
+      recording: "off",
+      platformCode,
+      question: prompt,
+      app: { answer: [answer], citations: [] },
+    });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(h.records[0]).toMatchObject({ citationsStatus: "absent", answerText: answer });
+  });
+
+  it.each([true, false])("rechecks a previously seen source entry; returns=%s", async (returns) => {
+    let entryLookups = () => 0;
+    const h = await syntheticHarness({
+      recording: "off",
+      platformCode: "doubao",
+      panelUrls: true,
+      app: { citations: [{ title: "合成资料", url: "https://example.org/test" }] },
+      screen: (screen) => {
+        const looks = entryLookups();
+        if (!looks || (returns && looks > 2)) return screen;
+        return {
+          ...screen,
+          nodes: screen.nodes.map((node) => ({
+            ...node,
+            children: node.children?.filter(
+              (child) => child.id !== "com.larus.nova:id/ll_reference_title",
+            ),
+          })),
+        };
+      },
+    });
+    // Hide the entry only after the answer export. Two live misses include the first retry.
+    entryLookups = () =>
+      h.drivers.opened
+        .flatMap((d) => d.lookups)
+        .filter((s) => s.id === "com.larus.nova:id/ll_reference_title").length;
+    const result = await h.collect();
+    expect(entryLookups()).toBeGreaterThan(2);
+    expect(h.app.sent).toHaveLength(1);
+    if (returns) {
+      expect(result.status).toBe("valid");
+      expect(h.records[0]).toMatchObject({ citationsStatus: "read" });
+    } else {
+      expect(result).toMatchObject({ status: "failed", failureCode: "citation_incomplete" });
+      expect(h.records[0]).toMatchObject({
+        citationsStatus: "unreadable",
+        citationsIssue: "citation_entry_disappeared",
+      });
+    }
   });
 });
 

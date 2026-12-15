@@ -17,6 +17,7 @@ import {
   appFailureCodeSchema,
   type AppFailureCode,
 } from "./failure.ts";
+import { wenxinSourceSchema } from "./wenxin-links.ts";
 import { shanghaiDay, timestampPairSchema } from "./time.ts";
 
 // Local evidence directory (design §5). It lives outside every repository, is private to the
@@ -255,6 +256,10 @@ export const appRecordSchema = z
     // A failed record may keep partial text (collection_timeout); it never counts as valid.
     answerText: z.string().nullable(),
     citations: z.array(citationSchema),
+    // Wenxin lists search results, not attributed citations. Keep these local only.
+    searchPages: z.array(z.string().trim().min(1).max(2048)).max(200).optional(),
+    // Optional on old records. Position binds even two identical titles to distinct rows.
+    searchPageDetails: z.array(wenxinSourceSchema).max(200).optional(),
     // Available after reading the lists, including on citation_incomplete diagnoses.
     citationsStatus: citationsStatusSchema.optional(),
     citationsPartial: z.boolean().optional(),
@@ -297,6 +302,32 @@ export const appRecordSchema = z
   .superRefine((record, context) => {
     const issue = (path: string, message: string) =>
       context.addIssue({ code: "custom", path: [path], message });
+    if (
+      record.searchPageDetails &&
+      (record.searchPageDetails.length !== record.searchPages?.length ||
+        record.searchPageDetails.some(
+          (row, i) => row.position !== i + 1 || row.title !== record.searchPages?.[i],
+        ))
+    )
+      issue("searchPageDetails", "search details must match the original row order");
+    // A safety stop in the optional link pass retains the already copied answer
+    // and its local titles without manufacturing a successful citation state.
+    const interruptedLinks =
+      record.status === "failed" &&
+      record.phase === "post_send" &&
+      !!record.answerText &&
+      !!record.searchPageDetails &&
+      record.citationsStatus === undefined &&
+      !record.searchState;
+    if (
+      record.searchPages &&
+      (record.platformCode !== "ernie" ||
+        record.citations.length ||
+        (!interruptedLinks &&
+          (record.citationsStatus !== "not_declared" ||
+            (record.searchPages.length && record.searchState?.webSearch !== "on"))))
+    )
+      issue("searchPages", "search pages belong to Wenxin search evidence only");
     if ((record.sampleClass === "control_plane") !== (record.task !== undefined))
       issue("task", "must be set exactly on control_plane records");
     if (record.leasedAt && record.sampleClass !== "control_plane")

@@ -1625,9 +1625,13 @@ describe("App collector node (serve)", () => {
     },
   );
 
-  it.each(["doubao", "kimi"] as const)(
-    "recovers an older %s outbox missing a link as a failure of its confirmed send",
-    async (platformCode) => {
+  it.each([
+    ["doubao", "missing link"],
+    ["kimi", "missing link"],
+    ["doubao", "unrequested pricing"],
+  ] as const)(
+    "recovers an older %s outbox with %s as a failure of its confirmed send",
+    async (platformCode, defect) => {
       const binding = resolved().find((candidate) => candidate.platformCode === platformCode)!;
       const store = memoryStore();
       const cp = new FakeControlPlane([binding]);
@@ -1638,7 +1642,13 @@ describe("App collector node (serve)", () => {
         platformCode,
         deviceId: binding.device.id,
         accountLabel: binding.accountLabel,
-        citations: [{ title: "缺少地址", site: null, url: null }],
+        ...(defect === "unrequested pricing"
+          ? {
+              answerText: "豆包会员价格：连续包月 10元/月",
+              citations: [],
+              citationsStatus: "absent" as const,
+            }
+          : { citations: [{ title: "缺少地址", site: null, url: null }] }),
         video: null,
       });
       store.readRecord = async () => record;
@@ -1693,7 +1703,8 @@ describe("App collector node (serve)", () => {
         batchId: "node-2026-11-17",
         deviceId: DEVICE_A,
         platformCode: "doubao",
-        sentAt: new Date().toISOString(),
+        // Even after the local send interval has expired, a new lease must not repeat this tap.
+        sentAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       });
       await store.writeTaskState({
         version: 1,
@@ -2114,6 +2125,41 @@ describe("App collector node (serve)", () => {
     }
   });
 
+  it("refuses a send intent arriving after shutdown and reports not_sent", async () => {
+    const binding = resolved()[0]!;
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const cp = new FakeControlPlane([binding]);
+      cp.queue.push(taskFor(binding));
+      const stop = new AbortController();
+      await runNode({
+        nodeId: NODE,
+        bindings: [binding],
+        inspector: onlineInspector([binding]),
+        revision: "r",
+        stop: stop.signal,
+        idleMaxMs: 5,
+        graceMs: 1_000,
+        controlPlane: cp,
+        store,
+        attempt: async (request) => {
+          stop.abort();
+          await expect(request.onSendIntent!()).rejects.toBeInstanceOf(AppChannelError);
+          return {
+            answerId: null,
+            status: "failed",
+            failureCode: "collection_timeout",
+            phase: "pre_send",
+          };
+        },
+      });
+      expect(cp.routes("failures")[0]).toMatchObject({ sendState: "not_sent" });
+      expect(cp.results).toHaveLength(0);
+    } finally {
+      await store.close();
+    }
+  });
+
   it("stops leasing on a stop request and lets the attempt in flight finish and submit", async () => {
     const bindings = resolved();
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -2139,12 +2185,13 @@ describe("App collector node (serve)", () => {
         store,
         attempt: async (request) => {
           seen = request;
+          const sent = await inner(request);
           release();
           await new Promise((resolve) => setTimeout(resolve, 50));
           // Told of the stop at once (task 11-24), while the grace period still runs.
           stoppingSeen = request.stopping?.aborted;
           abortedSeen = request.signal.aborted;
-          return inner(request);
+          return sent;
         },
       });
       await started;

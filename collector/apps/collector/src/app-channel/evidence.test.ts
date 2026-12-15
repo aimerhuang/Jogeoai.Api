@@ -195,6 +195,8 @@ describe("record schema", () => {
         "citationsIssue",
         "citationFailureCause",
         "citationLists",
+        "searchPages",
+        "searchPageDetails",
         "task",
         "linkStop",
         "leasedAt",

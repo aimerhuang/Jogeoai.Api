@@ -322,7 +322,9 @@ async function start(
     preflight?: (binding: ResolvedBinding) => Awaited<ReturnType<Preflight>>;
     store?: ReturnType<typeof memoryStore>;
     offline?: string[];
-  } & Partial<Pick<NodeOptions, "dispatchMode" | "reportIntervalMs">> = {},
+  } & Partial<
+    Pick<NodeOptions, "dispatchMode" | "reportIntervalMs" | "manualStops" | "pacing">
+  > = {},
 ): Promise<Started> {
   vi.useFakeTimers();
   const bindings = options.bindings ?? resolved();
@@ -350,6 +352,8 @@ async function start(
     graceMs: 1_000,
     dispatchMode: options.dispatchMode ?? "wait",
     reportIntervalMs: options.reportIntervalMs,
+    manualStops: options.manualStops,
+    pacing: options.pacing,
     preflight,
     attempt: async (request) => {
       attempts.push(request);
@@ -454,6 +458,88 @@ describe("wait mode: idle (prd C2)", () => {
 });
 
 describe("wait mode: hints (prd C3)", () => {
+  it("never touches a manually held binding even if the server still says active", async () => {
+    const target = bindingOf(DEVICE_A, "doubao");
+    const node = await start({
+      manualStops: new Map([[target.key, "challenge_required"]]),
+      cp: (cp) => {
+        const report = cp.reportBindings;
+        cp.reportBindings = async (body, signal) => {
+          const response = await report(body, signal);
+          for (const b of response.bindings)
+            Object.assign(b, { status: "active", stopReason: null });
+          return response;
+        };
+      },
+    });
+    expect(node.cp.routes("bindings/report")[0]).toMatchObject({
+      bindings: expect.arrayContaining([
+        expect.objectContaining({
+          deviceId: DEVICE_A,
+          platformCode: "doubao",
+          health: "challenge_required",
+        }),
+      ]),
+    });
+    expect(node.waits()[0]!.unavailable).toContainEqual({
+      deviceId: DEVICE_A,
+      platformCode: "doubao",
+    });
+    node.cp.offer(hint(target), hint(target, "recheck"));
+    await node.advance(1_000);
+    expect(node.world.online).toEqual([]);
+    expect(locks.calls).toHaveLength(0);
+    expect(node.cp.routes("leases")).toEqual([]);
+  });
+  it("does not let a stale hint bypass a failed preflight's pause", async () => {
+    const target = bindingOf(DEVICE_A, "doubao");
+    const node = await start({ preflight: () => ({ ok: false, code: "app_contract_unverified" }) });
+    node.cp.offer(hint(target));
+    await node.advance(26_000);
+    node.cp.offer(hint(target));
+    await node.advance(1000);
+    expect(node.world.online).toEqual([DEVICE_A]);
+    expect(node.preflights).toHaveLength(1);
+    expect(node.events("app_candidate_ignored").at(-1)?.reason).toBe("binding_unavailable");
+  });
+  it("rejects lease hints against a stopped device until a recheck is acknowledged", async () => {
+    const target = bindingOf(DEVICE_A, "doubao");
+    const node = await start({ offline: [DEVICE_A] });
+    node.cp.offer(hint(target));
+    await node.advance(1_000);
+    expect(node.world.online).toEqual([]);
+    node.world.offline.delete(DEVICE_A);
+    node.cp.offer(hint(target, "recheck"));
+    await node.advance(0);
+    expect(node.world.online).toEqual([DEVICE_A]);
+    expect(node.cp.routes("leases")).toEqual([]);
+  });
+  it("pauses only the failing binding after three pre-send contract errors", async () => {
+    const target = bindingOf(DEVICE_A, "doubao");
+    const other = bindingOf(DEVICE_A, "kimi");
+    const node = await start({ attempt: async () => failed("app_contract_changed") });
+    for (let i = 0; i < 3; i++) {
+      node.cp.queue.push(taskFor(target));
+      node.cp.offer(hint(target));
+      await node.advance(26_000);
+    }
+    expect(node.events("app_contract_paused")).toEqual([
+      expect.objectContaining({ device: DEVICE_A, platform: "doubao", retryInSeconds: 900 }),
+    ]);
+    node.cp.queue.push(taskFor(other));
+    node.cp.offer(hint(target), hint(other));
+    await node.advance(0);
+    expect(node.attempts.map((a) => a.binding.key)).toEqual([
+      target.key,
+      target.key,
+      target.key,
+      other.key,
+    ]);
+    await node.advance(901_000);
+    node.cp.offer(hint(target));
+    await node.advance(0);
+    expect(node.cp.routes("leases")).toHaveLength(5);
+  });
   it("checks only the hinted device and leases nothing when its preflight fails, pausing the binding 1, 5, then 15 minutes", async () => {
     const target = bindingOf(DEVICE_A, "doubao");
     const node = await start({
@@ -659,6 +745,33 @@ describe("wait mode: errors (prd C4)", () => {
 });
 
 describe("wait mode: capabilities (prd C5)", () => {
+  it("does not repeatedly scan while the initial report is unavailable", async () => {
+    const node = await start({
+      cp: (cp) => {
+        cp.reportBindings = async () => {
+          throw new AppControlPlaneError("unavailable");
+        };
+      },
+    });
+    await node.advance(4 * MINUTE);
+    expect(node.world.scans).toBe(1);
+    expect(node.cp.routes("leases")).toEqual([]);
+  });
+  it("checks LDPlayer contracts even when the server only offers legacy leasing", async () => {
+    const target = bindingOf(DEVICE_A, "doubao");
+    const node = await start({
+      bindings: [target],
+      manualStops: new Map(),
+      cp: (cp) => {
+        cp.capabilities = undefined;
+      },
+      preflight: () => ({ ok: false, code: "app_contract_unverified" }),
+    });
+    await node.advance(30_000);
+    expect(node.preflights).toHaveLength(1);
+    expect(node.cp.routes("leases")).toEqual([]);
+    expect(locks.calls).toEqual([]);
+  });
   it.each([
     [
       "the control plane does not offer it",
@@ -777,6 +890,32 @@ describe("wait mode: capabilities (prd C5)", () => {
 });
 
 describe("wait mode: heartbeat (prd C6)", () => {
+  it("does not read an empty task history on every idle heartbeat", async () => {
+    const store = memoryStore();
+    const scan = vi.spyOn(store, "pendingTaskStates");
+    const node = await start({ store });
+    await node.advance(10 * MINUTE);
+    expect(scan).toHaveBeenCalledTimes(1);
+  });
+  it("retries a lost delivery before a long heartbeat without asking again", async () => {
+    const target = bindingOf(DEVICE_A, "kimi");
+    let lost = true;
+    const node = await start({
+      cp: (cp) => {
+        cp.reportRuntime = { heartbeatIntervalSeconds: 180 };
+        cp.failureError = () => (lost ? new AppControlPlaneError("unavailable") : undefined);
+      },
+    });
+    node.cp.queue.push(taskFor(target));
+    node.cp.offer(hint(target));
+    await node.advance(1_000);
+    expect(node.cp.routes("failures")).toHaveLength(1);
+    lost = false;
+    await node.advance(MINUTE);
+    expect(node.cp.routes("failures")).toHaveLength(2);
+    expect(node.cp.routes("terminal/heartbeat")).toHaveLength(0);
+    expect(node.attempts).toHaveLength(1);
+  });
   it("applies a new heartbeat interval from the next cycle and reports once on resync without a scan", async () => {
     const node = await start();
     // The default 60 s until the control plane says otherwise.
@@ -821,14 +960,158 @@ describe("wait mode: heartbeat (prd C6)", () => {
     // Every 60 s (a third of the 180 s lease), independent of the 300 s terminal heartbeat.
     expect(node.cp.routes("heartbeats")).toHaveLength(6);
     expect(node.cp.routes("terminal/heartbeat")).toHaveLength(2);
-    // The busy device is left out of every wait meanwhile.
+    // Neither the busy device nor the same platform on another device can take work.
     expect(node.waits().at(-1)).toMatchObject({
       capacity: 1,
-      unavailable: [{ deviceId: DEVICE_A, platformCode: null }],
+      unavailable: [
+        { deviceId: DEVICE_A, platformCode: null },
+        { deviceId: DEVICE_B, platformCode: "doubao" },
+      ],
     });
     release.resolve();
     await node.advance(0);
     expect(node.cp.routes("failures")).toHaveLength(1);
+  });
+});
+
+describe("terminal send pacing", () => {
+  const a = bindingOf(DEVICE_A, "doubao");
+  const b = bindingOf(DEVICE_B, "doubao");
+  const other = bindingOf(DEVICE_A, "kimi");
+  const pacing = { deviceSeconds: 300, platformSeconds: 120, jitterSeconds: 0 };
+
+  it("reserves a platform before leasing, then rejects stale hints until both clocks allow them", async () => {
+    const node = await start({
+      pacing,
+      attempt: async (request) => {
+        await request.onSendIntent!();
+        await request.onConfirmedSend!(new Date().toISOString());
+        return { ...failed("collection_timeout"), phase: "post_send" };
+      },
+    });
+    node.cp.queue.push(taskFor(a), taskFor(b));
+    node.cp.offer(hint(a), hint(b));
+    await node.advance(0);
+    expect(node.attempts.map((r) => r.binding.key)).toEqual([a.key]);
+    expect(node.cp.routes("leases")).toHaveLength(1);
+    await node.advance(119_000);
+    node.cp.offer(hint(other), hint(b));
+    await node.advance(1_000);
+    expect(node.cp.routes("leases")).toHaveLength(1);
+    node.cp.offer(hint(b));
+    await node.advance(0);
+    expect(node.attempts.map((r) => r.binding.key)).toEqual([a.key, b.key]);
+    await node.advance(180_000);
+    node.cp.offer(hint(other));
+    await node.advance(0);
+    expect(node.cp.routes("leases").at(-1)).toMatchObject({ bindingId: bindingIdOf(other) });
+  });
+
+  it.each(["legacy", "wait"] as const)(
+    "%s restores the last send before admission without touching a cooling device",
+    async (dispatchMode) => {
+      const store = memoryStore();
+      const read = vi.spyOn(store, "readLedger").mockImplementation(async () => [
+        {
+          answerId: "0000003c-0000-4000-8000-000000000000",
+          batchId: "previous",
+          deviceId: DEVICE_A,
+          platformCode: "doubao",
+          sentAt: new Date().toISOString(),
+        },
+      ]);
+      const node = await start({
+        dispatchMode,
+        store,
+        bindings: [other],
+        cp: (cp) => {
+          cp.repeat = [hint(other)];
+          cp.queue.push(taskFor(other));
+        },
+      });
+      await node.advance(359_999);
+      expect(node.world.online).toEqual([]);
+      expect(node.cp.routes("leases")).toHaveLength(0);
+      expect(read).toHaveBeenCalledTimes(1);
+      await node.advance(1);
+      expect(node.attempts).toHaveLength(1);
+    },
+  );
+
+  it("restores an intent missing from the ledger without delaying its failure report", async () => {
+    const store = memoryStore([
+      {
+        version: 1,
+        nodeId: NODE,
+        taskId: randomUUID(),
+        leaseVersion: 1,
+        bindingId: bindingIdOf(a),
+        bindingKey: a.key,
+        deviceId: DEVICE_A,
+        batchId: "previous",
+        answerId: randomUUID(),
+        state: "started",
+        pendingSubmit: false,
+        sendState: "unknown",
+        updatedAt: new Date().toISOString(),
+      },
+    ]);
+    const node = await start({ store, pacing });
+    expect(node.cp.routes("failures")).toMatchObject([{ sendState: "unknown" }]);
+    expect(node.waits()[0]).toMatchObject({
+      capacity: 1,
+      unavailable: [
+        { deviceId: DEVICE_A, platformCode: null },
+        { deviceId: DEVICE_B, platformCode: "doubao" },
+      ],
+    });
+    expect(node.cp.routes("leases")).toEqual([]);
+  });
+
+  it("backs off repeated queue refusals across devices and caps the pause at 15 minutes", async () => {
+    const node = await start({
+      pacing,
+      attempt: async (request) => {
+        await request.onSendIntent!();
+        await request.onConfirmedSend!(new Date().toISOString());
+        return {
+          ...failed("collection_timeout"),
+          phase: "post_send",
+          failureCause: "platform_declined",
+        };
+      },
+    });
+    for (const target of [a, b, a, b, a]) {
+      node.cp.queue.push(taskFor(target));
+      node.cp.offer(hint(target));
+      await node.advance(16 * MINUTE);
+    }
+    expect(node.events("app_platform_backoff").map((e) => e.retryInSeconds)).toEqual([
+      120, 240, 480, 900, 900,
+    ]);
+  });
+
+  it("pauses after an uncertain tap, not after a confirmed pre-send failure", async () => {
+    const node = await start({
+      pacing,
+      attempt: async (request) => {
+        await request.onSendIntent!();
+        return {
+          ...failed("collection_timeout"),
+          phase: request.binding.key === other.key ? "pre_send" : "post_send",
+        };
+      },
+    });
+    node.cp.queue.push(taskFor(other), taskFor(a));
+    node.cp.offer(hint(other));
+    // Let the wait which still advertised A as busy expire.
+    await node.advance(26_000);
+    node.cp.offer(hint(a));
+    await node.advance(26_000);
+    expect(node.attempts.map((r) => r.binding.key)).toEqual([other.key, a.key]);
+    node.cp.offer(hint(other), hint(b));
+    await node.advance(1_000);
+    expect(node.cp.routes("leases")).toHaveLength(2);
   });
 });
 
@@ -859,6 +1142,25 @@ describe("failure detail (prd C7)", () => {
     await node.advance(1_000);
     return { node, task, failure: node.cp.routes("failures")[0] };
   }
+  it("slows all local devices on a declined platform without holding another platform", async () => {
+    const { node } = await failureOf(
+      ALL_CAPABILITIES,
+      citationFailure("collection_timeout", "platform_declined"),
+    );
+    const second = bindingOf(DEVICE_B, "doubao");
+    const other = bindingOf(DEVICE_B, "kimi");
+    expect(node.events("app_platform_backoff")).toEqual([
+      expect.objectContaining({ platform: "doubao", retryInSeconds: 120 }),
+    ]);
+    node.cp.offer(hint(second), hint(other));
+    await node.advance(1_000);
+    expect(node.cp.routes("leases")).toHaveLength(2);
+    expect(node.cp.routes("leases")[1]).toMatchObject({ bindingId: bindingIdOf(other) });
+    await node.advance(121_000);
+    node.cp.offer(hint(second));
+    await node.advance(1_000);
+    expect(node.cp.routes("leases").at(-1)).toMatchObject({ bindingId: bindingIdOf(second) });
+  });
   it("sends the unfolded code and its detail once failure-detail-v1 is negotiated", async () => {
     const { task, failure } = await failureOf(
       ALL_CAPABILITIES,

@@ -1,6 +1,8 @@
 import type { AppAnswerMode, AppQueryAvailability } from "@aivc/contracts";
+import { WenxinReader } from "./wenxin.ts";
+import { rejectUnrequestedDoubaoPricing } from "./answer-quality.ts";
 import { cardNodes, cardTexts, fitCard, wholeCards } from "./cards.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ResolvedBinding } from "./bindings.ts";
@@ -95,9 +97,8 @@ export interface AttemptRequest {
   // Aborts when the run has been asked to stop and the grace period is over: the attempt then
   // ends as a failure with its record.
   signal: AbortSignal;
-  // Aborts as soon as the run has been asked to stop, while the grace period still runs. Work
-  // that may be cut short without losing the sample (reading the links of its sources) ends
-  // then, so that a sent question is not lost to the end of the grace period.
+  // Soft stop. A local trial can interrupt link reading. A leased answer needs every URL:
+  // after sending, only the hard deadline or loss of the lease may interrupt that read.
   stopping?: AbortSignal;
   // Called once the question is counted as sent (ledger line written), right before the tap.
   onSent: () => void;
@@ -478,6 +479,9 @@ function unionBounds(nodes: readonly UiNode[]): Bounds | undefined {
 
 // The contract applied to one driver session.
 class Screen {
+  readonly wenxin?: WenxinReader;
+  searchPages?: string[];
+  searchPageDetails?: AppRecord["searchPageDetails"];
   private observedBlocker?: AppChannelError;
   private lastBackAt = -Infinity;
   // The screen between source entry and source list showed a row that leads to sources.
@@ -522,10 +526,19 @@ class Screen {
     private readonly now: () => Date,
     private readonly sleep: Sleep,
     private readonly signal?: AbortSignal,
-    // A stop was requested; the grace period still runs (`AttemptRequest.stopping`).
+    // Link-read cancellation (soft stop for trials, hard stop for leased work).
     private readonly stopping?: AbortSignal,
     private readonly features: Readonly<AppReadOptions> = {},
-  ) {}
+  ) {
+    if (contract.answer.method === "wenxin")
+      this.wenxin = new WenxinReader(
+        this,
+        contract.answer,
+        contract.newConversation.emptyMarker!,
+        timings.lookupPollMs,
+        contract.completion.marker,
+      );
+  }
 
   // A wait between two looks at the screen. An aborted run ends the attempt as a failure.
   async pause(ms: number): Promise<void> {
@@ -614,6 +627,47 @@ class Screen {
     }
     if (!element) throw changed("required_view_missing");
     return element;
+  }
+
+  async requireEmptyMarker(primary: Selector, alternate?: Selector): Promise<void> {
+    if (!alternate) {
+      await this.requireControl(primary);
+      return;
+    }
+    await this.requireMatch(async () => {
+      const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
+      for (;;) {
+        const marker =
+          (await this.waitForControl(primary, 0)) ?? (await this.waitForControl(alternate, 0));
+        if (marker || this.now().getTime() >= deadline) return marker;
+        await this.pause(this.timings.lookupPollMs);
+      }
+    });
+  }
+
+  async openLoginMarker(): Promise<void> {
+    const { loggedIn, answer } = this.contract;
+    if (answer.method !== "wenxin") return this.runSteps(loggedIn.open);
+    // The header can have either two or three buttons. Do not let a vanished
+    // drawer icon turn a first-match selector into a tap on a composer control.
+    const step = loggedIn.open[0];
+    if (!step || !("tap" in step)) throw changed("wenxin_drawer");
+    if (step.unless && (await this.visible(step.unless))) return;
+    await this.wenxin!.verifyChatSurface();
+    const drawer = await this.require(step.tap);
+    const b = drawer.bounds;
+    if (
+      !b ||
+      b.left < 0 ||
+      b.top < 0 ||
+      b.left >= b.right ||
+      b.top >= b.bottom ||
+      b.right > answer.width / 4 ||
+      b.bottom > answer.height / 5
+    )
+      throw changed("wenxin_drawer");
+    await this.assertHealthy();
+    await this.driver.tap(drawer);
   }
 
   async runSteps(steps: readonly ContractStep[]): Promise<void> {
@@ -740,11 +794,22 @@ class Screen {
   async dismissPopups(): Promise<boolean> {
     let dismissed = false;
     for (const popup of this.contract.popups) {
-      if (!(await this.visible(popup.marker))) continue;
-      const dismiss = await this.waitFor(popup.dismiss, 0);
-      if (!dismiss) throw changed("popup_dismiss_missing");
-      await this.assertHealthy();
-      await this.driver.tap(dismiss);
+      if ("back" in popup.dismiss) {
+        // A reviewed first-use overlay, not a generic fallback for an unknown screen.
+        if (!(await this.waitFor(popup.marker, 0))) continue;
+        await this.assertHealthy();
+        if ((await this.driver.foregroundPackage()) !== this.contract.package)
+          throw changed("popup_foreground_changed");
+        await this.driver.back();
+        if ((await this.driver.foregroundPackage()) !== this.contract.package)
+          throw changed("popup_foreground_changed");
+      } else {
+        if (!(await this.visible(popup.marker))) continue;
+        const dismiss = await this.waitFor(popup.dismiss, 0);
+        if (!dismiss) throw changed("popup_dismiss_missing");
+        await this.assertHealthy();
+        await this.driver.tap(dismiss);
+      }
       if (!(await this.waitGone(popup.marker, this.timings.stepTimeoutMs)))
         throw changed("popup_not_dismissed");
       dismissed = true;
@@ -791,12 +856,75 @@ class Screen {
     await this.assertHealthy();
   }
 
+  // HOME can leave the previous citation reader open. Restore only before a fresh ask.
+  async restoreSources(): Promise<void> {
+    const rule = this.contract.newConversation.restoreSources;
+    if (!rule) return;
+    const guard = async () => {
+      await this.assertHealthy();
+      if ((await this.driver.foregroundPackage()) !== this.contract.package)
+        throw changed("source_foreground_changed");
+    };
+    const orphan = async () => {
+      if (!rule.orphanTitleSha256) return false;
+      const nodes = [...descendants(await this.snapshot())];
+      const labelled = nodes.filter((n) => n.text || n.desc);
+      const page = labelled[0];
+      return (
+        labelled.length === 1 &&
+        !!page &&
+        !page.desc &&
+        !page.clickable &&
+        page.className === "android.webkit.WebView" &&
+        page.parent?.className === page.className &&
+        page.packageName === this.contract.package &&
+        page.children.length === 0 &&
+        !nodes.some((n) => n.clickable || n.className === "android.widget.EditText") &&
+        createHash("sha256").update(page.text).digest("hex") === rule.orphanTitleSha256
+      );
+    };
+    for (const path of sourcePaths(this.contract)) {
+      const links = path.links;
+      if (!links) continue;
+      const web = { className: "android.webkit.WebView" };
+      const page = (await this.visible(links.page)) && (await this.visible(web));
+      if (!page && !("back" in links.close && (await orphan()))) continue;
+      await guard();
+      if ("back" in links.close) {
+        if (
+          page ? !(await this.visible(links.page)) || !(await this.visible(web)) : !(await orphan())
+        )
+          throw changed("source_page_changed");
+        await this.driver.back();
+      } else {
+        const close = await this.require({ ...links.close, pick: "only" }, 0);
+        await guard();
+        if (!(await this.visible(links.page)) || !(await this.visible(web)))
+          throw changed("source_page_changed");
+        await this.driver.tap(close);
+      }
+      if (!(await this.waitGone(links.page, this.timings.stepTimeoutMs)))
+        throw changed("source_page_still_open");
+      await this.pause(this.timings.lookupPollMs);
+      await guard();
+      if (await this.visible(path.panel)) {
+        if ("back" in path.close) await this.driver.back();
+        else await this.driver.tap(await this.require({ ...path.close, pick: "only" }, 0));
+        if (!(await this.waitGone(path.panel, this.timings.stepTimeoutMs)))
+          throw changed("source_panel_still_open");
+      }
+      await guard();
+      if (await orphan()) throw changed("source_page_still_open");
+      return;
+    }
+  }
+
   // Polls with targeted lookups until the completion marker shows. From then on every poll also
   // exports the hierarchy once, to see whether the screen still changes. For most Apps that is
   // two exports at the very end; an App that shows its marker mid-answer is exported once per
   // poll interval for the rest of the answer.
   async waitForCompletion(): Promise<void> {
-    const { reveal, marker, generating, notices = [] } = this.contract.completion;
+    const { reveal, generating, notices = [] } = this.contract.completion;
     const deadline = this.now().getTime() + this.timings.completionTimeoutMs;
     // The marker alone is not proof: some Apps show their answer controls while the answer is
     // still being written (real device, Yuanbao 2.92.0: the copy control was there mid-answer).
@@ -815,9 +943,11 @@ class Screen {
             : new AppChannelError("collection_timeout", undefined, "platform_declined");
       await this.runSteps(reveal);
       const stillGenerating = generating !== undefined && (await this.visible(generating));
-      if (!stillGenerating && (await this.visible(marker))) {
-        const layout = layoutSignature(await this.snapshot());
-        if (layout === settled) return;
+      if (!stillGenerating && (await this.endVisible())) {
+        const layout = this.wenxin
+          ? await this.wenxin.observe()
+          : layoutSignature(await this.snapshot());
+        if (layout !== undefined && layout === settled) return;
         settled = layout;
       } else settled = undefined;
       await this.dismissPopups();
@@ -826,15 +956,22 @@ class Screen {
       await this.pause(this.timings.completionPollMs);
     }
   }
+  // Qwen can export the action row while it is still behind the composer.
+  async endVisible(timeoutMs?: number): Promise<boolean> {
+    const { marker, awayFromEnd } = this.contract.completion;
+    const found =
+      timeoutMs === undefined ? await this.visible(marker) : await this.waitFor(marker, timeoutMs);
+    return !!found && (!awayFromEnd || !(await this.visible(awayFromEnd)));
+  }
   // Brings the end of the answer back on screen after reading scrolled away from it.
   async revealEnd(): Promise<boolean> {
-    const { reveal, marker } = this.contract.completion;
+    const { reveal } = this.contract.completion;
     for (let round = 0; round < REVEAL_ROUNDS; round += 1) {
-      if (await this.visible(marker)) return true;
+      if (await this.endVisible()) return true;
       if (reveal.length === 0) return false;
       await this.runSteps(reveal);
     }
-    return this.visible(marker);
+    return this.endVisible();
   }
 
   // After the App's copy control is used, Android shows its clipboard preview over the lower
@@ -846,13 +983,51 @@ class Screen {
     if (answer.method === "copy") await this.waitFor(answer.copy, COPY_SETTLE_MS);
   }
 
-  async readAnswer(sentText: string): Promise<{ text: string; snapshots: UiNode[] }> {
+  async readAnswer(
+    sentText: string,
+    lastCopy?: string,
+  ): Promise<{ text: string; snapshots: UiNode[] }> {
     const answer = this.contract.answer;
-    if (answer.method === "copy") {
-      await this.driver.tap(await this.require(answer.copy));
+    if (answer.method !== "hierarchy") {
+      if (this.wenxin) {
+        this.searchPages = await this.wenxin.searchPages();
+        this.sourceRowSeen = this.searchPages.length > 0;
+        this.searchPageDetails = this.searchPages.map((title, index) => ({
+          title,
+          position: index + 1,
+          url: null,
+          urlStatus: "missing",
+          method: null,
+        }));
+        if (!(await this.endVisible(this.timings.stepTimeoutMs)))
+          throw changed("answer_end_not_visible");
+      }
+      // A delayed copy or a covered button can leave an unrelated value on the clipboard,
+      // even on the first attempt in a fresh process.
+      const baseline =
+        this.wenxin ||
+        this.contract.platformCode === "tencent_yuanbao" ||
+        this.contract.platformCode === "qwen"
+          ? (await this.driver.readClipboard()).trim()
+          : undefined;
+      if (answer.method === "wenxin") await this.wenxin!.copy();
+      else await this.driver.tap(await this.require(answer.copy));
       for (let read = 1; ; read += 1) {
         const text = (await this.driver.readClipboard()).trim();
-        if (text !== "" || read >= CLIPBOARD_READS) return { text, snapshots: [] };
+        const stale = text === baseline || text === lastCopy || text === this.lastLink;
+        if (text && !stale) {
+          if (this.wenxin) {
+            await this.pause(this.timings.lookupPollMs);
+            await this.assertHealthy();
+            if (isWebLink(text) || (await this.driver.readClipboard()).trim() !== text)
+              throw changed("wenxin_clipboard_unstable");
+          }
+          return { text, snapshots: [] };
+        }
+        if (read >= CLIPBOARD_READS) {
+          if (text) throw changed("clipboard_unchanged");
+          return { text, snapshots: [] };
+        }
         await this.pause(this.timings.lookupPollMs);
       }
     }
@@ -934,12 +1109,21 @@ class Screen {
     contract: SourcePath,
     sentText: string,
     sheetRows: Citation[] = [],
+    answerSnapshots: readonly UiNode[] = [],
   ): Promise<Sources> {
     if (this.sourceTabUnclosed) throw changed("source_tab_not_closed");
     this.observedQueries = null;
     this.queryStates = [];
     const none = { citations: [], searchQueries: null };
     let entry = await this.citationEntry(contract, sentText);
+    // Doubao's reference title can be visible while stitching the answer, then vanish
+    // from live lookups. Retry at the question before leaving it; never tap a saved node.
+    const sawEntry =
+      !entry &&
+      this.contract.platformCode === "doubao" &&
+      !contract.entryAfterQuestion &&
+      answerSnapshots.some((root) => findNodes(root, contract.entry).length > 0);
+    if (sawEntry) entry = await this.waitFor(contract.entry, this.timings.stepTimeoutMs);
     if (!entry && (await this.revealEnd())) entry = await this.citationEntry(contract, sentText);
     const { entrySwipe } = contract;
     // With `stopWhenUnmoved` the hierarchy is exported around every swipe; without it the
@@ -958,6 +1142,20 @@ class Screen {
       // The list no longer moves: it is at its end and the entry is not on it.
       if (unmoved >= entrySwipe!.stopWhenUnmoved) break;
     }
+    // A search count is not a citation count. If the summary is absent, only a scan
+    // starting at this question can distinguish no footnotes from a missed entry.
+    if (contract.inlineFootnotes?.searchSummary) {
+      if (entry) this.sourceRowSeen = true;
+      else {
+        const root = await this.snapshot();
+        const questions = findNodes(root, contract.inlineFootnotes.textView).filter(
+          (node) => node.packageName === this.contract.package && node.text === sentText,
+        );
+        if (questions.length !== 1) throw changed("footnote_start_missing");
+      }
+      return this.readInlineFootnotes(contract, contract.inlineFootnotes, sheetRows, sentText);
+    }
+    if (!entry && sawEntry) throw changed("citation_entry_disappeared");
     // No source entry: this answer shows no sources.
     if (!entry) return { ...none, status: "absent" };
     const entryText = shown(entry);
@@ -1051,9 +1249,15 @@ class Screen {
     contract: SourcePath,
     rule: NonNullable<SourcePath["inlineFootnotes"]>,
     citations: Citation[],
+    sentText?: string,
   ): Promise<Sources> {
     if (!this.driver.screenshotBytes || !this.driver.tapPoint)
       throw changed("footnote_driver_missing");
+    // A span can be clipped in one window and become readable in the next. Never
+    // downgrade an unexplained object or a missing text region to zero citations.
+    const unresolved = new Set<string>();
+    const recognized = new Set<string>();
+    let sawText = false;
     const badges = async () => {
       const root = await this.snapshotAtRest();
       const header = findNodes(root, rule.header)[0]?.bounds;
@@ -1061,8 +1265,7 @@ class Screen {
       if (!header || !composer) return undefined;
       const image = decodeFootnoteScreen(await this.driver.screenshotBytes!());
       return findNodes(root, rule.textView).flatMap((node) => {
-        if (!node.hasClickableSpan || !node.bounds || node.packageName !== this.contract.package)
-          return [];
+        if (node.packageName !== this.contract.package || !node.bounds) return [];
         const { left, top, right, bottom } = node.bounds;
         const region = {
           left,
@@ -1070,7 +1273,20 @@ class Screen {
           top: Math.max(top, header.bottom + Math.round(rule.diameterPx / 2)),
           bottom: Math.min(bottom, composer.top - rule.diameterPx * 4),
         };
-        return footnoteCenters(image, region, rule.diameterPx, rule.fill).map(({ x, y }) => ({
+        if (region.bottom <= region.top) return [];
+        const objects = node.text.split("\uFFFC").length - 1;
+        if (rule.searchSummary && node.text.trim() && node.text !== sentText) sawText = true;
+        if (!node.hasClickableSpan && !(rule.searchSummary && objects)) return [];
+        const centers = footnoteCenters(image, region, rule.diameterPx, rule.fill, rule.shape);
+        if (rule.searchSummary) {
+          const reply = rule.searchSummary.replyAction;
+          const isReply = reply && objects === 1 && matchesSelector(node, reply);
+          if (node.hasClickableSpan && centers.length >= Math.max(1, objects))
+            recognized.add(node.text);
+          else if (!isReply) unresolved.add(node.text);
+        }
+        if (!node.hasClickableSpan) return [];
+        return centers.map(({ x, y }) => ({
           x,
           y,
           key: JSON.stringify([node.text, x, y - top]),
@@ -1118,6 +1334,7 @@ class Screen {
           ).ready;
         };
         const sheetSources = await this.readPanelSources(contract, "", restorePanel);
+        if (!sheetSources.citations.length) throw changed("footnotes_unreadable");
         for (const item of sheetSources.citations)
           if (!citations.some((kept) => sameCitation(kept, item))) citations.push(item);
         if (sheetSources.links) {
@@ -1135,8 +1352,12 @@ class Screen {
           throw changed("source_panel_not_closed");
         await this.pause(450);
       }
-      if (await this.visible(this.contract.completion.marker)) {
-        if (!citations.length) throw changed("footnotes_unreadable");
+      if (await this.endVisible()) {
+        if (rule.searchSummary) {
+          if (!sawText || [...unresolved].some((text) => !recognized.has(text)))
+            throw changed("footnotes_unreadable");
+          if (!citations.length) return { citations, searchQueries: null, status: "absent" };
+        } else if (!citations.length) throw changed("footnotes_unreadable");
         this.sourceRowSeen = true;
         return {
           citations,
@@ -1179,7 +1400,10 @@ class Screen {
       const restored = restoreLink(copied, "browserAddress" in links ? {} : links);
       const url = requireUrls ? storableCitationUrl(restored.url, copied) : restored.url;
       result[index] = { ...result[index]!, url: url ?? copied };
-      outcome[index] = { copied, restored: restored.restored && url === restored.url };
+      outcome[index] = {
+        copied,
+        restored: url === restored.url ? restored.restored : url !== null && url !== copied,
+      };
     };
     // Every source from `from` on that has no outcome yet gets `issue`.
     const rest = (from: number, issue: LinkIssue) => {
@@ -1371,6 +1595,7 @@ class Screen {
             }
           };
           let copyUnconfirmed = false;
+          let waitForArticle = false;
           const openRow = async (clipboard: string, verifyCopy: boolean, onObserved = observe) => {
             const got = await this.readLink(
               contract,
@@ -1382,6 +1607,7 @@ class Screen {
               (url, copied) => {
                 if (requireUrls || !copied) onObserved(url, copied);
               },
+              waitForArticle,
             );
             if (got.issue === "clipboard_unchanged" || got.copyUnconfirmed) copyUnconfirmed = true;
             if (
@@ -1431,6 +1657,7 @@ class Screen {
           ) {
             // The source list is back in the foreground. Rebind the row and try once more on
             // its own page, using the latest clipboard so stale text cannot become its URL.
+            waitForArticle = got.issue === "copy_missing" || got.issue === "not_a_link";
             got = await readRow(got.clipboard, got.issue === "clipboard_unchanged");
           }
           previous = got.clipboard;
@@ -1648,6 +1875,7 @@ class Screen {
     previous: string,
     verifyCopy: boolean,
     observe?: (url: string, copied: boolean) => void,
+    waitForArticle = false,
   ): Promise<{
     issue?: LinkIssue;
     clipboard: string;
@@ -1821,6 +2049,24 @@ class Screen {
         return { ...returned, ...(address ? { address } : {}) };
       }
       if (!("share" in links)) throw changed("source_link_mode");
+      // A reader can draw an enabled share button before it knows the article URL.
+      // Give only the existing retry extra time. A stalled page can still share its
+      // real address; the spinner alone never proves that a citation is unavailable.
+      if (waitForArticle && links.loading) {
+        const until = this.now().getTime() + 2 * this.timings.stepTimeoutMs;
+        while (this.now().getTime() < until && (await this.visible(links.loading))) {
+          if (this.stopping?.aborted) return leave("copy_missing");
+          if (!(await this.linkHealth())) return leaveForeign("left_app");
+          await this.pause(this.timings.lookupPollMs);
+        }
+        if (!(await this.linkHealth())) return leaveForeign("left_app");
+        if (!(await this.visible(links.page)))
+          return {
+            issue: "page_not_opened",
+            clipboard: previous,
+            closed: await this.visible(contract.panel),
+          };
+      }
       const share = await this.waitForControl(links.share, this.timings.stepTimeoutMs);
       if (!share) {
         if (!(await this.linkHealth())) return leaveForeign("left_app");
@@ -2043,11 +2289,14 @@ class Screen {
       await this.pause(this.timings.lookupPollMs);
     }
   }
-  // The clipboard after a copy, read again a few times while it still holds what it held before.
+  // Some clipboard providers briefly return an empty string during a copy. It cannot
+  // be the required URL. Keep the original baseline through that gap: a return to
+  // the previous row's URL must still count as an unchanged copy, not a fresh one.
   private async clipboardAfterCopy(previous: string): Promise<string> {
     for (let read = 1; ; read += 1) {
       const text = (await this.driver.readClipboard()).trim();
-      if (text !== previous || read >= LINK_CLIPBOARD_READS) return text;
+      if (text && text !== previous) return text;
+      if (read >= LINK_CLIPBOARD_READS) return text || previous;
       await this.pause(this.timings.lookupPollMs);
     }
   }
@@ -2473,7 +2722,10 @@ class Screen {
       if (question >= 0) {
         const layout = layoutSignature(root);
         if (layout === atQuestion || swipe === rule.maxSwipes) {
-          const summary = unique(root, { text: rule.summary, className: "android.widget.TextView" });
+          const summary = unique(root, {
+            text: rule.summary,
+            className: "android.widget.TextView",
+          });
           if (!summary?.parent?.clickable || texts[question + 1] !== summary) return [];
           const toggle = unique(root, expand);
           if (toggle?.parent === summary.parent) {
@@ -2531,10 +2783,7 @@ class Screen {
         throw changed("answer_end_not_visible");
     }
     await this.assertHealthy();
-    if (
-      !(await this.revealEnd()) &&
-      !(await this.waitFor(this.contract.completion.marker, this.timings.stepTimeoutMs))
-    )
+    if (!(await this.revealEnd()) && !(await this.endVisible(this.timings.stepTimeoutMs)))
       throw changed("answer_end_not_visible");
     if (await this.visible(panel)) throw changed("answer_end_not_visible");
   }
@@ -2844,7 +3093,7 @@ export class AppAdapter {
       this.now,
       this.sleep,
       request.signal,
-      request.stopping,
+      request.task ? request.signal : request.stopping,
       this.options.features,
     );
     let restarted = false;
@@ -3078,6 +3327,9 @@ export class AppAdapter {
         phase: status === "valid" ? null : progress.attemptedTap ? "post_send" : "pre_send",
         answerText: progress.answerText,
         citations: progress.citations,
+        ...(screen.searchPages && (keepSourceEvidence || progress.answerText)
+          ? { searchPages: screen.searchPages, searchPageDetails: screen.searchPageDetails }
+          : {}),
         searchState: !keepSourceEvidence
           ? null
           : screen.searchState(
@@ -3134,10 +3386,19 @@ export class AppAdapter {
     const { binding, batchId, questionText } = request;
     await screen.open(this.options.features?.singleActivation && this.options.recorder.disabled);
 
+    await screen.restoreSources();
     // A new conversation without history.
+    if (screen.wenxin) {
+      await screen.openLoginMarker();
+      if (!(await screen.waitFor(contract.loggedIn.marker, this.timings.stepTimeoutMs))) {
+        await screen.assertHealthy();
+        throw new AppChannelError("login_required");
+      }
+      await screen.assertHealthy();
+    }
     await screen.runSteps(contract.newConversation.steps);
-    const { emptyMarker, emptyWhenAbsent } = contract.newConversation;
-    if (emptyMarker) await screen.requireControl(emptyMarker);
+    const { emptyMarker, alternateEmptyMarker, emptyWhenAbsent } = contract.newConversation;
+    if (emptyMarker) await screen.requireEmptyMarker(emptyMarker, alternateEmptyMarker);
     // A view every conversation with a message shows is still there: this is not a new one.
     for (const selector of emptyWhenAbsent ?? [])
       if (!(await screen.waitGone(selector, this.timings.stepTimeoutMs)))
@@ -3146,6 +3407,11 @@ export class AppAdapter {
     // Fill the composer with the question as it is and read it back. Whitespace is not compared
     // (2026-12-11): Apps trim, fold line breaks or show spaces differently, and that used to fail
     // the same question on every device. Different characters still mean the wrong text is there.
+    if (screen.wenxin) {
+      await screen.wenxin.verifyEmpty();
+      if (await driver.readText(await screen.require(contract.composer.input)))
+        throw changed("wenxin_draft");
+    }
     await screen.runSteps(contract.composer.prepare);
     // A task that names an answer mode: switch to it and see its marker before anything is
     // typed. Without a mode none of this runs and the switch is neither looked at nor touched.
@@ -3168,13 +3434,32 @@ export class AppAdapter {
       progress.answerModeConfirmed = true;
     };
     await driver.setText(await screen.require(contract.composer.input), attempt.sentText);
-    const filled = await driver.readText(await screen.require(contract.composer.input));
-    if (squash(filled) !== squash(attempt.sentText)) throw changed("composer_readback_differs");
-    const send = await screen.requireControl(contract.composer.send);
+    const matchesInput = async () => {
+      const filled = await driver.readText(await screen.require(contract.composer.input));
+      return squash(filled) === squash(attempt.sentText);
+    };
+    if (!(await matchesInput())) {
+      // Some composers publish their text one UI update late. Re-read once, never retype
+      // or click through a mismatch. This is still before any durable send intent.
+      await screen.pause(this.timings.lookupPollMs);
+      await screen.assertHealthy();
+      if (!(await matchesInput())) throw changed("composer_readback_differs");
+    }
+    const send = screen.wenxin
+      ? await screen.require(contract.composer.send)
+      : await screen.requireControl(contract.composer.send);
+    if (screen.wenxin) {
+      await screen.assertHealthy();
+      if (!("bounds" in send) || !screen.wenxin.rightControl(send.bounds))
+        throw changed("wenxin_send_position");
+      if (!(await screen.visible(contract.newConversation.emptyMarker!)) || !(await matchesInput()))
+        throw changed("conversation_not_empty");
+    }
 
     // A question is never sent after a stop request. A recorder that ended on its own no longer
     // holds the send back (2026-12-11): the record only lacks a complete video.
-    if (request.signal.aborted) throw new AppChannelError("collection_timeout");
+    if (request.signal.aborted || request.stopping?.aborted)
+      throw new AppChannelError("collection_timeout");
     if (request.task) {
       if (!request.onSendIntent || !request.onConfirmedSend) throw new Error("send_hooks_required");
       const onSendIntent = request.onSendIntent;
@@ -3237,7 +3522,7 @@ export class AppAdapter {
           collectedCitations.push(path.label === undefined ? row : { ...row, list: path.label });
       };
       try {
-        sources = await screen.readCitations(path, attempt.sentText, sheetRows);
+        sources = await screen.readCitations(path, attempt.sentText, sheetRows, progress.snapshots);
       } catch (error) {
         // A later footnote may fail after several native sheets were read. Keep those
         // original rows even if a blocker prevents returning to the conversation.
@@ -3352,8 +3637,7 @@ export class AppAdapter {
           : {}),
       });
     };
-    const endVisible = async () =>
-      (await screen.waitFor(contract.completion.marker, this.timings.stepTimeoutMs)) !== undefined;
+    const endVisible = () => screen.endVisible(this.timings.stepTimeoutMs);
     // Reads the contract's source paths one after the other, in the order written: a path whose
     // read failed has left its screens by then and does not keep the next one from being read.
     // Returns whether the end of the answer is back on screen afterwards.
@@ -3425,32 +3709,37 @@ export class AppAdapter {
     };
     // A copy hides the screen behind the system's clipboard preview for a while, so with that
     // method the sources are read first and the copy comes last.
-    const copies = contract.answer.method === "copy";
+    const copies = contract.answer.method !== "hierarchy";
     // The copy control is chosen among the visible matches of its selector. Without the end of
     // the answer on screen that could be the control of something else (a code block, another
     // message), so nothing is copied then.
     if (copies && !(await readSources()) && !(await endVisible()))
       throw changed("answer_end_not_visible");
 
-    const answer = await screen.readAnswer(attempt.sentText);
+    const answer = await screen.readAnswer(
+      attempt.sentText,
+      this.lastCopied.get(binding.device.id),
+    );
     progress.snapshots = answer.snapshots;
     // An empty read or the question coming back is not an answer. Apps re-space the text they
     // show (see `answerWindow`), so whitespace is not compared here either.
     if (answer.text === "" || squash(answer.text) === squash(questionText))
       throw changed("answer_empty_or_echo");
-    if (copies) {
-      // The very text the last copy on this device gave: the copy control did nothing and the
-      // clipboard still holds an earlier answer. Only copies of this run are known; what the
-      // clipboard held before the run started cannot be told apart from an answer.
-      const device = binding.device.id;
-      if (this.lastCopied.get(device) === answer.text) throw changed("clipboard_unchanged");
-      // Nor is the link the last source's page put on the clipboard.
-      if (screen.lastLink !== undefined && screen.lastLink === answer.text)
-        throw changed("clipboard_unchanged");
-      this.lastCopied.set(device, answer.text);
-    }
+    // A transient decline may scroll away before the completion poll. Do not treat a
+    // quoted notice, a substring, or an arbitrary selector as an answer-text filter.
+    if (
+      contract.platformCode === "qwen" &&
+      contract.completion.notices?.some(
+        (notice) => notice.as === "declined" && notice.marker.text === answer.text,
+      )
+    )
+      throw new AppChannelError("collection_timeout", undefined, "platform_declined");
+    if (copies) this.lastCopied.set(binding.device.id, answer.text);
     progress.answerText = answer.text;
+    rejectUnrequestedDoubaoPricing(contract.platformCode, attempt.sentText, answer.text);
 
+    if (screen.wenxin && screen.searchPageDetails)
+      await screen.wenxin.readLinks(screen.searchPageDetails);
     if (copies) await screen.settleAfterCopy();
     // After a source read that failed (of the one path, or of any of several), the conversation
     // must be back: a sample whose final screen is a source panel that would not close is not
@@ -3550,7 +3839,7 @@ export function createLoginProbe(options: LoginProbeOptions): LoginProbe {
     let failureCode: AppFailureCode | undefined;
     try {
       await screen.open();
-      await screen.runSteps(contract.loggedIn.open);
+      await screen.openLoginMarker();
       if (!(await screen.waitFor(contract.loggedIn.marker, timings.stepTimeoutMs))) {
         // A blocker or crash has its own class; otherwise the account is not logged in.
         await screen.assertHealthy();

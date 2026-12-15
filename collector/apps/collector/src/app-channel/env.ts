@@ -2,6 +2,7 @@ import { isAbsolute, resolve } from "node:path";
 import { z } from "zod";
 import { controlPlaneUrlProblem } from "./control-plane.ts";
 import { AppSetupError, setupIssues } from "./failure.ts";
+import { DEFAULT_SEND_PACING, type SendPacingOptions } from "./send-pacing.ts";
 
 const absolutePath = z
   .string()
@@ -42,6 +43,8 @@ export const appChannelEnvSchema = z.object({
   APP_COLLECTOR_APPIUM_PORT: z.coerce.number().int().min(1_024).max(65_535).optional(),
   // Debugging only: file for Appium's own error-level log. Keep it in a private directory.
   APP_COLLECTOR_APPIUM_LOG_FILE: absolutePath.optional(),
+  // The LDPlayer guest uses the host's Appium server and a private local stop list.
+  JOGEO_LDPLAYER_HOLDS: absolutePath.optional(),
   // The Web channel's approved-question file and its tenant/project binding. Unset file: the
   // built-in smoke list, as on the Web channel.
   COLLECTOR_APPROVED_QUESTIONS_FILE: absolutePath.optional(),
@@ -79,6 +82,25 @@ export const appChannelEnvSchema = z.object({
     .regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u)
     .optional(),
   APP_COLLECTOR_NODE_TOKEN: z.string().min(16).max(512).optional(),
+  // Positive-only dispatch jitter cannot shorten either minimum or a server hold.
+  APP_COLLECTOR_DEVICE_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(100)
+    .max(86_400)
+    .default(DEFAULT_SEND_PACING.deviceSeconds),
+  APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(10)
+    .max(86_400)
+    .default(DEFAULT_SEND_PACING.platformSeconds),
+  APP_COLLECTOR_DISPATCH_JITTER_SECONDS: z.coerce
+    .number()
+    .int()
+    .min(0)
+    .max(3_600)
+    .default(DEFAULT_SEND_PACING.jitterSeconds),
   // Lease length asked for and renewed by heartbeats every third of it.
   APP_COLLECTOR_LEASE_SECONDS: z.coerce.number().int().min(60).max(900).default(180),
   APP_COLLECTOR_HTTP_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(15_000),
@@ -86,7 +108,7 @@ export const appChannelEnvSchema = z.object({
   // for a lease in turn and the devices are scanned every 15 s. `wait`: one candidate wait per
   // terminal and a light heartbeat, no device access while idle; used only when the control plane
   // offers it, otherwise `legacy`.
-  APP_COLLECTOR_DISPATCH_MODE: z.enum(["legacy", "wait"]).default("legacy"),
+  APP_COLLECTOR_DISPATCH_MODE: z.enum(["legacy", "wait"]).default("wait"),
   APP_COLLECTOR_RECORD_BIT_RATE: z.coerce
     .number()
     .int()
@@ -95,6 +117,14 @@ export const appChannelEnvSchema = z.object({
     .default(2_000_000),
 });
 export type AppChannelEnv = z.infer<typeof appChannelEnvSchema>;
+
+export function appSendPacing(env: AppChannelEnv): SendPacingOptions {
+  return {
+    deviceSeconds: env.APP_COLLECTOR_DEVICE_INTERVAL_SECONDS,
+    platformSeconds: env.APP_COLLECTOR_PLATFORM_INTERVAL_SECONDS,
+    jitterSeconds: env.APP_COLLECTOR_DISPATCH_JITTER_SECONDS,
+  };
+}
 
 export function appReadOptions(env: AppChannelEnv): AppReadOptions {
   return {

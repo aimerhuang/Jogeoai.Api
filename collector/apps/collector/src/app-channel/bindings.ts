@@ -239,7 +239,18 @@ export interface LoadedBindings {
   sha256: string;
   config: AppBindings;
 }
-export async function loadBindingsFile(path: string): Promise<LoadedBindings> {
+// Only an explicitly provisioned terminal may start with a completely empty inventory.
+const emptyTerminal = z.strictObject({
+  version: z.literal(1),
+  devices: z.tuple([]),
+  platforms: z.strictObject({}),
+  bindings: z.tuple([]),
+});
+
+export async function loadBindingsFile(
+  path: string,
+  options: { allowEmptyTerminalInventory?: boolean } = {},
+): Promise<LoadedBindings> {
   if (!isAbsolute(path)) throw fileIssue("bindings file must be an absolute path");
   let raw: string;
   try {
@@ -261,6 +272,8 @@ export async function loadBindingsFile(path: string): Promise<LoadedBindings> {
   return {
     path,
     sha256: createHash("sha256").update(raw).digest("hex"),
-    config: parseBindings(json),
+    config:
+      (options.allowEmptyTerminalInventory && emptyTerminal.safeParse(json).data) ||
+      parseBindings(json),
   };
 }

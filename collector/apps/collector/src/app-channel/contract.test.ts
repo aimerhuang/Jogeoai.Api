@@ -28,6 +28,19 @@ afterEach(async () => {
   for (const directory of created.splice(0)) await rm(directory, { recursive: true, force: true });
 });
 const binding = resolveBindings(parseBindings(bindingsFixture()))[0]!;
+it("requires a unique resource ID and an exact label before allowing back on a popup", () => {
+  const c = referenceContract();
+  for (const marker of [
+    { id: "guide" },
+    { text: "guide" },
+    { id: "guide", textContains: "guide" },
+    { id: "guide", text: "guide", pick: "first" },
+  ]) {
+    expect(
+      appContractSchema.safeParse({ ...c, popups: [{ marker, dismiss: { back: true } }] }).success,
+    ).toBe(false);
+  }
+});
 const NOW = new Date("2026-11-15T04:00:00.000Z");
 const facts = { installedAppVersion: "15.7.0", deviceLocale: "zh-Hans-CN", now: NOW };
 const parsed = (mutate: (contract: ReturnType<typeof referenceContract>) => void = () => {}) => {
@@ -37,6 +50,17 @@ const parsed = (mutate: (contract: ReturnType<typeof referenceContract>) => void
 };
 
 describe("App screen contract schema", () => {
+  it("does not allow an alternate welcome marker to replace the primary one", () => {
+    expect(() =>
+      parsed((contract) => {
+        const conversation = contract.newConversation as Record<string, unknown>;
+        conversation.alternateEmptyMarker = conversation.emptyMarker;
+        conversation.emptyWhenAbsent = [{ id: "history" }];
+        delete conversation.emptyMarker;
+      }),
+    ).toThrow(/alternateEmptyMarker needs emptyMarker/u);
+  });
+
   it("expresses the Doubao reference case", () => {
     const contract = parsed();
     expect(contract.newConversation.steps).toEqual([
@@ -789,6 +813,13 @@ describe("contract verification", () => {
     const contract = parsed(mutate);
     expect(contractRejection(contract, binding)).toBeNull();
     expect(contractDrift(contract, binding, { ...facts, ...overrides })).toEqual([reason]);
+  });
+  it("retains the LDPlayer installation's version gate before leasing and opening the App", async () => {
+    const source = new ContractSource({ load: async () => parsed(), requireReviewedVersion: true });
+    await expect(source.verified(binding, facts)).resolves.toBeDefined();
+    await expect(
+      source.verified(binding, { ...facts, installedAppVersion: "99.0" }),
+    ).rejects.toMatchObject({ code: "app_contract_unverified", cause: "version_mismatch" });
   });
   it("reports a version drift against the binding's reviewed version too", () => {
     const contract = parsed((value) => void (value.appVersions = ["15.6.0", "15.7.0"]));

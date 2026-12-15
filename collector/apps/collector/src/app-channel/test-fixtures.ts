@@ -70,6 +70,7 @@ export interface FakeEmulator {
   abi?: string;
   pageSize?: string;
   locales?: string;
+  persistedLocale?: string;
   timezone?: string;
   // package -> installed versionName
   packages?: Record<string, string>;
@@ -105,6 +106,7 @@ export function fakeAdb(
     if (command === "getconf PAGE_SIZE") return ok(`${emulator.pageSize ?? "4096"}\n`);
     if (command === "settings get system system_locales")
       return ok(`${emulator.locales ?? "zh-Hans-CN"}\n`);
+    if (command === "getprop persist.sys.locale") return ok(`${emulator.persistedLocale ?? ""}\n`);
     if (command === "getprop persist.sys.timezone")
       return ok(`${emulator.timezone ?? "Asia/Shanghai"}\n`);
     if (args[0] === "dumpsys" && args[1] === "package" && args[2]) {

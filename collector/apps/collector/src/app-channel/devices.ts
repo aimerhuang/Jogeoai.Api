@@ -240,12 +240,16 @@ export class DeviceInspector {
       timezone === undefined
     )
       return offline;
+    // Android 9 on LDPlayer can return the literal "null" even with an active
+    // locale. Use the persisted system locale, never the declared language.
+    const language = locales === "null" ? await read(["getprop", "persist.sys.locale"]) : locales;
+    if (!language || language === "null") return offline;
     const actual: DeviceActual = {
       androidVersion,
       abi,
       pageSize: PAGE_SIZES[pageSize] ?? pageSize,
       // The first entry of the locale list is the language apps render in.
-      locale: locales.split(",")[0]!.trim(),
+      locale: language.split(",")[0]!.trim(),
       timezone,
     };
     const mismatches = DEVICE_FIELDS.filter((field) => actual[field] !== device[field]);

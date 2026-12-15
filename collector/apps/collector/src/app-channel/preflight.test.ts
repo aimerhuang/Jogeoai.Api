@@ -42,6 +42,20 @@ function world() {
 }
 
 describe("wait-mode preflight", () => {
+  it("does not trust a version from the previous transport or an unreadable contract", async () => {
+    const { state, preflight } = world();
+    await preflight(binding, "old", signal);
+    await preflight(binding, "replacement", signal);
+    state.stamp = null;
+    await preflight(binding, "replacement", signal);
+    await preflight(binding, "replacement", signal);
+    expect(state.reads.map((r) => r.serial)).toEqual([
+      "old",
+      "replacement",
+      "replacement",
+      "replacement",
+    ]);
+  });
   it("reads the installed version once per ten minutes and checks the contract every time", async () => {
     const { state, preflight } = world();
     expect(await preflight(binding, "emulator-5556", signal)).toEqual({ ok: true });

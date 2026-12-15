@@ -45,6 +45,44 @@ function gateAt(ledger: LedgerEntry[], bindingStatus: BindingStatus = noStops) {
   };
 }
 
+describe("terminal pacing in attended trials", () => {
+  it("adds stable dispatch jitter across Apps and devices without shortening a stricter binding limit", () => {
+    const { doubaoA, doubaoB, kimiA } = bindings();
+    const entry = {
+      ...sent(doubaoA, "2026-11-15T04:00:00.000Z"),
+      answerId: "0000003c-0000-4000-8000-000000000000",
+    };
+    const options = {
+      bindingStatus: noStops,
+      now: () => new Date("2026-11-15T04:02:00.000Z"),
+      pacing: { deviceSeconds: 300, platformSeconds: 120, jitterSeconds: 60 },
+    };
+    const live = new RateGate({ ...options, ledger: [] });
+    live.noteSent(entry);
+    const restored = new RateGate({
+      ...options,
+      ledger: [entry, sent(doubaoA, "2026-11-15T03:53:00.000Z")],
+    });
+    for (const gate of [live, restored]) {
+      expect(gate.decide(kimiA)).toEqual({
+        allowed: false,
+        reason: "device_min_interval",
+        retryAt: new Date("2026-11-15T04:06:00.000Z"),
+      });
+      expect(gate.decide(doubaoB)).toEqual({
+        allowed: false,
+        reason: "platform_min_interval",
+        retryAt: new Date("2026-11-15T04:03:00.000Z"),
+      });
+      expect(gate.decide(doubaoA)).toEqual({
+        allowed: false,
+        reason: "binding_min_interval",
+        retryAt: new Date("2026-11-15T04:10:00.000Z"),
+      });
+    }
+  });
+});
+
 describe("Asia/Shanghai calendar", () => {
   it("derives the business day and its end from UTC instants", () => {
     expect(toShanghaiIso(new Date("2026-11-15T04:00:00.000Z"))).toBe(
