@@ -31,7 +31,7 @@ public sealed record TeamMonitoringCellView(string Provider, string Engine, stri
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="FollowsTeamDefault">是否跟随团队默认监控配置：true = 跟随，false = 单独配置。</param>
-/// <param name="MonitoringStarted">品牌监控是否已开启：09:01 主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
+/// <param name="MonitoringStarted">品牌监控是否已开启：12:01 主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
 /// <param name="TargetConfigVersion">品牌目标配置版本；恢复跟随（follow-default）与保存品牌目标时作为 expectedVersion。</param>
 /// <param name="Cells">品牌当前启用的可监控单元格（同一模型多个地区时去重），按目录顺序排列。</param>
 public sealed record TeamMonitoringBrandView(Guid SiteId, string DisplayName, bool FollowsTeamDefault, bool MonitoringStarted,
@@ -48,14 +48,14 @@ public enum TeamMonitoringDefaultSource
     [System.Text.Json.Serialization.JsonStringEnumMemberName("main_brand")]
     MainBrand,
 
-    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（ChatGPT 快速回答 1次/天）。</summary>
+    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空）。</summary>
     [System.Text.Json.Serialization.JsonStringEnumMemberName("baseline")]
     Baseline,
 }
 
 /// <summary>团队默认监控配置及团队内各启用品牌的跟随状态。</summary>
 /// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 cells 为主品牌（团队内最早创建的启用品牌）当前启用的监控单元格，
-/// 主品牌不存在或没有启用的监控单元格时为系统基线（ChatGPT 快速回答 1次/天），见 defaultSource；保存时 expectedVersion 传 0。</param>
+/// 主品牌不存在或没有启用的监控单元格时为系统基线（团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空），见 defaultSource；保存时 expectedVersion 传 0。</param>
 /// <param name="CanEdit">当前用户能否修改团队默认配置（团队所有者或管理员）。</param>
 /// <param name="Cells">团队默认配置的单元格，按目录顺序排列。从未保存过时与恢复跟随、新品牌首次开启监控使用的单元格相同。</param>
 /// <param name="Brands">团队内的启用品牌，按创建时间排序。</param>
@@ -125,10 +125,22 @@ public static class TeamMonitoringRules
     public const string SchemaNotMigratedCode = "TEAM_MONITORING_SCHEMA_NOT_MIGRATED";
 
     /// <summary>
-    /// 系统基线（团队从未保存默认配置、且主品牌没有启用的监控单元格时的虚拟默认配置）：ChatGPT（Cloro）默认模式、1次/天，与首次开启监控的
-    /// <see cref="PromptMonitoringDefaults.Target"/> 选择的模型一致。
+    /// 系统基线（团队从未保存默认配置、且主品牌没有启用的监控单元格时的虚拟默认配置），按租户目录生成：目录中启用且可用
+    /// （availability = available）的全部 App 国内平台行与全部 Cloro 行（安卓设备行只在其渠道开启、出现在目录中时纳入），
+    /// 永不包含国内 API Provider 与国内网页采集（domestic_collector）行。每个单元格为默认回答模式（App 为快速回答）、1次/天，按目录顺序排列。
+    /// 体验版的目录已剔除国外模型，因此只得到 App 国内平台；目录为空或没有可用行时为空列表。
+    /// 首次开启监控（<see cref="PromptMonitoringDefaults.Targets"/>）与团队默认配置的 baseline 来源都用这一个函数。
     /// </summary>
-    public static TeamMonitoringCellWrite Baseline { get; } = new("cloro", "chatgpt");
+    /// <param name="catalog">租户的 Provider 目标目录。</param>
+    public static IReadOnlyList<TeamMonitoringCellWrite> BaselineCells(IReadOnlyList<CollectionTargetView> catalog)
+        => catalog
+            .Where(row => row.Enabled && row.Availability == "available"
+                && (MonitoringProviders.IsApp(row.Provider) || row.Provider == AnswerProviderDefinition.Cloro.Provider))
+            .Select(row => new TeamMonitoringCellWrite(row.Provider, row.Engine, null, MonitoringFrequency.Daily,
+                !MonitoringProviders.IsApp(row.Provider) && CloroDeviceRules.IsAndroid(row.Device) ? CloroDeviceRules.Android : null))
+            .DistinctBy(cell => (cell.Provider, cell.Engine, cell.Device))
+            .OrderBy(cell => CatalogOrder(cell.Provider, cell.Engine, AnswerMode.Fast, cell.Device))
+            .ToArray();
 
     /// <summary>
     /// 单元格签名 <c>provider|engine|storedMode|frequency</c>：storedMode 为折叠后的模式（与 Provider 默认模式相同时为空串），

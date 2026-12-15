@@ -109,4 +109,13 @@ public interface IAppCollectorPoolStore
     /// <param name="command">采集结果。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<CollectorResultResponse> SubmitResultAsync(AppResultCommand command, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 终端轻心跳（候选等待模式）：刷新节点的最近出现时间、来源地址与自报心跳间隔，并把该节点已批准绑定的最近出现时间刷新为现在
+    /// （健康状态与停止原因不变）。不改变进程运行标识：它只由绑定上报写入，所以需要重新上报时 resync 会一直为 true，直到上报成功。
+    /// resync：节点从未上报过运行标识、运行标识与请求不同，或（迁移 079 之后）节点记录的清单摘要与请求不同。返回当前运行参数。
+    /// </summary>
+    /// <param name="command">心跳内容。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<AppTerminalHeartbeatResult> TerminalHeartbeatAsync(AppTerminalHeartbeatCommand command, CancellationToken cancellationToken = default);
 }

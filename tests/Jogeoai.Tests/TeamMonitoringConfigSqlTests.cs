@@ -23,7 +23,7 @@ public sealed class TeamMonitoringConfigSqlTests
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_TEAM_MONITORING_TEST_CONNECTION")!;
         var database = new MySqlConnectionStringBuilder(connectionString).Database;
         Assert.True(database == "jogeoai_cloro_device_test" || database.StartsWith("jogeoai_team_monitoring_", StringComparison.Ordinal));
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     private static DateOnly Today() => ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow);
@@ -123,12 +123,17 @@ public sealed class TeamMonitoringConfigSqlTests
         await SeedTargetAsync(cs, tenant, brand, "domestic_collector", "doubao", "CN", "zh-CN", enabled: true);
         var store = new ManagementStore(new MySqlDatabase(cs));
 
-        // Follow-default before any saved default materializes the baseline (the main brand — this brand — has no monitoring cell).
+        // Follow-default before any saved default uses the baseline (the main brand — this brand — has no monitoring cell). The
+        // baseline is generated from the tenant catalog: here Cloro has no usable key and the App channel is not open, so it is
+        // empty and following it is refused (503) instead of removing every monitoring target. Nothing changes.
         var targets = await store.GetSiteTargetsAsync(tenant, brand);
         Assert.True(targets.FollowsTeamDefault);
-        targets = await store.FollowTeamDefaultAsync(tenant, brand, new FollowTeamDefaultRequest(targets.ConfigVersion));
-        Assert.True(targets.FollowsTeamDefault);
-        Assert.Equal([Key("cloro", "chatgpt", "US", "zh-CN")], targets.Items.Where(i => i.Enabled && i.MonitoringEligible).Select(i => i.TargetKey));
+        Assert.Empty((await store.GetTeamMonitoringConfigAsync(tenant)).Cells);
+        var unavailable = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+            store.FollowTeamDefaultAsync(tenant, brand, new FollowTeamDefaultRequest(targets.ConfigVersion)));
+        Assert.Equal(("MONITORING_PROVIDER_UNAVAILABLE", 503), (unavailable.Code, unavailable.StatusCode));
+        var unchanged = await store.GetSiteTargetsAsync(tenant, brand);
+        Assert.Equal((targets.ConfigVersion, EnabledMonitoringKeys(targets)), (unchanged.ConfigVersion, EnabledMonitoringKeys(unchanged)));
 
         // Team save first: the brand follows and is updated; a brand save on the old version is rejected.
         var stale = targets.ConfigVersion;
@@ -173,8 +178,9 @@ public sealed class TeamMonitoringConfigSqlTests
         Assert.Equal(("RESOURCE_NOT_FOUND", 404), (gone.Code, gone.StatusCode));
     }
 
-    // A-9: first monitoring of a following brand uses the saved team default; a team without a saved default still gets the
-    // single ChatGPT baseline target (catalog country + brand language), exactly as before. The follow flag is not changed.
+    // A-9: first monitoring of a following brand uses the saved team default; a team without a saved default gets the baseline:
+    // every available App platform and Cloro model of the tenant catalog (Cloro: catalog country + brand language). The follow
+    // flag is not changed.
     [TeamMonitoringMySqlFact]
     public async Task FirstMonitoringUsesTheSavedTeamDefaultOrTheHistoricalBaseline()
     {
@@ -200,7 +206,9 @@ public sealed class TeamMonitoringConfigSqlTests
         {
             Assert.NotNull(await store.MaterializeTeamDefaultAsync(withDefault, brand));
             Assert.Null(await store.MaterializeTeamDefaultAsync(withDefault, individual));
-            Assert.Null(await store.MaterializeTeamDefaultAsync(baselineTenant, baseline));
+            // The baseline is materialized like the other sources; the store's own catalog has no usable Cloro key here, so it is
+            // empty and the caller falls back to the same rule on its catalog.
+            Assert.Empty((await store.MaterializeTeamDefaultAsync(baselineTenant, baseline))!);
 
             var started = await service.EnsureAsync(withDefault, brand);
             Assert.NotNull(started.Schedule);
@@ -212,14 +220,18 @@ public sealed class TeamMonitoringConfigSqlTests
             // With enabled monitoring targets the brand is no longer "first time": nothing to materialize.
             Assert.Null(await store.MaterializeTeamDefaultAsync(withDefault, brand));
 
-            // Individual brand of the same team and a brand of a team that never saved a default: the historical baseline.
+            // Individual brand of the same team and a brand of a team that never saved a default: the baseline — every available
+            // Cloro model of the catalog (the App channel is not open for these tenants), default mode, daily, US / brand language.
             foreach (var (tenant, site) in new[] { (withDefault, individual), (baselineTenant, baseline) })
             {
                 await service.EnsureAsync(tenant, site);
                 var view = await store.GetSiteTargetsAsync(tenant, site);
-                var only = Assert.Single(view.Items);
-                Assert.Equal(("cloro", "chatgpt", "US", "zh-CN", true, AnswerMode.Fast, MonitoringFrequency.Daily),
-                    (only.Provider, only.Engine, only.Country, only.Locale, only.Enabled, only.AnswerMode, only.Frequency));
+                var expected = PromptMonitoringDefaults.Targets(await management.GetTargetCatalogAsync(default, tenant), "zh-CN");
+                Assert.Contains(expected, t => t.Engine == "chatgpt");
+                Assert.DoesNotContain(expected, t => t.Provider != "cloro");
+                Assert.Equal(expected.Select(t => (string?)ManagementStore.NormalizeTarget(t).Key).Order(StringComparer.Ordinal), EnabledMonitoringKeys(view));
+                Assert.All(view.Items, item => Assert.Equal(("cloro", "US", "zh-CN", true, AnswerMode.Fast, MonitoringFrequency.Daily),
+                    (item.Provider, item.Country, item.Locale, item.Enabled, item.AnswerMode, item.Frequency)));
             }
             Assert.False((await store.GetSiteTargetsAsync(withDefault, individual)).FollowsTeamDefault);
             Assert.True((await store.GetSiteTargetsAsync(baselineTenant, baseline)).FollowsTeamDefault);

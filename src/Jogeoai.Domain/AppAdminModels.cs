@@ -293,6 +293,7 @@ public sealed record AppTaskAttemptsView(Guid TaskId, string PlatformCode, strin
 /// <param name="FailureCode">设备上报的失败码；没有上报失败时为空。</param>
 /// <param name="FailedAt">收到失败上报的时间；没有上报失败时为空。</param>
 /// <param name="Accepted">这次尝试提交的结果是否就是被接受的正式回答；一个任务最多一次为 true。</param>
+/// <param name="FailureDetail">设备随失败上报的细因（迁移 079 之后的受限取值，例如 required_view_missing、citation_list_partial）；没有时为空。</param>
 public sealed record AppTaskAttemptView(int LeaseVersion, string NodeId, string DeviceId, Guid BindingId, string PlatformCode, string? AccountLabel,
     DateTimeOffset LeasedAt, DateTimeOffset LeaseUntil, string? SendState, DateTimeOffset? SentAt, string? FailureCode, DateTimeOffset? FailedAt,
-    bool Accepted);
+    bool Accepted, string? FailureDetail = null);

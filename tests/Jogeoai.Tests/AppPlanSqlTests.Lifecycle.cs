@@ -55,7 +55,7 @@ public sealed partial class AppPlanSqlTests
             var plans = await PlansAsync(cs, site);
             Assert.Equal(new[] { NightName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
             var main = plans[MainName];
-            Assert.Equal((1, true, "daily", "09:01", PlanZone), (main.Version, main.Enabled, main.Cadence, main.LocalTime, main.TimeZone));
+            Assert.Equal((1, true, "daily", "12:01", PlanZone), (main.Version, main.Enabled, main.Cadence, main.LocalTime, main.TimeZone));
             var expectedJson = Snapshot(prompts, [ChatGptTarget, GeminiTarget], new CollectionPromptTargets(prompts[2], [ChatGptKey]));
             var expected = JsonSerializer.Deserialize<CollectionScheduleSelection>(expectedJson, Web)!;
             AssertSameJson(expectedJson, main.Snapshot);
@@ -116,11 +116,18 @@ public sealed partial class AppPlanSqlTests
         Assert.Equal(["app_collector:doubao", "cloro:chatgpt"], await EnabledTargetsAsync(cs, mixed));
 
         // The brand whose only stored targets are App rows reads as a brand without targets, exactly as before this task:
-        // the first start writes the ChatGPT baseline and creates the main plan. No App plan.
+        // the first start writes the baseline — every available model of the closed tenant's catalog, i.e. the Cloro models
+        // (the rig marks them available; never an App row for a closed tenant) — and creates the main plan. No App plan.
         var baseline = await closed.Service.EnsureAsync(tenant, appOnly);
         Assert.Equal((MainName, null), (baseline.Schedule!.Name, baseline.AppSchedule));
         Assert.Equal(MainName, Assert.Single(await PlansAsync(cs, appOnly)).Key);
-        Assert.Equal(["app_collector:doubao", "app_collector:kimi", "cloro:chatgpt"], await EnabledTargetsAsync(cs, appOnly));
+        var catalog = System.Reflection.DispatchProxy.Create<IManagementStore, AvailableCatalogProxy>();
+        ((AvailableCatalogProxy)(object)catalog).Inner = closed.Store;
+        var defaults = PromptMonitoringDefaults.Targets(await catalog.GetTargetCatalogAsync(default, tenant), "en-GB");
+        Assert.Contains(defaults, target => target.Engine == "chatgpt");
+        Assert.All(defaults, target => Assert.Equal("cloro", target.Provider));
+        Assert.Equal(new[] { "app_collector:doubao", "app_collector:kimi" }.Concat(defaults.Select(target => $"{target.Provider}:{target.Engine}"))
+            .Order(StringComparer.Ordinal), await EnabledTargetsAsync(cs, appOnly));
         // The estimate of an App-only draft is refused for the closed tenant, as before.
         var refused = await Assert.ThrowsAsync<CollectorStoreException>(() => closed.Service.EstimateTargetsAsync(tenant, appOnly,
             new MonitoringTargetsEstimateRequest([App("doubao")])));
@@ -220,7 +227,7 @@ public sealed partial class AppPlanSqlTests
         // The name is reserved: no plan can be created with it or renamed to it.
         var selection = new CollectionScheduleSelection(prompts, [ChatGptTarget]);
         Assert.Equal(("INVALID_SCHEDULE_NAME", 400), Code(await Assert.ThrowsAsync<CollectorStoreException>(() => rig.Schedules.CreateAsync(
-            new CreateCollectionScheduleCommand(rig.Tenant, site, AppName, "daily", null, "09:11", PlanZone, selection)))));
+            new CreateCollectionScheduleCommand(rig.Tenant, site, AppName, "daily", null, "12:01", PlanZone, selection)))));
         Assert.Equal(row, Assert.Single(await PlansAsync(cs, site)).Value);
 
         // Pause through the existing endpoint's store call.
@@ -293,7 +300,7 @@ public sealed partial class AppPlanSqlTests
         var started = await rig.Service.EnsureAsync(rig.Tenant, site);
         var plans = await PlansAsync(cs, site);
         Assert.Equal(new[] { AppName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
-        Assert.Equal((1, true, "09:01"), (plans[MainName].Version, plans[MainName].Enabled, plans[MainName].LocalTime));
+        Assert.Equal((1, true, "12:01"), (plans[MainName].Version, plans[MainName].Enabled, plans[MainName].LocalTime));
         AssertSameJson(Snapshot(prompts, [ChatGptTarget]), plans[MainName].Snapshot);
         Assert.Equal(appRow, plans[AppName]);
         Assert.Equal((plans[MainName].Id, app.Id, 2), (started.Schedule!.Id, started.AppSchedule!.Id, started.Run!.TotalChecks));
@@ -309,9 +316,9 @@ public sealed partial class AppPlanSqlTests
         Assert.Empty(plans[MainName].Selection.Targets);
         await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor = '2000-01-03' WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';",
             ("@site", site.ToString()));
-        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 01:11:00' WHERE id = UUID_TO_BIN(@id);", ("@id", app.Id.ToString()));
-        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 3, 1, 12, 0, TimeSpan.Zero), 1));
-        var slot = await SlotAsync(cs, app.Id, "20000103T0911");
+        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 04:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", app.Id.ToString()));
+        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 3, 4, 2, 0, TimeSpan.Zero), 1));
+        var slot = await SlotAsync(cs, app.Id, "20000103T1201");
         Assert.Equal(("pending", null), (slot.Status, slot.SkipCode));
         AssertSameJson(Snapshot(prompts, [AppTarget("doubao")]), slot.Snapshot);
         await ParkSlotsAsync(cs, site);

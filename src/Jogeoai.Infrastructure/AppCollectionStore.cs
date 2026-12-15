@@ -8,14 +8,19 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 采集渠道的周期 Run（design 4.2 / 4.3）：按 App 计划的时隙（09:11，2次/天 另有 21:11）展开「提问 × 按频率到期的 App 目标」，
+/// App 采集渠道的周期 Run（design 4.2 / 4.3）：按 App 计划的时隙（12:01，2次/天 另有 21:11）展开「提问 × 按频率到期的 App 目标」，
 /// 每个检测配一条 consumer_app 采集任务；
 /// 截止时把未成功的检测置为未采集；提问的人工排除；App Run 的读取。
 /// 这里不领取任务、不接收结果（见 <see cref="AppCollectorPoolStore"/>）；创建周期 Run 时不写任何积分记录，
 /// 检测记为未采集时释放它在领取时预留的积分。不创建 provider_tasks，所以 API Worker 不会处理这些检测。
 /// </summary>
 /// <param name="database">业务数据库。</param>
-public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCollectionStore
+/// <param name="appChannel">
+/// App 渠道的开放范围与候选等待开关（AppChannel:CandidateWait:Enabled）：开启时截止处理先为仍没有阻塞原因的任务补齐原因
+/// （等待模式下不再有空领取替它们写下原因）。不提供时与之前相同。
+/// </param>
+public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft.Extensions.Options.IOptions<AppChannelOptions>? appChannel = null)
+    : IAppCollectionStore
 {
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -26,9 +31,11 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     /// The due App slot being processed: its plan, its local slot key and the selection frozen at materialization.
     /// <see cref="RequeueCancelled"/> is the backfill marker of the slot snapshot (<c>$.backfill.requeueCancelled</c>, written by
     /// <see cref="AppMonitoringPlan.InsertBackfillSlotAsync"/>); false for every other slot.
+    /// <see cref="SiblingCredits"/> is the estimated credits of the main plan's slot of the same 12:01 round that has not run yet
+    /// (12-14-monitoring-round-1201): the regular morning slot only runs when the balance covers both channels. 0 otherwise.
     /// </summary>
     internal sealed record CycleSlot(Guid TenantId, Guid SiteId, Guid ScheduleId, string LocalSlotKey, string TimeZone,
-        CollectionScheduleSelection Selection, bool RequeueCancelled = false);
+        CollectionScheduleSelection Selection, bool RequeueCancelled = false, decimal SiblingCredits = 0);
 
     /// <summary>How the slot ends: completed with <see cref="RunId"/>, or skipped with a code and a message.</summary>
     internal sealed record CycleOutcome(Guid? RunId, string? SkipCode, string? SkipMessage, SlotRemovalCounts Removed = default);
@@ -52,9 +59,14 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     /// Each check's answer mode is its platform target's current mode (fast, or deep when the target has deep thinking
     /// switched on) and each task's required mode follows <see cref="AppAnswerModeControl.RequiredMode"/>; both are read
     /// live here, like the frequency, and never rewritten on tasks that already exist.</item>
+    /// <item>Regular slots (12:01 and 21:11, 12-14-monitoring-round-1201) reserve the whole cycle when the slot runs: the
+    /// tenant's account is locked, a balance below the cycle's price plus <see cref="CycleSlot.SiblingCredits"/> skips the slot
+    /// as CREDIT_INSUFFICIENT (nothing written), otherwise one reservation, one held credit item per check and one reserve
+    /// ledger entry are written with the run (<see cref="AppCreditReservations.ReserveRunAsync"/>), so a lease finds the item
+    /// held and reserves nothing. Instant and backfill slots reserve nothing here: their checks still reserve on first lease.</item>
     /// </list>
-    /// No provider task, no credit reservation, no credit item and no ledger entry is written. The excluded prompts and
-    /// their reasons are stored in the run's <c>selection_snapshot</c> under <c>$.app</c>.
+    /// No provider task is written. The excluded prompts and their reasons are stored in the run's <c>selection_snapshot</c>
+    /// under <c>$.app</c>.
     /// </summary>
     internal static async Task<CycleOutcome> CreateCycleRunAsync(MySqlConnection c, MySqlTransaction t, CycleSlot slot,
         bool open, bool active, CancellationToken ct)
@@ -69,33 +81,22 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
         if (!active) return Skip(AppMonitoringPlan.MainPausedCode);
         await AppChannelSchema.RequireAsync(c, t, ct);
 
-        var selection = slot.Selection;
-        var zone = CollectionScheduleCalendar.ParseTimeZone(slot.TimeZone);
-        // Every platform's cycle ends at its next due App slot under its target's frequency (11-30-monitoring-unified-frequency):
-        // a regular slot's cycle runs to the platform's next regular slot (weekly: slot + 7 days, as before); an instant slot
-        // (design: 11-27-app-first-cycle-now) covers each platform up to its next regular slot on a later date, so the rhythm of
-        // its anchor continues unchanged. Read live, like the instant path always did; a platform whose target is no longer
-        // enabled reads as weekly without an anchor (slot + 7 days).
-        var instant = AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
-        var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct);
-        // A backfill slot's tasks end with the current cycle (the platform's next due slot), never past a regular slot later the
-        // same day; its coverage bound stays the instant slot's, so a pair still queued by an earlier instant slot is not queued twice.
-        var deadlineOf = DeadlineFunc(slot.LocalSlotKey, zone, cadences, slot.RequeueCancelled);
+        var cycle = await PlanCycleAsync(c, t, slot, true, ct);
+        if (cycle.Skip is { } skipped) return skipped;
+        var (selection, instant, deadlineOf, plan, pairs) = (slot.Selection, cycle.Instant, cycle.DeadlineOf, cycle.Plan!, cycle.Pairs);
         DateTimeOffset DeadlineOf(string engine) => deadlineOf(engine);
-        // A backfill slot also queues pairs whose check in this cycle was written off as not collected (its credit is released).
-        var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct,
-            CoverBoundFunc(slot.LocalSlotKey, zone, cadences), slot.RequeueCancelled);
-        if (plan.Skip is { } skipped) return skipped;
-        var (targets, pairs, creationOrder, excluded, unavailable, brand) =
-            (plan.Targets, plan.Pairs, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Brand!);
+        var (targets, creationOrder, excluded, unavailable, brand) =
+            (plan.Targets, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Brand!);
+        // The mode of each platform's target and the platform switches as they are now (design 2.4): with every switch off
+        // and no deep target this is "fast, no required mode", exactly what was written before migration 075.
+        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        // Regular slot: the whole cycle is reserved now. The balance is checked under the account lock before anything is written.
+        var upfront = ReservesUpfront(slot);
+        var price = CyclePrice(pairs, targets, modes);
+        if (upfront && await AppCreditReservations.LockAvailableAsync(c, t, slot.TenantId, ct) is var available
+            && available < price + slot.SiblingCredits)
+            return new(null, CreditInsufficientCode, CreditInsufficientMessage(price, slot.SiblingCredits, available));
         var now = DateTime.UtcNow;
-        // An instant slot expanded late (the Worker was down) never queues tasks that are already past their deadline: the
-        // platform's regular slot, due by then, collects those pairs.
-        if (instant)
-        {
-            pairs = pairs.Where(pair => DeadlineOf(targets[pair.TargetIndex].Engine) > now).ToArray();
-            if (pairs.Length == 0) return Skip(AutomaticMonitoringSelection.AlreadyCollectedCode);
-        }
         var deadline = pairs.Select(pair => DeadlineOf(targets[pair.TargetIndex].Engine)).Max();
         var configVersion = int.Parse(brand[0], CultureInfo.InvariantCulture);
         var ranks = AppCycleRules.FairRanks(creationOrder, pairs.Select(pair => (pair.PromptId, targets[pair.TargetIndex].Engine)).ToArray());
@@ -128,10 +129,8 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
             audit = node.ToJsonString(Web);
         }
         var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
-        // The mode of each platform's target and the platform switches as they are now (design 2.4): with every switch off
-        // and no deep target this is "fast, no required mode", exactly what was written before migration 075.
-        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
         var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, modes, ct);
+        if (upfront) await AppCreditReservations.ReserveRunAsync(c, t, slot.TenantId, runId, price, ct);
         var removed = new SlotRemovalCounts(selection.Targets.Count - pairs.Select(p => p.TargetKey).Distinct().Count(),
             selection.PromptIds.Count - pairs.Select(p => p.PromptId).Distinct().Count(), MonitoringMatrix.CountChecks(selection) - pairs.Length);
         return removed == default ? new(runId, null, null)
@@ -139,6 +138,85 @@ public sealed partial class AppCollectionStore(MySqlDatabase database) : IAppCol
     }
 
     private sealed record AppRunWrite(string Tenant, string Site, string Key, string RequestedBy, DateTime CreatedAt, string Audit);
+
+    /// <summary>Skip code of a regular App slot whose round the balance does not cover (same code as the API slots).</summary>
+    internal const string CreditInsufficientCode = "CREDIT_INSUFFICIENT";
+
+    /// <summary>
+    /// The planned pairs of one App slot (<see cref="PlanCycleAsync"/>): either <see cref="Skip"/>, or the plan with the pairs left
+    /// after an instant slot's late-deadline filter.
+    /// </summary>
+    private sealed record CyclePlan(CycleOutcome? Skip, bool Instant, Func<string, DateTimeOffset> DeadlineOf, PairPlan? Plan,
+        MonitoringCheckPair[] Pairs);
+
+    // Shared by the cycle run and by its round credit estimate (CycleCreditsAsync), so both see the same pairs.
+    private static async Task<CyclePlan> PlanCycleAsync(MySqlConnection c, MySqlTransaction t, CycleSlot slot, bool lockRows,
+        CancellationToken ct)
+    {
+        var zone = CollectionScheduleCalendar.ParseTimeZone(slot.TimeZone);
+        // Every platform's cycle ends at its next due App slot under its target's frequency (11-30-monitoring-unified-frequency):
+        // a regular slot's cycle runs to the platform's next regular slot (weekly: slot + 7 days, as before); an instant slot
+        // (design: 11-27-app-first-cycle-now) covers each platform up to its next regular slot on a later date, so the rhythm of
+        // its anchor continues unchanged. Read live, like the instant path always did; a platform whose target is no longer
+        // enabled reads as weekly without an anchor (slot + 7 days).
+        var instant = AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
+        var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        // A backfill slot's tasks end with the current cycle (the platform's next due slot), never past a regular slot later the
+        // same day; its coverage bound stays the instant slot's, so a pair still queued by an earlier instant slot is not queued twice.
+        var deadlineOf = DeadlineFunc(slot.LocalSlotKey, zone, cadences, slot.RequeueCancelled);
+        // A backfill slot also queues pairs whose check in this cycle was written off as not collected (its credit is released).
+        var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, slot.Selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct,
+            CoverBoundFunc(slot.LocalSlotKey, zone, cadences), slot.RequeueCancelled, lockRows);
+        if (plan.Skip is { } skipped) return new(skipped, instant, deadlineOf, null, []);
+        var pairs = plan.Pairs;
+        // An instant slot expanded late (the Worker was down) never queues tasks that are already past their deadline: the
+        // platform's regular slot, due by then, collects those pairs.
+        if (instant)
+        {
+            var now = DateTime.UtcNow;
+            pairs = pairs.Where(pair => deadlineOf(plan.Targets[pair.TargetIndex].Engine) > now).ToArray();
+            if (pairs.Length == 0) return new(Skip(AutomaticMonitoringSelection.AlreadyCollectedCode), instant, deadlineOf, null, []);
+        }
+        return new(null, instant, deadlineOf, plan, pairs);
+    }
+
+    /// <summary>
+    /// Whether a slot's cycle is reserved as a whole when the slot runs (12-14-monitoring-round-1201): the regular App slots
+    /// (12:01, 21:11 and legacy 09:11 keys). Instant and backfill slots keep reserving per check on first lease.
+    /// </summary>
+    internal static bool ReservesUpfront(CycleSlot slot) => !slot.RequeueCancelled && !AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
+
+    // Each check's own price (fast 10, deep 15), the same one the lease reservation would take (AppCreditReservations.ReserveAsync).
+    private static decimal CyclePrice(IReadOnlyList<MonitoringCheckPair> pairs, IReadOnlyList<CloroVisibilityTarget> targets,
+        AppAnswerModeControl.TaskModes modes)
+        => pairs.Sum(pair => AppChannelPricing.UnitPrice(modes.CheckMode(targets[pair.TargetIndex].Engine)));
+
+    /// <summary>
+    /// The credits the cycle of a pending regular App slot would reserve if it ran now (12-14-monitoring-round-1201): the main plan's
+    /// slot of the same 12:01 round uses it to check that the balance covers both channels. Same planning as
+    /// <see cref="CreateCycleRunAsync"/> but with plain reads (no row lock) and nothing written. 0 when the slot would be skipped,
+    /// when its run already exists (already reserved) or when it is not a regular slot.
+    /// </summary>
+    internal static async Task<decimal> CycleCreditsAsync(MySqlConnection c, MySqlTransaction t, CycleSlot slot, CancellationToken ct)
+    {
+        if (!ReservesUpfront(slot) || !await AppChannelSchema.IsMigratedAsync(c, t, ct)) return 0;
+        var existing = await QuerySingleAsync(c, t,
+            "SELECT 1 FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key = @key;",
+            ct, ("@tenant", slot.TenantId.ToString()), ("@key", CycleRunKey(slot.ScheduleId, slot.LocalSlotKey)));
+        if (existing is not null) return 0;
+        var cycle = await PlanCycleAsync(c, t, slot, false, ct);
+        if (cycle.Skip is not null) return 0;
+        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        return CyclePrice(cycle.Pairs, cycle.Plan!.Targets, modes);
+    }
+
+    /// <summary>The message of a regular App slot skipped as <see cref="CreditInsufficientCode"/>.</summary>
+    internal static string CreditInsufficientMessage(decimal own, decimal sibling, decimal available)
+        => sibling > 0
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"本轮（每日监控 + App）预计需要 {own + sibling:0.###} 积分（App {own:0.###}、每日监控 {sibling:0.###}），当前可用 {available:0.###} 积分，两个渠道本轮都不执行，也未预留积分。")
+            : string.Create(CultureInfo.InvariantCulture,
+                $"App 本轮预计需要 {own:0.###} 积分，当前可用 {available:0.###} 积分，本时隙未提交，也未预留积分。");
 
     // Both scheduled and free checks must write the same snapshots, targets and collector task fields. This is the only place
     // that inserts App checks and consumer_app collector tasks (regular, evening, instant and backfill slots, and the free

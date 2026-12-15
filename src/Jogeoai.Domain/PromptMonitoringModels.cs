@@ -36,10 +36,10 @@ public sealed record InstantCollectionView(InstantCollectionStatus Status, Guid?
 
 /// <summary>所选问题的每日监控状态；任务状态由真实采集运行提供。</summary>
 /// <param name="PromptIds">每日监控计划（Schedule）覆盖的问题标识；没有每日监控计划时为空列表。</param>
-/// <param name="Schedule">每日监控计划（API 渠道的 09:01 主计划）；尚未启动、或品牌只启用了 App 目标时为空。</param>
+/// <param name="Schedule">每日监控计划（API 渠道的 12:01 主计划）；尚未启动、或品牌只启用了 App 目标时为空。</param>
 /// <param name="Run">当前正在执行或最近结束的监控运行（只含 API 渠道的运行）。</param>
 /// <param name="Billing">当前轮次的服务端费用估算与结算摘要（只含 API 渠道的每日监控，不含 App 检测）。</param>
-/// <param name="AppSchedule">App 渠道的采集计划（每天 09:11 检查按各自采集频率到期的 App 目标；1天2次 的目标另由系统维护的 App 晚间计划在 21:11 采集，
+/// <param name="AppSchedule">App 渠道的采集计划（每天 12:01 检查按各自采集频率到期的 App 目标；1天2次 的目标另由系统维护的 App 晚间计划在 21:11 采集，
 /// 不在这里返回）；品牌没有 App 采集计划、
 /// 或团队未开放 App 渠道时为空。只启用了 App 目标的品牌 Schedule 为空而本字段有值，表示监控已开启。
 /// 暂停与恢复：品牌有 Schedule 时操作 Schedule，App 计划随之暂停或恢复；只有 AppSchedule 时操作 AppSchedule。</param>
@@ -119,7 +119,7 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（每2天1次按 3.5、每3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
 /// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价；草稿含开启深度思考的 App 单元格时，这些单元格的检测按每次 15 积分计
 /// （见 Channels 中 App 的 weeklyCredits）。</param>
-/// <param name="NextSlotChecks">下一轮时隙（凌晨 00:05 与早上 09:01 中较近者，品牌时区）按采集频率过滤后的实际检测次数。</param>
+/// <param name="NextSlotChecks">下一轮时隙（凌晨 00:05 与中午 12:01 中较近者，品牌时区）按采集频率过滤后的实际检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
 /// <param name="Cells">已启用且可参与每日监控的单元格明细，按目标键排序。</param>
 /// <param name="Balance">团队当前可用积分。</param>
@@ -130,7 +130,7 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// <param name="UnitPrice">每次检测的基础积分单价（10）；App 开启深度思考的检测每次另加 5，不体现在这个字段。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="NextSlotAt">下一轮时隙的 UTC 时间。</param>
-/// <param name="NextSlotKind">下一轮时隙种类：main（09:01）或 night（00:05，仅在存在 2次/天 单元格时参与比较）。</param>
+/// <param name="NextSlotKind">下一轮时隙种类：main（12:01）或 night（00:05，仅在存在 2次/天 单元格时参与比较）。</param>
 /// <param name="Channels">渠道分项（API 与 App）。只在草稿含已启用的 App 单元格时出现，此时顶层 WeeklyChecks / WeeklyCredits 是 API 与 App
 /// 可执行部分之和，Cells 在 API 单元格之后按目录顺序列出 App 单元格；NextSlot*、Shortfall、Blockers 仍只指 API 的每日监控。
 /// 没有 App 单元格时不出现，响应与引入 App 渠道之前完全相同。</param>
@@ -163,17 +163,26 @@ public static class PromptMonitoringIdentity
     /// <summary>保留给自动监控凌晨轮（只包含 2次/天 的单元格）的计划名称。</summary>
     public const string NightScheduleName = "jogeoai:auto-prompt-monitoring:night:v1";
 
-    /// <summary>主计划的本地时刻（品牌时区，HH:mm）。</summary>
-    public const string MainLocalTime = "09:01";
+    /// <summary>
+    /// 主计划的本地时刻（品牌时区，HH:mm）。迁移 080 起由 09:01 改为 12:01，与 App 计划（<see cref="AppLocalTime"/>）同时开始，
+    /// 两个渠道这一轮的积分合并判断（不够时两边都不执行）。
+    /// </summary>
+    public const string MainLocalTime = "12:01";
 
     /// <summary>凌晨计划的本地时刻（品牌时区，HH:mm）；同一本地日期内先于主计划执行。</summary>
     public const string NightLocalTime = "00:05";
 
-    /// <summary>保留给 App 渠道计划（只包含 App 目标，每天 09:11 一个时隙，目标按各自频率到期）的计划名称。</summary>
+    /// <summary>保留给 App 渠道计划（只包含 App 目标，每天 12:01 一个时隙，目标按各自频率到期）的计划名称。</summary>
     public const string AppScheduleName = "jogeoai:auto-prompt-monitoring:app:v1";
 
-    /// <summary>App 计划的本地时刻（主计划时区，HH:mm）；排在主计划之后，使当天的 API 监控先完成预留。</summary>
-    public const string AppLocalTime = "09:11";
+    /// <summary>
+    /// App 计划的本地时刻（主计划时区，HH:mm）。迁移 080 起由 09:11 改为 12:01，与主计划同时开始：两个渠道不再靠先后保护积分，
+    /// 改为在时隙执行时合并判断这一轮的积分，App 常规时隙也一次性预留整轮积分。
+    /// </summary>
+    public const string AppLocalTime = "12:01";
+
+    /// <summary>迁移 080 之前 App 计划的本地时刻；不再产生时隙，只用于识别历史 <c>T0911</c> 时隙键（<see cref="AppCycleRules.RegularSlotSuffixes"/>）。</summary>
+    public const string LegacyAppLocalTime = "09:11";
 
     /// <summary>
     /// 保留给 App 渠道晚间计划（只包含 2次/天 的 App 目标）的计划名称。只在品牌有启用的 2次/天 App 目标时存在并启用，
@@ -181,11 +190,11 @@ public static class PromptMonitoringIdentity
     /// </summary>
     public const string AppEveningScheduleName = "jogeoai:auto-prompt-monitoring:app-evening:v1";
 
-    /// <summary>App 晚间计划的本地时刻（HH:mm）：与 09:11 相隔 12 小时，使 2次/天 的两个周期等长。</summary>
+    /// <summary>App 晚间计划的本地时刻（HH:mm）。原与 09:11 相隔 12 小时；迁移 080 把早间时刻改为 12:01 后未调整，2次/天 的两个周期不再等长。</summary>
     public const string AppEveningLocalTime = "21:11";
 
     /// <summary>
-    /// 是否为 App 渠道的计划（09:11）。App 计划有自己的时隙处理路径：<see cref="SlotKind"/> 对它返回 null，
+    /// 是否为 App 渠道的计划（12:01）。App 计划有自己的时隙处理路径：<see cref="SlotKind"/> 对它返回 null，
     /// <see cref="IsAutomaticSchedule"/> 对它返回 false，主计划与凌晨计划的任何分支都不会把它当作自己的时隙。
     /// </summary>
     /// <param name="scheduleName">计划名称。</param>
@@ -207,7 +216,7 @@ public static class PromptMonitoringIdentity
         _ => null,
     };
 
-    /// <summary>自动监控计划（09:01 主计划或 00:05 凌晨计划）对应的时隙种类；其他计划（包括 App 计划与 App 晚间计划，见 <see cref="AppSlotKind"/>）返回 null。</summary>
+    /// <summary>自动监控计划（12:01 主计划或 00:05 凌晨计划）对应的时隙种类；其他计划（包括 App 计划与 App 晚间计划，见 <see cref="AppSlotKind"/>）返回 null。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static MonitoringSlotKind? SlotKind(string? scheduleName) => scheduleName switch
     {
@@ -302,16 +311,38 @@ public static class PromptMonitoringIdentity
     }
 }
 
-/// <summary>首次自动监控的默认目标来自服务目录，而非品牌所在地区。</summary>
+/// <summary>
+/// 首次自动监控的默认目标（系统基线）：租户目录中全部可用的 App 国内平台与 Cloro 模型，地区来自服务目录而非品牌所在地区。
+/// 与团队默认配置在 baseline 来源下的单元格（<see cref="TeamMonitoringRules.BaselineCells"/>）是同一规则。
+/// </summary>
 public static class PromptMonitoringDefaults
 {
-    /// <summary>保留提问语言，使用目录明确支持的采集地区，避免向 ChatGPT 发送不支持的 CN。</summary>
-    public static SiteTargetWrite Target(IReadOnlyList<CollectionTargetView> catalog, string locale)
+    /// <summary>
+    /// 按租户目录生成默认目标：<see cref="TeamMonitoringRules.BaselineCells"/> 选出的每个单元格写成站点目标。
+    /// Cloro 行使用目录明确支持的采集地区（避免向 ChatGPT 等发送不支持的 CN）并保留提问语言，Provider 默认模式、1次/天，安卓行带设备；
+    /// App 行固定为 CN / zh-CN / app、快速回答、1次/天。永不包含国内 API Provider 与国内网页采集行。
+    /// 没有任何可用行时抛出 503 MONITORING_PROVIDER_UNAVAILABLE。
+    /// </summary>
+    /// <param name="catalog">租户的 Provider 目标目录（已按套餐、全系统模型开关与渠道开关剔除；只有已开放 App 渠道的租户含 App 行）。</param>
+    /// <param name="locale">品牌的提问语言（Cloro 行使用）。</param>
+    public static IReadOnlyList<SiteTargetWrite> Targets(IReadOnlyList<CollectionTargetView> catalog, string locale)
     {
-        var target = catalog.FirstOrDefault(t => t.Provider == "cloro" && t.Engine == "chatgpt"
-            && t.Enabled && t.Availability == "available");
-        if (target is null)
+        var cells = TeamMonitoringRules.BaselineCells(catalog);
+        if (cells.Count == 0)
             throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务尚未配置或不可用，请联系管理员。", 503);
-        return new SiteTargetWrite(target.Provider, target.Engine, target.CaptureMode, target.Country, locale);
+        return cells.Select(cell => Write(cell, catalog, locale)).ToArray();
+    }
+
+    private static SiteTargetWrite Write(TeamMonitoringCellWrite cell, IReadOnlyList<CollectionTargetView> catalog, string locale)
+    {
+        // The App surface is fixed; it never takes the brand's region or locale.
+        if (MonitoringProviders.IsApp(cell.Provider))
+            return new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode, AppChannelDefinition.Country,
+                AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency);
+        // Every cell comes from a catalog row of the same provider, engine and device.
+        var row = catalog.First(t => t.Provider == cell.Provider && t.Engine == cell.Engine
+            && CloroDeviceRules.IsAndroid(t.Device) == CloroDeviceRules.IsAndroid(cell.Device));
+        return new SiteTargetWrite(row.Provider, row.Engine, row.CaptureMode, row.Country, locale, true, cell.AnswerMode, cell.Frequency, cell.Device);
     }
 }
+

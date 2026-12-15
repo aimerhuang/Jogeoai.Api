@@ -288,11 +288,16 @@ public sealed class AppPlanTests
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Jogeoai.slnx"))) directory = directory.Parent;
         const string configure = "builder.Services.Configure<AppChannelOptions>(options =>";
         const string bind = "options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? []";
+        // AppChannel:OpenToAllTenants is parsed (invalid values stop the process) and bound the same way in both processes.
+        const string parseAll = "AppChannelOptions.ParseOpenToAllTenants(builder.Configuration[AppChannelOptions.OpenToAllTenantsKey])";
+        const string bindAll = "options.OpenToAllTenants = appOpenToAllTenants;";
         foreach (var project in new[] { "Jogeoai.Api", "Jogeoai.Worker" })
         {
             var program = File.ReadAllText(Path.Combine(directory!.FullName, "src", project, "Program.cs"));
             Assert.Contains(configure, program, StringComparison.Ordinal);
             Assert.Contains(bind, program, StringComparison.Ordinal);
+            Assert.Contains(parseAll, program, StringComparison.Ordinal);
+            Assert.Contains(bindAll, program, StringComparison.Ordinal);
         }
         // In the Worker the stores that read it come from the container (no manual construction), so they receive the options.
         var worker = File.ReadAllText(Path.Combine(directory!.FullName, "src", "Jogeoai.Worker", "Program.cs"));

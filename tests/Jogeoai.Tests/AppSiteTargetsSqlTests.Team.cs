@@ -57,7 +57,7 @@ public sealed partial class AppSiteTargetsSqlTests
     });
 
     // 3.6: App cells are validated, stored, handed to following brands on the fixed surface and read back; the 20-cell limit
-    // counts API cells only. A team without a saved default keeps the historical baseline.
+    // counts API cells only. A team without a saved default gets the catalog baseline (here: the available App platforms).
     [AppChannelMySqlFact]
     public Task TeamDefaultWithAppCellsSyncsFollowingBrandsOnTheFixedAppSurface() => IsolatedAsync(async (cs, seedTenant) =>
     {
@@ -68,10 +68,13 @@ public sealed partial class AppSiteTargetsSqlTests
         var store = OpenStore(cs, tenant);
         var enablingDay = Day(Today());
 
-        // Before any save: the virtual baseline, without App cells; first monitoring of this brand is not materialized.
+        // Before any save: the virtual baseline — every available App platform (Cloro has no usable key in the isolated database),
+        // fast, daily — and first monitoring of this brand materializes exactly those cells on the fixed App surface.
         var initial = await store.GetTeamMonitoringConfigAsync(tenant);
-        Assert.Equal((0u, "cloro|chatgpt|fast|daily"), (initial.ConfigVersion, string.Join(";", initial.Cells.Select(Cell))));
-        Assert.Null(await store.MaterializeTeamDefaultAsync(tenant, follower));
+        Assert.Equal((0u, string.Join(";", AvailableApps.Select(a => $"app_collector|{a.Engine}|fast|daily"))),
+            (initial.ConfigVersion, string.Join(";", initial.Cells.Select(Cell))));
+        Assert.Equal(AvailableApps.Select(a => a with { Frequency = MonitoringFrequency.Daily, AnswerMode = AnswerMode.Fast }),
+            (await store.MaterializeTeamDefaultAsync(tenant, follower))!);
 
         // Every API cell of the registry (16) plus six App cells: more than 20 cells in total, accepted.
         var api = AnswerProviderDefinition.All.SelectMany(d => d.Engines.SelectMany(e => d.SupportedAnswerModes.Select(m => new TeamMonitoringCellWrite(d.Provider, e, m)))).ToArray();
@@ -138,10 +141,11 @@ public sealed partial class AppSiteTargetsSqlTests
         }
         Assert.Equal(2u, (await store.GetTeamMonitoringConfigAsync(tenant)).ConfigVersion);
 
-        // Another team that never saved a default is still on the baseline, and nothing is materialized for its brands.
+        // Another team that never saved a default is still on the baseline. The App channel is not open for it and Cloro has no
+        // usable key here, so its baseline is empty and nothing is materialized for its brands.
         var other = await seedTenant();
         var baseline = await SeedBrandAsync(cs, other, "基线", follows: true, locale: "zh-CN", created: "2026-05-05");
-        Assert.Null(await store.MaterializeTeamDefaultAsync(other, baseline));
-        Assert.Equal("cloro|chatgpt|fast|daily", string.Join(";", (await store.GetTeamMonitoringConfigAsync(other)).Cells.Select(Cell)));
+        Assert.Empty((await store.MaterializeTeamDefaultAsync(other, baseline))!);
+        Assert.Empty((await store.GetTeamMonitoringConfigAsync(other)).Cells);
     });
 }

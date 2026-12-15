@@ -24,8 +24,10 @@ public sealed partial class AppCollectorPoolStore
         // answer_mode_unconfirmed: the App could not be put in (or shown to be in) the task's answer mode, so nothing was sent.
         if (AppFailureRules.PreSendOnly(command.FailureCode) && command.Phase != CollectorPhase.PreSend)
             throw new CollectorStoreException("INVALID_FAILURE", $"{AppContractNames.ToStorage(command.FailureCode)} 只能在发题前（pre_send）上报。", 400);
-        return ReportFailureCoreAsync(command, cancellationToken);
+        return PulsedAsync(ReportFailureCoreAsync(command, cancellationToken));
     }
+
+    private async Task<T> PulsedAsync<T>(Task<T> work) => Pulsed(await work);
 
     private Task<AppFailureResult> ReportFailureCoreAsync(AppFailureCommand command, CancellationToken cancellationToken)
         => InTransactionAsync(async (c, t, ct) =>
@@ -79,6 +81,13 @@ public sealed partial class AppCollectorPoolStore
             }
             var code = AppContractNames.ToStorage(command.FailureCode);
             var phase = AppContractNames.ToStorage(command.Phase);
+            // 079: the failure detail and phase are kept on the device attempt; without it the detail is ignored and the two new
+            // codes are recorded as collection_timeout in collector_attempts (its CHECK does not allow them yet).
+            var waitSchema = await AppChannelSchema.HasCollectorWaitAsync(c, t, ct);
+            var policy = await RetryPolicyAsync(c, t, ct);
+            var attemptCode = waitSchema || command.FailureCode is not (AppFailureCode.CitationIncomplete or AppFailureCode.RecordingFailed)
+                ? code
+                : AppContractNames.ToStorage(AppFailureCode.CollectionTimeout);
 
             // Binding: stop (operator stops and stops that need an operator are kept), or cool down until the Beijing day ends.
             var safety = command.FailureCode is AppFailureCode.LoginRequired or AppFailureCode.ChallengeRequired
@@ -113,12 +122,14 @@ public sealed partial class AppCollectorPoolStore
                 if (command.SentAt is { } sent && (await RecordSendAsync(c, t,
                     new AppSentCommand(command.NodeId, binding.Id, task.Id, reportedTask.LeaseVersion, sent), true, ct)).Disposition == "stale")
                     throw new CollectorStoreException("ATTEMPT_NOT_FOUND", "没有对应的设备尝试。", 409);
-                var updated = await ExecuteAsync(c, t, """
+                var updated = await ExecuteAsync(c, t, $"""
                     UPDATE collector_app_device_attempts SET failed_at = UTC_TIMESTAMP(6), failure_code = @code, send_state = @state
+                        {(waitSchema ? ", failure_detail = @detail, failure_phase = @phase" : "")}
                     WHERE task_id = UUID_TO_BIN(@id) AND lease_version = @version AND binding_id = UUID_TO_BIN(@binding)
                       AND failed_at IS NULL AND (@state <> 'not_sent' OR sent_at IS NULL);
                     """, ct, ("@id", task.Id.ToString()), ("@version", reportedTask.LeaseVersion), ("@binding", binding.Id.ToString()),
-                    ("@code", code), ("@state", state));
+                    ("@code", code), ("@state", state), ("@phase", phase),
+                    ("@detail", command.Detail is { } detail ? AppContractNames.ToStorage(detail) : null));
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
                 var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
                     or AppFailureCode.RateLimited;
@@ -144,12 +155,21 @@ public sealed partial class AppCollectorPoolStore
                     SELECT UUID_TO_BIN(@attempt), tenant_id, id, @version, @node, region, 'failed', @code, UUID_TO_BIN(@binding), UTC_TIMESTAMP(6)
                     FROM collector_tasks WHERE id = UUID_TO_BIN(@id);
                     """, ct, ("@attempt", Guid.NewGuid().ToString()), ("@version", reportedTask.LeaseVersion), ("@node", command.NodeId),
-                    ("@code", code), ("@binding", binding.Id.ToString()), ("@id", task.Id.ToString()));
+                    ("@code", attemptCode), ("@binding", binding.Id.ToString()), ("@id", task.Id.ToString()));
+
+                // AppChannel:RetryPolicy (from 079): a pre-send contract_changed counts towards the task's budget and the binding's streak.
+                if (policy.Enabled && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
+                {
+                    await ApplyTaskContractBudgetAsync(c, t, command.NodeId, binding, task, policy, ct);
+                    if (await ApplyBindingContractStreakAsync(c, t, command.NodeId, binding, policy, ct) is { } stoppedFor) next = stoppedFor;
+                    await WarnPlatformContractChangesAsync(c, t, binding.PlatformCode, ct);
+                }
             }
             await InsertEventAsync(c, t, new AppEvent("failure_reported", NodeActor(command.NodeId), command.NodeId, binding.Id, binding.PlatformCode,
                 task?.Id, new
                 {
-                    failureCode = code, phase, leaseVersion = command.Task?.LeaseVersion, fromStopReason = binding.StopReason, toStopReason = reason,
+                    failureCode = code, phase, leaseVersion = command.Task?.LeaseVersion, fromStopReason = binding.StopReason,
+                    toStopReason = next is { } after ? AppContractNames.ToStorage(after) : null,
                     cooldown = cooling, taskDisposition = disposition is { } d ? AppContractNames.ToStorage(d) : null,
                 }), ct);
 
@@ -217,7 +237,7 @@ public sealed partial class AppCollectorPoolStore
     {
         var platform = AppChannelDefinition.TryGetPlatform(platformCode)
             ?? throw new CollectorStoreException("INVALID_PLATFORM", "platformCode 不是 App 渠道的平台。", 400);
-        return InTransactionAsync(async (c, t, ct) =>
+        return PulsedAsync(InTransactionAsync(async (c, t, ct) =>
         {
             if (!(await LockPlatformAsync(c, t, platform.Code, ct)).Paused) return Done(false);
             await ExecuteAsync(c, t, """
@@ -226,6 +246,6 @@ public sealed partial class AppCollectorPoolStore
                 """, ct, ("@platform", platform.Code));
             await InsertEventAsync(c, t, new AppEvent("platform_resumed", Operator(operatorUserId), PlatformCode: platform.Code), ct);
             return Done(true);
-        }, cancellationToken);
+        }, cancellationToken));
     }
 }

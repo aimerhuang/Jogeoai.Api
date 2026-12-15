@@ -35,8 +35,8 @@ public sealed class CollectionCoverageAppSqlTests
         await SeedPromptAsync(cs, site, new string('长', AppPromptRules.MaxLength + 1), 9);
         var plan = await StartAsync(rig, site);
 
-        // Before the first cycle (Monday 2000-01-03 09:11 local): nothing is missing, every pair is not yet scheduled.
-        var before = Assert.Single((await coverage.GetAsync(rig.Tenant, site, At(3, 1, 10), default)).App!.Platforms);
+        // Before the first cycle (Monday 2000-01-03 12:01 local): nothing is missing, every pair is not yet scheduled.
+        var before = Assert.Single((await coverage.GetAsync(rig.Tenant, site, At(3, 4, 0), default)).App!.Platforms);
         Assert.Equal(("doubao", (DateTimeOffset?)null, new CollectionCoverageCounts(4, 0, 0, 0, 0, 4)), (before.Engine, before.CycleStartsAt, before.Counts));
         Assert.Empty(before.Missing);
 
@@ -53,7 +53,7 @@ public sealed class CollectionCoverageAppSqlTests
         var during = await coverage.GetAsync(rig.Tenant, site, At(5), default);
         Assert.Null(during.Api);
         var doubao = Assert.Single(during.App!.Platforms);
-        Assert.Equal((At(3, 1, 11), At(10, 1, 11)), (doubao.CycleStartsAt!.Value, doubao.CycleEndsAt!.Value));
+        Assert.Equal((At(3, 4, 1), At(10, 4, 1)), (doubao.CycleStartsAt!.Value, doubao.CycleEndsAt!.Value));
         Assert.Equal(new CollectionCoverageCounts(5, 1, 2, 1, 1, 0), doubao.Counts);
         var expectedMissing = new[]
         {
@@ -69,7 +69,7 @@ public sealed class CollectionCoverageAppSqlTests
         var next = (await RunSlotAsync(rig, plan, 10)).RunId!.Value;
         Assert.NotEqual(run, next);
         var after = Assert.Single((await coverage.GetAsync(rig.Tenant, site, At(12), default)).App!.Platforms);
-        Assert.Equal((At(10, 1, 11), new CollectionCoverageCounts(5, 0, 5, 0, 0, 0), 1),
+        Assert.Equal((At(10, 4, 1), new CollectionCoverageCounts(5, 0, 5, 0, 0, 0), 1),
             (after.CycleStartsAt!.Value, after.Counts, after.LastCycleNotCollected));
         Assert.Empty(after.Missing);
 

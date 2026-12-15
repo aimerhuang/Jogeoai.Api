@@ -52,7 +52,7 @@ public sealed partial class AppCycleRunSqlTests
     private static async Task<(string Status, string? SkipCode)> NotDueAsync(Rig rig, Guid plan, int day)
     {
         Assert.Null(await MaterializeAsync(rig, plan, day));
-        var slot = await SlotAsync(rig.Cs, plan, $"200001{day:00}T0911");
+        var slot = await SlotAsync(rig.Cs, plan, $"200001{day:00}T1201");
         return (slot.Status, slot.SkipCode);
     }
 
@@ -68,17 +68,17 @@ public sealed partial class AppCycleRunSqlTests
 
         // Monday: both due; doubao ends at Tuesday 09:11, kimi (weekly) at next Monday 09:11 as before.
         var monday = await RunSlotAsync(rig, plan, 3);
-        Assert.Equal(["doubao|2000-01-04 01:11:00", "kimi|2000-01-10 01:11:00"], await DeadlinesAsync(cs, monday.RunId!.Value));
-        Assert.Equal($"schedule:{plan:N}:20000103T0911", await RowAsync(cs,
+        Assert.Equal(["doubao|2000-01-04 04:01:00", "kimi|2000-01-10 04:01:00"], await DeadlinesAsync(cs, monday.RunId!.Value));
+        Assert.Equal($"schedule:{plan:N}:20000103T1201", await RowAsync(cs,
             "SELECT idempotency_key FROM visibility_runs WHERE id = UUID_TO_BIN(@run);", ("@run", monday.RunId.Value.ToString())));
         // The run audit keeps the latest deadline.
-        Assert.Equal(new DateTimeOffset(2000, 1, 10, 1, 11, 0, TimeSpan.Zero), (await RunAuditAsync(cs, monday.RunId.Value)).GetProperty("deadlineAt").GetDateTimeOffset());
+        Assert.Equal(new DateTimeOffset(2000, 1, 10, 4, 1, 0, TimeSpan.Zero), (await RunAuditAsync(cs, monday.RunId.Value)).GetProperty("deadlineAt").GetDateTimeOffset());
 
         // Tuesday and Wednesday: only doubao, each with a one-day cycle (the previous one ended exactly at this slot).
         var tuesday = await RunSlotAsync(rig, plan, 4);
-        Assert.Equal(["doubao|2000-01-05 01:11:00"], await DeadlinesAsync(cs, tuesday.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-05 04:01:00"], await DeadlinesAsync(cs, tuesday.RunId!.Value));
         var wednesday = await RunSlotAsync(rig, plan, 5);
-        Assert.Equal(["doubao|2000-01-06 01:11:00"], await DeadlinesAsync(cs, wednesday.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-06 04:01:00"], await DeadlinesAsync(cs, wednesday.RunId!.Value));
         Assert.Equal(Footprint(3, 4), await FootprintAsync(cs, rig.Tenant));
     });
 
@@ -103,16 +103,16 @@ public sealed partial class AppCycleRunSqlTests
 
         // Monday 09:11: doubao ends at 21:11 the same day, kimi (daily) the next morning.
         var morning = await RunSlotAsync(rig, plan, 3);
-        Assert.Equal(["doubao|2000-01-03 13:11:00", "kimi|2000-01-04 01:11:00"], await DeadlinesAsync(cs, morning.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-03 13:11:00", "kimi|2000-01-04 04:01:00"], await DeadlinesAsync(cs, morning.RunId!.Value));
         // Monday 21:11: only doubao, until Tuesday 09:11; the run belongs to the evening plan.
         var night = await RunEveningSlotAsync(rig, evening.Value.Id, 3);
         Assert.Equal("completed", night.Status);
-        Assert.Equal(["doubao|2000-01-04 01:11:00"], await DeadlinesAsync(cs, night.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-04 04:01:00"], await DeadlinesAsync(cs, night.RunId!.Value));
         Assert.Equal($"schedule:{evening.Value.Id:N}|schedule:{evening.Value.Id:N}:20000103T2111", await RowAsync(cs,
             "SELECT requested_by, idempotency_key FROM visibility_runs WHERE id = UUID_TO_BIN(@run);", ("@run", night.RunId.Value.ToString())));
         // Tuesday 09:11: both again (the evening cycle ended exactly at this slot).
         var tuesday = await RunSlotAsync(rig, plan, 4);
-        Assert.Equal(["doubao|2000-01-04 13:11:00", "kimi|2000-01-05 01:11:00"], await DeadlinesAsync(cs, tuesday.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-04 13:11:00", "kimi|2000-01-05 04:01:00"], await DeadlinesAsync(cs, tuesday.RunId!.Value));
 
         // Lowering doubao to daily disables the evening plan (kept, not deleted); raising it again re-enables it.
         await rig.PutAsync(site, App("doubao", MonitoringFrequency.Daily), App("kimi", MonitoringFrequency.Daily));
@@ -230,13 +230,13 @@ public sealed partial class AppCycleRunSqlTests
         var plan = await StartAsync(rig, site);
 
         var first = await RunSlotAsync(rig, plan, 3);
-        Assert.Equal(["doubao|2000-01-06 01:11:00"], await DeadlinesAsync(cs, first.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-06 04:01:00"], await DeadlinesAsync(cs, first.RunId!.Value));
         foreach (var day in new[] { 4, 5 })
         {
             Assert.Equal(("skipped", AutomaticMonitoringSelection.NotDueCode), await NotDueAsync(rig, plan, day));
         }
         var second = await RunSlotAsync(rig, plan, 6);
-        Assert.Equal(["doubao|2000-01-09 01:11:00"], await DeadlinesAsync(cs, second.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-09 04:01:00"], await DeadlinesAsync(cs, second.RunId!.Value));
         Assert.Equal(Footprint(2, 2), await FootprintAsync(cs, rig.Tenant));
     });
 
@@ -250,7 +250,7 @@ public sealed partial class AppCycleRunSqlTests
         await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var plan = await StartAsync(rig, site);
         var weekly = await RunSlotAsync(rig, plan, 3);
-        Assert.Equal(["doubao|2000-01-10 01:11:00"], await DeadlinesAsync(cs, weekly.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-10 04:01:00"], await DeadlinesAsync(cs, weekly.RunId!.Value));
         // Before the change Tuesday is simply not due.
         Assert.Equal(("skipped", AutomaticMonitoringSelection.NotDueCode), await NotDueAsync(rig, plan, 4));
 
@@ -261,7 +261,7 @@ public sealed partial class AppCycleRunSqlTests
             ("@site", site.ToString())));
         var daily = await RunSlotAsync(rig, plan, 5);
         Assert.Equal("completed", daily.Status);
-        Assert.Equal(["doubao|2000-01-06 01:11:00"], await DeadlinesAsync(cs, daily.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-06 04:01:00"], await DeadlinesAsync(cs, daily.RunId!.Value));
 
         // Lowering back to weekly re-anchors to today (the real date): the year-2000 slots are before it and never due again.
         await rig.PutAsync(site, App("doubao"));
@@ -280,15 +280,15 @@ public sealed partial class AppCycleRunSqlTests
         await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var plan = await StartAsync(rig, site);
         var weekly = await RunSlotAsync(rig, plan, 3);
-        Assert.Equal(["doubao|2000-01-10 01:11:00"], await DeadlinesAsync(cs, weekly.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-10 04:01:00"], await DeadlinesAsync(cs, weekly.RunId!.Value));
         // The weekly task was queued at its own slot (the test runs at the real date, so give it the slot's time).
-        await ExecAsync(cs, "UPDATE collector_tasks SET created_at = '2000-01-03 01:11:00' WHERE run_id = UUID_TO_BIN(@run);",
+        await ExecAsync(cs, "UPDATE collector_tasks SET created_at = '2000-01-03 04:01:00' WHERE run_id = UUID_TO_BIN(@run);",
             ("@run", weekly.RunId.Value.ToString()));
 
         await rig.PutAsync(site, App("doubao", MonitoringFrequency.Daily));
         // Sunday 2000-01-09 09:11: its daily deadline is Monday 2000-01-10 09:11, the weekly task's deadline.
         var sunday = await RunSlotAsync(rig, plan, 9);
         Assert.Equal("completed", sunday.Status);
-        Assert.Equal(["doubao|2000-01-10 01:11:00"], await DeadlinesAsync(cs, sunday.RunId!.Value));
+        Assert.Equal(["doubao|2000-01-10 04:01:00"], await DeadlinesAsync(cs, sunday.RunId!.Value));
     });
 }

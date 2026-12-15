@@ -4,7 +4,8 @@ namespace Jogeoai.Application;
 
 /// <summary>
 /// 采集渠道全局开关（迁移 060 / 062 的 collection_channel_switches）的管理读写。运行侧的读取（含 057 模型开关的叠加判定）统一经
-/// <see cref="IModelVisibilityStore.GetExclusionAsync"/>；本存储写入后使同一进程缓存失效。未执行迁移时读取视同两个渠道都开启，
+/// <see cref="IModelVisibilityStore.GetExclusionAsync"/>；本存储写入后使同一进程缓存失效。表已存在但缺行时按
+/// <see cref="CollectionChannelRules.EnabledWhenMissing"/>（国内 API 关闭，其余开启）；未执行迁移时读取视同所有渠道都开启，
 /// 管理读写抛 503 <see cref="CollectionChannelRules.SchemaNotMigratedCode"/>。
 /// </summary>
 public interface ICollectionChannelStore

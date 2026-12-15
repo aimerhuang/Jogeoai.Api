@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
@@ -8,12 +9,21 @@ namespace Jogeoai.Tests;
 /// <summary>周期 Run 的创建（implement 4.3 / 4.4）：展开、列值、幂等、提问范围、提问检查与人工排除、平台不可用。</summary>
 public sealed partial class AppCycleRunSqlTests
 {
-    private const string NoCredits = "providerTasks=0|collectorTasks={0}|reservations=0|items=0|ledger=0|balance=1000.000";
+    // Regular slots reserve their whole cycle when they run (12-14-monitoring-round-1201): one reservation and one reserve ledger
+    // entry per run, one held credit item per check (10 each, fast), so the balance drops by 10 per check.
+    private static string Footprint(int runs, int checks) => Footprint(runs, checks, runs, checks, runs, 1000m - 10m * checks);
 
-    private static string Footprint(int runs, int checks) => $"runs={runs}|checks={checks}|" + string.Format(NoCredits, checks);
+    // Explicit credit rows: instant runs reserve nothing at creation (their checks reserve on first lease); a release adds a
+    // ledger entry and gives the item's credits back.
+    private static string Footprint(int runs, int checks, int reservations, int items, int ledger, decimal balance)
+        => string.Create(CultureInfo.InvariantCulture,
+            $"runs={runs}|checks={checks}|providerTasks=0|collectorTasks={checks}|reservations={reservations}|items={items}|ledger={ledger}|balance={balance:0.000}");
+
+    // Only instant runs: nothing reserved, the balance untouched.
+    private static string Unreserved(int runs, int checks) => Footprint(runs, checks, 0, 0, 0, 1000m);
 
     // A due slot of an open tenant: one run, one run target per platform, one pending check and one consumer_app task per
-    // prompt × platform pair, honouring the custom scopes. Nothing for the API workers, nothing for the credit tables.
+    // prompt × platform pair, honouring the custom scopes. Nothing for the API workers; the whole cycle is reserved upfront.
     [AppChannelMySqlFact]
     public Task ADueSlotBecomesOneRunWithTheScopedChecksAndTasksAndAReplayLinksIt() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
@@ -39,7 +49,7 @@ public sealed partial class AppCycleRunSqlTests
         // fair_rank is the prompt's ordinal within the platform in creation order.
         Assert.Equal([Pair(all, "doubao", 1), Pair(kimiOnly, "kimi", 1), Pair(all, "kimi", 2)], await PairsAsync(cs, run));
         Assert.Equal("queued|3|0|0|0|0", await RunAsync(cs, run));
-        Assert.Equal($"schedule:{plan:N}|schedule:{plan:N}:20000103T0911", await RowAsync(cs,
+        Assert.Equal($"schedule:{plan:N}|schedule:{plan:N}:20000103T1201", await RowAsync(cs,
             "SELECT requested_by, idempotency_key FROM visibility_runs WHERE id = UUID_TO_BIN(@run);", ("@run", run.ToString())));
 
         var targets = await RowsAsync(cs, """
@@ -77,12 +87,12 @@ public sealed partial class AppCycleRunSqlTests
               AND t.lease_owner IS NULL AND t.lease_until IS NULL AND t.lease_app_binding_id IS NULL AND t.lease_session_profile_id IS NULL
               AND t.last_block_reason IS NULL AND t.last_error_code IS NULL AND t.completed_at IS NULL
               AND t.next_attempt_at <= UTC_TIMESTAMP(6) AND t.next_attempt_at = t.created_at
-              AND t.deadline_at = '2000-01-10 01:11:00' AND t.prompt_rule_version = @rule
+              AND t.deadline_at = '2000-01-10 04:01:00' AND t.prompt_rule_version = @rule
               AND e.entry_code = CONCAT(t.platform_code, '.consumer_app') AND e.channel = 'consumer_app' AND e.region = 'cn' AND e.enabled = TRUE;
             """, ("@run", run.ToString()), ("@tenant", rig.Tenant.ToString()), ("@rule", AppPromptRules.RuleVersion)));
 
-        // No provider task, no reservation, no credit item, no ledger entry, the balance untouched; no outbox event and no
-        // analysis arrival either.
+        // No provider task; the cycle is reserved upfront (one reservation, one held item per check, one ledger entry, 30 credits);
+        // no outbox event and no analysis arrival either.
         Assert.Equal(Footprint(1, 3), await FootprintAsync(cs, rig.Tenant));
         Assert.Equal(0, await CountAsync(cs, """
             SELECT (SELECT COUNT(*) FROM outbox_events WHERE tenant_id = UUID_TO_BIN(@tenant))
@@ -90,9 +100,9 @@ public sealed partial class AppCycleRunSqlTests
                  + (SELECT COUNT(*) FROM collector_attempts WHERE tenant_id = UUID_TO_BIN(@tenant));
             """, ("@tenant", rig.Tenant.ToString())));
         var audit = await RunAuditAsync(cs, run);
-        Assert.Equal(("20000103T0911", 3, 0, AppPromptRules.RuleVersion), (audit.GetProperty("slotKey").GetString(), audit.GetProperty("checks").GetInt32(),
+        Assert.Equal(("20000103T1201", 3, 0, AppPromptRules.RuleVersion), (audit.GetProperty("slotKey").GetString(), audit.GetProperty("checks").GetInt32(),
             audit.GetProperty("excludedPromptCount").GetInt32(), audit.GetProperty("promptRuleVersion").GetInt32()));
-        Assert.Equal(Utc(10, 1, 11), audit.GetProperty("deadlineAt").GetDateTimeOffset());
+        Assert.Equal(Utc(10, 4, 1), audit.GetProperty("deadlineAt").GetDateTimeOffset());
 
         // Replay of the same slot (as after a crash between the run and the slot): the existing run is linked, by the open
         // worker and by a worker the tenant is not open for. Never a second run.
@@ -101,32 +111,32 @@ public sealed partial class AppCycleRunSqlTests
             await ExecAsync(cs, "UPDATE schedule_slots SET status = 'pending', run_id = NULL WHERE id = UUID_TO_BIN(@slot);", ("@slot", slot.Id.ToString()));
             var pending = Assert.Single((await worker.Schedules.GetPendingSlotsAsync(100)).Regular(), s => s.Id == slot.Id);
             Assert.True(await worker.Schedules.ProcessSlotAsync(pending, worker.Runs));
-            Assert.Equal(slot, await SlotAsync(cs, plan, "20000103T0911"));
+            Assert.Equal(slot, await SlotAsync(cs, plan, "20000103T1201"));
             Assert.Equal(Footprint(1, 3), await FootprintAsync(cs, rig.Tenant));
         }
 
         // The next cycle, a week later, is its own run with its own key and deadline.
         var second = await RunSlotAsync(rig, plan, 10);
         Assert.NotEqual(run, second.RunId!.Value);
-        Assert.Equal($"schedule:{plan:N}:20000110T0911|3", await RowAsync(cs,
+        Assert.Equal($"schedule:{plan:N}:20000110T1201|3", await RowAsync(cs,
             "SELECT idempotency_key, total_checks FROM visibility_runs WHERE id = UUID_TO_BIN(@run);", ("@run", second.RunId.Value.ToString())));
-        Assert.Equal(3, await CountAsync(cs, "SELECT COUNT(*) FROM collector_tasks WHERE run_id = UUID_TO_BIN(@run) AND deadline_at = '2000-01-17 01:11:00';",
+        Assert.Equal(3, await CountAsync(cs, "SELECT COUNT(*) FROM collector_tasks WHERE run_id = UUID_TO_BIN(@run) AND deadline_at = '2000-01-17 04:01:00';",
             ("@run", second.RunId.Value.ToString())));
         Assert.Equal(Footprint(2, 6), await FootprintAsync(cs, rig.Tenant));
 
         // Unchanged from 4A: a day without a due target and a tenant the worker is not open for are skipped at
         // materialization, and nothing is created for them.
         Assert.Null(await MaterializeAsync(rig, plan, 11));
-        Assert.Equal(("skipped", "MONITORING_NOT_DUE", null), await SkippedAsync(cs, plan, "20000111T0911"));
+        Assert.Equal(("skipped", "MONITORING_NOT_DUE", null), await SkippedAsync(cs, plan, "20000111T1201"));
         Assert.Null(await MaterializeAsync(Build(cs, rig.Tenant, open: false), plan, 17));
-        Assert.Equal(("skipped", "APP_CHANNEL_NOT_OPEN", null), await SkippedAsync(cs, plan, "20000117T0911"));
+        Assert.Equal(("skipped", "APP_CHANNEL_NOT_OPEN", null), await SkippedAsync(cs, plan, "20000117T1201"));
         Assert.Equal(Footprint(2, 6), await FootprintAsync(cs, rig.Tenant));
 
         // A plan paused after its slot was frozen: the slot is consumed as disabled, without a run.
         var paused = await MaterializeAsync(rig, plan, 24);
         await ExecAsync(cs, "UPDATE collection_schedules SET enabled = FALSE WHERE id = UUID_TO_BIN(@id);", ("@id", plan.ToString()));
         Assert.False(await rig.Schedules.ProcessSlotAsync(paused!, rig.Runs));
-        Assert.Equal(("skipped", "SCHEDULE_DISABLED", null), await SkippedAsync(cs, plan, "20000124T0911"));
+        Assert.Equal(("skipped", "SCHEDULE_DISABLED", null), await SkippedAsync(cs, plan, "20000124T1201"));
         Assert.Equal(Footprint(2, 6), await FootprintAsync(cs, rig.Tenant));
     });
 
@@ -161,7 +171,7 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal(6, pending!.Selection.PromptIds.Count);
         await ExecAsync(cs, "UPDATE prompts SET enabled = FALSE WHERE id = UUID_TO_BIN(@id);", ("@id", disabledLater.ToString()));
         Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
-        var run = (await SlotAsync(cs, plan, "20000103T0911")).RunId!.Value;
+        var run = (await SlotAsync(cs, plan, "20000103T1201")).RunId!.Value;
         Assert.Equal([Pair(ok, "doubao", 1)], await PairsAsync(cs, run));
         Assert.Equal("queued|1|0|0|0|0", await RunAsync(cs, run));
         Assert.Equal(Footprint(1, 1), await FootprintAsync(cs, rig.Tenant));
@@ -228,7 +238,7 @@ public sealed partial class AppCycleRunSqlTests
             Assert.Equal(2, pending!.Selection.Targets.Count);
             await EntryAsync("kimi", false);
             Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
-            var completed = await SlotAsync(cs, plan, "20000103T0911");
+            var completed = await SlotAsync(cs, plan, "20000103T1201");
             Assert.Equal("APP_SELECTION_TRIMMED", completed.SkipCode);
             Assert.Contains("剔除目标 1 个、提问 0 个、检测 2 次", completed.SkipMessage);
             var run = completed.RunId!.Value;
@@ -241,7 +251,7 @@ public sealed partial class AppCycleRunSqlTests
             pending = await MaterializeAsync(rig, plan, 10);
             await EntryAsync("doubao", false);
             Assert.False(await rig.Schedules.ProcessSlotAsync(pending!, rig.Runs));
-            var skipped = await SlotAsync(cs, plan, "20000110T0911");
+            var skipped = await SlotAsync(cs, plan, "20000110T1201");
             Assert.Equal(("skipped", "APP_PLATFORM_UNAVAILABLE", null), (skipped.Status, skipped.SkipCode, skipped.RunId));
             Assert.Contains("不可用", skipped.SkipMessage, StringComparison.Ordinal);
             Assert.Equal(Footprint(1, 2), await FootprintAsync(cs, rig.Tenant));

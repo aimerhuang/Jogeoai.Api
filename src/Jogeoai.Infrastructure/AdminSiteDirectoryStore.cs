@@ -73,15 +73,13 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
 
     /// <summary>
     /// 每日监控状态表达式（design §4.5），取值见 <see cref="AdminSiteRules"/>：有主计划时按主计划的 enabled；
-    /// 没有主计划、租户在 App 开放名单里且有 App 计划时按 App 计划的 enabled；其余为 none。凌晨计划和 App 晚间计划不参与。
+    /// 没有主计划、租户在 App 开放范围里且有 App 计划时按 App 计划的 enabled；其余为 none。凌晨计划和 App 晚间计划不参与。
     /// 外层查询必须把 <c>sites</c> 命名为 <c>s</c>；参数由 <see cref="AddMonitoringStateParameters"/> 绑定。
     /// </summary>
-    /// <param name="openTenants">App 渠道开放名单；为空时 App 分支写成 FALSE，不生成空的 IN ()。</param>
-    internal static string MonitoringStateSql(IReadOnlyList<Guid> openTenants)
+    /// <param name="openTenants">App 渠道开放范围；为空时 App 分支写成 FALSE，不生成空的 IN ()；对全部租户开放时写成 TRUE。</param>
+    internal static string MonitoringStateSql(AppTenantScope openTenants)
     {
-        var open = openTenants.Count == 0
-            ? "FALSE"
-            : $"s.tenant_id IN ({string.Join(", ", openTenants.Select((_, index) => $"UUID_TO_BIN(@mon_open{index})"))})";
+        var open = openTenants.IsEmpty ? "FALSE" : openTenants.Filter("s.tenant_id", "mon_open");
         return $"""
             CASE COALESCE({MainPlanEnabledSql}, IF({open}, {AppPlanEnabledSql}, NULL))
               WHEN 1 THEN '{AdminSiteRules.MonitoringEnabled}' WHEN 0 THEN '{AdminSiteRules.MonitoringPaused}'
@@ -90,12 +88,11 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
     }
 
     /// <summary>绑定 <see cref="MonitoringStateSql"/> 用到的参数（两个计划名与开放名单）。</summary>
-    internal static void AddMonitoringStateParameters(List<(string Name, object? Value)> parameters, IReadOnlyList<Guid> openTenants)
+    internal static void AddMonitoringStateParameters(List<(string Name, object? Value)> parameters, AppTenantScope openTenants)
     {
         parameters.Add(("@mon_main", PromptMonitoringIdentity.ScheduleName));
         parameters.Add(("@mon_app", PromptMonitoringIdentity.AppScheduleName));
-        for (var index = 0; index < openTenants.Count; index++)
-            parameters.Add(($"@mon_open{index}", openTenants[index].ToString()));
+        parameters.AddRange(openTenants.Parameters("mon_open"));
     }
 
     /// <inheritdoc />
@@ -110,7 +107,7 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
         var now = Db(timeProvider.GetUtcNow());
         var failureFrom = now.AddHours(-24);
         var (failureRunFrom, failureRunTo) = CollectionTaskStatusRules.FailureRunRange(failureFrom, now);
-        var open = appChannel?.Value.OpenTenantIds() ?? [];
+        var open = appChannel?.Value.Scope() ?? AppTenantScope.Closed;
         var state = MonitoringStateSql(open);
 
         // 先在派生表里筛选、排序并取出这一页，外层只为这一页的行计算三个相关子查询。直接把子查询写在带 ORDER BY … LIMIT 的连接查询的

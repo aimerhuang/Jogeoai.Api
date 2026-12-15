@@ -47,7 +47,7 @@ public sealed partial class AppCollectorPoolStore
         {
             var response = await InTransactionAsync(async (c, t, ct)
                 => Done(await SubmitAsync(c, t, command, hash, citations, queries, lastAttempt: attempt >= 3, ct)), cancellationToken);
-            if (response is not null) return response;
+            if (response is not null) return Pulsed(response);
         }
     }
 

@@ -9,16 +9,19 @@
 --     （回答记录列表与详情仍可见）；
 --   updated_by：最后修改的系统管理员（auth_users.id），不建外键；种子行为 NULL；
 --   updated_at：最后修改时间（UTC）。
--- 缺表或缺行视同开启。关闭不改动任何品牌的站点目标、团队默认单元格或提问平台范围，重新开启即恢复采集与扣费。
+-- 缺表（未执行本迁移或已回滚）视同所有渠道开启；表存在但缺行时按渠道判定（2026-12-15 起）：api 缺行按关闭，
+--   app（以及 062 加入的 cloro_android）缺行按开启（代码规则 CollectionChannelRules.EnabledWhenMissing）。关闭不改动任何品牌的站点目标、团队默认单元格或提问平台范围，重新开启即恢复采集与扣费。
 -- 与 057 模型开关、连接开关、Collector:AppTenantIds 叠加生效：模型启用 且 渠道开启 且（App 时）租户在名单内才可见、可采集。
--- 种子：两行都 enabled = TRUE（行为与上线前一致）。INSERT IGNORE：可重放，不覆盖管理员的修改。
+-- 种子：api = FALSE、app = TRUE。2026-12-15 修改了种子语义（用户决定：国内 API 渠道在**新环境**默认不可用，
+--   由系统管理员在后台「采集渠道」打开）；此前为两行都 TRUE。已执行过 060 的环境保留原有行，
+--   INSERT IGNORE 重放不改变任何已有行，也不覆盖管理员的修改。
 -- 应用账号即可执行（不需要 root）；手动执行于 001–059 之后，mysql 客户端须加 --default-character-set=utf8mb4；
 -- API / Worker 启动不会执行本文件。
 -- 发布顺序：先执行本迁移 → 再同时发布 API 与 Worker（只发 API 时 Worker 仍会采集并扣费已关闭的渠道）→ 最后发布前端。
--- 未执行本迁移时：所有读取视同两个渠道都开启（行为与上线前一致）；只有管理接口
+-- 未执行本迁移时：所有读取视同所有渠道都开启（行为与上线前一致）；只有管理接口
 --   GET /api/v1/admin/collection-channels 与 PUT /api/v1/admin/collection-channels/{channel}
 --   返回 503 COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED。
--- 回滚：见 db/migrations/rollback/060_collection_channel_switches_rollback.sql（DROP TABLE；回滚后等价两个渠道都开启）。
+-- 回滚：见 db/migrations/rollback/060_collection_channel_switches_rollback.sql（DROP TABLE；回滚后等价所有渠道都开启）。
 
 DELIMITER //
 DROP PROCEDURE IF EXISTS jogeoai_060_collection_channel_switches//
@@ -42,5 +45,5 @@ CREATE TABLE IF NOT EXISTS collection_channel_switches (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci;
 
 INSERT IGNORE INTO collection_channel_switches (channel, enabled, updated_by, updated_at) VALUES
-    ('api', TRUE, NULL, UTC_TIMESTAMP(6)),
+    ('api', FALSE, NULL, UTC_TIMESTAMP(6)),
     ('app', TRUE, NULL, UTC_TIMESTAMP(6));

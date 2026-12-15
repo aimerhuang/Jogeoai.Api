@@ -32,7 +32,7 @@ public sealed partial class AppCollectorPoolStore
         var terminalAccepted = terminal?.RunId is { Length: >= 16 and <= 64 } runId
             && runId.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')
             && terminal.UptimeSeconds is >= 0 and <= 31536000;
-        return await InTransactionAsync(async (c, t, ct) =>
+        return Pulsed(await InTransactionAsync(async (c, t, ct) =>
         {
             await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
             await AppChannelSchema.RequireBindingApprovalAsync(c, t, ct);
@@ -63,6 +63,12 @@ public sealed partial class AppCollectorPoolStore
                 ("@valid", terminalAccepted), ("@missing", terminal is null), ("@run", terminalAccepted ? terminal!.RunId : null),
                 ("@uptime", terminalAccepted ? terminal!.UptimeSeconds : 0), ("@supports", command.Devices is not null),
                 ("@reported_heartbeat", CollectorRuntimeSettings.ReportedInterval(terminal?.HeartbeatIntervalSeconds)));
+            // 079: the inventory revision of this report (AppInventoryRevision), compared by the terminal heartbeat (tasks/wait mode).
+            var waitSchema = await AppChannelSchema.HasCollectorWaitAsync(c, t, ct);
+            if (waitSchema)
+                await ExecuteAsync(c, t, "UPDATE collector_app_nodes SET inventory_revision = @inventory WHERE node_id = @node;", ct,
+                    ("@inventory", AppInventoryRevision.Compute(command.Bindings)), ("@node", command.NodeId));
+            var contractReview = (await RetryPolicyAsync(c, t, ct)).Enabled;
             var time = await QuerySingleAsync(c, t, "SELECT DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_nodes WHERE node_id = @node;",
                 ct, ("@node", command.NodeId));
             var receivedAt = time![0];
@@ -77,7 +83,7 @@ public sealed partial class AppCollectorPoolStore
             {
                 if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
                 observations.Add(binding!);
-                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, ct);
+                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, contractReview, ct);
                 if (state is not null) accepted.Add(state);
                 else rejected.Add(rejection!);
             }
@@ -85,8 +91,11 @@ public sealed partial class AppCollectorPoolStore
             // The intervals the terminal runs on from its next cycle (068; the defaults without it). Cached for 30 seconds.
             var runtime = (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, ct)).ToRuntime();
             return Done(new AppBindingReportResult(accepted, rejected)
-                { TerminalAccepted = terminalAccepted, IgnoredDevices = ignored, Runtime = runtime });
-        }, cancellationToken);
+            {
+                TerminalAccepted = terminalAccepted, IgnoredDevices = ignored, Runtime = runtime,
+                Capabilities = AppCollectorCapabilities.For(appChannel?.Value.CandidateWait.Enabled == true, waitSchema),
+            });
+        }, cancellationToken));
     }
 
     /// <summary>
@@ -140,8 +149,10 @@ public sealed partial class AppCollectorPoolStore
         return null;
     }
 
+    // contractReview: AppChannel:RetryPolicy is in force (from 079). A binding the retry policy stopped for a contract review
+    // (contract_review_required since it was stopped) is not released by an ok report; only an operator resumes it.
     private async Task<(AppBindingState? State, AppBindingRejection? Rejection)> UpsertBindingAsync(MySqlConnection c, MySqlTransaction t,
-        string nodeId, int maxDevices, ValidBinding binding, bool answerModeColumn, CancellationToken ct)
+        string nodeId, int maxDevices, ValidBinding binding, bool answerModeColumn, bool contractReview, CancellationToken ct)
     {
         var (modeColumn, modeValue) = answerModeColumn ? (", answer_mode_control", ", @answer_mode") : ("", "");
         var modeSet = answerModeColumn ? ", answer_mode_control = @answer_mode" : "";
@@ -177,6 +188,16 @@ public sealed partial class AppCollectorPoolStore
         AppBindingStopReason? current = existing is not null && AppContractNames.TryParse<AppBindingStopReason>(existing[2], out var held) ? held : null;
         var autoApprove = appChannel?.Value.AutoApproveBindings ?? true;
         var next = AppPoolRules.StopReasonAfterReport(existing is not null, approved, current, binding.Health, autoApprove);
+        // Only a reason that itself needs an operator (login, verification, emulator rejection, operator stop) replaces the review stop.
+        if (contractReview && existingId is { } reviewed && current == AppBindingStopReason.ContractChanged
+            && (next is null || AppPoolRules.ClearsOnOkReport(next.Value)) && next != current
+            && await QuerySingleAsync(c, t, """
+                SELECT 1 FROM collector_app_events e JOIN collector_app_bindings b ON b.id = e.binding_id
+                WHERE e.binding_id = UUID_TO_BIN(@id) AND e.event_kind = 'contract_review_required'
+                  AND b.stopped_at IS NOT NULL AND e.occurred_at >= b.stopped_at
+                LIMIT 1;
+                """, ct, ("@id", reviewed.ToString())) is not null)
+            next = AppBindingStopReason.ContractChanged;
         var reason = next is { } value ? AppContractNames.ToStorage(value) : null;
         var id = existingId ?? Guid.NewGuid();
         object[] columns =
@@ -245,7 +266,7 @@ public sealed partial class AppCollectorPoolStore
 
     /// <inheritdoc />
     public Task<bool> ResumeBindingAsync(Guid bindingId, Guid? operatorUserId, CancellationToken cancellationToken = default)
-        => InTransactionAsync(async (c, t, ct) =>
+        => PulsedAsync(InTransactionAsync(async (c, t, ct) =>
         {
             await AppChannelSchema.RequireBindingApprovalAsync(c, t, ct);
             var row = await QuerySingleAsync(c, t, """
@@ -265,5 +286,5 @@ public sealed partial class AppCollectorPoolStore
             await InsertEventAsync(c, t, new AppEvent("binding_resumed", Operator(operatorUserId), row[0], bindingId, row[1],
                 Detail: new { from = row[3].Length == 0 ? null : row[3], to = (string?)null, source = "operator", approved = !approved }), ct);
             return Done(true);
-        }, cancellationToken);
+        }, cancellationToken));
 }

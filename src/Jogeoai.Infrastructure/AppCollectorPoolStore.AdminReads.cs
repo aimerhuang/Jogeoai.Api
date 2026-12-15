@@ -253,11 +253,14 @@ public sealed partial class AppCollectorPoolStore
         if (task is null) throw new CollectorStoreException("APP_TASK_NOT_FOUND", "App 采集任务不存在。", 404);
         // One row per lease. The accepted result is found through its submission, which carries the lease version it was
         // submitted under; a late or repeated submission of another lease is stored as stale or duplicate, never accepted.
+        // 079: the optional failure detail; NULL before it.
+        var detail = await AppChannelSchema.HasCollectorWaitAsync(connection, null, cancellationToken) ? "a.failure_detail" : "NULL";
         var attempts = (await QueryRowsAsync(connection, null, $"""
                 SELECT a.lease_version, a.node_id, a.device_id, BIN_TO_UUID(a.binding_id), COALESCE(b.platform_code, @platform), b.account_label,
                        {Iso("a.leased_at")}, {Iso("a.lease_until")}, a.send_state, {Iso("a.sent_at")}, a.failure_code, {Iso("a.failed_at")},
                        EXISTS (SELECT 1 FROM collector_result_submissions s
-                               WHERE s.collector_task_id = a.task_id AND s.lease_version = a.lease_version AND s.disposition = 'accepted')
+                               WHERE s.collector_task_id = a.task_id AND s.lease_version = a.lease_version AND s.disposition = 'accepted'),
+                       {detail}
                 FROM collector_app_device_attempts a
                 LEFT JOIN collector_app_bindings b ON b.id = a.binding_id
                 WHERE a.task_id = UUID_TO_BIN(@id)
@@ -265,7 +268,7 @@ public sealed partial class AppCollectorPoolStore
                 """, cancellationToken, id, ("@platform", task[0])))
             .Select(row => new AppTaskAttemptView(Int(row[0]), row[1], row[2], Guid.Parse(row[3]), row[4], AppAdminSql.Text(row[5]),
                 ParseIso(row[6]), ParseIso(row[7]), AppAdminSql.Text(row[8]), ParseIsoOrNull(row[9]), AppAdminSql.Text(row[10]),
-                ParseIsoOrNull(row[11]), Flag(row[12]))).ToArray();
+                ParseIsoOrNull(row[11]), Flag(row[12]), AppAdminSql.Text(row[13]))).ToArray();
         var outcome = task[1] switch
         {
             "succeeded" => AppTaskAttemptsView.OutcomeCollected,

@@ -99,7 +99,7 @@ public sealed partial class ManagementStore
     /// App 目标的目录校验（PUT、团队默认配置与预估共用，纯函数）：目录里没有任何 App 行表示迁移 049 未执行 → 503
     /// APP_CHANNEL_SCHEMA_NOT_MIGRATED；平台没有 App 入口 → 400 TARGET_NOT_ALLOWED；启用一个 App 入口不可用的平台 →
     /// 400 TARGET_NOT_ALLOWED 并附原因。不含 App 目标时什么都不做。
-    /// <paramref name="open"/> 为 false（租户不在 Collector:AppTenantIds 里，design 6.1）时，任何 App 目标都按“不在目录中”拒绝
+    /// <paramref name="open"/> 为 false（租户不在 Collector:AppTenantIds 里且 AppChannel:OpenToAllTenants 关闭，design 6.1）时，任何 App 目标都按“不在目录中”拒绝
     /// （400 TARGET_NOT_ALLOWED），先于其他判断。<paramref name="alreadyEnabled"/> 是保存前已经启用的 App 平台：平台后来变为不可用时，
     /// 这些目标仍被接受并保持启用（design 3.4），只拒绝新启用。
     /// </summary>
@@ -373,26 +373,35 @@ public sealed partial class ManagementStore
 
     /// <summary>
     /// 目标目录。已在全系统禁用的模型（迁移 057）与已关闭渠道（迁移 060）的行都被剔除（进程内缓存 30 秒），对所有调用者一致
-    /// （包括管理员的用户视角）。
+    /// （包括管理员的用户视角）；带租户时再剔除该租户生效套餐不含的模型（体验版不含国外大模型，见 <see cref="PlanModelRules"/>）。
     /// </summary>
     public async Task<IReadOnlyList<CollectionTargetView>> GetTargetCatalogAsync(CancellationToken cancellationToken = default,
         Guid? tenantId = null)
-        => await TargetCatalogAsync(await ModelVisibilityStore.ExclusionAsync(database, cancellationToken), cancellationToken, tenantId);
+        => await TargetCatalogAsync(tenantId is { } tenant
+            ? await ModelVisibilityStore.TenantExclusionAsync(database, tenant, cancellationToken)
+            : await ModelVisibilityStore.ExclusionAsync(database, cancellationToken), cancellationToken, tenantId);
 
     /// <summary>
     /// 当前的排除判定（禁用模型 + 关闭渠道），不走缓存（写路径用它拆分请求，并原样传给 <see cref="ApplySiteTargetsAsync"/>，
     /// 保证校验与写入同一口径）。
     /// </summary>
-    private async Task<CollectionExclusion> CurrentExclusionAsync(CancellationToken cancellationToken)
+    private async Task<CollectionExclusion> CurrentExclusionAsync(Guid tenantId, CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        return await ModelVisibilityStore.ReadExclusionAsync(connection, null, cancellationToken);
+        return await ModelVisibilityStore.ReadTenantExclusionAsync(connection, null, tenantId, cancellationToken);
     }
 
-    /// <summary>新启用已禁用模型时的 400 <see cref="ModelVisibilityRules.DisabledCode"/>。</summary>
-    internal static CollectorStoreException ModelDisabled(IEnumerable<string?> engines)
-        => new(ModelVisibilityRules.DisabledCode, $"模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，不能新启用。", 400);
+    /// <summary>
+    /// 新启用被排除模型时的 400：全系统停用为 <see cref="ModelVisibilityRules.DisabledCode"/>，只因套餐不含为
+    /// <see cref="PlanModelRules.NotIncludedCode"/>。
+    /// </summary>
+    internal static CollectorStoreException ModelDisabled(IEnumerable<string?> engines, CollectionExclusion? exclusion = null)
+    {
+        exclusion ??= CollectionExclusion.None;
+        var list = engines.ToArray();
+        return new(exclusion.ModelErrorCode(list), $"模型（{ModelVisibilityRules.DisplayNames(list)}）{exclusion.ModelReason(list)}，不能新启用。", 400);
+    }
 
     /// <summary>
     /// 新启用被排除目标时的 400：模型已禁用优先报 <see cref="ModelVisibilityRules.DisabledCode"/>，否则报
@@ -446,7 +455,7 @@ public sealed partial class ManagementStore
             FastOnly, AnswerMode.Fast)));
         // App segment (049): one row per known platform that has a consumer_app entry, in AppChannelDefinition.Platforms order.
         // Before 049 the catalog has no App rows and is otherwise unchanged. The same holds for a tenant the App channel is
-        // not open for (Collector:AppTenantIds, design 6.1) and for a call without a tenant.
+        // not open for (Collector:AppTenantIds / AppChannel:OpenToAllTenants, design 6.1) and for a call without a tenant.
         if (tenantId is { } tenant && AppOpen(tenant) && await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken))
         {
             var entries = await AppEntryStatesAsync(connection, cancellationToken);
@@ -482,7 +491,7 @@ public sealed partial class ManagementStore
         if (!AppOpen(tenantId)) rows.RemoveAll(row => MonitoringProviders.IsApp(row[1]));
         // 057 / 060: rows of a model disabled system-wide or of a closed channel are hidden but kept as stored; every save keeps
         // them (ApplySiteTargetsAsync).
-        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        var exclusion = await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, cancellationToken);
         rows.RemoveAll(row => exclusion.IsExcluded(row[2], row[1], row[10]));
         // Before 048 every brand reads as an individual configuration (followsTeamDefault = false).
         var follows = await TeamMonitoringSchema.IsMigratedAsync(connection, null, cancellationToken)
@@ -524,7 +533,7 @@ public sealed partial class ManagementStore
         // never written (the stored row is kept as it is) and are only checked for being newly enabled (400 MODEL_DISABLED, or
         // CHANNEL_DISABLED, inside the transaction), so the catalog checks below run on the visible rows only, against a catalog
         // built from the same exclusion.
-        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var exclusion = await CurrentExclusionAsync(tenantId, cancellationToken);
         var visible = normalized.Where(t => !exclusion.IsExcluded(t.Write.Engine, t.Write.Provider, t.Write.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         // App targets first: 400 for a tenant the App channel is not open for, 503 before 049, 400 with the reason when an
@@ -648,7 +657,7 @@ public sealed partial class ManagementStore
             var write = target.Write;
             // A newly enabled App target is anchored to the enabling day like an API target (11-27-app-first-cycle-now): its
             // first cycle starts at once through an instant slot of the App plan and runs to the target's next due App slot on a
-            // later date (weekly: the same weekday's 09:11 next week), after which the regular slots of its frequency take over. The SQL below only takes this value when the
+            // later date (weekly: the same weekday's 12:01 next week), after which the regular slots of its frequency take over. The SQL below only takes this value when the
             // target is newly enabled, so re-saving an enabled App target keeps its anchor.
             var anchor = today;
             (string, object?)[] parameters = [("@id", Guid.NewGuid().ToString()), ("@tenant", tenantId.ToString()),
@@ -848,8 +857,8 @@ public sealed partial class ManagementStore
         var all = targets.ToArray();
         var engines = all.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => (string?)t.Engine).ToArray();
         if (engines.Length > 0)
-            return new(ModelVisibilityRules.DisabledCode,
-                $"所选目标中的模型（{ModelVisibilityRules.DisplayNames(engines)}）已在全系统停用，不能加入采集预览；请取消选择这些目标后重新预览。", 400);
+            return new(exclusion.ModelErrorCode(engines),
+                $"所选目标中的模型（{ModelVisibilityRules.DisplayNames(engines)}）{exclusion.ModelReason(engines)}，不能加入采集预览；请取消选择这些目标后重新预览。", 400);
         var providers = all.Where(t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device))
             .Select(t => ((string?)t.Provider, t.Device)).ToArray();
         return providers.Length == 0 ? null
@@ -868,7 +877,7 @@ public sealed partial class ManagementStore
         // system-wide or of a closed channel (uncached read, same transaction) is refused here instead of being frozen into a
         // preview that cannot run.
         if (PreviewExcludedError(frozen.Targets,
-                await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, cancellationToken)) is { } excluded)
+                await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, cancellationToken)) is { } excluded)
             throw excluded;
         var cloroTargets = frozen.Targets.Select(SelectionTarget).ToArray();
         var hash = CollectionIdentity.SelectionHash(frozen.PromptIds, cloroTargets, frozen.SampleCount);
@@ -885,7 +894,7 @@ public sealed partial class ManagementStore
                 new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase })),
             ("@version", version), ("@target_version", targetVersion), ("@expected", expected), ("@expires", expires.UtcDateTime));
         await transaction.CommitAsync(cancellationToken);
-        var catalog = await GetTargetCatalogAsync(cancellationToken);
+        var catalog = await GetTargetCatalogAsync(cancellationToken, tenantId);
         var available = frozen.Targets.All(t => catalog.Any(c => c.Provider == t.Provider && c.Engine == t.Engine && c.Availability == "available"));
         // A run created from this preview reserves the same amount: checks × the monitoring unit price.
         return new CollectionPreviewView(previewId, siteId, frozen.PromptIds, frozen.Targets, frozen.SampleCount,

@@ -127,7 +127,7 @@ public sealed class PromptScopeRepairStore(MySqlDatabase database, AppChannelOpt
         if (appOpen && await AppChannelSchema.IsMigratedAsync(c, tx, ct))
         {
             excludedAppPrompts = await AppCollectionStore.ActiveExclusionsAsync(c, tx, b.Tenant, b.Site, ct);
-            var exclusion = await ModelVisibilityStore.ReadExclusionAsync(c, tx, ct);
+            var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(c, tx, b.Tenant, ct);
             var entries = await ManagementStore.AppEntryStatesAsync(c, ct, tx);
             foreach (var t in await AppMonitoringPlan.TargetsAsync(c, tx, b.Tenant, b.Site, ct))
                 if (!exclusion.IsExcluded(t.Value) && entries.GetValueOrDefault(t.Value.Engine) is { Enabled: true })

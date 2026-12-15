@@ -12,6 +12,98 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## 新用户引导完成即开始采集、默认目标改为 App 国内 + Cloro、App 渠道可对全部租户开放（无迁移；2026-12-15，源码、定向单测与隔离库 SQL 测试；本机 5260 的 API / Worker 已于 19:15（北京时间）同时重建并打开开关，真实走查一次；前端未发布）
+
+Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成引导后，品牌没有任何采集目标、监控计划和运行，回答记录页却显示「今日任务采集已完成」。
+
+- **引导完成即入队**：`POST /onboarding/brands/{siteId}/complete` 首次完成并写入了启用提问时，提交后按新建提问同样的路径尽力启动监控（`CollectNewPromptsAsync` + `SyncAppPlanAsync`）：没有计划时建立计划与首轮，App 目标插入即时时隙，Worker 约 10 秒内展开任务。失败只记警告，响应仍为 200，公开 JSON 不变；重复提交不再触发。
+- **默认采集目标（系统基线）**：新品牌首次开启监控、且没有团队已保存配置或主品牌配置可继承时，写入租户目录中**全部可用的国内 App 平台 + 全部可用的 Cloro 目标**（1次/天、默认 / 快速模式），不再是单个 ChatGPT。
+  - **国内 API 渠道默认不可用**：默认目标永远不选国内 API（豆包 / DeepSeek / PackyAPI 系列）与国内网页行，国内模型默认走 App 采集渠道。新环境的「国内 API 提问」渠道开关也默认关闭：060 种子改为 `api` 关闭，表存在但缺 `api` 行按关闭；已执行过 060 的环境开关不变（不新增迁移）。新环境的公开行业品牌榜在管理员打开该渠道前不采集；新建的隔离测试库同样默认关闭。
+  - 目录已按套餐剔除国外模型，所以体验版只得到 App 国内平台，付费套餐另有 Cloro 已开启的全部模型。
+  - 团队默认配置 `GET /team/monitoring-config` 在 `defaultSource = baseline` 时返回同一组单元格；结果为空时首次开启监控与「恢复跟随」返回 503 `MONITORING_PROVIDER_UNAVAILABLE`。已保存的团队默认、主品牌继承和已有目标的品牌不变。
+- **App 渠道对全部租户开放**：新配置 `AppChannel:OpenToAllTenants`（API 与 Worker 必须同值，默认 `false`，非布尔值启动失败；compose 变量 `APP_CHANNEL_OPEN_TO_ALL_TENANTS`）。开启后每个租户都视为已开放 App 渠道，领取、候选、容量、截止与后台目录查询不再按名单过滤；关闭时回到 `Collector:AppTenantIds` 名单模式，行为与之前一致。按用户 2026-12-15 决定，这跳过了 DC-01 提问检查规则未确认前名单保持为空的约束。
+  - 名单模式下领取路径改为与其他位置一致地拆分 `COLLECTOR_APP_TENANT_IDS` 中逗号 / 分号 / 空白分隔的多个租户（此前这种写法的租户能看到 App 但领取不到任务）。
+- **前端（`Jogeoai.web`）**：回答记录页状态条在没有活跃任务时按 `collection-coverage` 依次判定「积分不足 / 监控未开启 / 暂无可采集的模型 / 今日有 N 项未采到 / 等待下一轮采集 / 今日任务采集已完成」；覆盖度未返回时不给结论，不再默认显示完成。
+- **发布**：无迁移。先以 `AppChannel:OpenToAllTenants=false` **同时**发布 API / Worker，核对健康检查；再两边同时改为 `true` 并重启；最后发布前端。打开前须用生产数据量核对执行计划：隔离库 `EXPLAIN` 显示开关打开后容量统计对 `site_targets` 全表扫描、截止与候选预检只用到 `collector_tasks` 的渠道前缀，可能需要另补索引迁移。
+- **回滚**：两边同时改回 `false` 并重启即回到名单模式；非名单租户之后的 App 时隙按 `APP_CHANNEL_NOT_OPEN` 跳过，已写入的 App 目标保留。默认目标与引导入队随代码回退，已写入的目标不回收。
+- **验证边界**：后端构建通过，定向单测与隔离库 SQL 测试见任务记录。2026-12-15 本机 5260 先以开关关闭、再以开关打开同时重建 API / Worker（开关写在 `.local/docker/compose.local.yml`，回滚镜像 `jogeoai-api:pre-autostart-20261215` / `jogeoai-worker:pre-autostart-20261215`），健康检查 200、日志无错误；打开前核对过名单外租户都没有 App 目标。用出问题的体验版账号真实走查：打开「提问」页后建出 App 计划与即时时隙，Worker 约 10 秒后展开 15 个 App 任务（3 提问 × 5 平台），状态条显示「排队中 15」。已知：即时时隙展开前的约 10 秒内状态条会显示「今日有 N 项未采到」。未验证：引导完成自动入队与系统基线写入（该账号引导早已完成、目标来自一次手动保存）、真实 App 终端领取、付费租户 Cloro 首轮、生产量级执行计划；未发布。
+
+## 谷歌账号登录（迁移 085；2026-12-15，源码、定向单测、隔离库 SQL 测试与独立审查；本机 `jogeoai` 已于 14:22 备份后执行 085，5260 只重建了 API，用真实谷歌账号验收通过；前端未发布）
+
+- 匿名 `GET /auth/providers`、`GET /auth/google/start`、`GET /auth/google/callback`：授权码 + PKCE，授权流程 10 分钟、只能用一次并与浏览器 Cookie 绑定，完整校验 id_token，回调统一 302 回前端。已登录用户 `POST` / `DELETE /auth/google/link` 绑定、解绑；`/auth/me` 新增 `hasPassword` 与 `google`。
+- 谷歌邮箱已验证且与已有普通账号相同时自动绑定并登录；系统管理员、disabled / pending 拒绝；新邮箱走与邮箱注册相同的建账号逻辑（团队、积分、体验版、邀请奖励），密码为不可用的占位值，可通过「忘记密码」设置。
+- 系统管理员在后台「登录方式」页面（`GET` / `PUT /admin/auth-providers/google`）配置开关、客户端 ID、密钥（只写不读）和回调地址，30 秒内全部实例生效，审计目标类型沿用 `feature_flag`；没有保存的项回落到 `Auth:Google:*`。回调地址的域名必须与用户访问的站点一致。
+- 085 新增 `auth_external_identities`、`auth_oauth_flows`、`auth_provider_settings`，只依赖 008、084，不改审计表。发布：执行 085（应用账号、utf8mb4）→ 发布 API（Worker 不受影响）→ 发布前端 → 后台填写配置。
+- 已验证：构建；定向测试与隔离库 `jogeoai_admin_users_test` 上 085 的执行、重放、回滚、再执行（含审计约束为 076 形态的库）；前端定向测试、构建与夹具走查；本机真实走通同邮箱自动关联、新账号注册、解绑与重新绑定。未验证：谷歌注册账号设置密码后用密码登录、带邀请码的谷歌注册、各拒绝分支（只有测试），前端未发布。规则与回滚见 [谷歌登录说明](docx/google-login.md)。
+
+## 自助找回密码与修改密码（迁移 084；2026-12-15，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 10:11 备份后执行 084，5260 只重建了 API，在用户指定账号上真实验收通过；前端未发布）
+
+- 新增匿名的 `POST /auth/password-reset/request`：不管邮箱是否注册都返回相同的 202，查用户和发信放在 API 进程内的后台队列里完成。同一账号 60 秒一封（与管理员重置共用间隔）、24 小时最多 5 封，同一 IP 每 10 分钟 10 次。
+- 新增 `POST /auth/password/change`：校验当前密码后修改，当前会话保留、其他会话吊销、未使用的重置链接作废，并发送通知邮件；连续输错 5 次开始锁定（`auth_login_throttle` 的 `pwd_change`）。冻结团队成员可用，只读视角下拒绝。
+- 084 给 `auth_password_resets` 加 `origin`（`admin` / `self`），并放宽 `auth_login_throttle` 的 scope。发布顺序：执行 084（应用账号、utf8mb4）→ 发布 API（Worker 不受影响）→ 发布前端。未迁移时两个新接口返回 503，管理员重置和登录不变。
+- 已验证：构建；定向测试与隔离库 `jogeoai_admin_users_test` 上 084 的执行、重放、回滚、再执行；前端定向测试、构建与夹具走查；本机真实走通一次自助重置、新密码登录与修改密码。未验证：重置后旧密码登录失败、真实环境下的修改密码锁定、其他环境部署。前端 `/forgot-password`、`/account/security` 未发布。规则与回滚见 [自助找回密码说明](docx/password-self-service.md)。
+
+## 邀请注册奖励（迁移 082；2026-12-14，源码、定向单测与隔离库 SQL 测试；未在 `jogeoai` 或任何业务库执行 082，5260 未重建；前端未发布）
+
+规则（2026-12-14 用户修订为「前期以获客为主、不限量」，Trellis `12-14-invite-referral-credits`）：
+
+- 被邀请人通过邀请链接**注册成功时**判定，与注册同一事务。每个新用户都给邀请方**团队**发放 `free_trial.referral_credits`（082 设为 500，全局生效；0 = 关闭，本次未加入后台套餐编辑）。**不限次数、不限邀请方套餐**。
+- 防刷只有两条：**新邮箱**（注册本身拒绝已注册邮箱）与**新 IP**：被邀请人注册 IP 从未出现在任何账号的 `auth_sessions.created_ip` 中，且没有被另一条已发放邀请占用（`tenant_referrals.reward_ip` 唯一，同一新 IP 并发注册只发一次）。取不到 IP 时不发（`ip_unknown`）。共用出口的网络（公司 NAT、运营商 CGNAT）上第二个注册者不会发放；客户端 IP 取自转发头中间件，网关没有正确配置受信任代理时所有人都会是同一个 IP。
+- 账本 `grant`，引用 `referral:{inviteeUserId:N}`，`actor_user_id` 为空；锁邀请方积分账户行后记账，并发时余额快照正确。被邀请人不额外奖励，照常拿注册赠送的 500。无效、不存在的邀请码或邀请方团队非 active：注册照常，不记录。
+
+接口：
+
+| 接口 | 权限 | 行为 |
+| --- | --- | --- |
+| `POST /auth/register` | 匿名 | 请求体新增可选 `inviteCode`，响应不变 |
+| `GET /referrals/me` | owner / admin | 邀请码（首次读取时生成）、`eligible` / `ineligibleReason`（只有 `reward_disabled`）、每位奖励积分、已获次数、累计奖励积分、已邀请人数 |
+| `GET /referrals/invitations?cursor&limit` | owner / admin | 邀请记录倒序分页（`items` / `nextCursor`，limit 1–100 默认 20），被邀请人邮箱脱敏（`a***@example.com`），含状态、原因（`ip_not_new` / `ip_unknown` / `reward_disabled`）、积分 |
+
+- member / viewer 403 `CONTENT_FORBIDDEN`；082 未执行时两个 GET 返回 503 `REFERRAL_SCHEMA_NOT_MIGRATED`，注册忽略邀请码照常成功（事务保存点回退）。只读视角（077）不放行这两个接口（`/referrals/me` 会写库生成邀请码）。
+- 结构：新增表 `tenant_referral_codes`（一团队一码）、`tenant_referrals`（被邀请人唯一；已发放行保存 `reward_ip`）；`subscription_plans.referral_credits`；`auth_sessions` 新增索引 `ix_auth_sessions_created_ip`（大表执行前评估加索引时长）。
+- 发布顺序：执行 [082](db/migrations/082_referral_invites.sql)（应用账号、utf8mb4，可重放，重放不覆盖 `referral_credits`）→ 发布 API（Worker 不读这些表）→ 从新 API 重新生成前端类型并发布前端。回滚见 [082 回滚](db/migrations/rollback/082_referral_invites_rollback.sql)：先回退前端与 API，再删两张表、列与索引；已发放的奖励账本行与余额保留，不回收。
+- 已验证：`dotnet build Jogeoai.slnx`；不连库的 `ReferralRulesTests` 与 `AdminViewEndpointTests`、`AuthFoundationTests`、`SubscriptionApiTests`；新建的一次性 MySQL 8.4 容器 `jogeoai-referral-test-1214`（库 `jogeoai_referral_test`，001–082 顺序执行）上 `ReferralSqlTests` 7 项，以及 082 重放（`referral_credits` 不被覆盖）、回滚两次、未迁移时注册照常且接口 503（`ReferralUnmigratedSqlTests`）、再执行后复跑通过。未验证：真实邮件注册、本机 `jogeoai` 与任何运行库、真实网关下的客户端 IP。记录见 Trellis 任务 `verification.md`。
+
+## 体验版只能采集国内大模型（无迁移；2026-12-14，源码与定向单测；本机 API / Worker 已于 22:56 同时重建，前端未发布）
+
+体验版租户（生效套餐为 `free_trial`，已到期未降级的付费套餐同样按体验版）把 6 个国外大模型（ChatGPT、Perplexity、Copilot、Gemini、Google AI Mode、Google AI Overview）按租户叠加到 057 / 060 的排除判定（`PlanModelRules`、`CollectionExclusion.ForPlan`），复用全系统停用的全部口径：
+
+- 目标目录、品牌目标、团队默认、提问平台范围里不显示这些模型；新启用、加入平台范围、采集预览或手动运行只选它们时返回 400 `PLAN_MODEL_NOT_INCLUDED`（同时有全系统停用的模型时仍报 `MODEL_DISABLED`）。
+- 每日时隙、凌晨时隙、立即采集、预估与采集完成度都剔除这些模型，不提交、不预留积分；剔除说明码仍为 `MODEL_TARGETS_SKIPPED` / `MONITORING_SELECTION_EMPTY`，文案写「不在当前套餐内（体验版只含国内大模型）」。
+- 已保存的配置不改：升级为付费套餐后下一次读取即恢复采集与扣费；到期降级后下一个时隙起停止。
+- 没有订阅行的租户（系统租户）不受限制；报表与历史回答不受影响；App 渠道和国内网页采集只有国内模型，不涉及。
+- 发布：没有迁移，**同时**发布 API / Worker（只发 API 时 Worker 仍会采集体验版的国外模型），再发布前端。本机 2026-12-14 只读核对：体验版租户 `16a7e7fd-…` 启用了 1 个 ChatGPT 目标，发布后停止采集。
+- 已验证：解决方案构建；`PlanModelRulesTests` 等 68 项定向测试，以及监控、目标、提问、时隙、覆盖相关单测 1016 项通过（8 项失败与本改动无关：7 项 SQL 测试缺隔离库连接串，`AppEstimateTests` 的 `device` 字段断言早于本改动）。未验证：隔离库 SQL 场景、真实时隙与真实页面。
+
+## 套餐目录改为体验版 / 基础版 / 专业版，新增展示价格（迁移 081；2026-12-14，源码与定向单测；本机 `jogeoai` 已于 15:55 备份后执行 081 并同时重建 API / Worker；其他库未执行，前端未发布）
+
+| 套餐 | 品牌 | 提问 | 积分 | 价格 |
+| --- | --- | --- | --- | --- |
+| `free_trial`（改名「体验版」） | 1 | 10 | 注册一次性赠送 500（不变） | 免费 |
+| `basic` 基础版 | 1 | 20 | 每月 6,400（083） | ¥88/月（083） |
+| `pro` 专业版 | 3 | 60 | 每月 16,800（083） | ¥189/月（083） |
+
+- `starter` 入门版、`standard` 标准版停用：不能再指派或生成卡密，已订阅的租户按原套餐用到到期；编码保留。成员数、竞品数、每月积分、功能标记都没改。
+- `subscription_plans` 新增可空列 `monthly_price`、`quarterly_discount`、`yearly_discount`，`GET /plans` 与 `PUT /admin/plans/{code}` 增加 `pricing`（整体替换，校验价格 0–1,000,000、折扣大于 0 且不超过 1）。价格只用于展示，开通仍走卡密兑换或管理员指派；2026-12-14 起前端只展示月付，季付 / 年付折扣字段保留但不展示。
+- 上限只拦新增与重新启用：已超出新上限的品牌 / 提问保持原状继续运行。
+- [083](db/migrations/083_plan_price_credits.sql)（2026-12-14 用户确认，纯数据，依赖 081、与 082 无关）把基础版改为 ¥88、每月 6,400 积分，专业版改为 ¥189、每月 16,800 积分。已开通的周期保留原额度，下一个周期才按新额度发放；API / Worker 不需要重新发布。回滚见 [083 回滚](db/migrations/rollback/083_plan_price_credits_rollback.sql)。源码与迁移合同测试完成；本机 `jogeoai` 已于 2026-12-14 21:04 备份后执行 083（见[本机状态核对](docx/local-state-verification.md)），ulinktek 从 2026-12-20 的下一周期起按 16,800 发放。
+- 邀请注册奖励由迁移 082 另行实现（规则已修订为不限量），见上文「邀请注册奖励」。
+- 发布顺序：先记录目标库现值并执行 [081](db/migrations/081_plan_catalog_pricing.sql)（应用账号、utf8mb4，可重放；会覆盖管理员对上述字段的修改），再**同时**发布 API / Worker（新代码读取价格列，未迁移时套餐接口与周期结转报错），最后发布前端。回滚见 [081 回滚](db/migrations/rollback/081_plan_catalog_pricing_rollback.sql)（先回退代码；恢复的是 024 / 031 默认值）。
+- 已验证：测试项目构建；`SubscriptionMigrationTests`、`SubscriptionApiTests` 28 项。本机部署见[本机状态核对](docx/local-state-verification.md)「2026-12-14 15:55」：执行后 ulinktek（专业版 4 个品牌）和一个体验版租户（20 条提问）超出新上限，保持原状。未验证：登录后 `/plans` 的真实响应，隔离库 SQL（`SubscriptionStoreSqlTests` 仍按 001–032 的旧目录断言专业版 20 品牌 / 体验版 20 提问，执行 081 后需改断言）、真实运行库。详见 [套餐说明](docx/subscription-plans.md)。
+
+## 每日监控轮次改 12:01，两个渠道合并判断积分（迁移 080；2026-12-14，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 10:29 执行 080 并同时重建 API / Worker，真实 12:01 轮次未验证；前端未发布）
+
+每日监控主计划（Cloro 等 API 渠道）由 09:01 改为 12:01，App 计划由 09:11 改为 12:01，两个渠道同时开始。12:01 这一轮执行时把两个渠道需要的积分加总，与可用余额比较：不够时两个时隙都记 `skipped` / `CREDIT_INSUFFICIENT`，都不预留；够时各自预留整轮。App 常规时隙（12:01、21:11）改为在时隙执行时一次性预留整轮积分（每条检测一个 held 计费项，没采到的到截止释放），领取时不再预留；即时时隙、补采时隙和免费体检仍在领取时逐条预留。凌晨 00:05、App 晚间 21:11 时刻不变（2次/天 的 App 两个周期因此不再等长）。历史 `T0911` App 时隙键仍按常规时隙识别。
+
+- 发布顺序：先执行 [080](db/migrations/080_monitoring_round_1201.sql)（应用账号、utf8mb4，可重放；只改两个系统计划的时刻并顺延 `next_slot_at`，任何时刻执行当天都不会多跑一轮），再**同时**发布 API / Worker，最后发布前端（文案）。回滚见 [080 回滚](db/migrations/rollback/080_monitoring_round_1201_rollback.sql)（先回退代码）。
+- 切换当天已跑过 09:01 的品牌，采集完成度当天按 12:01 查不到主时隙，次日恢复。
+- 两次预留不在同一个事务里：两个时隙之间若有别的扣费把余额扣到不够，后执行的渠道仍可能单独因积分不足跳过。
+- 设计与决定见 `.trellis/tasks/12-14-monitoring-round-1201/`。已验证：构建；隔离库上 080 执行、重放、回滚、再执行；定向测试（含新增 `AppPlanSqlTests.Round`）。本机部署见[本机状态核对](docx/local-state-verification.md)「2026-12-14 10:29」。未验证：第一个真实 12:01 轮次（2026-12-15）、真实积分扣减与结算、其他环境。
+
+## App 采集终端等待模式、轻心跳与失败重试预算（迁移 079；2026-12-12，源码、定向单测与隔离库 SQL 测试；全部默认关闭；本机 `jogeoai` 未执行 079，5260 API / Worker 未重建，未在真实终端验证）
+
+新增 `POST internal/collector/app/tasks/wait`（候选等待，长轮询不占库连接、空队列零写入）与 `POST internal/collector/app/terminal/heartbeat`（终端轻心跳，返回 `runtime` 与 `resync`），由 `AppChannel:CandidateWait:Enabled` 控制（关闭时 404）；`AppChannel:RetryPolicy:Enabled` 控制 not_sent 每设备 2 次、绑定连续契约异常暂停 / 停止、任务契约预算；失败上报可带 `failureDetail` 与新码 `citation_incomplete` / `recording_failed`。发布顺序：先执行 079，再同时发布 API / Worker，最后升级采集端。配置、契约与已验证范围见 [App 渠道说明](docx/app-channel.md)「等待模式、终端轻心跳与重试预算」；后台尝试查询新增可空字段 `failureDetail`，前端类型未重新生成。
+
 ## 未分类引用来源每日识别与后台审核（迁移 078；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 078，5260 API / Worker 未重建，未调用真实模型）
 
 「引用来源」里字典（034 / 056 的 `citation_domain_types`）没有覆盖的域名一律显示「未分类」。新增 `CitationDomainClassificationWorker`：每天 `CitationDomains:Classifier:LocalTime`（默认 03:00，Asia/Shanghai；当天错过则启动后补跑）统计近 30 天全平台成功回答的引用域名，按引用域名汇总同一套全局规则（不看单个品牌的冻结主域）找出未分类且被 ≥2 个回答引用的域名，写入候选表 `citation_domain_candidates`；再按引用数从多到少（每天最多 200 个）读取首页（复用 `ArticleSourceReader` 的出站校验，先 https 后 http）与被引用文章标题，调用「功能模型 → 通用模型」的配置与模型给出类别、规则域名、置信度与理由。**Worker 只写候选表，不写字典**；系统管理员在后台 `api/v1/admin/citation-domain-candidates`（前端「来源域名审核」）通过后才写入字典（`source = 'daily_review'`），对所有团队生效（用户 2026-12-12 决定：先审核再生效）。
@@ -24,9 +116,9 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 - 发布顺序：先执行 078（应用账号、utf8mb4），再**同时**发布 API 与 Worker，最后发布前端。未迁移时后台接口 503 `CITATION_DOMAIN_CANDIDATE_SCHEMA_NOT_MIGRATED`，Worker 记一条警告并跳过。
 - 已验证：`dotnet build Jogeoai.slnx`；不连库的 `CitationDomainCandidateRulesTests`、`CitationDomainClassificationWorkerTests`、`AdminCitationDomainCandidatesApiTests`；隔离库 `jogeoai_citation_candidates_test`（临时容器，已执行 001–078，078 重放一次）上的 `CitationDomainCandidateSqlTests` 8 项，以及受影响的 `ArticleSource*`、`AdminAuditApiTests`、`CitationDomainProjectionTests`、`CitationDomainApiTests`、`RecommendedChannelTests`；在本机库上只读核对了全平台引用计数查询（约 9.2 万条引用事件，约 250 ms）与标题查询走 `(release_id, domain)` 索引。**未验证**：真实模型调用与真实首页抓取、Worker 实际定时运行、真实后台页面。Trellis 任务 `12-12-citation-domain-daily-classify`。
 
-## 公开行业品牌榜（迁移 076；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 076，5260 未重建，未调用真实平台、未发布任何一期）
+## 公开行业品牌榜（迁移 076；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已执行 076 并同时重建 API / Worker，真实采集、计算、发布与下线一期已验收；其他环境未部署）
 
-免登录的 `/rankings`（后端输出 HTML）：内部榜单租户每周经国内 API 渠道的 6 个平台采集一组中立问题，按榜单自己的品牌名单、别名与排除词计算提及次数、提及率、平均提及排名，每期由系统管理员在后台 `api/v1/admin/public-rankings`（前端「榜单管理」）确认后发布，可以下线。公开页面只读已发布快照，按 IP 限流，进 sitemap。不读任何客户租户的数据。首份问题集与品牌名单已于 2026-12-12 审定（尚未录入），页面文案待法务审阅。发布顺序：先执行 076，再同时发布 API / Worker（`PublicRanking__Worker__Enabled=true`），网关转发 `/rankings`，配置申诉邮箱，最后发布前端。配置、回滚与未验证项见[公开行业品牌榜说明](docx/public-geo-brand-ranking.md)，需求见 [PRD](docx/public-geo-brand-ranking-prd.md)。
+免登录的 `/rankings`（后端输出 HTML）：内部榜单租户每周经国内 API 渠道的 6 个平台采集一组中立问题，按榜单自己的品牌名单、别名与排除词计算提及次数、提及率、平均提及排名，每期由系统管理员在后台 `api/v1/admin/public-rankings`（前端「榜单管理」）确认后发布，可以下线。公开页面只读已发布快照，按 IP 限流，进 sitemap。不读任何客户租户的数据。首份问题集与品牌名单已于 2026-12-12 审定并录入本机，页面文案待法务审阅。发布顺序：先执行 076，再同时发布 API / Worker（`PublicRanking__Worker__Enabled=true`），网关转发 `/rankings`，配置申诉邮箱，最后发布前端。配置、回滚与未验证项见[公开行业品牌榜说明](docx/public-geo-brand-ranking.md)，需求见 [PRD](docx/public-geo-brand-ranking-prd.md)。
 
 ## 系统管理员跨租户只读视角（迁移 077；2026-12-12，后端源码、定向单测与隔离库 SQL 测试，前端源码、定向测试与内存夹具走查；本机 `jogeoai` 已执行 077、5260 已重建，在一个真实租户上走查了进入、逐页查看、退出与审计；真实后端上的写请求拒绝、多标签页与网关透传未核对；未发布）
 
@@ -84,7 +176,7 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 系统管理员可以在 `/api/v1/admin/users` 下查询用户列表与详情、禁用 / 启用账号（禁用时同事务吊销全部会话、该用户创建的 MCP 令牌和未使用的重置链接）、踢下线、解除登录锁定、触发邮件一次性重置链接、授予 / 撤销系统管理员。任何时刻至少保留一个启用状态的系统管理员，并发下同样成立。用户通过免登录的 `POST /api/v1/auth/password-reset/confirm` 设置新密码。全部写操作写入后台审计（目标类型 `user`）。
 
-发布：用应用账号以 utf8mb4 执行 073，配置 `PASSWORD_RESET_SITE_URL`（`Auth__PasswordReset__SiteUrl`，没有默认值），再发布 API；Worker 不受影响。未迁移时只有两个重置接口返回 503。前端 `Jogeoai.web` 的 `/admin/users` 和 `/reset-password` 已于 2026-12-11 实现，经夹具核对；真实环境只核对了只读接口和一次重置邮件端到端（未用新密码重新登录）。接口、规则与回滚见 [后台用户管理说明](docx/admin-user-management.md)。
+发布：用应用账号以 utf8mb4 执行 073，配置 `PASSWORD_RESET_SITE_URL`（`Auth__PasswordReset__SiteUrl`，没有默认值），再发布 API；Worker 不受影响。未迁移时只有两个重置接口返回 503。前端 `Jogeoai.web` 的 `/admin/users` 和 `/reset-password` 已于 2026-12-11 实现，经夹具核对；真实环境只核对了只读接口和一次重置邮件端到端（未用新密码重新登录）。接口、规则与回滚见 [后台用户管理说明](docx/admin-user-management.md)。2026-12-15 起用户也可以自助申请重置邮件和修改密码，见上文「自助找回密码与修改密码」。
 
 ## 后台审计日志（迁移 072；2026-12-10，隔离库 SQL 测试；本机已执行 072 并重建 API，卡密批次与作废两条真实留痕已核对）
 
@@ -261,6 +353,17 @@ Trellis `12-01-model-visibility-toggle`。后台「模型配置」页把采集�
   - 真实时隙中的剔除与扣费；
   - 管理员会话下的开关写入（只有进程内测试覆盖）；
   - 前端真实 API 页面（只做了夹具预览）。
+- **补采今日**（2026-12-15，Trellis `12-15-model-reenable-admin-backfill`）：
+  - 开关重新开启后不会自动补当天错过 12:01 的采集。
+  - 新增 `POST /api/v1/admin/model-visibility/{engine}/backfill-today`：对用到该模型的品牌只补这个模型今天缺的组合，API 与 App 分开判断积分，不够的渠道不补；重复点击只重放。
+  - 没有迁移；先发布 API，再发布前端，Worker 不需要发布。
+  - 已验证：构建；隔离库 `jogeoai_answer_mode_test_1215` / `jogeoai_app_channel_test_1215`（001–084）上定向测试 84 项全部通过。
+  - 2026-12-15 13:41–13:46 用临时 5280 API（当前构建，连本机 `jogeoai`）+ 3028 前端在管理员会话下真实核对（5260 未重建，因为源码里同时有未完成的谷歌登录改动）：
+    - 未登录 401；
+    - Gemini 今天已采成功，返回优联 API「无需补采」，不建运行、不写审计；
+    - 经用户同意对 Copilot 真实补采：优联 12 个组合建了一个 `admin-model-backfill:…:copilot:20261215` 运行，审计一条只含计数；这些检测因 Cloro `CLORO_MODEL_UNAVAILABLE` 再次失败，可用 / 预留积分不变；
+    - 第二次点击显示「今天已发起，重复提交」，没有新运行或审计；审计页显示「模型补采今日」；临时实例日志无错误。
+  - 未验证：App 渠道的真实补采时隙（今天 App 组合都在排队中，没有可补的）、积分不足的真实拒绝、非管理员 403、5260 正式重建，未发布。
 
 见 [模型显示开关说明](docx/model-visibility.md)。
 
@@ -427,7 +530,7 @@ Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A�
 - 增加一种监控目标：安卓模拟器上的消费级 App。Provider 是 `app_collector`，采集模式是 `app`，固定 CN / zh-CN，只支持快速回答，049 发布时仅支持每周一次，055 起支持全部五档频率。
 - 可用的平台有 6 个：豆包、DeepSeek、元宝、千问、Kimi、智谱清言。文心一言的入口种子就是停用的。
 - 原生 App 使用独立计划，不占主计划的 20 个目标，也不参加普通夜间计划、立即采集与手动采集。新版 Web 的全渠道报表包含 App 历史回答；旧客户端省略 `collectionScope` 时保留各接口原口径，其中部分文章引用功能原已包含 App。
-- App 主计划 `jogeoai:auto-prompt-monitoring:app:v1` 每天 09:11 检查到期目标；每日两次另有 21:11 晚间时隙。截止取各目标的下一个到期时隙，每周频率为 7 天。到截止仍未采到的记为未采集（`cancelled`）。
+- App 主计划 `jogeoai:auto-prompt-monitoring:app:v1` 每天 12:01（080 起，原 09:11）检查到期目标，与每日监控主计划同时开始；每日两次另有 21:11 晚间时隙。截止取各目标的下一个到期时隙，每周频率为 7 天。到截止仍未采到的记为未采集（`cancelled`）。
 
 **接口**
 
@@ -883,7 +986,7 @@ Trellis 任务 `11-09-content-domain-detail-ownership`，无 migration：
 
 旧版 Worker 曾将外部任务已完成、但本地已超时的记录标为失败时，可用 `dotnet run --project src/Jogeoai.Worker -- --ReconcileCloroRun=<runId>` 对指定 Run 做一次外部状态重核；该命令只修复带外部任务 ID 且错误码为本地超时的 Check，完成后退出。正常 Worker 启动不再批量重开历史失败任务。
 
-前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日 09:01 主计划（047 起由 09:00 改为 09:01）；品牌有「2次/天」的监控单元格时，另有品牌时区 00:05 的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时，2026-11-30 起写入主品牌当前启用的监控单元格；主品牌也没有启用单元格时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
+前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日 12:01 主计划（047 起由 09:00 改为 09:01，080 起改为 12:01）；品牌有「2次/天」的监控单元格时，另有品牌时区 00:05 的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时，2026-11-30 起写入主品牌当前启用的监控单元格；主品牌也没有启用单元格时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
 
 2026-10-08 的 Gemini 增量复用这些表，新增 [021 加法迁移](db/migrations/021_gemini_result_quality.sql) 保存回答/来源质量及目标启用时间。Gemini 须由品牌显式启用，进入未来自动轮次，不加入启用前遗漏时隙；自定义计划和已冻结轮次不自动扩展。Check、监控列表和回答详情新增 `resultQuality`，区分明确空来源、未暴露、异常、安全过滤与截断，历史质量保持未知。021 已经用户授权部署至本机 `jogeoai`；优联科技 5 个原问题的 Gemini 单样本真实采集 **5/5 成功，保存 47 条引用**，数据库、Check、监控列表及同快照详情回查一致。实测暴露并修复了列表按长正文分组导致的 MySQL 排序内存错误，追加 87 项定向测试及单节点编译通过。原 169 项代码验证与本次真实验收分别记录；6 项隔离 SQL 套件仍未执行，不能据此声称所有数据库场景通过。手动采集当时的入口不扣项目积分（2026-11-27 起代码改为与自动监控同价预占，见下文「手动采集与采集计划计费」），Cloro 真实用量新增 5；自动监控仍为 10 积分/问题/目标/采样。已知 Run 汇总分析字段仍为旧常量，应以监控列表/详情判断本批实际分析完成状态。合同、结果全文及证据入口见 [Gemini 回答记录说明](docx/gemini-answer-recording.md)。
 

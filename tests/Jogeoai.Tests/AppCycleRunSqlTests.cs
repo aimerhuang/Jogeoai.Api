@@ -122,9 +122,25 @@ public sealed partial class AppCycleRunSqlTests
     {
         await ExecAsync(rig.Cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);",
             ("@id", schedule.ToString()), ("@at", $"2000-01-{day:00} 01:11:00"));
-        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(day, 1, 12), 1));
+        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(day, 4, 2), 1));
         return ((await rig.Schedules.GetPendingSlotsAsync(100)).Regular()).SingleOrDefault(slot => slot.ScheduleId == schedule);
     }
+
+    /// <summary>
+    /// 撤回一个常规时隙运行的整轮预留（12-14-monitoring-round-1201）：可用积分加回、预留中的积分减去，删除这个运行的预留、计费项和预留流水。
+    /// 之后这个运行像即时时隙的运行一样，每条检测在第一次领取时才预留。领取、结算与释放的测试用它继续覆盖领取时逐条预留的路径
+    /// （即时时隙、补采时隙仍按这条路径计费）。只在还没有领取、结算或释放之前调用。
+    /// </summary>
+    internal static Task ReleaseUpfrontAsync(string cs, Guid run)
+        => ExecAsync(cs, """
+            UPDATE credit_accounts a JOIN monitoring_credit_reservations r ON r.tenant_id = a.tenant_id
+            SET a.available_credits = a.available_credits + r.held_credits, a.reserved_credits = a.reserved_credits - r.held_credits
+            WHERE r.run_id = UUID_TO_BIN(@run);
+            DELETE l FROM credit_ledger l JOIN monitoring_credit_reservations r ON r.id = l.monitoring_reservation_id
+            WHERE r.run_id = UUID_TO_BIN(@run);
+            DELETE FROM monitoring_credit_items WHERE run_id = UUID_TO_BIN(@run);
+            DELETE FROM monitoring_credit_reservations WHERE run_id = UUID_TO_BIN(@run);
+            """, ("@run", run.ToString()));
 
     /// <summary>物化并处理一个到期时隙；返回处理后的时隙行。</summary>
     internal static async Task<SlotRow> RunSlotAsync(Rig rig, Guid schedule, int day)
@@ -132,7 +148,7 @@ public sealed partial class AppCycleRunSqlTests
         var pending = await MaterializeAsync(rig, schedule, day);
         Assert.NotNull(pending);
         var created = await rig.Schedules.ProcessSlotAsync(pending, rig.Runs);
-        var slot = await SlotAsync(rig.Cs, schedule, $"200001{day:00}T0911");
+        var slot = await SlotAsync(rig.Cs, schedule, $"200001{day:00}T1201");
         Assert.Equal(slot.RunId is not null, created);
         return slot;
     }

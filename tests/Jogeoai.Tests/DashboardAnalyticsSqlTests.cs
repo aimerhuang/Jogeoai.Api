@@ -300,7 +300,7 @@ public sealed class DashboardAnalyticsSqlTests
         Assert.False(string.IsNullOrWhiteSpace(value), "未设置 JOGEOAI_DASHBOARD_TEST_CONNECTION。");
         var builder = new MySqlConnectionStringBuilder(value!);
         Assert.NotEqual("jogeoai", builder.Database);
-        return value!;
+        return TestCollectionChannels.WithApiOpen(value!);
     }
 
     private sealed record Fixture(Guid Tenant, Guid Site, Guid Run, Guid Target, Guid Prompt,

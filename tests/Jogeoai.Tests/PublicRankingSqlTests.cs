@@ -94,7 +94,7 @@ internal sealed class PublicRankingSqlFixture
         var name = new MySqlConnectionStringBuilder(cs).Database;
         Assert.StartsWith("jogeoai_public_ranking_", name);
         Assert.Contains("_test", name);
-        return cs;
+        return TestCollectionChannels.WithApiOpen(cs);
     }
 
     public static async Task<PublicRankingSqlFixture> CreateAsync()

@@ -15,7 +15,7 @@ namespace Jogeoai.Infrastructure;
 /// 一个 REPEATABLE READ 快照内的普通读取：不加锁、不写入、不创建计划。
 /// </summary>
 /// <param name="database">业务数据库。</param>
-/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放。</param>
+/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时 App 渠道不对任何租户开放。</param>
 /// <param name="monitoring">每日监控服务，提供 API 渠道的补采；不提供时补采的 API 部分为空。</param>
 /// <param name="logger">记录 App 渠道补采的结果（不记提问正文与幂等键原文）。</param>
 public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null,
@@ -100,7 +100,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
 
     /// <summary>
     /// The API channel's coverage of today together with what the backfill needs: the classified pairs and the enabled targets
-    /// they refer to. <see cref="Started"/>: today's collection has begun (today's 09:01 main slot row exists or today has an
+    /// they refer to. <see cref="Started"/>: today's collection has begun (today's 12:01 main slot row exists or today has an
     /// initial run).
     /// </summary>
     internal sealed record ApiCoverage(CollectionCoverageApiView View, CollectionCoverageClassification Classification,
@@ -111,8 +111,8 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
     /// 普通读取、不加锁，所以也能在立即采集的品牌命名锁内调用（补采）。
     /// <list type="bullet">
     /// <item>当天 = 主计划时区的本地今天；没有主计划时按品牌时区，只返回「监控未开始」。</item>
-    /// <item>应采 = 启用提问 × 当天按频率到期、未被 057/060 排除、监控启用时刻不晚于当天 09:01 的启用 API 目标，套用提问平台范围
-    /// （与主时隙同一个 <c>AutomaticMonitoringSelection.Select</c>，名义时刻为当天 09:01）。</item>
+    /// <item>应采 = 启用提问 × 当天按频率到期、未被 057/060 排除、监控启用时刻不晚于当天 12:01 的启用 API 目标，套用提问平台范围
+    /// （与主时隙同一个 <c>AutomaticMonitoringSelection.Select</c>，名义时刻为当天 12:01）。</item>
     /// <item>已生成 = 当天（本地日的 UTC 区间）建立、发起人为首轮、立即采集、主计划或凌晨计划的运行的检测，与同日去重同一组来源。</item>
     /// </list>
     /// </summary>
@@ -130,8 +130,8 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
             return new(new(CollectionCoverageApiState.NotStarted, today, zone.Id, new(CollectionCoverageSlotStatus.NotGenerated, null),
                 NoCounts, [], 0m), empty, [], false);
 
-        // Expected pairs: exactly what today's 09:01 slot would select under the current configuration.
-        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(c, t, ct);
+        // Expected pairs: exactly what today's 12:01 slot would select under the current configuration (incl. the tenant's plan).
+        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(c, t, tenantId, ct);
         var prompts = await AutomaticMonitoringSelection.Prompts(c, t, tenantId, siteId, ct);
         var nominal = AppCycleRules.LocalToUtc(today.ToDateTime(MainTime), zone);
         var due = all.Where(target => !exclusion.IsExcluded(target.Value)

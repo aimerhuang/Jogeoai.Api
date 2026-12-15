@@ -31,6 +31,7 @@ public sealed partial class ManagementStore
         if (state is null) throw Error("RESOURCE_NOT_FOUND", "品牌引导不存在。", 404);
         var promptsCreated = 0;
         var competitorsCreated = 0;
+        var enabledPromptIds = new List<Guid>();
         if (!Bool(state[0]))
         {
             // 保留原有 1–5 提问 / ≤10 竞品校验；套餐上限按本次一次性写入的数量校验。
@@ -52,7 +53,8 @@ public sealed partial class ManagementStore
             if (competitorsCreated > 0) await BumpRevision(connection, transaction, tenantId, siteId, cancellationToken);
             foreach (var prompt in prompts)
             {
-                await InsertPrompt(connection, transaction, tenantId, siteId, prompt, cancellationToken);
+                var promptId = await InsertPrompt(connection, transaction, tenantId, siteId, prompt, cancellationToken);
+                if (prompt.Enabled) enabledPromptIds.Add(promptId);
                 promptsCreated++;
             }
             await Exec(connection, transaction, """
@@ -64,7 +66,8 @@ public sealed partial class ManagementStore
         }
         await transaction.CommitAsync(cancellationToken);
         return new OnboardingCompletionView((await GetBrandAsync(tenantId, siteId, cancellationToken))!,
-            competitorsCreated, promptsCreated, (await new OnboardingProgressStore(database).GetAsync(tenantId, siteId, cancellationToken))!);
+            competitorsCreated, promptsCreated, (await new OnboardingProgressStore(database).GetAsync(tenantId, siteId, cancellationToken))!,
+            enabledPromptIds);
     }
 
     private static void EnsureBrandReadyForOnboarding(string[] site)

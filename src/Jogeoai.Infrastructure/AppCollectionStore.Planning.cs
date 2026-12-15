@@ -30,13 +30,15 @@ public sealed partial class AppCollectionStore
     /// <paramref name="requeueCancelled"/> (backfill slots only) a task whose check is already cancelled (not collected) does not
     /// cover its pair, so the pair is queued again under a new check.</item>
     /// </list>
+    /// <paramref name="lockRows"/> false (the round credit estimate made from the main plan's slot,
+    /// <see cref="CycleCreditsAsync"/>) reads the brand settings and prompt rows without <c>FOR SHARE</c>.
     /// </summary>
     internal static async Task<PairPlan> PlanPairsAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid siteId,
         CollectionScheduleSelection selection, DateTimeOffset coveredAtUtc, CancellationToken ct,
-        Func<string, CoverWindow?>? coverBound = null, bool requeueCancelled = false)
+        Func<string, CoverWindow?>? coverBound = null, bool requeueCancelled = false, bool lockRows = true)
     {
         PairPlan Stop(CycleOutcome outcome) => new([], [], [], [], [], [], [], null, outcome);
-        var inputs = await ReadPlanInputsAsync(c, t, tenantId, siteId, selection, ct);
+        var inputs = await ReadPlanInputsAsync(c, t, tenantId, siteId, selection, ct, lockRows);
         if (inputs.Skip is { } stopped) return Stop(stopped);
         var (targets, prompts, creationOrder, excluded, brand) = (inputs.Targets, inputs.Prompts, inputs.CreationOrder, inputs.Excluded, inputs.Brand);
         var pairs = ExpandEligible(selection, inputs);
@@ -154,7 +156,7 @@ public sealed partial class AppCollectionStore
     /// once more during the change). Weekly platforms have no bound, so their coverage is exactly the rule before.
     /// A bounded platform's task also has to be created at or after <see cref="CoverWindow.CreatedFrom"/>
     /// (<see cref="AppCycleRules.CoverCreatedFromUtc"/>): a task left by an earlier cycle under the old frequency does not count
-    /// even when its deadline happens to equal the bound (12-02: a weekly task queued 11-26 ending 12-03 09:11, the bound of a
+    /// even when its deadline happens to equal the bound (12-02: a weekly task queued 11-26 ending 12-03 12:01, the bound of a
     /// daily slot on 12-02, skipped that whole day as MONITORING_ALREADY_COLLECTED).
     /// Only a backfill slot passes <paramref name="requeueCancelled"/> = true: a task whose check is cancelled (written off as not
     /// collected, its credit item released) then no longer covers the pair. Every other caller leaves it false and gets exactly
@@ -253,7 +255,7 @@ public sealed partial class AppCollectionStore
     /// With <paramref name="backfill"/> (a backfill slot, task 12-07-collection-completeness-coverage) the deadline is the end of the
     /// current cycle: the platform's next due App slot strictly after the slot's moment (<see cref="AppCycleRules.NextDueUtc"/>),
     /// never the instant rule that also absorbs a due slot later the same day. The backfill's tasks therefore never cover that
-    /// regular slot (twice_daily: the 21:11 evening slot; daily before 09:11: today's 09:11 slot), which still collects its pairs.
+    /// regular slot (twice_daily: the 21:11 evening slot; daily before 12:01: today's 12:01 slot), which still collects its pairs.
     /// Every other slot keeps <see cref="AppCycleRules.SlotDeadlineUtc"/>.
     /// </summary>
     internal static Func<string, DateTimeOffset> DeadlineFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences,

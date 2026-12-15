@@ -48,4 +48,6 @@ public sealed record OnboardingCompletionRequest(IReadOnlyList<CompetitorWrite>?
 /// <param name="CompetitorsCreated">本次建立的竞品数。</param>
 /// <param name="PromptsCreated">本次建立的监控问题数。</param>
 /// <param name="Progress">完成后的引导进度。</param>
-public sealed record OnboardingCompletionView(BrandView Brand, int CompetitorsCreated, int PromptsCreated, OnboardingProgressView Progress);
+/// <param name="CreatedPromptIds">内部使用、不出现在响应中：本次新建且为启用状态的提问标识，引导完成后据此启动监控与立即采集；重复提交时为空。</param>
+public sealed record OnboardingCompletionView(BrandView Brand, int CompetitorsCreated, int PromptsCreated, OnboardingProgressView Progress,
+    [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyList<Guid>? CreatedPromptIds = null);

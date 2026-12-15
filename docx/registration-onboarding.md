@@ -37,13 +37,13 @@ Email__FromName='Jogeo AI'
 | 接口 | 行为 |
 | --- | --- |
 | `POST /auth/register/email-code` | 请求 `{email}`；发送 6 位验证码，响应仅含有效期和重发间隔 |
-| `POST /auth/register` | 请求 `{email,password,emailCode,displayName?}`；验证成功后创建账号、初始团队及会话，按免费体验版的 `signup_credits` 发放注册积分（迁移 024 的初始值为 500） |
+| `POST /auth/register` | 请求 `{email,password,emailCode,displayName?,inviteCode?}`；验证成功后创建账号、初始团队及会话，按免费体验版的 `signup_credits` 发放注册积分（迁移 024 的初始值为 500）。`inviteCode`（2026-12-14，依赖 082）在同一事务内记录邀请关系并按规则给邀请方团队发奖，无效码或未迁移时忽略，规则见 README「邀请注册奖励」 |
 | `POST /auth/login` | 请求 `{email,password}`；同一账号连续失败 30 次后锁定（1→2→4→8→15 分钟），锁定期 429 `RATE_LIMITED` + `Retry-After`；迁移 045 未执行时 503（2026-11-08，C2） |
 | `GET /onboarding` | 返回固定的初始品牌、进度、`teamConfigured`、`required` |
 | `PUT /onboarding/team` | 请求 `{name}`；仅团队所有者可确认/修改初始团队名称 |
 | `POST /onboarding/brands` | 新建必填品牌名称、介绍，主域名可空；可选 creationRequestId 支持同内容重试；团队确认后才允许创建，品牌与引导锚点原子写入（新合同依赖032） |
 | `PUT /onboarding/{siteId}/draft` | 保存步骤、选中的问题/竞品和最近的研究任务 ID |
-| `POST /onboarding/brands/{siteId}/complete` | 必选 1–5 个问题，可选 0–10 个竞品；同一事务写入全部内容和完成状态，重复提交不重复创建 |
+| `POST /onboarding/brands/{siteId}/complete` | 必选 1–5 个问题，可选 0–10 个竞品；同一事务写入全部内容和完成状态，重复提交不重复创建。2026-12-15 起，首次完成且写入了启用提问时，提交后尽力启动每日监控并立即采集（与新建提问相同：没有计划时建计划与首轮，App 目标进入即时时隙）；默认目标见 [团队默认配置](team-monitoring-config.md) 的系统基线。启动失败只记警告，响应仍为 200；重复提交不再触发 |
 
 验证码有效期 10 分钟，同邮箱 60 秒发送间隔、每小时最多 10 次，最多尝试 5 次。验证码使用 PBKDF2 哈希保存；发送失败的验证码不能使用；消费与账号创建在同一事务中。接口还按客户端 IP 限流，发送每小时 20 次，注册每 10 分钟 30 次。默认取直连对端地址。配置受信任的转发代理后，按转发头中间件还原的客户端地址计数。
 

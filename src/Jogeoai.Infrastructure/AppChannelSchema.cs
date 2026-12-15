@@ -209,6 +209,30 @@ internal static class AppChannelSchema
         return Convert.ToInt32(await query.ExecuteScalarAsync(ct)) == 4;
     }
 
+    private static readonly ConcurrentDictionary<string, bool> CollectorWaitMigrated = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 等待模式的迁移 079 是否已在当前库完整执行：collector_app_device_attempts 的 failure_detail、failure_phase，collector_app_nodes 的
+    /// inventory_revision，以及放宽到 recording_failed 的失败码 CHECK（079 的最后一步，相当于完成标记）。缺任何一项都视为未迁移：
+    /// 失败细因被忽略、新失败码在 collector_attempts 里记为 collection_timeout、重试预算按关闭处理、轻心跳的 resync 只比较运行标识。
+    /// 肯定的结果按「数据源 / 库名」缓存，否定的结果每次重新探测。
+    /// </summary>
+    internal static async Task<bool> HasCollectorWaitAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (CollectorWaitMigrated.ContainsKey(key)) return true;
+        await using var query = new MySqlCommand("""
+            SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+                      AND ((table_name = 'collector_app_device_attempts' AND column_name IN ('failure_detail', 'failure_phase'))
+                        OR (table_name = 'collector_app_nodes' AND column_name = 'inventory_revision')))
+                 + (SELECT COUNT(*) FROM information_schema.check_constraints WHERE constraint_schema = DATABASE()
+                      AND constraint_name = 'ck_collector_attempts_failure_code' AND check_clause LIKE '%recording_failed%');
+            """, c, t);
+        if (Convert.ToInt32(await query.ExecuteScalarAsync(ct)) != 4) return false;
+        CollectorWaitMigrated.TryAdd(key, true);
+        return true;
+    }
+
     /// <summary>需要 075 新列的写入前调用（保存深度的 App 目标或团队单元格、平台开关与绑定能力的写入）；未执行 075 时返回 503，不做任何写入。</summary>
     internal static async Task RequireAnswerModeControlAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
     {

@@ -25,7 +25,7 @@ public sealed class AnswerModeSqlTests
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_ANSWER_MODE_TEST_CONNECTION")!;
         Assert.StartsWith("jogeoai_answer_mode_", new MySqlConnectionStringBuilder(connectionString).Database, StringComparison.Ordinal);
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     [AnswerModeMySqlFact]
@@ -122,10 +122,10 @@ public sealed class AnswerModeSqlTests
                 Assert.Equal([DeepSeekDeepKey], prompt.TargetKeys);
             }
             await BackdateAsync(cs, site);
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 01:01:00' WHERE id=UUID_TO_BIN(@id);",
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 04:01:00' WHERE id=UUID_TO_BIN(@id);",
                 ("@id", main.Id.ToString()));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 1, 2, 0, TimeSpan.Zero), 1));
-            var slot = await SlotAsync(cs, main.Id, "20000104T0901");
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 4, 2, 0, TimeSpan.Zero), 1));
+            var slot = await SlotAsync(cs, main.Id, "20000104T1201");
             Assert.Equal("pending", slot.Status);
             var frozen = slot.Selection;
             var pairs = MonitoringMatrix.Expand(frozen.PromptIds, frozen.Targets, frozen.PromptTargets);
@@ -348,9 +348,9 @@ public sealed class AnswerModeSqlTests
             // Year-2000 slots keep this test's plans ahead of every other due plan of the shared isolated database.
             // Monday 2000-01-03 anchors; Tuesday 2000-01-04 09:01 Asia/Shanghai is 01:01 UTC.
             await BackdateAsync(cs, site);
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 01:01:00' WHERE id=UUID_TO_BIN(@id);", ("@id", main.Id.ToString()));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 1, 2, 0, TimeSpan.Zero), 1));
-            var tuesday = await SlotAsync(cs, main.Id, "20000104T0901");
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 04:01:00' WHERE id=UUID_TO_BIN(@id);", ("@id", main.Id.ToString()));
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 4, 2, 0, TimeSpan.Zero), 1));
+            var tuesday = await SlotAsync(cs, main.Id, "20000104T1201");
             // The weekly cell is off on Tuesday: the slot freezes ChatGPT only; the plan snapshot keeps both cells.
             Assert.Equal(("pending", null), (tuesday.Status, tuesday.SkipCode));
             Assert.Equal([CollectionIdentity.TargetKey(ChatGptTarget)], tuesday.Selection.Targets.Select(CollectionIdentity.TargetKey));
@@ -361,8 +361,8 @@ public sealed class AnswerModeSqlTests
 
             // Only the weekly cell left: Wednesday has nothing due → skipped as MONITORING_NOT_DUE, no run and no reservation.
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [weeklyFast], SiteTargetsScope.Monitoring));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 5, 1, 2, 0, TimeSpan.Zero), 1));
-            var wednesday = await SlotAsync(cs, main.Id, "20000105T0901");
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 5, 4, 2, 0, TimeSpan.Zero), 1));
+            var wednesday = await SlotAsync(cs, main.Id, "20000105T1201");
             Assert.Equal(("skipped", AutomaticMonitoringSelection.NotDueCode, (string?)null), (wednesday.Status, wednesday.SkipCode, wednesday.RunId));
             Assert.Contains("采集频率", wednesday.SkipMessage);
             Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{main.Id:N}"));
@@ -395,7 +395,7 @@ public sealed class AnswerModeSqlTests
                 ("@run", nightRun), ("@held", PromptMonitoringPricing.UnitPrice)));
 
             // The night run was created today, yet today's 09:01 main slot still runs (the guard only sees main-plan runs).
-            var todayKey = $"{ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow):yyyyMMdd}T0901";
+            var todayKey = $"{ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow):yyyyMMdd}T1201";
             var mainSlot = await InsertPendingSlotAsync(cs, schedules, main.Id, new CollectionScheduleSelection([prompt], [ChatGptTarget]), todayKey);
             Assert.True(await schedules.ProcessSlotAsync(mainSlot, runs));
             var processed = await SlotAsync(cs, main.Id, todayKey);

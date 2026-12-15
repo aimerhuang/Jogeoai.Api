@@ -34,6 +34,48 @@ public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWrite
     public Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
         => ExclusionAsync(database, cancellationToken);
 
+    /// <inheritdoc />
+    public Task<CollectionExclusion> GetTenantExclusionAsync(Guid tenantId, CancellationToken cancellationToken = default)
+        => TenantExclusionAsync(database, tenantId, cancellationToken);
+
+    /// <summary>
+    /// 租户的排除判定：全系统判定（缓存 30 秒）叠加租户生效套餐不含的模型（<see cref="PlanModelRules"/>，每次直读订阅行，
+    /// 兑换 / 指派 / 到期后立即生效）。用于租户侧的目录、读取与预估。
+    /// </summary>
+    internal static async Task<CollectionExclusion> TenantExclusionAsync(MySqlDatabase database, Guid tenantId, CancellationToken ct)
+    {
+        var global = await ExclusionAsync(database, ct);
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        return global.ForPlan(await ReadEffectivePlanAsync(connection, null, tenantId, ct));
+    }
+
+    /// <summary>
+    /// 不走缓存的租户排除判定（可在调用方事务内使用，普通一致性读，不加锁）：<see cref="ReadExclusionAsync"/> 叠加租户生效套餐不含的模型。
+    /// 用于 Worker 时隙、立即采集、写路径的隐藏行合并与新启用校验。
+    /// </summary>
+    internal static async Task<CollectionExclusion> ReadTenantExclusionAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, CancellationToken ct)
+        => (await ReadExclusionAsync(connection, transaction, ct)).ForPlan(await ReadEffectivePlanAsync(connection, transaction, tenantId, ct));
+
+    /// <summary>
+    /// 租户生效套餐编码（已到期未降级的付费套餐按 free_trial）；没有订阅行（系统租户）或 024 未迁移时为空，表示不按套餐限制模型。
+    /// </summary>
+    internal static async Task<string?> ReadEffectivePlanAsync(MySqlConnection connection, MySqlTransaction? transaction, Guid tenantId,
+        CancellationToken ct)
+    {
+        try
+        {
+            await using var command = new MySqlCommand($"""
+                SELECT {TenantUsageSql.EffectivePlan(TenantUsageSql.DatabaseClock)} FROM tenant_subscriptions s
+                WHERE s.tenant_id = UUID_TO_BIN(@tenant);
+                """, connection, transaction);
+            command.Parameters.AddWithValue("@tenant", tenantId.ToString());
+            return await command.ExecuteScalarAsync(ct) is string code ? code : null;
+        }
+        catch (MySqlException exception) when (exception.Number == 1146) { return null; }
+    }
+
     /// <summary>当前被禁用的引擎代码，进程内缓存 30 秒；未迁移时为空集合。</summary>
     internal static async Task<IReadOnlySet<string>> DisabledAsync(MySqlDatabase database, CancellationToken ct)
         => (await ExclusionAsync(database, ct)).DisabledEngines;
@@ -99,15 +141,18 @@ public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWrite
         command.Parameters.AddWithValue("@site", siteId.ToString());
         var keys = new HashSet<string>(StringComparer.Ordinal);
         var byModel = new HashSet<string>(StringComparer.Ordinal);
+        var byPlan = new HashSet<string>(StringComparer.Ordinal);
         await using (var reader = await command.ExecuteReaderAsync(ct))
             while (await reader.ReadAsync(ct))
             {
                 var (key, provider, engine) = (reader.GetString(0), reader.GetString(1), reader.GetString(2));
                 var modelHidden = exclusion.IsModelDisabled(engine);
+                var planHidden = exclusion.IsPlanExcluded(engine);
                 if (exclusion.IsExcluded(engine, provider, reader.IsDBNull(3) ? null : reader.GetString(3)))
                 {
                     keys.Add(key);
                     if (modelHidden) byModel.Add(key);
+                    if (planHidden) byPlan.Add(key);
                 }
                 // 063 also expands custom scopes of disabled desktop rows without creating an Android site target.
                 if (CloroDeviceRules.SupportsAndroid(provider, engine) && (modelHidden || exclusion.CloroAndroidDisabled))
@@ -116,6 +161,7 @@ public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWrite
                         reader.GetString(5), null, CloroDeviceRules.Android);
                     keys.Add(androidKey);
                     if (modelHidden) byModel.Add(androidKey);
+                    if (planHidden) byPlan.Add(androidKey);
                 }
             }
         // App target keys do not depend on the brand: a scope may name the App key of a hidden platform without a stored row.
@@ -125,16 +171,19 @@ public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWrite
             var key = CollectionIdentity.AppTargetKey(platform.Code);
             keys.Add(key);
             if (exclusion.IsModelDisabled(platform.Code)) byModel.Add(key);
+            if (exclusion.IsPlanExcluded(platform.Code)) byPlan.Add(key);
         }
-        return new(keys, byModel);
+        return new(keys, byModel, byPlan);
     }
 
     /// <summary>被排除的目标键与其中模型已禁用的键。</summary>
     /// <param name="All">被排除（模型禁用或渠道关闭）的键。</param>
-    /// <param name="ByModel">其中模型已禁用的键。</param>
-    internal sealed record HiddenTargetKeys(IReadOnlySet<string> All, IReadOnlySet<string> ByModel)
+    /// <param name="ByModel">其中模型已禁用的键（含只因套餐不含而排除的模型）。</param>
+    /// <param name="ByPlan">其中只因租户套餐不含而排除的模型的键（<see cref="PlanModelRules"/>）。</param>
+    internal sealed record HiddenTargetKeys(IReadOnlySet<string> All, IReadOnlySet<string> ByModel, IReadOnlySet<string> ByPlan)
     {
-        internal static HiddenTargetKeys None { get; } = new(ModelVisibilityRules.NoneDisabled, ModelVisibilityRules.NoneDisabled);
+        internal static HiddenTargetKeys None { get; } =
+            new(ModelVisibilityRules.NoneDisabled, ModelVisibilityRules.NoneDisabled, ModelVisibilityRules.NoneDisabled);
     }
 
     /// <inheritdoc />

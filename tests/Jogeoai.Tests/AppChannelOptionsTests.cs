@@ -54,4 +54,58 @@ public sealed class AppChannelOptionsTests
         Assert.False(junk.IsOpen(Guid.Empty));
         Assert.Empty(new AppChannelOptions { AppTenantIds = null! }.OpenTenantIds());
     }
+
+    [Fact]
+    public void OpenToAllTenantsDefaultsToOffAndRejectsNonBooleanValues()
+    {
+        Assert.False(new AppChannelOptions().OpenToAllTenants);
+        Assert.Equal("AppChannel:OpenToAllTenants", AppChannelOptions.OpenToAllTenantsKey);
+        Assert.False(AppChannelOptions.ParseOpenToAllTenants(null));
+        Assert.False(AppChannelOptions.ParseOpenToAllTenants(""));
+        Assert.False(AppChannelOptions.ParseOpenToAllTenants("  "));
+        Assert.True(AppChannelOptions.ParseOpenToAllTenants("true"));
+        Assert.True(AppChannelOptions.ParseOpenToAllTenants(" True "));
+        Assert.False(AppChannelOptions.ParseOpenToAllTenants("false"));
+        foreach (var bad in new[] { "1", "0", "yes", "on", "enabled" })
+        {
+            var message = Assert.Throws<InvalidOperationException>(() => AppChannelOptions.ParseOpenToAllTenants(bad)).Message;
+            // AC-7: the message names the key and never echoes the configured value.
+            Assert.Contains(AppChannelOptions.OpenToAllTenantsKey, message, StringComparison.Ordinal);
+            Assert.DoesNotContain(bad, message.Replace(AppChannelOptions.OpenToAllTenantsKey, "", StringComparison.Ordinal), StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void OpenToAllTenantsOpensEveryTenantAndTheScopeStopsFilteringByTenant()
+    {
+        var listed = Bind(new() { ["Collector:AppTenantIds:0"] = A.ToString() });
+        Assert.True(listed.IsOpen(A));
+        Assert.False(listed.IsOpen(B));
+        var scope = listed.Scope();
+        Assert.False(scope.All);
+        Assert.False(scope.IsEmpty);
+        Assert.Equal([A], scope.Tenants);
+        // List mode keeps the text the queries always had.
+        Assert.Equal("task.tenant_id IN (UUID_TO_BIN(@tenant0))", scope.Filter("task.tenant_id", "tenant"));
+        Assert.Equal([("@tenant0", (object?)A.ToString())], scope.Parameters("tenant"));
+
+        listed.OpenToAllTenants = true;
+        Assert.True(listed.IsOpen(A) && listed.IsOpen(B) && listed.IsOpen(Guid.NewGuid()));
+        Assert.False(listed.IsOpen(Guid.Empty));
+        scope = listed.Scope();
+        Assert.True(scope.All);
+        Assert.False(scope.IsEmpty);
+        Assert.True(scope.Contains(B));
+        Assert.False(scope.Contains(Guid.Empty));
+        Assert.Equal("TRUE", scope.Filter("task.tenant_id", "tenant"));
+        Assert.Empty(scope.Parameters("tenant"));
+        // The list stays as configured (it limits nothing while the switch is on; turning the switch off restores it).
+        Assert.Equal([A], listed.OpenTenantIds());
+
+        var closed = new AppChannelOptions().Scope();
+        Assert.True(closed.IsEmpty);
+        Assert.False(closed.Contains(A));
+        Assert.True(new AppChannelOptions { OpenToAllTenants = true }.Scope().Contains(A));
+        Assert.Equal("t IN (UUID_TO_BIN(@x0), UUID_TO_BIN(@x1))", new AppTenantScope(false, [A, B]).Filter("t", "x"));
+    }
 }

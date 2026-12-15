@@ -6,7 +6,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 采集渠道全局开关（迁移 060 collection_channel_switches）的 MySQL 实现。缺行视同开启；未迁移时读取为「全部开启」。
+/// 采集渠道全局开关（迁移 060 collection_channel_switches）的 MySQL 实现。缺行按 <see cref="CollectionChannelRules.EnabledWhenMissing"/>
+/// （国内 API 关闭，App 与 Cloro 安卓开启）；未迁移或表已回滚时读取为「全部开启」。
 /// 运行侧不直接用本类读开关：<see cref="ModelVisibilityStore.ExclusionAsync"/>（缓存）与 <see cref="ModelVisibilityStore.ReadExclusionAsync"/>
 /// （事务内直读）把它与 057 模型开关合成一个 <see cref="CollectionExclusion"/>；这里的写入使同一进程缓存失效。
 /// </summary>
@@ -14,22 +15,27 @@ namespace Jogeoai.Infrastructure;
 /// <param name="audit">后台审计写入（开关实际变化时在同一事务内追加一条记录，迁移 072）。</param>
 public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWriter audit) : ICollectionChannelStore
 {
-    /// <summary>不走缓存，直接读当前已关闭的渠道（可在调用方事务内使用；普通一致性读，不加锁）；未迁移时为空集合。</summary>
+    /// <summary>
+    /// 不走缓存，直接读当前已关闭的渠道（可在调用方事务内使用；普通一致性读，不加锁）：enabled = FALSE 的行，加上缺行且
+    /// <see cref="CollectionChannelRules.EnabledWhenMissing"/> 为关闭的渠道（只有国内 API）；未迁移或表已回滚时为空集合。
+    /// </summary>
     internal static async Task<IReadOnlyList<CollectionChannelSwitch>> ReadDisabledChannelsAsync(MySqlConnection connection,
         MySqlTransaction? transaction, CancellationToken ct)
     {
         if (!await CollectionChannelSchema.IsMigratedAsync(connection, transaction, ct)) return [];
         try
         {
-            await using var command = new MySqlCommand("SELECT channel FROM collection_channel_switches WHERE enabled = FALSE;",
+            await using var command = new MySqlCommand("SELECT channel, enabled FROM collection_channel_switches;",
                 connection, transaction);
-            var channels = new List<CollectionChannelSwitch>();
-            await using var reader = await command.ExecuteReaderAsync(ct);
-            while (await reader.ReadAsync(ct))
-                if (CollectionChannelRules.TryParseSwitchable(reader.GetString(0), out var channel)) channels.Add(channel);
-            return channels;
+            var rows = new Dictionary<CollectionChannelSwitch, bool>();
+            await using (var reader = await command.ExecuteReaderAsync(ct))
+                while (await reader.ReadAsync(ct))
+                    if (CollectionChannelRules.TryParseSwitchable(reader.GetString(0), out var channel)) rows[channel] = reader.GetBoolean(1);
+            return CollectionChannelRules.Switchable
+                .Where(channel => !(rows.TryGetValue(channel, out var enabled) ? enabled : CollectionChannelRules.EnabledWhenMissing(channel)))
+                .ToArray();
         }
-        // The table was dropped by the 060 rollback after a positive probe: the rollback is equivalent to "both enabled".
+        // The table was dropped by the 060 rollback after a positive probe: the rollback is equivalent to "all enabled".
         catch (MySqlException exception) when (exception.Number == 1146) { return []; }
     }
 
@@ -72,7 +78,7 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
             }
             if (expectedUpdatedAt is { } expected && (currentAt is null || Microseconds(currentAt.Value) != Microseconds(expected)))
                 throw new CollectorStoreException(CollectionChannelRules.VersionConflictCode, "采集渠道开关已被其他管理员修改，请刷新后重试。", 409);
-            // Re-sending the current state changes nothing (no new audit stamp); a missing row is written so the change is recorded.
+            // Re-sending the stored state changes nothing (no new audit stamp); a missing row is always written so the state is recorded.
             if (current != enabled)
             {
                 await using var write = new MySqlCommand("""
@@ -85,8 +91,8 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
                 write.Parameters.AddWithValue("@actor", actor.UserId.ToString());
                 await write.ExecuteNonQueryAsync(cancellationToken);
             }
-            // A missing row means enabled: submitting the effective current value is not a change and is not audited.
-            var effective = current ?? true;
+            // A missing row takes the per-channel default (api off, others on): submitting that effective value is not audited.
+            var effective = current ?? CollectionChannelRules.EnabledWhenMissing(parsed);
             if (effective != enabled)
                 await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.CollectionChannelSet,
                     AdminAuditTargetTypes.FeatureFlag, code, null, auditReason, new FeatureFlagAuditSummary(effective),
@@ -133,7 +139,7 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
         {
             var found = rows.TryGetValue(channel, out var row);
             return new CollectionChannelView(channel, CollectionChannelRules.DisplayName(channel), CollectionChannelRules.Description(channel),
-                !found || row.Enabled, found ? row.UpdatedAt : null, found ? row.UpdatedBy : null, found ? row.UpdatedByName : null,
+                found ? row.Enabled : CollectionChannelRules.EnabledWhenMissing(channel), found ? row.UpdatedAt : null, found ? row.UpdatedBy : null, found ? row.UpdatedByName : null,
                 affected.GetValueOrDefault(channel));
         }).ToArray();
     }

@@ -29,6 +29,8 @@ public sealed partial class AppLeaseSqlTests
         var ids = new Guid[prompts];
         for (var i = 0; i < prompts; i++) ids[i] = await SeedPromptAsync(rig.Cs, site, $"{name}：第 {i + 1} 条提问，哪个记账工具好用？", i + 1);
         var run = (await RunSlotAsync(rig, await StartAsync(rig, site), 3)).RunId!.Value;
+        // Lease-time reservation (instant and backfill slots): the regular slot's upfront reservation is taken back first.
+        await ReleaseUpfrontAsync(rig.Cs, run);
         await ExecAsync(rig.Cs, "UPDATE collector_tasks SET deadline_at = UTC_TIMESTAMP(6) + INTERVAL 6 DAY WHERE run_id = UUID_TO_BIN(@run);",
             ("@run", run.ToString()));
         return (site, run, ids);

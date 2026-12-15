@@ -42,10 +42,10 @@ public enum CollectionCoverageApiState
     Paused,
 }
 
-/// <summary>当天 09:01 主时隙的状态。</summary>
+/// <summary>当天 12:01 主时隙的状态。</summary>
 public enum CollectionCoverageSlotStatus
 {
-    /// <summary>当天的主时隙还没有生成（还没到 09:01，或计划在 09:01 之后才建立）。</summary>
+    /// <summary>当天的主时隙还没有生成（还没到 12:01，或计划在 12:01 之后才建立）。</summary>
     [JsonStringEnumMemberName("not_generated")]
     NotGenerated,
 
@@ -116,7 +116,7 @@ public sealed record CollectionCoverageCounts(int Expected, int Succeeded, int I
 public sealed record CollectionCoverageMissingItem(Guid PromptId, string TargetKey, string Provider, string Engine, string? Device,
     CollectionCoverageStatus Status, string? ReasonCode);
 
-/// <summary>当天 09:01 主时隙的状态与原因码。</summary>
+/// <summary>当天 12:01 主时隙的状态与原因码。</summary>
 /// <param name="Status">时隙状态。</param>
 /// <param name="Code">跳过原因码，或已建立运行时的说明码；没有时为空。</param>
 public sealed record CollectionCoverageSlotView(CollectionCoverageSlotStatus Status, string? Code);
@@ -125,8 +125,8 @@ public sealed record CollectionCoverageSlotView(CollectionCoverageSlotStatus Sta
 /// <param name="State">每日监控状态；not_started 时计数全为 0、缺失清单为空。</param>
 /// <param name="LocalDate">品牌本地日期（主计划时区；没有主计划时为品牌时区）。</param>
 /// <param name="TimeZone">计算所用的 IANA 时区。</param>
-/// <param name="Slot">当天 09:01 主时隙。</param>
-/// <param name="Counts">计数。只统计首轮、立即采集（含补采）、09:01 主计划与 00:05 凌晨计划的检测；手动运行与自定义计划不计入。</param>
+/// <param name="Slot">当天 12:01 主时隙。</param>
+/// <param name="Counts">计数。只统计首轮、立即采集（含补采）、12:01 主计划与 00:05 凌晨计划的检测；手动运行与自定义计划不计入。</param>
 /// <param name="Missing">缺失的组合（failed 与 not_generated），不截断，按提问标识、目标键排序。</param>
 /// <param name="EstimatedBackfillCredits">补采全部缺失组合的预计积分（缺失组合数 × 采样数 × 单价）；查看者角色为空。</param>
 public sealed record CollectionCoverageApiView(CollectionCoverageApiState State, DateOnly LocalDate, string TimeZone,

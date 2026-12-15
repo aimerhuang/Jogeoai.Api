@@ -1,6 +1,6 @@
 # 免登录公开的 GEO 行业品牌榜 PRD
 
-> 状态：需求已于 2026-12-12 逐项确认（第 15 节）。同日源码已实现（迁移 076、API、Worker、前端），只在隔离库与夹具上验证，未在本机共享库执行 076、未调用真实平台、未发布；实现现状与未验证项见[现状说明](public-geo-brand-ranking.md)。Trellis 任务 `12-12-public-geo-brand-ranking` 进行中。
+> 状态：需求已于 2026-12-12 逐项确认（第 15 节）。同日源码已实现（迁移 076、API、Worker、前端），并在本机完成端到端验收（真实采集、计算、发布与下线一期）；其他环境未部署；实现现状与未验证项见[现状说明](public-geo-brand-ranking.md)。Trellis 任务 `12-12-public-geo-brand-ranking` 进行中。
 > 范围：后端 `Jogeoai.Api`（API 与 Worker）和前端 `Jogeoai.web`（只有后台「榜单管理」页和首页入口）。独立立项，不属于后台 M4，与 M4 没有代码依赖。
 > 说明：第 3 节的现状来自 2026-12-12 对源码和迁移的核对。本文是目标设计，不代表已实现。来源是 [M4 PRD](admin-cross-tenant-view-monitoring-prd.md) 第 7 节的评审结论。
 

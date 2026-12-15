@@ -15,7 +15,7 @@ namespace Jogeoai.Infrastructure;
 /// <param name="database">业务数据库。</param>
 /// <param name="keyPool">可选 Cloro key 池；提供时，含 Cloro 目标且池耗尽的时隙在预留积分前跳过。</param>
 /// <param name="providerSettings">可选 API 回答 Provider 设置店；提供时，只剔除未配置的 Provider 目标。</param>
-/// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放，App 计划的时隙按 APP_CHANNEL_NOT_OPEN 跳过。</param>
+/// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时 App 渠道不对任何租户开放，App 计划的时隙按 APP_CHANNEL_NOT_OPEN 跳过。</param>
 /// <param name="scheduleOptions">可选的计划参数（Collection:Schedules）；不提供时每个站点最多 20 个自定义计划。</param>
 /// <param name="logger">记录时隙跳过与目标裁剪的结构化日志。</param>
 public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPool? keyPool = null,
@@ -24,7 +24,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
 {
     private static readonly JsonSerializerOptions SnapshotJson = new(JsonSerializerDefaults.Web);
 
-    // Same switch as ManagementStore: closed for everyone unless the tenant is listed in Collector:AppTenantIds.
+    // Same switch as ManagementStore: closed for everyone unless the tenant is listed in Collector:AppTenantIds or AppChannel:OpenToAllTenants is on.
     private bool AppOpen(Guid tenantId) => appChannel?.Value.IsOpen(tenantId) == true;
 
     // Collection:Schedules:MaxCustomPerSite; a negative value is read as 0 (no custom plan can be created).
@@ -543,7 +543,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         // is created in this transaction, so the run and the completed slot commit together.
         if (PromptMonitoringIdentity.AppSlotKind(scheduleName) is not null)
         {
-            // Two App slots of one brand (a regular 09:11 or 21:11 slot and an instant slot) both read which prompt × platform
+            // Two App slots of one brand (a regular 12:01 or 21:11 slot and an instant slot) both read which prompt × platform
             // pairs are already covered; one brand-level App lock, shared by both App plans, keeps them from expanding
             // concurrently and queueing a pair twice. It is not the prompt-monitor lock, so a large App expansion never makes
             // Ensure or the API instant collection busy.
@@ -567,13 +567,29 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 }
                 else
                 {
-                    var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx,
-                        new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
-                            requeueCancelled && PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCycleRules.IsInstantSlotKey(keyPart)),
-                        AppOpen(tenantId),
-                        enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
-                    await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
-                    created = cycle.RunId is not null;
+                    var cycleSlot = new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
+                        requeueCancelled && PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCycleRules.IsInstantSlotKey(keyPart));
+                    // The 12:01 round (12-14-monitoring-round-1201): the App plan's regular morning slot and the main plan's slot of
+                    // the same local date run only when the balance covers both. A main slot already skipped for credits skips
+                    // this one too; a main slot not yet run adds its estimate to what this slot must find available.
+                    var round = PromptMonitoringIdentity.IsAppSchedule(scheduleName) && AppCollectionStore.ReservesUpfront(cycleSlot)
+                        ? await RoundSiblingAsync(connection, tx, tenantId, siteId, PromptMonitoringIdentity.ScheduleName, MainSlotTime,
+                            keyPart, cancellationToken)
+                        : null;
+                    if (round is { CreditSkipped: true })
+                    {
+                        await FinishAsync("skipped", null, AppCollectionStore.CreditInsufficientCode, RoundSkippedMessage("每日监控", "App"));
+                        created = false;
+                    }
+                    else
+                    {
+                        if (round is { Pending: true })
+                            cycleSlot = cycleSlot with { SiblingCredits = await MainSlotCreditsAsync(connection, tx, tenantId, siteId, round, cancellationToken) };
+                        var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx, cycleSlot, AppOpen(tenantId),
+                            enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, cancellationToken), cancellationToken);
+                        await FinishAsync(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed);
+                        created = cycle.RunId is not null;
+                    }
                 }
             }
             finally
@@ -601,8 +617,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         {
             // 057 / 060: models disabled system-wide and closed collection channels, read in this transaction without the process
             // cache (plain consistent reads: no lock, so the site → slot → schedule lock order is unchanged). Every reservation
-            // below follows this read.
-            var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, cancellationToken);
+            // below follows this read. The tenant's plan is folded in (a 体验版 tenant's foreign models leave like disabled ones).
+            var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, tx, tenantId, cancellationToken);
             // A committed Run is linked even if the plan, site, or tenant was disabled after a crash.
             var existing = await FindSlotRunAsync(runs, command, selection,
                 () => ReadRunTargetKeysAsync(connection, tx, tenantId, command.IdempotencyKey, cancellationToken), cancellationToken);
@@ -629,7 +645,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 return false;
             }
             // The first prompt-monitoring run is charged for the local day in
-            // which the plan is created. If the regular 09:01 slot for that
+            // which the plan is created. If the regular 12:01 slot for that
             // same local day was materialized before or after the first run,
             // consume the slot without creating a second billable Run.
             // Main plan only: the 00:05 night round is an extra round for
@@ -665,6 +681,32 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             }
             if (!ReferenceEquals(preflight.Selection, selection))
                 command = SlotRunCommand(tenantId, siteId, scheduleId, scheduleName, keyPart, preflight.Selection);
+            // The 12:01 round (12-14-monitoring-round-1201): the main slot and the App plan's regular morning slot of the same
+            // local date run only when the balance covers both. An App slot already skipped for credits skips this one too; an App
+            // slot not yet run adds its estimate. The balance is a plain read: CreateRunAsync below locks the account and reserves
+            // this channel's own credits (still 402 → skipped when they are short by then).
+            if (scheduleName == PromptMonitoringIdentity.ScheduleName && AppOpen(tenantId)
+                && await RoundSiblingAsync(connection, tx, tenantId, siteId, PromptMonitoringIdentity.AppScheduleName,
+                    AppCycleRules.MorningSlotTime, keyPart, cancellationToken) is { } appRound)
+            {
+                if (appRound.CreditSkipped)
+                {
+                    await FinishAsync("skipped", null, AppCollectionStore.CreditInsufficientCode, RoundSkippedMessage("App 采集", "每日监控"));
+                    return false;
+                }
+                var appCredits = appRound is { Pending: true, Enabled: true }
+                    ? await AppCollectionStore.CycleCreditsAsync(connection, tx, new AppCollectionStore.CycleSlot(tenantId, siteId,
+                        appRound.ScheduleId, appRound.Key, appRound.TimeZone, ReadSelection(appRound.SelectionJson)), cancellationToken)
+                    : 0m;
+                var own = PromptMonitoringPricing.Estimate(MonitoringMatrix.CountChecks(preflight.Selection));
+                if (appCredits > 0 && await AvailableCreditsAsync(connection, tx, tenantId, cancellationToken) is var available
+                    && available < own + appCredits)
+                {
+                    await FinishAsync("skipped", null, AppCollectionStore.CreditInsufficientCode, string.Create(CultureInfo.InvariantCulture,
+                        $"本轮（每日监控 + App）预计需要 {own + appCredits:0.###} 积分（每日监控 {own:0.###}、App {appCredits:0.###}），当前可用 {available:0.###} 积分，两个渠道本轮都不执行，也未预留积分。"));
+                    return false;
+                }
+            }
             // The slot lock serializes workers; Run creation is separately tenant-idempotent.
             // If either transaction is interrupted, the pending slot retries its frozen request (FindSlotRunAsync accepts the
             // Run using its persisted target keys).
@@ -689,6 +731,69 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         {
             if (monitoringLock) await ReleaseMonitoringLockAsync(connection, tx, siteId);
         }
+    }
+
+    private static readonly TimeOnly MainSlotTime = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.MainLocalTime);
+
+    /// <summary>
+    /// The other channel's slot of a 12:01 round (12-14-monitoring-round-1201): the same brand's <paramref name="planName"/> slot
+    /// on the local date of <paramref name="localSlotKey"/> at <paramref name="planTime"/>. <see cref="Pending"/>: it has not run
+    /// yet; <see cref="CreditSkipped"/>: it was skipped as CREDIT_INSUFFICIENT.
+    /// </summary>
+    private sealed record RoundSibling(Guid ScheduleId, string Key, string TimeZone, bool Enabled, bool Pending, bool CreditSkipped,
+        string SelectionJson);
+
+    // Plain read (no lock): the sibling's own transaction decides what it does; this slot only needs its committed state.
+    private static async Task<RoundSibling?> RoundSiblingAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenantId,
+        Guid siteId, string planName, TimeOnly planTime, string localSlotKey, CancellationToken ct)
+    {
+        var key = CollectionScheduleCalendar.LocalSlotKey(AutomaticMonitoringSelection.SlotLocalDate(localSlotKey), planTime);
+        await using var query = Command(connection, tx, """
+            SELECT BIN_TO_UUID(plan.id), plan.time_zone, plan.enabled, slot.status, slot.skip_code, slot.run_id IS NULL, slot.selection_snapshot
+            FROM collection_schedules plan JOIN schedule_slots slot ON slot.schedule_id = plan.id
+            WHERE plan.tenant_id = UUID_TO_BIN(@tenant) AND plan.site_id = UUID_TO_BIN(@site) AND plan.name = @name
+              AND slot.local_slot_key = @key;
+            """);
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        query.Parameters.AddWithValue("@site", siteId.ToString());
+        query.Parameters.AddWithValue("@name", planName);
+        query.Parameters.AddWithValue("@key", key);
+        await using var reader = await query.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) return null;
+        var status = reader.GetString(3);
+        return new(Guid.Parse(reader.GetString(0)), key, reader.GetString(1), reader.GetBoolean(2),
+            status == "pending" && reader.GetBoolean(5),
+            status == "skipped" && !reader.IsDBNull(4) && reader.GetString(4) == AppCollectionStore.CreditInsufficientCode,
+            reader.GetString(6));
+    }
+
+    private static string RoundSkippedMessage(string sibling, string self)
+        => $"同一轮（12:01）的{sibling}因积分不足未执行，{self}本轮也不执行，未预留积分。";
+
+    private static async Task<decimal> AvailableCreditsAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenantId, CancellationToken ct)
+    {
+        await using var query = Command(connection, tx, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);");
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        return await query.ExecuteScalarAsync(ct) is { } value and not DBNull ? Convert.ToDecimal(value, CultureInfo.InvariantCulture) : 0m;
+    }
+
+    /// <summary>
+    /// The credits a pending main-plan slot would reserve if it ran now (the App plan's morning slot of the same 12:01 round checks
+    /// the balance against both). Same trimming as <see cref="ProcessSlotAsync"/> on that slot: 0 when the plan is paused or the
+    /// local day already had its first run; models disabled system-wide and closed channels (057 / 060) and unavailable providers
+    /// (Cloro key pool, unconfigured domestic providers) leave first; the rest costs checks × 10.
+    /// </summary>
+    private async Task<decimal> MainSlotCreditsAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenantId, Guid siteId,
+        RoundSibling main, CancellationToken ct)
+    {
+        if (!main.Enabled || await HasMonitoringRunForLocalSlotAsync(connection, tx, tenantId, siteId, main.ScheduleId, main.Key,
+                main.TimeZone, ct))
+            return 0;
+        var visibility = CollectionChannelRules.Trim(ReadSelection(main.SelectionJson),
+            await ModelVisibilityStore.ReadTenantExclusionAsync(connection, tx, tenantId, ct));
+        if (visibility.SkipCode is not null) return 0;
+        var preflight = await PreflightAsync(visibility.Selection, keyPool, providerSettings, ct);
+        return preflight.Skip is not null ? 0 : PromptMonitoringPricing.Estimate(MonitoringMatrix.CountChecks(preflight.Selection));
     }
 
     // The App plan is maintained by AppMonitoringPlan; through this API only its enabled flag can change, and only for a

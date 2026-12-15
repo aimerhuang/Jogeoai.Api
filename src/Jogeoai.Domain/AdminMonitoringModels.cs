@@ -111,10 +111,10 @@ public static class AdminMonitoringSlotOutcomes
 /// <summary>计划类型（按计划名称判定）。</summary>
 public static class AdminMonitoringScheduleKinds
 {
-    /// <summary>每日监控：主计划（09:01）与凌晨计划（00:05）。</summary>
+    /// <summary>每日监控：主计划（12:01）与凌晨计划（00:05）。</summary>
     public const string Daily = "daily";
 
-    /// <summary>App 采集：App 计划（09:11）与 App 晚间计划（21:11）。</summary>
+    /// <summary>App 采集：App 计划（12:01）与 App 晚间计划（21:11）。</summary>
     public const string App = "app";
 
     /// <summary>客户自建的计划。</summary>
@@ -127,13 +127,13 @@ public static class AdminMonitoringScheduleKinds
 /// <summary>计划变体（按计划名称判定）。</summary>
 public static class AdminMonitoringScheduleVariants
 {
-    /// <summary>每日监控主计划（09:01）。</summary>
+    /// <summary>每日监控主计划（12:01）。</summary>
     public const string Main = "main";
 
     /// <summary>每日监控凌晨计划（00:05）。</summary>
     public const string Night = "night";
 
-    /// <summary>App 计划（09:11）。</summary>
+    /// <summary>App 计划（12:01）。</summary>
     public const string App = "app";
 
     /// <summary>App 晚间计划（21:11）。</summary>

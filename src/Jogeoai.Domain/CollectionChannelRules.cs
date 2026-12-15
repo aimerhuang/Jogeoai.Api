@@ -14,7 +14,7 @@ public static class CollectionChannelRules
     /// <summary>管理接口带的 expectedUpdatedAt 与当前最后修改时间不一致：409。</summary>
     public const string VersionConflictCode = "COLLECTION_CHANNEL_CONFLICT";
 
-    /// <summary>迁移 060 未执行时管理接口返回的错误码（503）；其余读取视同两个渠道都开启。</summary>
+    /// <summary>迁移 060 未执行时管理接口返回的错误码（503）；其余读取视同所有渠道都开启。</summary>
     public const string SchemaNotMigratedCode = "COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED";
 
     /// <summary>时隙说明码（非错误）：已关闭渠道的目标被剔除，其余目标照常采集，时隙状态为 completed。</summary>
@@ -22,6 +22,19 @@ public static class CollectionChannelRules
 
     /// <summary>可开关的渠道，按后台展示顺序。</summary>
     public static IReadOnlyList<CollectionChannelSwitch> Switchable { get; } = [CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid];
+
+    /// <summary>
+    /// 开关表（迁移 060）已存在但缺少该渠道的行时的有效状态：「国内 API 提问」按关闭（2026-12-15 决定，新环境默认不可用），
+    /// 「App 采集」与「Cloro 手机 App（安卓）」按开启。表不存在（未执行 060 或已回滚）时不适用本规则，所有渠道视同开启。
+    /// </summary>
+    /// <param name="channel">渠道。</param>
+    public static bool EnabledWhenMissing(CollectionChannelSwitch channel) => channel switch
+    {
+        CollectionChannelSwitch.Api => false,
+        CollectionChannelSwitch.App => true,
+        CollectionChannelSwitch.CloroAndroid => true,
+        _ => throw new ArgumentOutOfRangeException(nameof(channel)),
+    };
 
     /// <summary>是否为已注册的全局开关。</summary>
     /// <param name="channel">渠道。</param>
@@ -138,15 +151,16 @@ public static class CollectionChannelRules
         var byModel = ModelVisibilityRules.WithoutDisabled(selection, exclusion.DisabledEngines);
         var byChannel = exclusion.DisabledChannels.Count == 0 ? byModel
             : MonitoringMatrix.WithoutTargets(byModel, t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device));
-        if (ReferenceEquals(byChannel, byModel)) return ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject);
+        var reason = exclusion.ModelReason(selection.Targets.Select(t => t.Engine));
+        if (ReferenceEquals(byChannel, byModel)) return ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject, reason);
         var modelDropped = !ReferenceEquals(byModel, selection);
         var models = ModelVisibilityRules.DisplayNames(selection.Targets.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => t.Engine));
         var channels = DisplayNames(byModel.Targets.Where(t => exclusion.IsTargetChannelDisabled(t.Provider, t.Engine, t.Device)).Select(t => ((string?)t.Provider, t.Device)));
         if (byChannel.Targets.Count == 0 || byChannel.PromptIds.Count == 0 || MonitoringMatrix.CountChecks(byChannel) == 0)
             return new(selection, ModelVisibilityRules.SelectionEmptyCode, modelDropped
-                ? $"所选模型（{models}）已在全系统停用、采集渠道（{channels}）已在全系统关闭，{subject}没有可采集的模型，未提交，也未预留积分。"
+                ? $"所选模型（{models}）{reason}、采集渠道（{channels}）已在全系统关闭，{subject}没有可采集的模型，未提交，也未预留积分。"
                 : $"所选采集渠道（{channels}）已在全系统关闭，{subject}没有可采集的模型，未提交，也未预留积分。", null, null);
-        var modelNote = modelDropped ? ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject).NoteMessage : null;
+        var modelNote = modelDropped ? ModelVisibilityRules.Trim(selection, exclusion.DisabledEngines, subject, reason).NoteMessage : null;
         return new(byChannel, null, null, TargetsSkippedCode,
             modelNote + $"采集渠道（{channels}）已在全系统关闭，{subject}跳过该渠道的目标（未提交、未预留其积分），其余目标照常采集。");
     }
@@ -165,7 +179,7 @@ public static class CollectionChannelRules
         if (items.Length == 0) return null;
         var models = items.Where(i => exclusion.IsModelDisabled(i.Engine)).Select(i => i.Engine).ToArray();
         if (models.Length > 0)
-            return new(ModelVisibilityRules.DisabledCode, $"模型（{ModelVisibilityRules.DisplayNames(models)}）已在全系统停用，{action}。", 400);
+            return new(exclusion.ModelErrorCode(models), $"模型（{ModelVisibilityRules.DisplayNames(models)}）{exclusion.ModelReason(models)}，{action}。", 400);
         var channels = DisplayNames(items.Where(i => exclusion.IsTargetChannelDisabled(i.Provider, i.Engine, i.Device)).Select(i => (i.Provider, i.Device)));
         return new(DisabledCode, $"采集渠道（{channels}）已在全系统关闭，{action}该渠道的目标。", 400);
     }

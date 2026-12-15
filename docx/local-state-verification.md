@@ -2,6 +2,121 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-15 16:04 只重建 API（品牌智能识别：官网换 www 重读、无引用搜索摘要仍采用）
+
+- **授权**：用户选择「重建并验收」。14:23 构建之后 `src`、`db` 只有本任务（Trellis `12-15-brand-recognition-search-fallback`）的 3 个文件有改动，没有带上别的未发布代码。没有迁移，没有改动数据。
+- **部署**：回滚镜像 `jogeoai-api:pre-brand-search-20261215`（`33569a448fa3`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`，新镜像 `371e3dd2dc04`。Worker 没有重建。
+- **核对**：`/health/live`、`/health/ready` 200；未登录调用识别接口 401；启动日志没有错误。3001 预览 `/team/brands/new` 填写「巨鼎医疗 + clearofchina.com」：裸域名读取失败 → 换成 www 后返回 403 → 联网搜索 → 提取，补出 146 字简介，提示「资料网页未能读取（网页拒绝了读取请求）」，参考来源 1 条；没有创建品牌。
+- **回滚**：`docker tag jogeoai-api:pre-brand-search-20261215 jogeoai-api:local` 后执行 `up -d --no-build --no-deps api`。
+- **再次重建（16:1x）**：用户在页面上复现「模型介绍摘录核对失败、介绍留空」，追加多段摘录核对与搜索摘要兜底后，再次 `up -d --build --no-deps api`（新镜像 `dae9eebe1dda`，只多了本任务的两个文件）。健康检查 200；3001 预览同样输入恰好复现摘录失败，兜底补出简介，提示「品牌介绍取自联网搜索摘要，请核对后再创建。」。回滚方式不变。
+
+## 2026-12-15 14:22 执行 085，只重建 API（谷歌账号登录）
+
+- **授权**：用户选择「现在就重建 API，一起带上」，同意备份、执行 085、只重建 API；同批带上另一个会话未完成的「打开模型时补采当天任务」代码（`ModelVisibilityController.BackfillToday` 等，冻结豁免清单当时尚未登记，Worker 未重建）。
+- **备份**：14:22 用 root 全库备份到 `.backups/jogeoai-db-pre-085-20261215-142211.sql.gz`（75 MB，权限 600，dump 完整）。
+- **迁移**：预检三张新表不存在、084 已执行；用应用账号、utf8mb4 执行 [085](../db/migrations/085_auth_external_identities.sql) 并重放一次，均无报错。三张表的主键、唯一键、外键与 CHECK 齐全；审计目标类型约束仍是 076 形态（本机未执行 078），085 没有改动它；没有残留的 `jogeoai_085*` 存储过程。
+- **部署**：回滚镜像 `jogeoai-api:pre-085-20261215`（`1f944a5d562a`）；`up -d --build api`，新镜像 `33569a448fa3`。Worker 未重建。
+- **核对**：`/health/live`、`/health/ready` 200；OpenAPI 315 个路径；`/auth/providers` 为 false（配置前）；未登录访问后台配置 401；发起地址 302 到相对地址 `/login?authError=GOOGLE_LOGIN_UNAVAILABLE`；借用 API 容器网络访问 `accounts.google.com` 发现文档与 JWKS 200，令牌端点 400（无参数，可达）。
+- **配置**：用户在后台「登录方式」页面填写真实 OAuth 客户端、密钥与回调地址 `http://localhost:3000/api/v1/auth/google/callback`；三条审计记录为 `feature_flag` / `auth_provider.google`，不含密钥。
+- **真实验收**（隐私窗口，北京时间）：
+  - 14:39 用 `ai***@gmail.com`（与已有账号 `fa482a1e-…` 同邮箱）谷歌登录：自动绑定并新建会话，原密码保留。
+  - 14:46 用另一个 Gmail 新注册：用户 `abf6de59-…`，占位密码、邮箱已验证、显示名取自谷歌、团队 owner、500 积分、体验版、进入引导。
+  - 解绑 `fa482a1e-…`（日志 `ExternalIdentityUnlinked`），15:37 重新绑定成功。两次中途放弃的授权（14:49）10 分钟后过期，无副作用。
+  - API 日志中邮箱、密钥、令牌、verifier 出现 0 次。
+- **顺带发现**：新账号引导的「智能识别」失败，原因是 `research_provider_settings.openai-compatible.api_url` 在 12-14 23:56 被改成 `https://cpa.amamiya.cnv1/chat/completions`（少一个 `/`）。经用户同意于 14:56 改为 `https://cpa.amamiya.cn/v1/chat/completions`，模型调用恢复；官网 `clearofchina.com` 读取失败与品牌介绍未补全另开会话处理。
+- **未验证**：谷歌注册账号设置密码后用密码登录、带邀请码的谷歌注册、拒绝分支；前端未发布。
+- **回滚**：后台关闭谷歌登录；必要时把 `jogeoai-api:pre-085-20261215` 打成 `:local` 后 `up -d --no-build api`；数据库回滚前先统计 `password_hash='!external-only'` 的账号并备份。
+- **测试库**：谷歌登录实施时重建的隔离库 `jogeoai_admin_users_test`（001–085），验收后经用户同意撤销 `jogeoai_app` 授权并删除（删除前没有连接）。Compose MySQL 现在只剩 `jogeoai` 和空库 `jogeoai_schema_probe_test`。
+
+## 2026-12-15 10:11 执行 084，只重建 API（自助找回密码与修改密码）
+
+- **授权**：用户在会话中同意「开始验收」（备份、执行 084、重建 5260、用其指定账号收发真实邮件）。
+- **重建前核对**：2026-12-14 22:56 重建之后，`src/` 和 `db/migrations/` 里只有本任务（Trellis `12-15-password-selfservice`）的改动，没有带上其他未发布代码。
+- **备份**：10:11 用 root 全库备份到 `.backups/jogeoai-db-pre-084-20261215-101102.sql.gz`（75 MB，权限 600，dump 完整）。
+- **迁移**：预检 045、073 的表存在、084 未执行；用应用账号、utf8mb4 执行 [084](../db/migrations/084_auth_password_self_service.sql) 并重放一次，均无报错。核对结果：`origin` 列 `varchar(16)` 默认 `admin`，新 CHECK 与索引存在，`ck_auth_login_throttle_scope` 为 `account` / `pwd_change`，已有的 1 条重置行为 `admin`，没有残留的 `jogeoai_084*` 存储过程。
+- **部署**：回滚镜像 `jogeoai-api:pre-084-20261215`（`fe9366c0aa00`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api`，新镜像 `1f944a5d562a`。Worker 未重建（仍是 `71949563a6bd`）。
+- **核对**：`/health/live`、`/health/ready` 200；OpenAPI 309 个路径（新增 2 个）；未登录调用修改密码 401；启动日志只有端口绑定提示。
+- **真实验收**（用户指定的普通账号 `ai***@gmail.com`）：
+  - 未注册邮箱申请：202，`{"resendAfterSeconds":60}`，54 ms；没有写行，日志 `outcome=SkippedUnknown`。
+  - 该账号申请：202，响应头（不计 Date）与响应体与上一条逐字节相同；新增一行 `origin=self` 并已送达，日志 `outcome=Sent`，只有用户 ID。
+  - 用户按邮件链接在 10:18:23 设置新密码；随后在两个浏览器用新密码登录，得到两个会话（10:22、10:23）。
+  - 在其中一个会话修改密码：先输错一次（日志 `PasswordChangeRejected reason=invalid_current_password`），再成功。10:25:35 另一个会话被吊销，发起修改的会话保留，`pwd_change` 计数清零；另一个浏览器刷新后回到登录页；用户确认收到「密码已修改」邮件，日志没有 4206。
+  - API 日志里邮箱、令牌、密码出现 0 次。
+- **遇到的问题**：用户浏览器原本登录着管理员账号，重置成功后点「去登录」直接进入了管理员账号，测试账号没有新会话；改用两个隐私窗口重新登录后继续。已记入 [自助找回密码说明](password-self-service.md) 的已知限制。
+- **未验证**：重置后用旧密码登录失败；真实环境的修改密码锁定；前端未发布。
+- **回滚**：把 `jogeoai-api:pre-084-20261215` 打成 `jogeoai-api:local` 后 `up -d --no-build api`。旧代码不读新列，不需要回滚数据库。
+- **测试库**：经用户同意，验收后撤销 `jogeoai_app` 的授权并删除隔离库 `jogeoai_admin_users_test`（删除前没有连接）。Compose MySQL 现在只剩 `jogeoai` 和空库 `jogeoai_schema_probe_test`。需要重跑 SQL 测试时按 [自助找回密码说明](password-self-service.md)「测试」一节重建并执行 001–084。
+
+## 2026-12-14 测试库与测试容器清理（经用户逐项同意）
+
+- 撤销应用账号 `jogeoai_app` 的 24 条测试库授权（其中 13 条指向早已不存在的库），然后删除 12 个隔离库：`jogeoai_admin_users_test`、`jogeoai_android_web_test_shared`、`jogeoai_answer_mode_deep075`、`jogeoai_app_channel_test_deep075`、`jogeoai_app_channel_test_pre075`、`jogeoai_cloro_device_migration_test`、`jogeoai_device_auth_1128_test`、`jogeoai_free_check_deep075_test`、`jogeoai_prompt_scope_20261111`、`jogeoai_public_ranking_test`、`jogeoai_repcheck_20261030a`、`jogeoai_team_monitoring_deep075`。删除前已确认这些库没有活动连接。
+- 删除 3 个独立测试容器及其匿名卷：`jogeoai-citation-candidates-test-1212`、`jogeoai-coverage-test-1207`、`aivc-collector-device-auth-test-1128-c`（采集端的 Postgres）。
+- Compose MySQL 现在只剩 `jogeoai` 和空库 `jogeoai_schema_probe_test`（`SchemaProbeCacheSqlTests` 专用，保留）。下文较早各节写着「保留」的库都已不存在，需要时按各自任务的 verification 重新创建。
+- 随后经用户同意，又删除了两个已停止的旧测试容器 `jogeoai-article-test-20261025`、`jogeoai-citation-test-20261023`，连同数据卷一起删除。现在已没有名字里带 test 的容器。
+
+## 2026-12-14 22:56 同时重建 API 与 Worker（体验版只能采集国内大模型，无迁移）
+
+- **授权**：用户在会话中明确要求「重建 API 和 Worker」。
+- **重建前核对**：`provider_tasks` 只有 9 条历史遗留 `submission_unknown`；App `collector_tasks` 82 条 pending、没有 leased。构建取整个工作树，同批带上了邀请奖励（Trellis `12-14-invite-referral-credits`）未发布的后端代码；**082 未执行**，按其设计注册时忽略邀请码，「我的邀请」两个接口返回 503 `REFERRAL_SCHEMA_NOT_MIGRATED`（已读源码确认缺表时回到保存点，注册照常）。
+- **回滚镜像**：`jogeoai-api:pre-plan-models-20261214`（`68b30884c343`）、`jogeoai-worker:pre-plan-models-20261214`（`3d86e187500c`）。
+- **部署**：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，两个容器同在 22:56:08 启动；API 镜像 `fe9366c0aa00`，Worker 镜像 `71949563a6bd`。
+- **核对**：`/health/live`、`/health/ready` 200；OpenAPI 307 个路径（多出的 2 个为邀请接口）；未登录 `/api/v1/plans`、`/api/v1/collection-targets` 401。API 日志只有端口绑定提示；Worker 运行超过 60 秒，只有「078 未执行」这一条既有警告。只读核对：3 个 `free_trial` 租户、1 个 `pro`，3 个系统租户没有订阅行（不受限制）；体验版租户 `16a7e7fd-…` 启用了 1 个 ChatGPT 目标，从下一个时隙起剔除、不预留积分。
+- **未验证**：登录后体验版租户的目标目录与监控配置页；2026-12-15 12:01 时隙对该 ChatGPT 目标的实际剔除说明；邀请接口与带邀请码注册在真实请求下的表现。
+- **回滚**：把两个 `pre-plan-models-20261214` 镜像重新打成 `:local` 并 `up -d --no-build api worker`。没有数据变更需要回滚。
+
+## 2026-12-14 21:04 执行 083（基础版 ¥88 / 每月 6,400 积分，专业版 ¥189 / 每月 16,800 积分）
+
+- **授权**：用户在会话中明确要求「备份后执行 083」。
+- **执行前现值**：已记录到 `.backups/plan-catalog-pre-083-20261214.txt`（权限 600）。基础版 ¥189 / 42,000，专业版未定价 / 1,250,000，与 081 执行后一致，期间没有后台修改。
+- **备份**：21:04 用 root 全库备份到 `.backups/jogeoai-db-pre-083-20261214-210446.sql.gz`（74 MB，权限 600，dump 完整）。
+- **迁移**：应用账号、utf8mb4 执行 [083](../db/migrations/083_plan_price_credits.sql)，无报错；重放一次，目录不变。`tenant_subscriptions` 执行前后逐行相同。082（邀请奖励）仍**未执行**。纯数据变更，API / Worker 没有重建。
+- **影响**：ulinktek（`pro`）本周期（到 2026-12-20 08:59 UTC）保留 1,250,000 额度；周期结束时 Worker 清零剩余可用积分，下一周期按 16,800 发放。本周期截至执行时已用 27,210。
+- **未验证**：登录后套餐页的显示；2026-12-20 的真实结转。
+- **回滚**：执行 [083 回滚](../db/migrations/rollback/083_plan_price_credits_rollback.sql)（恢复 081 之后的值）；已结转的周期不会被追回。
+
+## 2026-12-14 15:55 执行 081，同时重建 API 与 Worker（套餐目录三档与展示价格）
+
+- **授权**：用户在会话中明确要求「先备份再执行 081」（同一问题包含重建 API / Worker）。
+- **执行前现值**：已记录到 `.backups/plan-catalog-pre-081-20261214.txt`（权限 600）。原目录：免费体验版 1 品牌 / 20 提问，入门版 1 / 100，基础版 3 / 不限，标准版 3 / 不限，专业版 20 / 不限，五档都启用。订阅：`free_trial` 3 个租户，`pro` 1 个，没有租户在入门版或标准版。
+- **执行后超额（保持原状）**：ulinktek（`pro`）4 个启用品牌，超过新上限 3；租户 `20ae9302-…`（`free_trial`）20 条启用提问，超过新上限 10。只拦新增与重新启用，现有品牌和提问照常运行。
+- **只读预检**：`provider_tasks` 没有在途任务（9 条 `submission_unknown` 为历史遗留）；App `collector_tasks` 82 条 pending，没有 leased。
+- **备份**：15:54 用 root 全库备份到 `.backups/jogeoai-db-pre-081-20261214-155455.sql.gz`（74 MB，权限 600，dump 完整）。
+- **回滚镜像**：`jogeoai-api:pre-081-20261214`（`19a9e13e7d3f`）、`jogeoai-worker:pre-081-20261214`（`7ae1a9bd6714`）。
+- **迁移**：应用账号、utf8mb4 执行 [081](../db/migrations/081_plan_catalog_pricing.sql)，无报错。重放一次，目录逐字段不变；没有残留存储过程，约束 `ck_subscription_plans_pricing` 存在。目录核对与 README「套餐目录改为体验版 / 基础版 / 专业版」一致。078、079 仍**未执行**。
+- **部署**：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，两个容器同在 15:56:49 启动（API 镜像 `68b30884c343`，Worker 镜像 `3d86e187500c`）。构建取整个工作树，与 10:29 的构建相比只多了 081 相关的套餐代码。
+- **核对**：`/health/live`、`/health/ready` 200；OpenAPI 305 个路径，含 `PlanPricingView`；未登录 `GET /api/v1/plans` 401。用新代码的套餐列清单直接查询本机库，结果与目录一致。API 日志只有端口绑定提示；Worker 运行超过一个 60 秒订阅周期，只有「078 未执行」这一条既有警告。
+- **未验证**：登录后 `GET /api/v1/plans` 的真实响应与套餐页渲染（前端未重新发布）；后台修改价格；其他环境。
+- **回滚**：先把两个 `pre-081-20261214` 镜像重新打成 `:local` 并 `up -d --no-build api worker`，再执行 [081 回滚](../db/migrations/rollback/081_plan_catalog_pricing_rollback.sql)。回滚恢复的是 024 / 031 默认值，与执行前现值一致（见上方记录文件）。
+
+## 2026-12-14 10:29 执行 080，同时重建 API 与 Worker（每日监控轮次改 12:01）
+
+- **授权**：用户在会话中明确要求「执行 080 并重建」。
+- **只读预检**（10:2x）：没有 pending 时隙；`provider_tasks` 没有在途任务（9 条 `submission_unknown` 为历史遗留）；App `collector_tasks` 72 条 pending（旧运行，没有整轮预留，领取时仍逐条预留）。当天 `20261214T0901` 主时隙与 `20261214T0911` App 时隙都已处理（其中一个品牌的主时隙为 `CREDIT_INSUFFICIENT`）。执行前 5 个主计划 09:01、1 个 App 计划 09:11，下一个时隙都在 2026-12-15 01:01 / 01:11 UTC；凌晨计划 1 个（停用）。
+- **备份**：10:29 用 root 全库备份到 `.backups/jogeoai-db-pre-080-20261214-102903.sql.gz`（74 MB，权限 600，dump 完整）。
+- **回滚镜像**：`jogeoai-api:pre-080-20261214`（`0d99aae73017`）、`jogeoai-worker:pre-080-20261214`（`e919bcd1d09d`）。
+- **迁移**：应用账号、utf8mb4 执行 [080](../db/migrations/080_monitoring_round_1201.sql)，无报错。核对：5 个主计划与 1 个 App 计划都是 12:01，`next_slot_at` 都是 2026-12-15 04:01 UTC（北京时间 12:01），version +1；凌晨计划未变；没有残留存储过程。078、079 仍**未执行**。
+- **部署**：10:30 `docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，两个容器同在 10:30:51 启动；API 镜像 `19a9e13e7d3f`、Worker 镜像 `7ae1a9bd6714`。构建取整个工作树，除本任务外还包含 Trellis `12-12-app-collector-wait-api`（079）的未发布代码：`AppChannel:CandidateWait:Enabled`、`AppChannel:RetryPolicy:Enabled` 在 `.env` 中没有设置，按默认关闭；079 未执行时按该任务设计降级。
+- **核对**：`/health/live`、`/health/ready` 200；`/openapi/v1.json` 305 个路径；两个容器启动日志无错误，Worker 只有一条「078 未执行，引用来源识别跳过」警告（与执行前状态一致）。重建后没有新时隙、没有新积分流水。
+- **未验证**：2026-12-15 12:01 的第一个真实轮次（合并积分判断、App 整轮预留、扣费与结算）；回答记录页的状态条与采集完成度在真实会话里的表现；前端未重新发布。
+- **回滚**：先把两个 `pre-080-20261214` 镜像重新打成 `:local` 并 `up -d --no-build api worker`，再执行 [080 回滚](../db/migrations/rollback/080_monitoring_round_1201_rollback.sql)。
+
+## 2026-12-12 15:37 执行 076、077，同时重建 API 与 Worker（公开品牌榜 + M4）
+
+- **授权**：用户逐项同意迁移、重建、`.env` 写入与真实采集一期（公开品牌榜会话执行，M4 会话知情并暂停对 5260 的操作）。
+- **重建前**：共享库没有在途的 API 任务（`provider_tasks` 无 pending / leased，9 条 `submission_unknown` 为历史遗留）；App `collector_tasks` 82 条 pending 在排队。
+- **迁移**：应用账号、`--default-character-set=utf8mb4` 依次执行 076（公开品牌榜）、077（M4 `admin_view_sessions`）。075（App 回答模式）、078 **未执行**。
+- **配置**：`.env` 追加 `PublicRanking__Worker__Enabled=true`、`PublicRanking__ContactEmail=appeal@example.test`（本机测试地址）；原文件备份在 `/tmp/jogeoai-env-backup-before-ranking`。
+- **部署**：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，两个容器同在 15:37:40 启动；API 镜像 `0d99aae73017`、Worker 镜像 `e919bcd1d09d`。构建取整个工作树，包含 M4 三个子任务、App 回答模式会话（075 未执行，按未迁移处理）等未发布的改动。
+- **核对**：`/health/live`、`/health/ready` 200；OpenAPI 303 个路径；未登录访问后台接口 401；`/blog`、`/sitemap.xml` 200；日志无错误。
+- **公开品牌榜**：录入审定内容并启用 `smartphone`；「国内 API 提问」渠道开关（12-07 起关闭）在 15:42:34–15:42:47 临时打开以建出榜单轮次，随即关回，期间没有客户轮次；2026-12-07 当周一期真实采集 250 条（豆包因方舟账号欠费 `AccountOverdueError` 全部失败），17:47 计算，抽查并追加三星元器件排除词后重算，17:58 发布，下线 / 重新发布验证通过，当前为已发布（仅本机可见）。详见[公开行业品牌榜说明](public-geo-brand-ranking.md)。
+- **M4 真实后端走查**（M4 会话，3001 预览，管理员会话，约 15:45–16:15）：
+  - 前端类型已从 5260 重新生成（294 → 303 个路径，只有新增）。
+  - 任务大盘四个接口 200，耗时约 10 毫秒以内；不含系统租户时，今天的已完成 37 / 失败 12 / 未采集 72 / 排队 82 / 执行中 0 与品牌目录（剔除 3 个系统租户）逐项相等；逾期计划 0 条。
+  - 只读视角：经用户同意从后台进入 ulinktek（16:14 进入、16:15 退出）。11 个页面共 65 个请求全部 200，只带 `X-Admin-View-Tenant-Id`；`prompt-monitoring` 只有 GET；带只读头请求 `/credits` 与后台接口得 403 `ADMIN_VIEW_NOT_AVAILABLE`，不存在的租户得 404（同时证明本机 vite 代理透传该请求头）。
+  - 零副作用：走查前后只读查询 ulinktek 的轮次 186、检测 4209、时隙 166、计划 5、积分账本 3618、积分预留 11，计数与最大时间完全相同；开发库只多了 1 条 `admin_view_sessions` 与 2 条 `impersonation` 审计。
+  - 没有核对：真实运行态下带只读头的写请求（自动审批拦下了对真实租户的 POST，只有隔离库与进程内证据）；普通浏览器的多标签页与弹窗拦截；服务器网关透传；大盘执行计划。
+- **当前遗留状态**：渠道开关「国内 API 提问」仍为关闭；榜单 `smartphone` 已于 19:20 经用户决定暂停（不再每周建期，已发布的一期照常公开），Worker 开关保持开启。
+
 ## 2026-12-12 11:32 只重建 API（可见度分析矩阵接口）
 
 - **部署**：经用户确认，只重建 API：`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build --no-deps api`，Worker 未动（仍是 00:27:49 启动的 `5127e53b3517`）。没有执行迁移，没有改动数据。

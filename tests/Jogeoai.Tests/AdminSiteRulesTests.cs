@@ -66,10 +66,11 @@ public sealed class AdminSiteRulesTests
     [Fact]
     public void TheStateExpressionYieldsOnlyTheThreeValuesAndNeverAnEmptyInList()
     {
-        var closed = AdminSiteDirectoryStore.MonitoringStateSql([]);
-        var open = AdminSiteDirectoryStore.MonitoringStateSql([Guid.NewGuid(), Guid.NewGuid()]);
+        var closed = AdminSiteDirectoryStore.MonitoringStateSql(AppTenantScope.Closed);
+        var open = AdminSiteDirectoryStore.MonitoringStateSql(new AppTenantScope(false, [Guid.NewGuid(), Guid.NewGuid()]));
+        var all = AdminSiteDirectoryStore.MonitoringStateSql(AppTenantScope.AllTenants);
 
-        foreach (var sql in new[] { closed, open })
+        foreach (var sql in new[] { closed, open, all })
         {
             // The only string literals the expression can produce are the three states.
             var literals = System.Text.RegularExpressions.Regex.Matches(sql, "'([^']*)'").Select(match => match.Groups[1].Value).ToArray();
@@ -83,13 +84,19 @@ public sealed class AdminSiteRulesTests
         Assert.Contains("IF(FALSE,", closed, StringComparison.Ordinal);
         Assert.DoesNotContain("@mon_open", closed, StringComparison.Ordinal);
         Assert.Contains("s.tenant_id IN (UUID_TO_BIN(@mon_open0), UUID_TO_BIN(@mon_open1))", open, StringComparison.Ordinal);
+        // Open to every tenant (AppChannel:OpenToAllTenants): the App branch is the constant TRUE.
+        Assert.Contains("IF(TRUE,", all, StringComparison.Ordinal);
+        Assert.DoesNotContain("@mon_open", all, StringComparison.Ordinal);
 
         var parameters = new List<(string Name, object? Value)>();
         var tenant = Guid.NewGuid();
-        AdminSiteDirectoryStore.AddMonitoringStateParameters(parameters, [tenant]);
+        AdminSiteDirectoryStore.AddMonitoringStateParameters(parameters, new AppTenantScope(false, [tenant]));
         Assert.Equal(
             [("@mon_main", "jogeoai:auto-prompt-monitoring:v1"), ("@mon_app", "jogeoai:auto-prompt-monitoring:app:v1"), ("@mon_open0", tenant.ToString())],
             parameters.Select(parameter => (parameter.Name, (string)parameter.Value!)));
+        var allParameters = new List<(string Name, object? Value)>();
+        AdminSiteDirectoryStore.AddMonitoringStateParameters(allParameters, AppTenantScope.AllTenants);
+        Assert.Equal(["@mon_main", "@mon_app"], allParameters.Select(parameter => parameter.Name));
     }
 
     [Fact]

@@ -28,6 +28,9 @@ internal sealed record CreditGrantAfterAuditSummary(Guid LedgerEntryId, decimal 
 /// <summary>两个功能开关（模型显示、采集渠道）的 before / after。</summary>
 internal sealed record FeatureFlagAuditSummary(bool Enabled);
 
+/// <summary>collection.model_backfill_today 的 after：只含计数，不含品牌或团队名单。</summary>
+internal sealed record ModelBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int CreditInsufficient, int Skipped);
+
 // User management (Trellis 12-10-admin-user-management, design §8). Never put an email, email hash, password (hash), any token or
 // token hash, a reset link or a password-reset row id in these summaries. A session id is not a credential and may be recorded.
 
@@ -92,3 +95,9 @@ internal sealed record ImpersonationViewStartAuditSummary(Guid TenantId, Guid? S
 
 /// <summary>impersonation.view_end 的 after：结束时间。</summary>
 internal sealed record ImpersonationViewEndAuditSummary(DateTimeOffset EndedAt);
+
+// Login providers (Trellis 12-15-google-login, design §8.2). Never put the client secret here; the hint is the same '****' + last 4
+// characters that the admin page already shows.
+
+/// <summary>auth_provider.google.update（目标类型 feature_flag、目标 ID auth_provider.google）的 before / after：开关、客户端 ID、回调地址与密钥提示，不含密钥。</summary>
+internal sealed record AuthProviderAuditSummary(bool Enabled, string? ClientId, string? RedirectUri, string? CredentialHint);

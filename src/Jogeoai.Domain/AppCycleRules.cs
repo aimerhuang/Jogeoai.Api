@@ -10,7 +10,7 @@ public static class AppCycleRules
     /// <summary>1次/周 App 目标一个周期的天数：周期在到期时隙开始，截止时点是 7 天后同一时刻（即下一个到期时隙）。</summary>
     public const int CycleDays = 7;
 
-    /// <summary>App 计划时隙的本地时刻（09:11）。</summary>
+    /// <summary>App 计划时隙的本地时刻（12:01，与每日监控主计划同时）。</summary>
     public static TimeOnly MorningSlotTime { get; } = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppLocalTime);
 
     /// <summary>App 晚间计划时隙的本地时刻（21:11，只有 2次/天 的目标在这个时隙到期）。</summary>
@@ -70,7 +70,8 @@ public static class AppCycleRules
 
     /// <summary>
     /// 是否为 App 即时时隙：键为 <c>yyyyMMddTHHmmss</c>（<see cref="InstantSlotKey"/>），或为时刻部分不是 App 计划固定时刻
-    /// （<see cref="PromptMonitoringIdentity.AppLocalTime"/> 09:11 与 <see cref="PromptMonitoringIdentity.AppEveningLocalTime"/> 21:11）的
+    /// （<see cref="PromptMonitoringIdentity.AppLocalTime"/> 12:01 与 <see cref="PromptMonitoringIdentity.AppEveningLocalTime"/> 21:11，
+    /// 以及迁移 080 之前的 09:11）的
     /// <c>yyyyMMddTHHmm</c>。即时时隙在新启用 App 目标或新增提问后立即插入，只展开当前周期尚未覆盖的「提问 × 平台」。
     /// 只对 App 渠道计划的时隙有意义；键格式不对时返回 false。
     /// </summary>
@@ -82,16 +83,20 @@ public static class AppCycleRules
               && DateTime.TryParseExact(localSlotKey, "yyyyMMdd'T'HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
               && !IsRegularSlotSuffix(localSlotKey[9..]);
 
-    /// <summary>App 常规时隙键的时刻部分（<c>HHmm</c>）：0911 与 2111。</summary>
+    /// <summary>
+    /// App 常规时隙键的时刻部分（<c>HHmm</c>）：1201 与 2111，另加迁移 080 之前的早间时刻 0911。0911 不再产生，只用于识别历史时隙
+    /// （以及迁移时仍待处理的时隙），使它们继续按常规时隙处理，不被当成即时时隙。
+    /// </summary>
     public static IReadOnlyList<string> RegularSlotSuffixes { get; } =
-        [Suffix(PromptMonitoringIdentity.AppLocalTime), Suffix(PromptMonitoringIdentity.AppEveningLocalTime)];
+        [Suffix(PromptMonitoringIdentity.AppLocalTime), Suffix(PromptMonitoringIdentity.AppEveningLocalTime),
+            Suffix(PromptMonitoringIdentity.LegacyAppLocalTime)];
 
     private static bool IsRegularSlotSuffix(string hhmm) => RegularSlotSuffixes.Contains(hhmm, StringComparer.Ordinal);
 
     private static string Suffix(string localTime) => localTime.Replace(":", "", StringComparison.Ordinal);
 
     /// <summary>
-    /// 某个频率下，严格晚于 <paramref name="afterLocal"/> 的第一个到期 App 时隙（当地时刻）：沿 09:11（<see cref="MonitoringSlotKind.App"/>）
+    /// 某个频率下，严格晚于 <paramref name="afterLocal"/> 的第一个到期 App 时隙（当地时刻）：沿 12:01（<see cref="MonitoringSlotKind.App"/>）
     /// 与 21:11（<see cref="MonitoringSlotKind.AppEvening"/>）时隙向后找，按 <see cref="MonitoringFrequencyRules.IsDue"/> 判定。
     /// 锚点为空时按锚点 = <paramref name="afterLocal"/> 的日期计算（只出现在历史数据或期间停用的目标上）。
     /// </summary>
@@ -126,7 +131,7 @@ public static class AppCycleRules
     }
 
     /// <summary>
-    /// 一个到期时隙按频率的节奏往前推一个周期的时隙（当地时刻），不看锚点：2次/天 为前一个 09:11 / 21:11，
+    /// 一个到期时隙按频率的节奏往前推一个周期的时隙（当地时刻），不看锚点：2次/天 为前一个 12:01 / 21:11，
     /// 其他频率为 1 / 2 / 3 / 7 天前的同一时刻。用于由截止时点反推它所结束的周期从哪里开始。
     /// </summary>
     /// <param name="frequency">采集频率。</param>
@@ -168,15 +173,15 @@ public static class AppCycleRules
         => ResolveUtc(NextDueLocal(frequency, anchor, afterLocal), zone);
 
     /// <summary>
-    /// 即时时隙里某个平台的截止时点（UTC）。先取该平台按其频率与锚点、严格晚于即时时刻的下一个到期常规时隙（09:11 / 21:11）：
+    /// 即时时隙里某个平台的截止时点（UTC）。先取该平台按其频率与锚点、严格晚于即时时刻的下一个到期常规时隙（12:01 / 21:11）：
     /// <list type="bullet">
     /// <item>它与即时时隙在同一个当地日期 → 截止为该常规时隙自己的截止（它之后按频率的下一个到期时隙）：这个当天的常规时隙由即时周期覆盖，
     /// 不再重复采集；</item>
     /// <item>否则 → 截止就是这个常规时隙。</item>
     /// </list>
-    /// 除 2次/天 外的频率只有 09:11 到期，结果都是「日期晚于即时时隙日期」的第一个到期时隙（与按日期计算的历史规则逐字节相同；1次/周即
-    /// 「晚于时隙日期、不早于锚点、与锚点同一星期几」的最早日期的 09:11）。2次/天：09:11 之前的即时时隙截止为当天 21:11（覆盖当天 09:11，
-    /// 21:11 照常采集）；09:11 与 21:11 之间的截止为次日 09:11（覆盖当天 21:11）；21:11 之后的截止为次日 09:11。
+    /// 除 2次/天 外的频率只有 12:01 到期，结果都是「日期晚于即时时隙日期」的第一个到期时隙（与按日期计算的历史规则逐字节相同；1次/周即
+    /// 「晚于时隙日期、不早于锚点、与锚点同一星期几」的最早日期的 12:01）。2次/天：12:01 之前的即时时隙截止为当天 21:11（覆盖当天 12:01，
+    /// 21:11 照常采集）；12:01 与 21:11 之间的截止为次日 12:01（覆盖当天 21:11）；21:11 之后的截止为次日 12:01。
     /// 锚点为空时按锚点 = 即时时隙的日期计算（1次/周即时隙日期 + <see cref="CycleDays"/> 天）。
     /// </summary>
     /// <param name="instantLocal">即时时隙的当地时刻（<see cref="SlotLocal"/>）。</param>
@@ -199,7 +204,7 @@ public static class AppCycleRules
     }
 
     /// <summary>
-    /// 一个 App 时隙里某个平台的截止时点（UTC）：即时时隙用 <see cref="InstantDeadlineUtc"/>；常规时隙（09:11 / 21:11）为该平台按其频率
+    /// 一个 App 时隙里某个平台的截止时点（UTC）：即时时隙用 <see cref="InstantDeadlineUtc"/>；常规时隙（12:01 / 21:11）为该平台按其频率
     /// 在时隙之后的下一个到期时隙（<see cref="NextDueUtc"/>）。
     /// </summary>
     /// <param name="localSlotKey">时隙键。</param>
@@ -212,7 +217,7 @@ public static class AppCycleRules
             ? InstantDeadlineUtc(ParseKey(localSlotKey), anchor, zone, frequency)
             : NextDueUtc(frequency, anchor, ParseKey(localSlotKey), zone);
 
-    // The App slots of one local date in time order: 09:11 (App plan) and 21:11 (App evening plan).
+    // The App slots of one local date in time order: 12:01 (App plan) and 21:11 (App evening plan).
     private static (DateTime Local, MonitoringSlotKind Kind)[] SlotsOn(DateOnly date)
         => [(date.ToDateTime(MorningSlotTime), MonitoringSlotKind.App), (date.ToDateTime(EveningSlotTime), MonitoringSlotKind.AppEvening)];
 
@@ -294,6 +299,12 @@ public static class AppTaskBlockReasons
 
     /// <summary>平台的 App 入口已停用（判定为不可用）。</summary>
     public const string PlatformUnavailable = "platform_unavailable";
+
+    /// <summary>
+    /// 同一任务累计的发题前契约异常达到重试预算（AppChannel:RetryPolicy:TaskContractBudget），任务停到截止（迁移 079 之后、开关开启时才会写入）。
+    /// 截止时按「尝试采集但都失败」记为未采集；领取清空阻塞原因的步骤不清空它。
+    /// </summary>
+    public const string ContractRetryPaused = "contract_retry_paused";
 }
 
 /// <summary>周期截止时仍未成功的 App 任务的未采集原因（design 4.3）。纯函数。</summary>
@@ -304,7 +315,7 @@ public static class AppNotCollectedRules
     /// <list type="number">
     /// <item>失败次数已达 <see cref="AppFailureRules.MaxTaskFailures"/>（多次尝试都失败；这只是原因的判断，不是重试上限）→ <see cref="AppNotCollectedCodes.Failed"/>；</item>
     /// <item>最近一次没领到的原因：余额不足 → <see cref="AppNotCollectedCodes.Credit"/>；绑定已停止 → <see cref="AppNotCollectedCodes.Binding"/>；
-    /// 平台暂停或不可用 → <see cref="AppNotCollectedCodes.Platform"/>；</item>
+    /// 平台暂停或不可用 → <see cref="AppNotCollectedCodes.Platform"/>；契约异常的重试预算用尽 → <see cref="AppNotCollectedCodes.Failed"/>；</item>
     /// <item>有过计入次数的失败 → <see cref="AppNotCollectedCodes.Failed"/>；</item>
     /// <item>最近一次失败码：使绑定停止的（需要登录、需要人工验证、契约与版本问题、设备离线）→ <see cref="AppNotCollectedCodes.Binding"/>；
     /// App 拒绝模拟器 → <see cref="AppNotCollectedCodes.Platform"/>；频率受限 → <see cref="AppNotCollectedCodes.Capacity"/>；
@@ -324,6 +335,7 @@ public static class AppNotCollectedRules
             case AppTaskBlockReasons.CreditInsufficient: return AppNotCollectedCodes.Credit;
             case AppTaskBlockReasons.BindingStopped: return AppNotCollectedCodes.Binding;
             case AppTaskBlockReasons.PlatformPaused or AppTaskBlockReasons.PlatformUnavailable: return AppNotCollectedCodes.Platform;
+            case AppTaskBlockReasons.ContractRetryPaused: return AppNotCollectedCodes.Failed;
         }
         if (failureCount > 0) return AppNotCollectedCodes.Failed;
         if (string.IsNullOrWhiteSpace(lastErrorCode)) return AppNotCollectedCodes.Capacity;

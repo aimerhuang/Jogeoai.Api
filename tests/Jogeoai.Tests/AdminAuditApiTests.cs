@@ -179,7 +179,7 @@ public sealed class AdminAuditApiTests
         var context = AdminContext(user);
         var models = new RecordingModels();
         var research = AdminResearch(admin: true);
-        var modelController = new ModelVisibilityController(models, research) { ControllerContext = new() { HttpContext = context } };
+        var modelController = new ModelVisibilityController(models, research, new ModelVisibilityApiTests.FakeBackfill()) { ControllerContext = new() { HttpContext = context } };
         Assert.IsType<OkObjectResult>((await modelController.Update("doubao", new ModelVisibilityUpdateRequest(false, null, "  停用原因 "), default)).Result);
         Assert.Equal((new AdminActor(user, "198.51.100.4", "AuditTest/1.0"), "  停用原因 "), (models.Actor, models.Reason));
 

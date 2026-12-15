@@ -296,7 +296,7 @@ public sealed partial class ReputationSqlTests
         var value = Environment.GetEnvironmentVariable("JOGEOAI_REPUTATION_TEST_CONNECTION");
         Assert.False(string.IsNullOrWhiteSpace(value), "未设置 JOGEOAI_REPUTATION_TEST_CONNECTION。");
         Assert.NotEqual("jogeoai", new MySqlConnectionStringBuilder(value!).Database);
-        return value!;
+        return TestCollectionChannels.WithApiOpen(value!);
     }
 
     private sealed record Fixture(Guid Tenant, Guid Site, Guid Run, Guid Target, Guid PromptA, Guid PromptB);

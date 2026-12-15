@@ -82,11 +82,11 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal((2L, 0L), (kimiOverview.Metrics.CheckCount, kimiOverview.Metrics.EligibleChecks));
         Assert.Null(kimiOverview.Metrics.Visibility.Value);
 
-        // ---- Credits: the collected check is charged 10; the leased-and-expired one only had its reservation released; the
-        // two never-leased ones never had a reservation.
+        // ---- Credits: the collected check is charged 10; every other check of the regular slot was reserved upfront
+        // (12-14-monitoring-round-1201) and only had its reservation released, whether it was leased and expired or never leased.
         Assert.Equal("captured|10.000|1|0", await ItemAsync(pool, collected.CheckId));
         Assert.Equal("released|10.000|0|1", await ItemAsync(pool, expired.CheckId));
-        foreach (var check in cancelled.Where(check => check != expired.CheckId)) Assert.Equal("none", await ItemAsync(pool, check));
+        foreach (var check in cancelled.Where(check => check != expired.CheckId)) Assert.Equal("released|10.000|0|1", await ItemAsync(pool, check));
         Assert.Equal(0, await CountAsync(w.Cs, """
             SELECT COUNT(*) FROM credit_ledger WHERE tenant_id = UUID_TO_BIN(@tenant) AND entry_type = 'capture'
               AND monitoring_check_id IN (SELECT id FROM visibility_checks WHERE run_id = UUID_TO_BIN(@run) AND status = 'cancelled');

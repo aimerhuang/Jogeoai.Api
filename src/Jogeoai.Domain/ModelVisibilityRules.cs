@@ -22,6 +22,9 @@ public static class ModelVisibilityRules
     /// <summary>写入试图新启用一个已禁用的模型（站点目标、提问平台范围、团队默认单元格、手动运行只选了禁用模型）：400。</summary>
     public const string DisabledCode = "MODEL_DISABLED";
 
+    /// <summary>全系统停用的原因短语（接在模型名称之后）。</summary>
+    public const string DisabledReason = "已在全系统停用";
+
     /// <summary>迁移 057 未执行时管理接口返回的错误码（503）；其余读取视同全部启用。</summary>
     public const string SchemaNotMigratedCode = "MODEL_VISIBILITY_SCHEMA_NOT_MIGRATED";
 
@@ -81,16 +84,18 @@ public static class ModelVisibilityRules
     /// <param name="selection">冻结选择。</param>
     /// <param name="disabled">禁用集合。</param>
     /// <param name="subject">说明里的主语（如「本时隙」）。</param>
-    public static ModelSelectionTrim Trim(CollectionScheduleSelection selection, IReadOnlySet<string>? disabled, string subject = "本时隙")
+    /// <param name="reason">原因短语，默认「已在全系统停用」；只因套餐不含而剔除时为 <see cref="PlanModelRules.NotIncludedReason"/>。</param>
+    public static ModelSelectionTrim Trim(CollectionScheduleSelection selection, IReadOnlySet<string>? disabled, string subject = "本时隙",
+        string reason = DisabledReason)
     {
         var trimmed = WithoutDisabled(selection, disabled);
         if (ReferenceEquals(trimmed, selection)) return new(selection, null, null, null, null);
         var names = string.Join("、", selection.Targets.Where(t => IsDisabled(disabled, t.Engine))
             .Select(t => ModelCatalog.TryGet(t.Engine)?.DisplayName ?? t.Engine).Distinct(StringComparer.Ordinal));
         if (trimmed.Targets.Count == 0 || trimmed.PromptIds.Count == 0 || MonitoringMatrix.CountChecks(trimmed) == 0)
-            return new(selection, SelectionEmptyCode, $"所选模型（{names}）已在全系统停用，{subject}没有可采集的模型，未提交，也未预留积分。", null, null);
+            return new(selection, SelectionEmptyCode, $"所选模型（{names}）{reason}，{subject}没有可采集的模型，未提交，也未预留积分。", null, null);
         return new(trimmed, null, null, TargetsSkippedCode,
-            $"模型（{names}）已在全系统停用，{subject}跳过这些模型（未提交、未预留其积分），其余模型照常采集。");
+            $"模型（{names}）{reason}，{subject}跳过这些模型（未提交、未预留其积分），其余模型照常采集。");
     }
 
     /// <summary>

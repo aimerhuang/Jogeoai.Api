@@ -1,3 +1,4 @@
+using Jogeoai.Application;
 using Jogeoai.Domain;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
@@ -17,6 +18,7 @@ namespace Jogeoai.Infrastructure;
 /// 一次领取走到“选任务”这一步，说明这个平台此刻没有上述阻塞，之前写下的这三种原因随即清空。
 /// 间隔、每日上限、冷却、设备占用、没有任务都不写入。第四种取值 credit_insufficient 在选任务时按租户写入（implement 6.2），
 /// 不随这三种一起清空。每次最多处理 <see cref="BlockReasonBatch"/> 条，跳过被别的事务锁住的任务。
+/// 重试预算写下的 contract_retry_paused（任务停到截止）不被这里的任何一种覆盖，也不被清空。
 /// </summary>
 public sealed partial class AppCollectorPoolStore
 {
@@ -42,12 +44,12 @@ public sealed partial class AppCollectorPoolStore
     private async Task StampWaitingTasksAsync(MySqlConnection c, MySqlTransaction t, string platformCode, string reason, CancellationToken ct)
     {
         var tenants = OpenTenants();
-        if (tenants.Count == 0) return;
+        if (tenants.IsEmpty) return;
         var ids = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(id) FROM collector_tasks
-            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
               AND deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus}
-              AND (last_block_reason IS NULL OR last_block_reason <> @reason)
+              AND (last_block_reason IS NULL OR last_block_reason NOT IN (@reason, '{AppTaskBlockReasons.ContractRetryPaused}'))
             ORDER BY fair_rank, created_at, id
             LIMIT {BlockReasonBatch}
             FOR UPDATE SKIP LOCKED;
@@ -60,15 +62,15 @@ public sealed partial class AppCollectorPoolStore
     /// （已有预留的任务不需要新的积分，不记）。这个取值不在 <see cref="OwnBlockReasons"/> 里：之后的领取走到“选任务”时不会把它清掉，
     /// 只有任务真的被领取时才清空。余额不加锁读取；每次最多处理 <see cref="BlockReasonBatch"/> 条。
     /// </summary>
-    private static async Task StampCreditBlockedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, IReadOnlyList<Guid> tenants,
+    private static async Task StampCreditBlockedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, AppTenantScope tenants,
         bool answerModes, CancellationToken ct)
     {
         // The threshold is the task's own price from 075 on (a deep task needs 15): see TenantLacksCredit.
         var ids = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id) FROM collector_tasks task
-            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
               AND deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus}
-              AND (last_block_reason IS NULL OR last_block_reason <> @reason)
+              AND (last_block_reason IS NULL OR last_block_reason NOT IN (@reason, '{AppTaskBlockReasons.ContractRetryPaused}'))
               AND NOT {HeldItemExists} AND {TenantLacksCredit(answerModes)}
             ORDER BY fair_rank, created_at, id
             LIMIT {BlockReasonBatch}
@@ -104,10 +106,10 @@ public sealed partial class AppCollectorPoolStore
     private async Task StampModeBlockedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
     {
         var tenants = OpenTenants();
-        if (tenants.Count == 0) return;
+        if (tenants.IsEmpty) return;
         var ids = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(id) FROM collector_tasks
-            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
               AND deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus} AND required_answer_mode IS NOT NULL
               AND (last_block_reason IS NULL OR last_block_reason IN (@paused, @unavailable))
             ORDER BY fair_rank, created_at, id

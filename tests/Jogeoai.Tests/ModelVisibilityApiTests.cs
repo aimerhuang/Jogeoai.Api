@@ -28,7 +28,10 @@ public sealed class ModelVisibilityApiTests
         AssertError((await f.Controller.List(default)).Result!, status, code);
         AssertError((await f.Controller.Update("ernie", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
         AssertError((await f.Controller.Update("unknown", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("ernie", null, default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("unknown", new ModelBackfillTodayRequest("原因"), default)).Result!, status, code);
         Assert.Empty(f.Store.Calls);
+        Assert.Empty(f.Backfill.Calls);
     }
 
     [Fact]
@@ -37,7 +40,58 @@ public sealed class ModelVisibilityApiTests
         var f = new Fixture();
         AssertError((await f.Controller.Update("wenxin", new ModelVisibilityUpdateRequest(false), default)).Result!, 404,
             ModelVisibilityRules.ModelNotFoundCode);
+        AssertError((await f.Controller.BackfillToday("wenxin", null, default)).Result!, 404, ModelVisibilityRules.ModelNotFoundCode);
         Assert.Empty(f.Store.Calls);
+        Assert.Empty(f.Backfill.Calls);
+    }
+
+    [Fact]
+    public async Task BackfillTodayPassesTheActorAndReasonAndReturnsTheSummary()
+    {
+        var f = new Fixture();
+        var ok = Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("Doubao", new ModelBackfillTodayRequest(" 重新开启 "), default)).Result);
+        var view = Assert.IsType<ModelBackfillTodayView>(ok.Value);
+        Assert.Equal(("Doubao", f.UserId, " 重新开启 "), Assert.Single(f.Backfill.Calls));
+        Assert.Equal("doubao", view.Engine);
+        // No body at all is accepted: no reason.
+        Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("doubao", null, default)).Result);
+        Assert.Equal(("doubao", f.UserId, (string?)null), f.Backfill.Calls[1]);
+        // The JSON contract the admin page reads: camelCase members, channel statuses as their camelCase names.
+        var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new JsonStringEnumConverter() },
+        });
+        foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"creditInsufficient\":0", "\"skipped\":0",
+                     "\"replayed\":0", "\"tenantName\":", "\"siteName\":", "\"status\":\"started\"",
+                     "\"status\":\"notApplicable\"", "\"pairCount\":2", "\"estimatedCredits\":20" })
+            Assert.Contains(member, json, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(ModelVisibilityRules.DisabledCode, 400)]
+    [InlineData("INVALID_REASON", 400)]
+    [InlineData(ModelVisibilityRules.SchemaNotMigratedCode, 503)]
+    public async Task BackfillTodayErrorsKeepTheirStableCode(string code, int status)
+    {
+        var f = new Fixture();
+        f.Backfill.Failure = new CollectorStoreException(code, "failure", status);
+        AssertError((await f.Controller.BackfillToday("doubao", null, default)).Result!, status, code);
+    }
+
+    [Fact]
+    public void BackfillTodayKeysArePerBrandModelAndLocalDate()
+    {
+        var site = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
+        var key = ModelBackfillTodayRules.RunKey(site, "doubao", new DateOnly(2026, 12, 15));
+        Assert.Equal("admin-model-backfill:0f8fad5bd9cb469fa16570867728950e:doubao:20261215", key);
+        Assert.True(key.Length <= 191);
+        var digest = ModelBackfillTodayRules.KeyDigest(key);
+        Assert.Matches("^[0-9a-f]{32}$", digest);
+        Assert.Equal(digest, ModelBackfillTodayRules.KeyDigest(key));
+        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "doubao", new DateOnly(2026, 12, 16))));
+        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "kimi", new DateOnly(2026, 12, 15))));
+        // The longest engine code still fits the run idempotency key column.
+        Assert.All(ModelCatalog.All, entry => Assert.True(ModelBackfillTodayRules.RunKey(site, entry.Engine, DateOnly.MaxValue).Length <= 191));
     }
 
     [Fact]
@@ -108,6 +162,10 @@ public sealed class ModelVisibilityApiTests
             Assert.True(HasChinese(put.GetProperty("summary").GetString()));
             Assert.True(HasChinese(put.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "engine")
                 .GetProperty("description").GetString()));
+            var backfill = paths.GetProperty("/api/v1/admin/model-visibility/{engine}/backfill-today").GetProperty("post");
+            Assert.True(HasChinese(backfill.GetProperty("summary").GetString()));
+            Assert.True(HasChinese(backfill.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "engine")
+                .GetProperty("description").GetString()));
             var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
             foreach (var (schema, property) in new[]
             {
@@ -116,6 +174,13 @@ public sealed class ModelVisibilityApiTests
                 ("ModelVisibilityView", "updatedAt"), ("ModelVisibilityView", "updatedBy"), ("ModelVisibilityView", "updatedByName"),
                 ("ModelVisibilityView", "affectedBrands"), ("ModelVisibilityUpdateRequest", "enabled"),
                 ("ModelVisibilityUpdateRequest", "expectedUpdatedAt"), ("AnalyticsFilter", "excludedEngines"),
+                ("ModelBackfillTodayRequest", "reason"), ("ModelBackfillTodayView", "engine"), ("ModelBackfillTodayView", "brandCount"),
+                ("ModelBackfillTodayView", "apiStarted"), ("ModelBackfillTodayView", "appQueued"), ("ModelBackfillTodayView", "creditInsufficient"),
+                ("ModelBackfillTodayView", "skipped"), ("ModelBackfillTodayView", "replayed"), ("ModelBackfillTodayView", "items"),
+                ("ModelBackfillTodayItem", "tenantId"), ("ModelBackfillTodayItem", "tenantName"), ("ModelBackfillTodayItem", "siteId"),
+                ("ModelBackfillTodayItem", "siteName"), ("ModelBackfillTodayItem", "api"), ("ModelBackfillTodayItem", "app"),
+                ("ModelBackfillChannelResult", "status"), ("ModelBackfillChannelResult", "reasonCode"), ("ModelBackfillChannelResult", "message"),
+                ("ModelBackfillChannelResult", "pairCount"), ("ModelBackfillChannelResult", "estimatedCredits"), ("ModelBackfillChannelResult", "replayed"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
@@ -125,6 +190,9 @@ public sealed class ModelVisibilityApiTests
             Assert.Equal(["domestic", "international"],
                 schemas.GetProperty("ModelGroup").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
             Assert.True(HasChinese(schemas.GetProperty("ModelGroup").GetProperty("description").GetString()));
+            Assert.Equal(["started", "queued", "nothingToBackfill", "skipped", "notApplicable"],
+                schemas.GetProperty("ModelBackfillChannelStatus").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+            Assert.True(HasChinese(schemas.GetProperty("ModelBackfillChannelStatus").GetProperty("description").GetString()));
         }
         finally { await app.StopAsync(); }
     }
@@ -150,6 +218,7 @@ public sealed class ModelVisibilityApiTests
     private sealed class Fixture
     {
         internal FakeStore Store { get; } = new();
+        internal FakeBackfill Backfill { get; } = new();
         internal Guid UserId { get; } = Guid.NewGuid();
         internal ModelVisibilityController Controller { get; }
 
@@ -161,7 +230,7 @@ public sealed class ModelVisibilityApiTests
                     new(UserId, "admin@example.test", "Admin", "active", []), Guid.NewGuid(), "session");
             var research = DispatchProxy.Create<IResearchStore, AdminProxy>();
             ((AdminProxy)(object)research).Admin = admin;
-            Controller = new ModelVisibilityController(Store, research) { ControllerContext = new() { HttpContext = context } };
+            Controller = new ModelVisibilityController(Store, research, Backfill) { ControllerContext = new() { HttpContext = context } };
         }
     }
 
@@ -199,6 +268,22 @@ public sealed class ModelVisibilityApiTests
 
         private static ModelVisibilityView View(ModelCatalogEntry entry, bool enabled)
             => new(entry.Engine, entry.DisplayName, entry.Group, entry.Order, enabled, null, null, null, 0);
+    }
+
+    internal sealed class FakeBackfill : IModelBackfillTodayService
+    {
+        internal List<(string Engine, Guid Actor, string? Reason)> Calls { get; } = [];
+        internal Exception? Failure { get; set; }
+
+        public Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, CancellationToken cancellationToken = default)
+        {
+            Calls.Add((engine, actor.UserId, reason));
+            if (Failure is not null) throw Failure;
+            var started = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Started, null, "已提交补采", 2, 20m, false);
+            var none = new ModelBackfillChannelResult(ModelBackfillChannelStatus.NotApplicable, null, "品牌没有该模型的 App 监控目标。", 0, 0m, false);
+            return Task.FromResult(new ModelBackfillTodayView(ModelCatalog.TryGet(engine)!.Engine, 1, 1, 0, 0, 0, 0,
+                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, none)]));
+        }
     }
 
     public class AdminProxy : DispatchProxy

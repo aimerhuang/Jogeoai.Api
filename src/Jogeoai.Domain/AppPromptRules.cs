@@ -36,7 +36,7 @@ public sealed record AppPromptExclusionView(Guid Id, Guid SiteId, Guid PromptId,
 /// 不依赖区域设置、时间或外部状态。检查只决定“发不发”，从不修改提问：不截断、不改写、不替换。
 /// <para>
 /// ⚠ <b>候选规则，尚未经用户确认（DC-01）。</b>下面的取值是 design 第 5 节的候选 v1：长度上限还没有各 App 输入框的实测数据（T03），
-/// 是否增加内容类规则也未决定。确认之前 App 渠道不对任何租户开放（<c>Collector:AppTenantIds</c> 保持为空）。
+/// 是否增加内容类规则也未决定。原计划确认之前 App 渠道不对任何租户开放（<c>Collector:AppTenantIds</c> 保持为空）；用户 2026-12-15 决定可经 <c>AppChannel:OpenToAllTenants</c> 对全部租户开放，不再等待 DC-01。
 /// 规则内容一旦改变必须提高 <see cref="RuleVersion"/>：每条 App 任务都记录它通过的是哪个版本。
 /// </para>
 /// </summary>

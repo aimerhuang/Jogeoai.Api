@@ -6,8 +6,10 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 检测的按次计费（design 第 7 节，总 PRD KD-23）：领取时为这一个检测预留一次的积分，结果被接受时结算，
-/// 任务终态或到截止时点时释放。结算、释放和预留汇总用的是 API 监控的同一套方法（<see cref="CloroVisibilityStore"/>）。
+/// App 检测的计费（design 第 7 节，总 PRD KD-23；12-14-monitoring-round-1201）：常规时隙（12:01、21:11）在时隙执行时为整轮一次性预留
+/// （<see cref="ReserveRunAsync"/>，每条检测一个 held 计费项）；即时时隙、补采时隙和免费体检仍在领取时为这一个检测预留一次的积分
+/// （<see cref="ReserveAsync"/>，已有 held 计费项时不再预留）。结果被接受时结算，任务终态或到截止时点时释放。
+/// 结算、释放和预留汇总用的是 API 监控的同一套方法（<see cref="CloroVisibilityStore"/>）。
 /// <para>
 /// 加锁顺序：调用方已经持有任务行的锁（绑定 → 平台 → 任务），这里再锁租户的 credit_accounts 行，之后才是检测、
 /// site_analysis_state 和 Run。API 路径同样先锁账户行再锁 site_analysis_state，所以两条路径不会在这两把锁上互相等待；
@@ -22,7 +24,7 @@ internal static class AppCreditReservations
     /// <summary>结算流水（credit_ledger.reason）的说明。</summary>
     internal const string CaptureReason = "App 采集已提交";
 
-    /// <summary>预留流水的 external_reference 前缀，后接检测标识；API 的整轮预留是 monitoring:reserve:&lt;runId&gt;。</summary>
+    /// <summary>领取时逐条预留的流水 external_reference 前缀，后接检测标识；整轮预留（API 与 App 常规时隙）是 monitoring:reserve:&lt;runId&gt;。</summary>
     internal const string ReserveReferencePrefix = "monitoring:reserve:check:";
 
     internal enum Outcome
@@ -134,6 +136,54 @@ internal static class AppCreditReservations
     {
         await LockAccountAsync(c, t, tenantId, ct);
         await CloroVisibilityStore.ReleaseMonitoringItemAsync(c, t, tenantId, checkId, reason, ct);
+    }
+
+    /// <summary>
+    /// 锁住租户的账户行并返回可用积分（App 常规时隙在写运行之前调用，见 <see cref="AppCollectionStore.CreateCycleRunAsync"/>）。
+    /// 没有账户行时先建一行（可用 0）。之后同一事务里的 <see cref="ReserveRunAsync"/> 依赖这把锁。
+    /// </summary>
+    internal static async Task<decimal> LockAvailableAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, CancellationToken ct)
+    {
+        var tenant = ("@tenant", (object)tenantId.ToString());
+        await ExecuteAsync(c, t, "INSERT IGNORE INTO credit_accounts (tenant_id, updated_at) VALUES (UUID_TO_BIN(@tenant), UTC_TIMESTAMP(6));", ct, tenant);
+        var account = await QuerySingleAsync(c, t, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant) FOR UPDATE;", ct, tenant);
+        return account is null ? 0m : Amount(account[0]);
+    }
+
+    /// <summary>
+    /// 为一个 App 常规时隙的周期运行一次性预留整轮积分（12-14-monitoring-round-1201），形状与 API 的整轮预留相同：一条预留
+    /// （estimated = held = <paramref name="amount"/>）、一条 reserve 流水（monitoring:reserve:&lt;runId&gt;），另为运行的每条检测写一个
+    /// held 计费项，金额按检测自己的回答模式（快速 10、深度 15），合计等于 <paramref name="amount"/>。调用方已在同一事务里用
+    /// <see cref="LockAvailableAsync"/> 锁住账户行并确认余额足够，且刚写入这个运行的检测。之后领取时 <see cref="ReserveAsync"/> 见到
+    /// held 计费项返回 <see cref="Outcome.AlreadyHeld"/>，不再预留；结算与释放按计费项逐条进行。
+    /// </summary>
+    internal static async Task ReserveRunAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid runId, decimal amount,
+        CancellationToken ct)
+    {
+        var reservationId = Guid.NewGuid();
+        object[] parameters = [("@tenant", tenantId.ToString()), ("@run", runId.ToString()), ("@reservation", reservationId.ToString()),
+            ("@ledger", Guid.NewGuid().ToString()), ("@amount", amount), ("@unit", AppChannelPricing.UnitPrice(AnswerMode.Fast)),
+            ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep)), ("@deep", AnswerModeRules.Deep), ("@reason", ReserveReason)];
+        await ExecuteAsync(c, t, """
+            UPDATE credit_accounts
+            SET available_credits = available_credits - @amount, reserved_credits = reserved_credits + @amount,
+                version = version + 1, updated_at = UTC_TIMESTAMP(6)
+            WHERE tenant_id = UUID_TO_BIN(@tenant);
+            INSERT INTO monitoring_credit_reservations
+                (id, tenant_id, site_id, run_id, unit_price, estimated_credits, held_credits, captured_credits, released_credits, status, created_at)
+            SELECT UUID_TO_BIN(@reservation), tenant_id, site_id, id, @unit, @amount, @amount, 0, 0, 'held', UTC_TIMESTAMP(6)
+            FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND id = UUID_TO_BIN(@run);
+            INSERT INTO monitoring_credit_items (id, tenant_id, site_id, reservation_id, run_id, check_id, amount, status, created_at)
+            SELECT UUID_TO_BIN(UUID()), chk.tenant_id, chk.site_id, UUID_TO_BIN(@reservation), chk.run_id, chk.id,
+                   CASE WHEN chk.answer_mode = @deep THEN @deepPrice ELSE @unit END, 'held', UTC_TIMESTAMP(6)
+            FROM visibility_checks chk WHERE chk.tenant_id = UUID_TO_BIN(@tenant) AND chk.run_id = UUID_TO_BIN(@run);
+            INSERT INTO credit_ledger
+                (id, tenant_id, entry_type, amount, balance_after, monitoring_reservation_id, external_reference, reason, created_at)
+            SELECT UUID_TO_BIN(@ledger), tenant_id, 'reserve', -@amount, available_credits, UUID_TO_BIN(@reservation),
+                   CONCAT('monitoring:reserve:', @run), @reason, UTC_TIMESTAMP(6)
+            FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);
+            """, ct, parameters);
+        await CloroVisibilityStore.RefreshMonitoringReservationAsync(c, t, tenantId, reservationId, ct);
     }
 
     private static Task LockAccountAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, CancellationToken ct)

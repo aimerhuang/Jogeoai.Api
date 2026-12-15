@@ -11,7 +11,7 @@ using Microsoft.AspNetCore.Mvc.Routing;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 采集接口的请求体上限（RB1）：12 个 POST 动作的 <c>[RequestSizeLimit]</c> 与设计表一致；
+/// 采集接口的请求体上限（RB1）：14 个 POST 动作的 <c>[RequestSizeLimit]</c> 与设计表一致；
 /// 进程内 Kestrel 上，令牌正确时超过上限返回 413（声明长度超限时一个字节都不用发；chunked 在实际读到超限字节时），
 /// 恰好等于上限的合法请求体照常到达 Store；令牌错误时一律 401，不是 413。不连数据库。
 /// </summary>
@@ -29,6 +29,8 @@ public sealed class CollectorRequestLimitTests : IAsyncLifetime
         ["/internal/collector/app/heartbeats"] = 16 * KiB,
         ["/internal/collector/app/failures"] = 16 * KiB,
         ["/internal/collector/app/results"] = 4 * MiB,
+        ["/internal/collector/app/terminal/heartbeat"] = 16 * KiB,
+        ["/internal/collector/app/tasks/wait"] = 16 * KiB,
         ["/internal/collector/leases"] = 16 * KiB,
         ["/internal/collector/heartbeats"] = 16 * KiB,
         ["/internal/collector/eligibility"] = 16 * KiB,
@@ -66,7 +68,8 @@ public sealed class CollectorRequestLimitTests : IAsyncLifetime
             .Where(method => method.GetCustomAttributes<HttpMethodAttribute>().Any())
             .ToArray();
         var posts = actions.Where(method => method.GetCustomAttribute<HttpPostAttribute>() is not null).ToArray();
-        Assert.Equal(6, posts.Length);
+        // App: the six original actions plus terminal/heartbeat and tasks/wait (12-12-app-collector-wait-api).
+        Assert.Equal(controller == typeof(AppCollectorController) ? 8 : 6, posts.Length);
         foreach (var method in posts)
         {
             var path = prefix + "/" + method.GetCustomAttribute<HttpPostAttribute>()!.Template;
@@ -164,7 +167,7 @@ public sealed class CollectorRequestLimitTests : IAsyncLifetime
         using var response = await host.PostAsync(path, CollectorPreauthTestHost.Pad(route.ValidBody, route.Limit), route.Token);
 
         Assert.True(response.StatusCode == HttpStatusCode.OK, $"{path}：{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
-        Assert.Equal(1, host.AppStoreWork + host.WebStoreWork);
+        Assert.Equal(route.StoreCalls, host.AppStoreWork + host.WebStoreWork);
     }
 
     [Theory]

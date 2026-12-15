@@ -58,7 +58,7 @@ public interface IManagementStore
     Task<PromptImportResult> ImportAsync(Guid tenantId, Guid siteId, IReadOnlyList<PromptImportRow> rows, string idempotencyKey,
         CancellationToken cancellationToken = default, IReadOnlyList<string>? targetKeys = null);
     /// <summary>
-    /// 查询 Provider 目标目录。App 行只在给出 <paramref name="tenantId"/> 且该租户已开放 App 渠道（Collector:AppTenantIds）时返回；
+    /// 查询 Provider 目标目录。App 行只在给出 <paramref name="tenantId"/> 且该租户已开放 App 渠道（在 Collector:AppTenantIds 名单内，或 AppChannel:OpenToAllTenants 开启）时返回；
     /// 不给租户时目录不含 App 行。
     /// </summary>
     Task<IReadOnlyList<CollectionTargetView>> GetTargetCatalogAsync(CancellationToken cancellationToken = default, Guid? tenantId = null);
@@ -82,8 +82,9 @@ public interface IManagementStore
     Task<SiteTargetsView> FollowTeamDefaultAsync(Guid tenantId, Guid siteId, FollowTeamDefaultRequest request,
         CancellationToken cancellationToken = default);
     /// <summary>
-    /// 首次开启监控用：品牌跟随、品牌没有启用的可监控目标，且有效团队默认配置来自已保存的配置或主品牌时，返回按该品牌物化的单元格；
-    /// 其他情况（有效默认为虚拟基线、迁移 048 未部署）返回 null，调用方沿用原有基线逻辑。只读。
+    /// 首次开启监控用：品牌跟随且没有启用的可监控目标时，返回有效团队默认配置（已保存 → 主品牌 → 系统基线，与 GET /team/monitoring-config
+    /// 显示的单元格相同）按该品牌物化的目标；系统基线按租户目录生成（全部可用的 App 国内平台与 Cloro 模型），为空时返回空列表。
+    /// 品牌不跟随、已有启用目标或迁移 048 未部署时返回 null，调用方按同一基线规则（PromptMonitoringDefaults.Targets）写入。只读。
     /// </summary>
     Task<IReadOnlyList<SiteTargetWrite>?> MaterializeTeamDefaultAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default);
     /// <summary>影响预估用：校验草稿单元格（与保存相同，但不因超过 20 个报错），并按每个启用且跟随的品牌物化为站点目标。只读。</summary>

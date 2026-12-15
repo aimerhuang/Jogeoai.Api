@@ -198,8 +198,8 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
     private static readonly Due[] Calendar =
     [
         new(NightName, "2000-01-02 16:05:00", "20000103T0005", "2000-01-03 16:05:00", "20000104T0005", "2000-01-04 16:05:00"),
-        new(MainName, "2000-01-03 01:01:00", "20000103T0901", "2000-01-04 01:01:00", "20000104T0901", "2000-01-05 01:01:00"),
-        new(AppName, "2000-01-03 01:11:00", "20000103T0911", "2000-01-04 01:11:00", "20000104T0911", "2000-01-05 01:11:00"),
+        new(MainName, "2000-01-03 04:01:00", "20000103T1201", "2000-01-04 04:01:00", "20000104T1201", "2000-01-05 04:01:00"),
+        new(AppName, "2000-01-03 04:01:00", "20000103T1201", "2000-01-04 04:01:00", "20000104T1201", "2000-01-05 04:01:00"),
         new(CustomName, "2000-01-03 09:00:00", "20000103T0900", "2000-01-04 09:00:00", "20000104T0900", "2000-01-05 09:00:00"),
         new(EveningName, "2000-01-03 13:11:00", "20000103T2111", "2000-01-04 13:11:00", "20000104T2111", "2000-01-05 13:11:00"),
     ];
@@ -526,7 +526,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         Assert.Equal(nothing, await FootprintAsync(cs, tenant));
 
         // The next regular App slot (here one with nothing due) is newer than the frozen one: the stop is lifted by itself.
-        await InsertSkippedSlotAsync(cs, plan, "20000103T0911", AutomaticMonitoringSelection.NotDueCode);
+        await InsertSkippedSlotAsync(cs, plan, "20000103T1201", AutomaticMonitoringSelection.NotDueCode);
         await rig.Service.SyncAppPlanAsync(tenant, site);
         var queued = Assert.Single(await PendingAsync(rig.Schedules, plan));
         Assert.True(AppTestSlots.IsAppInstant(queued));
@@ -682,7 +682,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         Assert.Empty(await PendingAsync(rig.Schedules, plan));
 
         // The next regular App slot is newer than the frozen evening slot: the instant slot is queued again.
-        await InsertSkippedSlotAsync(cs, plan, "20000104T0911", AutomaticMonitoringSelection.NotDueCode);
+        await InsertSkippedSlotAsync(cs, plan, "20000104T1201", AutomaticMonitoringSelection.NotDueCode);
         await Task.Delay(1100);
         await rig.Service.SyncAppPlanAsync(tenant, site);
         Assert.True(AppTestSlots.IsAppInstant(Assert.Single(await PendingAsync(rig.Schedules, plan))));

@@ -2,6 +2,8 @@
 
 Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配置」页按「国内模型 / 国际模型」两组管理采集模型。每个模型有一个「全系统显示」开关，控制该模型的新采集、配置可见性和旧版报表口径。
 
+> 2026-12-14：体验版租户另把 6 个国外大模型按租户叠加到同一排除判定（`CollectionExclusion.ForPlan`），口径与本文的全系统停用一致，错误码为 `PLAN_MODEL_NOT_INCLUDED`、说明为「不在当前套餐内」。分析与历史报表不叠加套餐限制。见 README「体验版只能采集国内大模型」。
+
 ## 用户可见行为
 
 - **后台**：「国内模型」7 行：豆包、DeepSeek、千问、智谱清言、Kimi、元宝、文心一言。文心没有 API 接入，显示「暂无 API 接入」。
@@ -33,12 +35,32 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 - 写入时新启用禁用模型（品牌目标、团队默认、提问范围）返回 400 `MODEL_DISABLED`；已启用的隐藏行原样重放不报错。
 - 20 个目标上限会把保留的隐藏启用行一并计入。原因是重新启用后这些行会立即参与时隙，超限会导致整轮跳过。
 
+## 重新开启后补采今日（Trellis `12-15-model-reenable-admin-backfill`）
+
+开关本身不补采：模型在 12:01 主时隙时处于停用状态，当天的时隙已剔除它；之后再开启，要等下一个计划时隙才恢复。12:01 之前重新开启不受影响。
+
+为此，后台「模型配置」页在启用中的模型行提供「补采今日」按钮（`POST /api/v1/admin/model-visibility/{engine}/backfill-today`，仅系统管理员）：
+
+- **范围**：有该模型启用目标（任一渠道）的活动品牌，排除内部系统租户和已删除租户，所以「涉及品牌数」可能小于列表的 `affectedBrands`。
+- **只补该模型**：每个品牌只补这个模型今天应采但没有采到的组合（与品牌侧「一键补采」的覆盖统计口径相同），不顺带补其他模型。
+- **API 与 App 分开判断，先 API 后 App**：
+  - API：建一轮按每日监控计费的运行，积分不够时整轮不建、不预留（`CREDIT_INSUFFICIENT`）。
+  - App：插一个只含该模型组合的补采时隙；余额必须够这批组合的预计积分才插入（品牌侧补采只要求够一次检测）。积分仍在采集端领取时逐条预留。
+- **跳过原因**：团队冻结 `TENANT_FROZEN`、套餐不含 `PLAN_MODEL_NOT_INCLUDED`、监控暂停 `MONITORING_PAUSED`、未开启 `MONITORING_NOT_STARTED`、定时采集进行中 `SCHEDULED_SLOT_PENDING`、今天已采到或还没到定时采集时间 `NOTHING_TO_BACKFILL`；App 另有 `APP_CHANNEL_NOT_OPEN`、`APP_PLATFORM_PAUSED`、`APP_PLATFORM_UNAVAILABLE`。单个品牌出现内部错误时记 `BACKFILL_FAILED`，其余品牌继续处理。
+- **重复点击**：幂等键为「品牌 × 模型 × 品牌本地日期」，同一天再点只返回已发起的补采（`replayed`），不重复扣费。因积分不足或定时采集进行中被跳过的不写任何数据，之后再点会正常补。与品牌侧「一键补采」互相计入同日去重。
+- **同步执行**：逐品牌顺序处理，每个品牌最多等 5 秒品牌锁；品牌很多时请求较慢。
+- **审计**：只有实际新发起了 API 运行或 App 时隙才写一条 `collection.model_backfill_today`，只记计数（涉及品牌、API 发起、App 排队、积分不足、其他跳过），不记品牌名单。补采按品牌逐个提交，审计在之后单独写入；审计写入失败时记 Error 日志，接口照常返回结果。
+- **部署**：没有迁移。先发布 API，再发布前端；Worker 不需要发布。
+- **未覆盖的路径**：套餐排除（`PLAN_MODEL_NOT_INCLUDED`）和 `BACKFILL_FAILED` 两个分支没有 SQL 用例。
+- **验证状态**：隔离库定向测试与夹具走查；2026-12-15 在本机库用临时 5280 API 真实核对了 API 渠道补采、重放与审计。App 渠道真实补采和积分不足的真实拒绝未核对。详情见 README。
+
 ## 接口
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | GET | `/api/v1/admin/model-visibility` | 13 个模型：`engine`、`displayName`、`group`（`domestic`/`international`）、`order`、`enabled`、`updatedAt`、`updatedBy`、`updatedByName`、`affectedBrands` |
 | PUT | `/api/v1/admin/model-visibility/{engine}` | body `{ enabled, expectedUpdatedAt? }`；返回单行视图 |
+| POST | `/api/v1/admin/model-visibility/{engine}/backfill-today` | body 可省略 `{ reason? }`；返回汇总（`brandCount`、`apiStarted`、`appQueued`、`creditInsufficient`、`skipped`、`replayed`）与逐品牌 `items[]`（`api` / `app` 两个渠道的 `status`、`reasonCode`、`message`、`pairCount`、`estimatedCredits`、`replayed`）；模型停用时 400 `MODEL_DISABLED` |
 
 仅系统管理员可调用，未登录返回 401 `AUTHENTICATION_REQUIRED`，非管理员返回 403 `ADMIN_REQUIRED`。
 

@@ -85,9 +85,17 @@ public sealed class TenantFreezeEndpointTests(ITestOutputHelper output) : IAsync
         // 公开榜单的后台管理（全局榜单，不属于调用者的租户；Trellis 12-12-public-geo-brand-ranking）。
         Add(admin, "AdminPublicRankingsController", "SetStatus", "CreateBrand", "UpdateBrand", "SetExclusions", "CreateQuestion",
             "UpdateQuestion", "Recompute", "Publish", "Withdraw", "Recollect", "Discard");
+        // 来源域名审核（078）：写全局来源域名字典与候选表，不属于调用者的租户。
+        Add(admin, "AdminCitationDomainCandidatesController", "Approve", "BatchApprove", "Reject", "Requeue");
+        // 后台「登录方式」（085）：全局的谷歌登录配置，不属于调用者的租户。
+        Add(admin, "AdminAuthProvidersController", "Update");
 
         // 只写调用者本人的数据，不解析租户。
         Add(TenantFreezeExemption.UserScoped, "FreeCheckController", "Claim");
+        // 修改调用者本人的密码（12-15-password-selfservice）：只改自己的账号，不涉及租户数据。
+        Add(TenantFreezeExemption.UserScoped, "AuthController", "ChangePassword");
+        // 绑定 / 解绑调用者本人的谷歌账号（085，12-15-google-login）：只写调用者自己的外部身份，不涉及租户数据。
+        Add(TenantFreezeExemption.UserScoped, "ExternalAuthController", "StartLink", "Unlink");
 
         // 用 POST 传参的只读接口：页面加载时会调用，拦了会让只读页面报错。
         const TenantFreezeExemption readOnly = TenantFreezeExemption.ReadOnly;

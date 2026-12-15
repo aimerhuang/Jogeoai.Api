@@ -11,14 +11,14 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// GET /sites/{siteId}/app-collection/status (implement 8.2): per enabled App target, the cycle that contains now and the one
-/// before it — bounded by the target's due App slots under its current frequency (twice_daily: 09:11 / 21:11, half a day;
-/// daily / every_other_day / every_three_days / weekly: 1 / 2 / 3 / 7 days at 09:11) — with the counts of the checks of the cycle run (planned, collected, in progress, not collected by reason code)
+/// before it — bounded by the target's due App slots under its current frequency (twice_daily: 12:01 / 21:11, half a day;
+/// daily / every_other_day / every_three_days / weekly: 1 / 2 / 3 / 7 days at 12:01) — with the counts of the checks of the cycle run (planned, collected, in progress, not collected by reason code)
 /// and the prompts that did not enter the App channel. A cycle that has a run reads its excluded prompts from the run's
 /// <c>selection_snapshot</c> (<c>$.app</c>); a cycle without one (slot skipped, not materialized yet, or the target was not in
 /// the run) computes them from the current prompts. One REPEATABLE READ snapshot, no lock, no write.
 /// </summary>
 /// <param name="database">业务数据库。</param>
-/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds）；不提供时不对任何租户开放。</param>
+/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时不对任何租户开放。</param>
 public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null) : IAppCollectionStatusQuery
 {
     private const string Timestamp = "%Y-%m-%d %H:%i:%s.%f";
@@ -89,7 +89,7 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
             .Select(row => row[0]).Where(AppCycleRules.IsInstantSlotKey).ToArray();
         keys = [.. keys, .. instantKeys.Where(key => !keys.Contains(key, StringComparer.Ordinal))];
 
-        // A key's plan: 21:11 slots are the App evening plan's, everything else (09:11 and instant slots) the App plan's.
+        // A key's plan: 21:11 slots are the App evening plan's, everything else (12:01 and instant slots) the App plan's.
         Guid? PlanOf(string key) => !AppCycleRules.IsInstantSlotKey(key) && AppCycleRules.SlotLocal(key).TimeOfDay == AppCycleRules.EveningSlotTime.ToTimeSpan()
             ? evening is null ? null : Guid.Parse(evening[0])
             : plan is null ? null : Guid.Parse(plan[0]);

@@ -40,7 +40,8 @@ public sealed class TeamMonitoringMigrationTests
         Assert.Contains("START TRANSACTION;", sql, StringComparison.Ordinal);
         Assert.Contains("COMMIT;", sql, StringComparison.Ordinal);
         Assert.Contains("SET SESSION group_concat_max_len", sql, StringComparison.Ordinal);
-        // Baseline default = PromptMonitoringDefaults.Target (cloro / chatgpt, default mode, daily).
+        // The baseline migration 048 classified against at the time (cloro / chatgpt, default mode, daily); the runtime baseline is now
+        // generated from the tenant catalog (TeamMonitoringRules.BaselineCells).
         Assert.Contains("'cloro', 'chatgpt', '', 'daily'", sql, StringComparison.Ordinal);
         // The monitoring provider set is the registered API answer providers.
         Assert.Contains("'cloro', 'doubao_api', 'deepseek_api', 'packy_qwen', 'packy_glm', 'packy_kimi', 'packy_yuanbao'", sql, StringComparison.Ordinal);

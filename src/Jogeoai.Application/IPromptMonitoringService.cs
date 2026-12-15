@@ -84,4 +84,21 @@ public interface IPromptMonitoringService
     /// <exception cref="CollectorStoreException">品牌不存在或已归档时为 404 RESOURCE_NOT_FOUND。</exception>
     Task<CollectionBackfillApiResult?> BackfillAsync(Guid tenantId, Guid siteId, string keyDigest, CancellationToken cancellationToken = default)
         => Task.FromResult<CollectionBackfillApiResult?>(null);
+
+    /// <summary>
+    /// 管理员「补采今日」的 API 渠道部分：与 <see cref="BackfillAsync"/> 同一流程（品牌锁、监控暂停、定时采集进行中、还没到采集时间、
+    /// 同日去重、Provider 预检、每轮 1000 次上限、整轮余额检查），但只补 <paramref name="engine"/> 这个模型今天缺失的组合，
+    /// 其他模型失败或未生成的组合不补；运行使用固定的幂等键 <paramref name="runKey"/>（<see cref="ModelBackfillTodayRules.RunKey"/>），
+    /// 同键已有运行时直接返回它（Replayed）。积分不够整轮时不建运行、不预留，返回 CREDIT_INSUFFICIENT。
+    /// 业务原因不抛异常；品牌没有启用的 API 监控目标时返回 null（渠道不适用）。
+    /// </summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="siteId">品牌标识。</param>
+    /// <param name="engine">引擎代码（规范化后的小写）。</param>
+    /// <param name="runKey">补采运行的幂等键。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <exception cref="CollectorStoreException">品牌不存在或已归档时为 404 RESOURCE_NOT_FOUND。</exception>
+    Task<ModelBackfillChannelResult?> ModelBackfillAsync(Guid tenantId, Guid siteId, string engine, string runKey,
+        CancellationToken cancellationToken = default)
+        => Task.FromResult<ModelBackfillChannelResult?>(null);
 }

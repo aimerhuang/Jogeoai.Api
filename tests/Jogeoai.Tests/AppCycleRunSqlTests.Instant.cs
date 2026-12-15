@@ -77,7 +77,7 @@ public sealed partial class AppCycleRunSqlTests
         var firstDeadline = AppCycleCalendar.SlotUtc(today.AddDays(AppCycleRules.CycleDays), Shanghai);
         Assert.Equal(Expected(firstDeadline, (first, "doubao"), (second, "doubao")), await TaskDeadlinesAsync(cs, run));
         Assert.True((await RunAuditAsync(cs, run)).GetProperty("instant").GetBoolean());
-        Assert.Equal(Footprint(1, 2), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Unreserved(1, 2), await FootprintAsync(cs, rig.Tenant));
 
         // Idempotent: reading, starting again and re-saving the same targets insert no further slot.
         await rig.Service.GetAsync(rig.Tenant, site);
@@ -92,11 +92,11 @@ public sealed partial class AppCycleRunSqlTests
             ("@site", site.ToString())))[0][0]);
         Assert.Equal($"{AppCycleCalendar.SlotKey(today)}|skipped|{AutomaticMonitoringSelection.AlreadyCollectedCode}|-",
             await RegularSlotAsync(rig, plan, today));
-        Assert.Equal(Footprint(1, 2), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Unreserved(1, 2), await FootprintAsync(cs, rig.Tenant));
 
         // Next week's regular slot: the instant cycle ended exactly there, so the weekly cycle collects every pair again.
         Assert.Equal($"{AppCycleCalendar.SlotKey(today.AddDays(7))}|completed|-|run", await RegularSlotAsync(rig, plan, today.AddDays(7)));
-        Assert.Equal(Footprint(2, 4), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Footprint(2, 4, 1, 2, 1, 980m), await FootprintAsync(cs, rig.Tenant));
     });
 
     // Within a running cycle, a new prompt and a newly enabled platform are queued at once for their own pairs only; the
@@ -127,7 +127,7 @@ public sealed partial class AppCycleRunSqlTests
         run = await ProcessInstantAsync(rig, plan);
         Assert.Equal(Expected(AppCycleCalendar.SlotUtc(today.AddDays(7), Shanghai), (first, "kimi"), (second, "kimi")),
             await TaskDeadlinesAsync(cs, run));
-        Assert.Equal(Footprint(3, 4), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Unreserved(3, 4), await FootprintAsync(cs, rig.Tenant));
 
         // Everything is covered now: a further sync inserts nothing.
         await Task.Delay(1100);
@@ -156,7 +156,7 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal(Expected(deadline, (first, "doubao")), await TaskDeadlinesAsync(cs, run));
         run = await ProcessInstantAsync(rig, plan);
         Assert.Equal(Expected(deadline, (second, "doubao")), await TaskDeadlinesAsync(cs, run));
-        Assert.Equal(Footprint(2, 2), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Unreserved(2, 2), await FootprintAsync(cs, rig.Tenant));
         Assert.DoesNotContain(await rig.Schedules.GetPendingSlotsAsync(100), slot => slot.ScheduleId == plan);
     });
 

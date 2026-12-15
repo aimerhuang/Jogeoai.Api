@@ -41,7 +41,8 @@ public sealed partial class AppChannelDefinitionTests
         AssertNames<AppLeaseEmptyReason>("no_task", "binding_stopped", "binding_cooldown", "binding_interval", "binding_quota", "device_busy",
             "device_offline", "device_cooldown", "platform_interval", "platform_daily_cap", "platform_paused", "platform_unavailable", "credit_insufficient");
         AssertNames<AppFailureCode>("login_required", "challenge_required", "rate_limited", "emulator_rejected", "contract_changed",
-            "contract_unverified", "version_mismatch", "device_offline", "app_crashed", "collection_timeout", "answer_mode_unconfirmed");
+            "contract_unverified", "version_mismatch", "device_offline", "app_crashed", "collection_timeout", "answer_mode_unconfirmed",
+            "citation_incomplete", "recording_failed");
         AssertNames<AppCitationsStatus>("read", "absent", "unreadable", "not_declared");
         AssertNames<AppVisibleState>("on", "off", "unknown");
         AssertNames<AppDailyReportDeliveryStatus>("not_configured", "sent", "failed");
@@ -82,6 +83,8 @@ public sealed partial class AppChannelDefinitionTests
     [InlineData(AppFailureCode.AppCrashed, null, true)]
     [InlineData(AppFailureCode.CollectionTimeout, null, true)]
     [InlineData(AppFailureCode.AnswerModeUnconfirmed, null, false)]
+    [InlineData(AppFailureCode.CitationIncomplete, null, true)]
+    [InlineData(AppFailureCode.RecordingFailed, null, true)]
     public void FailureCodesFollowTheContractTable(AppFailureCode code, AppBindingStopReason? stops, bool countsTowardFailures)
     {
         Assert.Equal(stops, AppFailureRules.BindingStopReason(code));
@@ -108,7 +111,8 @@ public sealed partial class AppChannelDefinitionTests
         Assert.Equal([AppBindingStopReason.DisabledByOperator],
             Enum.GetValues<AppBindingStopReason>().Where(reason => !produced.Contains(reason)));
         // AC-C11: only the failures that leave the binding as it is count towards the task's failures.
-        Assert.Equal([AppFailureCode.AppCrashed, AppFailureCode.CollectionTimeout],
+        // 079: citation_incomplete and recording_failed are handled like collection_timeout.
+        Assert.Equal([AppFailureCode.AppCrashed, AppFailureCode.CollectionTimeout, AppFailureCode.CitationIncomplete, AppFailureCode.RecordingFailed],
             Enum.GetValues<AppFailureCode>().Where(AppFailureRules.CountsTowardTaskFailures));
     }
 
@@ -162,8 +166,12 @@ public sealed partial class AppChannelDefinitionTests
         ];
         AssertSameSet(["emulator_rejected", "contract_changed", "contract_unverified", "version_mismatch", "device_offline", "app_crashed"],
             at049.Except(webCodes));
-        var effective = CheckValues(Migration("075_app_answer_mode_control.sql"), "ck_collector_attempts_failure_code");
-        Assert.Equal([.. at049, AppContractNames.ToStorage(AppFailureCode.AnswerModeUnconfirmed)], effective);
+        var at075 = CheckValues(Migration("075_app_answer_mode_control.sql"), "ck_collector_attempts_failure_code");
+        Assert.Equal([.. at049, AppContractNames.ToStorage(AppFailureCode.AnswerModeUnconfirmed)], at075);
+        // 079 widened 075's by citation_incomplete and recording_failed; that is the constraint in force now.
+        var effective = CheckValues(Migration("079_app_collector_wait.sql"), "ck_collector_attempts_failure_code");
+        Assert.Equal([.. at075, AppContractNames.ToStorage(AppFailureCode.CitationIncomplete), AppContractNames.ToStorage(AppFailureCode.RecordingFailed)],
+            effective);
         Assert.All(AppContractNames.All<AppFailureCode>(), code => Assert.Contains(code, effective));
         AssertSameSet(effective.Except(webCodes), AppContractNames.All<AppFailureCode>().Except(webCodes));
     }

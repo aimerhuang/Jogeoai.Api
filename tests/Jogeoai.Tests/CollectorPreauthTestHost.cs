@@ -87,7 +87,7 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
     internal IReadOnlyList<Endpoint> Endpoints
         => ((IEndpointRouteBuilder)app).DataSources.SelectMany(source => source.Endpoints).ToArray();
 
-    /// <summary>两个采集控制器的全部 endpoint（12 个 POST 加 health）。</summary>
+    /// <summary>两个采集控制器的全部 endpoint（14 个 POST 加 health）。</summary>
     internal IReadOnlyList<(Endpoint Endpoint, ControllerActionDescriptor Action)> CollectorEndpoints
         => Endpoints.Select(endpoint => (Endpoint: endpoint, Action: endpoint.Metadata.GetMetadata<ControllerActionDescriptor>()))
             .Where(item => item.Action is not null
@@ -136,6 +136,8 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
             Task.FromResult(new AppFailureResult(AppBindingStatus.Active, null, null, false, false));
         appPool.Handlers[nameof(IAppCollectorPoolStore.SubmitResultAsync)] = _ =>
             Task.FromResult(new CollectorResultResponse(CollectorResultDisposition.Accepted, Id));
+        appPool.Handlers[nameof(IAppCollectorPoolStore.TerminalHeartbeatAsync)] = _ =>
+            Task.FromResult(new AppTerminalHeartbeatResult(CollectorRuntimeIntervals.Default, false));
 
         var (webStore, web) = McpStoreProxy.Create<IVisibilityCollectorStore>();
         web.Handlers[nameof(IVisibilityCollectorStore.LeaseAsync)] = _ => Task.FromResult<IReadOnlyList<LeasedCollectorTask>>([]);
@@ -171,6 +173,9 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
         builder.Services.AddSingleton(managementStore);
         builder.Services.AddSingleton(analyticsStore);
         builder.Services.AddSingleton<IMcpTokenStore>(mcpTokens);
+        // 等待模式的两个接口（12-12-app-collector-wait-api）：开关打开，登记表在进程内，不注册后台探测（等待请求 capacity 为 0，立即返回）。
+        builder.Services.Configure<AppChannelOptions>(options => options.CandidateWait.Enabled = true);
+        builder.Services.AddSingleton<AppCandidateWaitRegistry>();
         builder.Services.AddSingleton(TimeProvider.System);
         // 只为激活 CollectorController 构造；health 会尝试连接 127.0.0.1:1，立即被拒绝并返回 degraded。
         builder.Services.AddSingleton(new MySqlDatabase("Server=127.0.0.1;Port=1;Database=unused;User ID=unused;Password=unused;ConnectionTimeout=1"));
@@ -217,7 +222,7 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
         return host;
     }
 
-    /// <summary>全部 12 个 POST 动作：路径、上限、所用令牌和一个能通过全部校验并到达 Store 的请求体。</summary>
+    /// <summary>全部 14 个 POST 动作：路径、上限、所用令牌和一个能通过全部校验并到达 Store 的请求体。</summary>
     internal static IReadOnlyList<CollectorRoute> Routes { get; } =
     [
         new("/internal/collector/app/bindings/report", CollectorRequestLimits.AppBindingReport, NodeToken, typeof(AppCollectorController),
@@ -235,6 +240,11 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
             $$"""{"nodeId":"{{NodeId}}","bindingId":"{{Id}}","failureCode":"login_required","phase":"probe"}"""),
         new("/internal/collector/app/results", CollectorRequestLimits.AppResult, NodeToken, typeof(AppCollectorController),
             nameof(AppCollectorController.Result), JsonSerializer.Serialize(AppResultContractTests.Request(NodeId), Json)),
+        new("/internal/collector/app/terminal/heartbeat", CollectorRequestLimits.SmallBody, NodeToken, typeof(AppCollectorController),
+            nameof(AppCollectorController.TerminalHeartbeat), $$"""{"nodeId":"{{NodeId}}","runId":"preauth-run-000001","inventoryRevision":"0123456789abcdef"}"""),
+        // capacity 0: the wait returns at once with no store work and no database access at all (the token lookup aside).
+        new("/internal/collector/app/tasks/wait", CollectorRequestLimits.SmallBody, NodeToken, typeof(AppCollectorController),
+            nameof(AppCollectorController.Wait), $$"""{"nodeId":"{{NodeId}}","waitSeconds":1,"capacity":0}""", StoreCalls: 0),
         new("/internal/collector/leases", CollectorRequestLimits.SmallBody, WebToken, typeof(CollectorController),
             nameof(CollectorController.Lease),
             $$"""{"tenantId":"{{Tenant}}","nodeId":"web-1","region":"cn","supportedPlatformCodes":["doubao"]}"""),
@@ -256,7 +266,7 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
 
     internal static CollectorRoute Route(string path) => Routes.Single(route => route.Path == path);
 
-    /// <summary>xUnit 的 MemberData：12 个接口的路径；<paramref name="smallOnly"/> 为真时只含上限为 16 KiB 的 9 个。</summary>
+    /// <summary>xUnit 的 MemberData：14 个接口的路径；<paramref name="smallOnly"/> 为真时只含上限为 16 KiB 的 11 个。</summary>
     internal static TheoryData<string> PathData(bool smallOnly = false)
     {
         var data = new TheoryData<string>();
@@ -381,7 +391,8 @@ internal sealed class CollectorPreauthTestHost : IAsyncDisposable
 }
 
 /// <summary>一个采集接口：路径、请求体上限、所用令牌、动作方法和一个合法请求体。</summary>
-internal sealed record CollectorRoute(string Path, long Limit, string Token, Type Controller, string Action, string ValidBody);
+/// <param name="StoreCalls">合法请求体到达后对 Store 的业务调用数（不含令牌查询）：候选等待不调用 Store，为 0；其余为 1。</param>
+internal sealed record CollectorRoute(string Path, long Limit, string Token, Type Controller, string Action, string ValidBody, int StoreCalls = 1);
 
 /// <summary>原始 TCP 请求得到的响应：状态码、完整响应文本，以及从发完请求到收全响应的时间。</summary>
 internal sealed record RawResponse(int Status, string Text, TimeSpan Elapsed);

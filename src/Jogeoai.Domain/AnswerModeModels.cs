@@ -16,27 +16,27 @@ public enum AnswerMode
 
 /// <summary>
 /// 监控单元格（品牌 × 模型 × 回答模式）的采集频率；时刻按品牌（团队）时区计算。下列时刻是 API 渠道的时隙；手机 App 目标同样支持这五种频率，
-/// 时隙为 09:11（1天2次 另有 21:11），周期即相邻两个到期时隙之间。
+/// 时隙为 12:01（1天2次 另有 21:11），周期即相邻两个到期时隙之间。
 /// </summary>
 public enum MonitoringFrequency
 {
-    /// <summary>1次/天（默认）：每天早上 09:01 一轮。</summary>
+    /// <summary>1次/天（默认）：每天中午 12:01 一轮。</summary>
     [JsonStringEnumMemberName("daily")]
     Daily,
 
-    /// <summary>2次/天：每天凌晨 00:05 和早上 09:01 各一轮。</summary>
+    /// <summary>2次/天：每天凌晨 00:05 和中午 12:01 各一轮。</summary>
     [JsonStringEnumMemberName("twice_daily")]
     TwiceDaily,
 
-    /// <summary>每2天1次：从锚点日期起每隔一天的 09:01 一轮。</summary>
+    /// <summary>每2天1次：从锚点日期起每隔一天的 12:01 一轮。</summary>
     [JsonStringEnumMemberName("every_other_day")]
     EveryOtherDay,
 
-    /// <summary>每3天1次：从锚点日期起每隔两天的 09:01 一轮（需要迁移 055）。</summary>
+    /// <summary>每3天1次：从锚点日期起每隔两天的 12:01 一轮（需要迁移 055）。</summary>
     [JsonStringEnumMemberName("every_three_days")]
     EveryThreeDays,
 
-    /// <summary>1次/周：每周与锚点日期同一星期几的 09:01 一轮。</summary>
+    /// <summary>1次/周：每周与锚点日期同一星期几的 12:01 一轮。</summary>
     [JsonStringEnumMemberName("weekly")]
     Weekly,
 }
@@ -44,7 +44,7 @@ public enum MonitoringFrequency
 /// <summary>每日监控时隙的种类。</summary>
 public enum MonitoringSlotKind
 {
-    /// <summary>主计划时隙：本地 09:01，包含所有到期的单元格。</summary>
+    /// <summary>主计划时隙：本地 12:01，包含所有到期的单元格。</summary>
     [JsonStringEnumMemberName("main")]
     Main,
 
@@ -52,7 +52,7 @@ public enum MonitoringSlotKind
     [JsonStringEnumMemberName("night")]
     Night,
 
-    /// <summary>App 计划时隙：本地 09:11，只包含按各自频率到期的 App 目标（自锚点日起）。</summary>
+    /// <summary>App 计划时隙：本地 12:01，只包含按各自频率到期的 App 目标（自锚点日起）。</summary>
     [JsonStringEnumMemberName("app")]
     App,
 
@@ -218,12 +218,12 @@ public static class MonitoringFrequencyRules
         => frequency is MonitoringFrequency.EveryOtherDay or MonitoringFrequency.EveryThreeDays or MonitoringFrequency.Weekly;
 
     /// <summary>
-    /// 判断单元格是否在某个时隙到期。凌晨时隙（00:05）只包含 2次/天；主时隙（09:01）包含 2次/天与 1次/天，
+    /// 判断单元格是否在某个时隙到期。凌晨时隙（00:05）只包含 2次/天；主时隙（12:01）包含 2次/天与 1次/天，
     /// 每2天1次在 (时隙日期 − 锚点).Days 为偶数时到期，每3天1次在 (时隙日期 − 锚点).Days 能被 3 整除时到期，
     /// 1次/周在与锚点同一星期几时到期；三者在锚点之前的日期都不到期。
     /// 锚点为空时这三种频率按每天处理（存储层启用或改为这些频率时总会写入锚点，空值只出现在历史数据或预估草稿中）。
     /// 1次/天与2次/天不看锚点。
-    /// App 时隙（09:11）与 App 晚间时隙（21:11）只在时隙日期不早于锚点时到期，锚点为空时<b>不到期</b>
+    /// App 时隙（12:01）与 App 晚间时隙（21:11）只在时隙日期不早于锚点时到期，锚点为空时<b>不到期</b>
     /// （App 目标启用时总会写入锚点，这里不像主时隙那样把空锚点当作每天）。App 时隙：2次/天与1次/天每天到期，
     /// 每2天1次、每3天1次按 (时隙日期 − 锚点).Days 能被 2、3 整除时到期，1次/周与锚点同一星期几时到期；
     /// App 晚间时隙只包含 2次/天。

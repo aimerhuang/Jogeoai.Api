@@ -1,10 +1,18 @@
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>提供注册后的团队、品牌和引导完成接口。</summary>
+/// <param name="management">品牌、竞品与提问。</param>
+/// <param name="progress">引导进度。</param>
+/// <param name="tenantContext">租户解析。</param>
+/// <param name="monitoring">可选的每日监控服务；提供时，引导完成并新建了启用提问后立即启动监控、采集一轮并同步 App 计划。</param>
+/// <param name="logger">可选日志；引导完成后监控未能启动时记录警告。</param>
 [ApiController, Route("api/v1/onboarding")]
 public sealed class OnboardingController(IManagementStore management, IOnboardingProgressStore progress,
-    TenantContextResolver tenantContext) : JogeoaiController
+    TenantContextResolver tenantContext, IPromptMonitoringService? monitoring = null, ILogger<OnboardingController>? logger = null)
+    : JogeoaiController
 {
+    private static readonly EventId InstantCollectionFailedEvent = new(4301, "InstantCollectionFailed");
+
     /// <summary>读取当前登录用户的活动租户、首个品牌和引导步骤。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet, ProducesResponseType<OnboardingSummaryView>(200)]
@@ -57,7 +65,12 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
         return result is null ? NotFound(new { error = new { code = "RESOURCE_NOT_FOUND", message = "品牌引导不存在。" } }) : Ok(result);
     }
 
-    /// <summary>保存用户审核后的竞品和监控问题并完成引导。</summary>
+    /// <summary>
+    /// 保存用户审核后的竞品和监控问题并完成引导。首次完成且新建了启用的提问时，提交后立即启动每日监控：品牌还没有监控目标时按默认规则
+    /// 启用团队目录中全部可用的 App 国内平台与 Cloro 模型，建立监控计划并采集首轮（与新建提问相同的立即采集，每次检测按每日监控计费），
+    /// 并把新提问排入 App 即时采集（仅限已开放 App 渠道的团队）。监控未能启动（例如没有可用模型、余额不足）不影响引导完成，响应不变；
+    /// 重复提交已完成的引导不会再次触发。
+    /// </summary>
     /// <param name="siteId">品牌站点标识。</param>
     /// <param name="request">已选择的竞品和 Prompt。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -65,7 +78,42 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
     [ProducesResponseType<OnboardingCompletionView>(200)]
     public async Task<ActionResult<OnboardingCompletionView>> Complete(Guid siteId,
         [FromBody] OnboardingCompletionRequest request, CancellationToken cancellationToken)
-        => await Query(() => management.CompleteOnboardingAsync(Writer(), siteId, request, cancellationToken));
+        => await Query(async () =>
+        {
+            var tenantId = Writer();
+            var result = await management.CompleteOnboardingAsync(tenantId, siteId, request, cancellationToken);
+            // Only the call that actually created enabled prompts starts monitoring; a replay of a completed onboarding creates none.
+            if (result.CreatedPromptIds is { Count: > 0 } promptIds) await StartMonitoringAsync(tenantId, siteId, promptIds, cancellationToken);
+            return result;
+        });
+
+    // The onboarding has already been committed: monitoring is started best effort, the same way a new prompt is collected at once
+    // (ManagementController.CreatePrompt). A brand without a plan gets its targets, plan and first run through EnsureAsync; the
+    // App plan is then synchronized. Failures are only logged; cancellation of this request still propagates.
+    private async Task StartMonitoringAsync(Guid tenantId, Guid siteId, IReadOnlyList<Guid> promptIds, CancellationToken cancellationToken)
+    {
+        if (monitoring is null) return;
+        try
+        {
+            var instant = await monitoring.CollectNewPromptsAsync(tenantId, siteId, promptIds, cancellationToken);
+            // Business refusals (no available model, credits, paused) come back as a skipped result, not as an exception. A brand
+            // that monitors through the App plan alone has no main plan to collect instantly: a normal state, not a warning.
+            if (instant is { Status: InstantCollectionStatus.Skipped })
+                logger?.Log(instant.ReasonCode == "MONITORING_TARGETS_REQUIRED" ? LogLevel.Information : LogLevel.Warning,
+                    InstantCollectionFailedEvent, "OnboardingMonitoringNotStarted site={SiteId} reason={ReasonCode}", siteId, instant.ReasonCode);
+        }
+        catch (Exception exception) when (!(exception is OperationCanceledException && cancellationToken.IsCancellationRequested))
+        {
+            logger?.LogWarning(InstantCollectionFailedEvent, exception, "InstantCollectionFailed site={SiteId} error={ErrorType}",
+                siteId, exception.GetType().Name);
+        }
+        try { await monitoring.SyncAppPlanAsync(tenantId, siteId, cancellationToken); }
+        catch (Exception exception) when (!(exception is OperationCanceledException && cancellationToken.IsCancellationRequested))
+        {
+            logger?.LogWarning(InstantCollectionFailedEvent, exception, "AppPlanSyncFailed site={SiteId} error={ErrorType}",
+                siteId, exception.GetType().Name);
+        }
+    }
 
     /// <summary>确认初始团队名称，要求当前用户为团队所有者。</summary>
     /// <param name="request">团队名称。</param>

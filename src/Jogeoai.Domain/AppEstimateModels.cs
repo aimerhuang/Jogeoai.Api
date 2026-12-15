@@ -28,7 +28,7 @@ public sealed record AppPlatformEstimate(string Engine, long WeeklyCapacity, lon
 /// <param name="ExcludedPrompts">不进入 App 渠道的启用提问（只数平台范围包含至少一个草稿 App 单元格的提问），按原因码汇总，按原因码排序；没有时为空列表。</param>
 /// <param name="Platforms">草稿中每个已启用 App 单元格所在平台的容量，按目录顺序排列。</param>
 /// <param name="FirstResultAt">预计首次结果时间（UTC）：草稿 App 单元格里预计排得到检测的那些，按各自频率下一个到期的 App 时隙
-/// （计划时区 09:11，2次/天 还有 21:11）中最早的一个；
+/// （计划时区 12:01，2次/天 还有 21:11）中最早的一个；
 /// 新启用的 App 目标在保存后立即开始第一个周期（即时时隙），此时为当前时刻。没有预计排得到的检测时为空。</param>
 public sealed record AppChannelEstimate(int Targets, decimal WeeklyChecks, decimal WeeklyCredits, IReadOnlyList<AppReasonCount> ExcludedPrompts,
     IReadOnlyList<AppPlatformEstimate> Platforms, DateTimeOffset? FirstResultAt);
@@ -39,17 +39,17 @@ public sealed record AppChannelEstimate(int Targets, decimal WeeklyChecks, decim
 public sealed record MonitoringEstimateChannels(ApiChannelEstimate Api, AppChannelEstimate App);
 
 /// <summary>
-/// App 周期的日历（design 3.5 / 4.1 / 4.2）：App 目标从锚点日开始，按采集频率在计划时区的到期时隙（09:11，2次/天 还有 21:11）开始一个周期，
+/// App 周期的日历（design 3.5 / 4.1 / 4.2）：App 目标从锚点日开始，按采集频率在计划时区的到期时隙（12:01，2次/天 还有 21:11）开始一个周期，
 /// 截止时点是下一个到期时隙（<see cref="AppCycleRules.NextDueLocal"/>）。不带频率的方法是 1次/周（每 7 天一个周期）的形式。
 /// 纯函数，不访问数据库。
 /// </summary>
 public static class AppCycleCalendar
 {
-    /// <summary>App 计划的本地时刻（09:11）。</summary>
+    /// <summary>App 计划的本地时刻（12:01）。</summary>
     public static TimeOnly SlotLocalTime { get; } = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppLocalTime);
 
     /// <summary>
-    /// 某个本地日期的 App 时隙（09:11）对应的 UTC 时刻。夏令时的处理与 <see cref="AppCycleRules.DeadlineUtc"/> 相同：
+    /// 某个本地日期的 App 时隙（12:01）对应的 UTC 时刻。夏令时的处理与 <see cref="AppCycleRules.DeadlineUtc"/> 相同：
     /// 落在不存在的当地时刻时顺延到第一个有效分钟；落在重复的当地时刻时取较早的 UTC 时刻。
     /// </summary>
     /// <param name="date">本地日期。</param>
@@ -60,11 +60,11 @@ public static class AppCycleCalendar
         return AppCycleRules.LocalToUtc(date.ToDateTime(SlotLocalTime, DateTimeKind.Unspecified), zone);
     }
 
-    /// <summary>某个周期起始日的时隙键（<c>yyyyMMddT0911</c>，与 schedule_slots.local_slot_key 相同）。</summary>
+    /// <summary>某个周期起始日的时隙键（<c>yyyyMMddT1201</c>，与 schedule_slots.local_slot_key 相同）。</summary>
     /// <param name="cycleStart">周期起始的本地日期。</param>
     public static string SlotKey(DateOnly cycleStart) => CollectionScheduleCalendar.LocalSlotKey(cycleStart, SlotLocalTime);
 
-    /// <summary>某个周期起始时隙的时隙键（<c>yyyyMMddT0911</c> 或 App 晚间计划的 <c>yyyyMMddT2111</c>）。</summary>
+    /// <summary>某个周期起始时隙的时隙键（<c>yyyyMMddT1201</c> 或 App 晚间计划的 <c>yyyyMMddT2111</c>）。</summary>
     /// <param name="cycleStart">周期起始时隙的当地时刻。</param>
     public static string SlotKey(DateTime cycleStart)
         => CollectionScheduleCalendar.LocalSlotKey(DateOnly.FromDateTime(cycleStart), TimeOnly.FromDateTime(cycleStart));

@@ -236,4 +236,101 @@ public sealed class CollectionBackfillAppSqlTests
         var queued = (await BackfillAsync(coverage, rig.Tenant, site, "app-backfill-evening-03")).App!;
         Assert.Equal((CollectionBackfillAppStatus.Queued, 1), (queued.Status, queued.PairCount));
     });
+
+    private static DateTimeOffset LaterClock() => DateTimeOffset.UtcNow.AddSeconds(5 + 2 * Interlocked.Increment(ref calls));
+
+    private static async Task DropAuditAsync(string cs, Guid actor)
+    {
+        if (await CountAsync(cs, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'admin_audit_events';") == 1)
+            await ExecAsync(cs, "DELETE FROM admin_audit_events WHERE actor_user_id = UUID_TO_BIN(@actor);", ("@actor", actor.ToString()));
+    }
+
+    // Admin「补采今日」(12-15-model-reenable-admin-backfill): onlyEngine keeps that platform's pairs only; requireFullCredits refuses when
+    // the balance does not cover the batch (the brand-side default only needs one check, see the case above).
+    [AppChannelMySqlFact]
+    public Task AnEngineFilteredBackfillQueuesOnlyThatPlatformAndTheFullCreditCheckRefusesWithoutASlot()
+        => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    {
+        var rig = Build(cs, await seedTenant());
+        var site = await SeedAppBrandAsync(rig, "按模型补采", "doubao", "kimi");
+        var p1 = await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
+        var p2 = await SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
+        var (plan, run) = await StartAndExpandAsync(rig, site);
+        await TaskOfAsync(cs, run, p1, "doubao", WrittenOff);
+        await TaskOfAsync(cs, run, p2, "doubao", WrittenOff);
+        await TaskOfAsync(cs, run, p1, "kimi", WrittenOff);
+        var slots = await SlotCountAsync(cs, plan);
+        Task<CollectionBackfillAppResult?> Insert(string engine) => AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, rig.Tenant, site, true,
+            ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, engine, new DateOnly(2026, 12, 15))), default, LaterClock(),
+            onlyEngine: engine, requireFullCredits: true);
+
+        // 15 credits pay for one check but not for the two doubao pairs: refused, no slot.
+        await ExecAsync(cs, "UPDATE credit_accounts SET available_credits = 15 WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", rig.Tenant.ToString()));
+        var poor = (await Insert("doubao"))!;
+        Assert.Equal((CollectionBackfillAppStatus.Skipped, "CREDIT_INSUFFICIENT", (Guid?)null, 2, 20m),
+            (poor.Status, poor.ReasonCode, poor.SlotId, poor.PairCount, poor.EstimatedCredits));
+        Assert.Contains("本次需要 20", poor.Message, StringComparison.Ordinal);
+        Assert.Equal(slots, await SlotCountAsync(cs, plan));
+        // A model without an App target of the brand: not applicable.
+        Assert.Null(await Insert("qwen"));
+        await ExecAsync(cs, "UPDATE credit_accounts SET available_credits = 1000 WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", rig.Tenant.ToString()));
+
+        var queued = (await Insert("doubao"))!;
+        Assert.Equal((CollectionBackfillAppStatus.Queued, 2, 20m, false), (queued.Status, queued.PairCount, queued.EstimatedCredits, queued.Replayed));
+        var snapshot = JsonDocument.Parse((await RowsAsync(cs, "SELECT CAST(selection_snapshot AS CHAR) FROM schedule_slots WHERE id = UUID_TO_BIN(@id);",
+            ("@id", queued.SlotId!.Value.ToString())))[0][0]!).RootElement;
+        Assert.Equal(["doubao"], snapshot.GetProperty("targets").EnumerateArray().Select(t => t.GetProperty("engine").GetString()));
+        Assert.Equal(new[] { p1, p2 }.Order(), snapshot.GetProperty("promptIds").EnumerateArray().Select(id => id.GetGuid()).Order());
+        // Same brand × model × day: the same slot.
+        var replay = (await Insert("doubao"))!;
+        Assert.Equal((CollectionBackfillAppStatus.Queued, queued.SlotId, true), (replay.Status, replay.SlotId, replay.Replayed));
+        Assert.Equal(slots + 1, await SlotCountAsync(cs, plan));
+
+        // The Worker expands it: the two doubao pairs, not the written-off kimi pair.
+        var pending = await PendingSlotAsync(rig, plan);
+        Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
+        Assert.Equal(Pairs((p1, "doubao"), (p2, "doubao")), await RunPairsAsync(cs, await SlotRunAsync(cs, pending.Id)));
+    });
+
+    [AppChannelMySqlFact]
+    public Task TheAdminBackfillTodayQueuesTheModelsAppPairsOnceAndSkipsATenantTheChannelIsNotOpenFor()
+        => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    {
+        var rig = Build(cs, await seedTenant());
+        var site = await SeedAppBrandAsync(rig, "补采今日", "doubao", "kimi");
+        var p1 = await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
+        var (plan, run) = await StartAndExpandAsync(rig, site);
+        await TaskOfAsync(cs, run, p1, "doubao", WrittenOff);
+        await TaskOfAsync(cs, run, p1, "kimi", WrittenOff);
+        var slots = await SlotCountAsync(cs, plan);
+        var actor = Guid.NewGuid();
+        var service = new ModelBackfillTodayService(rig.Database, rig.Service, TestAudit.Writer, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
+        try
+        {
+            var first = await service.BackfillTodayAsync("doubao", TestAudit.Actor(actor), null, [rig.Tenant], LaterClock(), default);
+            Assert.Equal((1, 0, 1, 0, 0), (first.BrandCount, first.ApiStarted, first.AppQueued, first.Skipped, first.Replayed));
+            var item = Assert.Single(first.Items);
+            Assert.Equal(ModelBackfillChannelStatus.NotApplicable, item.Api.Status);
+            Assert.Equal((ModelBackfillChannelStatus.Queued, 1, 10m, false), (item.App.Status, item.App.PairCount, item.App.EstimatedCredits, item.App.Replayed));
+            Assert.Equal(slots + 1, await SlotCountAsync(cs, plan));
+            var snapshot = JsonDocument.Parse(Assert.Single(await RowsAsync(cs, """
+                SELECT CAST(selection_snapshot AS CHAR) FROM schedule_slots WHERE schedule_id = UUID_TO_BIN(@plan) AND status = 'pending';
+                """, ("@plan", plan.ToString())))[0]!).RootElement;
+            Assert.Equal(["doubao"], snapshot.GetProperty("targets").EnumerateArray().Select(t => t.GetProperty("engine").GetString()));
+
+            // A second click the same day: the same slot, nothing new.
+            var second = await service.BackfillTodayAsync("doubao", TestAudit.Actor(actor), null, [rig.Tenant], LaterClock(), default);
+            Assert.Equal((0, 1), (second.AppQueued, second.Replayed));
+            Assert.Equal((ModelBackfillChannelStatus.Queued, 1, true), (Assert.Single(second.Items).App.Status, second.Items[0].App.PairCount, second.Items[0].App.Replayed));
+            Assert.Equal(slots + 1, await SlotCountAsync(cs, plan));
+
+            // A process without the tenant on its App list: not applicable, nothing read or written.
+            var closed = await new ModelBackfillTodayService(rig.Database, rig.Service, TestAudit.Writer)
+                .BackfillTodayAsync("kimi", TestAudit.Actor(actor), null, [rig.Tenant], LaterClock(), default);
+            var app = Assert.Single(closed.Items).App;
+            Assert.Equal((ModelBackfillChannelStatus.NotApplicable, AppMonitoringPlan.NotOpenCode), (app.Status, app.ReasonCode));
+            Assert.Equal(slots + 1, await SlotCountAsync(cs, plan));
+        }
+        finally { await DropAuditAsync(cs, actor); }
+    });
 }

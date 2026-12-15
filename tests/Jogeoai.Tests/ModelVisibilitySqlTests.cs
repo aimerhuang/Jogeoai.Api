@@ -22,7 +22,7 @@ public sealed class ModelVisibilitySqlTests
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_MODEL_VISIBILITY_TEST_CONNECTION")!;
         Assert.StartsWith("jogeoai_model_visibility_", new MySqlConnectionStringBuilder(connectionString).Database, StringComparison.Ordinal);
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     [ModelVisibilityMySqlFact]

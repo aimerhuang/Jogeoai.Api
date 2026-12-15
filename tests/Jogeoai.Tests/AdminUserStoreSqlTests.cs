@@ -241,7 +241,7 @@ public sealed class AdminUserStoreSqlTests
 
         Assert.Equal(new AdminUserLoginThrottleView(3, null, false), detail.LoginThrottle);
         Assert.Equal(2, detail.ActiveMcpTokenCount);
-        Assert.Equal(new AdminUserPasswordResetView(requestedAt, reset.ExpiresAt, PasswordResetRules.Pending), detail.PasswordReset);
+        Assert.Equal(new AdminUserPasswordResetView(requestedAt, reset.ExpiresAt, PasswordResetRules.Pending, PasswordResetRules.OriginAdmin), detail.PasswordReset);
         Assert.Null((await f.Users.GetAsync(user.Id, null)).Sessions.FirstOrDefault(s => s.IsCurrent));
 
         // The serialized response carries no password hash, session / MCP / reset token, or any of their hashes.
@@ -852,7 +852,7 @@ public sealed class AdminUsersSqlCollection
     public const string Name = "Admin users isolated SQL";
 }
 
-/// <summary>需要隔离测试库 jogeoai_admin_users_test（已执行 001–073）；缺少连接串即跳过。</summary>
+/// <summary>需要隔离测试库 jogeoai_admin_users_test（已执行 001–085）；缺少连接串即跳过。</summary>
 public sealed class AdminUsersDatabaseFactAttribute : FactAttribute
 {
     public const string Variable = "JOGEOAI_ADMIN_USERS_TEST_CONNECTION";
@@ -860,7 +860,7 @@ public sealed class AdminUsersDatabaseFactAttribute : FactAttribute
     public AdminUsersDatabaseFactAttribute()
     {
         if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(Variable)))
-            Skip = "需要隔离测试库 jogeoai_admin_users_test（已执行 001–073）；不能使用业务库。";
+            Skip = "需要隔离测试库 jogeoai_admin_users_test（已执行 001–085）；不能使用业务库。";
     }
 }
 
@@ -884,6 +884,8 @@ internal sealed class AdminUsersSql
         Writer = new AdminAuditWriter(AuditLog);
         Users = new AdminUserStore(Database, Writer, Clock);
         Resets = CreateResetStore(Mail, SiteUrl);
+        Schema = new PasswordSelfServiceSchema(Database, Clock);
+        Passwords = CreatePasswordStore(Mail);
         Identity = new IdentityStore(Database, new UnusedRegistrationMail());
         Mcp = new McpTokenStore(Database);
         Throttle = new MySqlLoginThrottleStore(Database, Options.Create(new LoginThrottleOptions()));
@@ -905,10 +907,13 @@ internal sealed class AdminUsersSql
     internal AuthLoginThrottleTests.ManualTimeProvider Clock { get; } = new(DateTimeOffset.UtcNow);
     internal CapturingLogger<AdminAuditWriter> AuditLog { get; } = new();
     internal CapturingLogger<PasswordResetStore> ResetLog { get; } = new();
+    internal CapturingLogger<AccountPasswordStore> PasswordLog { get; } = new();
     internal FakeResetMail Mail { get; } = new();
     internal AdminAuditWriter Writer { get; }
     internal AdminUserStore Users { get; }
     internal PasswordResetStore Resets { get; }
+    internal PasswordSelfServiceSchema Schema { get; }
+    internal AccountPasswordStore Passwords { get; }
     internal IdentityStore Identity { get; }
     internal McpTokenStore Mcp { get; }
     internal MySqlLoginThrottleStore Throttle { get; }
@@ -916,6 +921,10 @@ internal sealed class AdminUsersSql
 
     internal PasswordResetStore CreateResetStore(IPasswordResetEmailSender mail, string? siteUrl)
         => new(Database, mail, Options.Create(new PasswordResetOptions { SiteUrl = siteUrl }), Writer, Clock, ResetLog);
+
+    /// <summary>修改密码存储：默认参数（5 次 / 5 分钟 / 60 分钟），可以换成别的邮件替身或 084 探测。</summary>
+    internal AccountPasswordStore CreatePasswordStore(IPasswordResetEmailSender mail, IPasswordSelfServiceSchema? schema = null)
+        => new(Database, mail, schema ?? Schema, Options.Create(new PasswordChangeThrottleOptions()), Clock, PasswordLog);
 
     internal AdminActor ActorFor(Guid userId) => new(userId, ClientIp, UserAgent);
 
@@ -1050,8 +1059,9 @@ internal sealed class AdminUsersSql
     internal async Task<string> PasswordHashAsync(Guid userId)
         => (string)(await ValueAsync("SELECT password_hash FROM auth_users WHERE id = UUID_TO_BIN(@u);", ("@u", userId.ToString())))!;
 
-    internal Task<long> ResetCountAsync(Guid userId, string condition = "TRUE")
-        => ScalarAsync($"SELECT COUNT(*) FROM auth_password_resets WHERE user_id = UUID_TO_BIN(@u) AND {condition};", ("@u", userId.ToString()));
+    internal Task<long> ResetCountAsync(Guid userId, string condition = "TRUE", params (string Name, object? Value)[] args)
+        => ScalarAsync($"SELECT COUNT(*) FROM auth_password_resets WHERE user_id = UUID_TO_BIN(@u) AND {condition};",
+            [("@u", userId.ToString()), .. args]);
 
     internal async Task<ResetRow> ResetRowAsync(string token)
     {
@@ -1067,6 +1077,33 @@ internal sealed class AdminUsersSql
         Assert.True(await reader.ReadAsync(), "找不到这条重置记录");
         DateTime? At(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetDateTime(ordinal);
         return new ResetRow(reader.GetString(0), reader.GetDateTime(1), reader.GetDateTime(2), At(3), At(4), At(5), reader.GetString(6));
+    }
+
+    /// <summary>一条重置记录的来源（迁移 084 的 origin 列）。</summary>
+    internal async Task<string> OriginAsync(string token)
+        => (string)(await ValueAsync("SELECT origin FROM auth_password_resets WHERE token_hash = @hash;",
+            ("@hash", IdentityStore.TokenHash(token))))!;
+
+    internal Task<long> ColumnCountAsync(string table, string column) => ScalarAsync("""
+        SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = @t AND column_name = @c;
+        """, ("@t", table), ("@c", column));
+
+    internal async Task<string> CheckClauseAsync(string constraint)
+        => (string)(await ValueAsync("""
+            SELECT check_clause FROM information_schema.check_constraints WHERE constraint_schema = DATABASE() AND constraint_name = @c;
+            """, ("@c", constraint)))!;
+
+    /// <summary>修改密码失败计数行（scope = pwd_change）；没有时为空。</summary>
+    internal async Task<(int Failures, DateTime? LockedUntil)?> PasswordChangeThrottleAsync(Guid userId)
+    {
+        await using var connection = await OpenAsync();
+        await using var command = new MySqlCommand("""
+            SELECT consecutive_failures, locked_until FROM auth_login_throttle WHERE scope = 'pwd_change' AND subject_hash = @hash;
+            """, connection);
+        command.Parameters.AddWithValue("@hash", PasswordChangeRules.SubjectHash(userId));
+        await using var reader = await command.ExecuteReaderAsync();
+        if (!await reader.ReadAsync()) return null;
+        return (reader.GetInt32(0), reader.IsDBNull(1) ? null : DateTime.SpecifyKind(reader.GetDateTime(1), DateTimeKind.Utc));
     }
 
     internal async Task<List<AuditRow>> AuditsAsync(Guid userId)
@@ -1153,11 +1190,11 @@ internal sealed class AdminUsersSql
         return connection;
     }
 
-    /// <summary>审计日志与重置存储捕获到的全部日志文本里都找不到任何给定的秘密。</summary>
+    /// <summary>审计日志、重置存储与修改密码存储捕获到的全部日志文本里都找不到任何给定的秘密。</summary>
     internal void AssertLogsHaveNoSecret(IEnumerable<string> secrets)
     {
         var list = secrets.ToArray();
-        foreach (var entry in AuditLog.Entries.Concat(ResetLog.Entries)) AssertNoSecret(entry.Text, list);
+        foreach (var entry in AuditLog.Entries.Concat(ResetLog.Entries).Concat(PasswordLog.Entries)) AssertNoSecret(entry.Text, list);
     }
 
     internal static void AssertNoSecret(string text, IEnumerable<string> secrets)
@@ -1255,20 +1292,40 @@ internal sealed class AdminUsersSql
     internal sealed class FakeResetMail : IPasswordResetEmailSender
     {
         private readonly ConcurrentQueue<SentMail> sent = new();
+        private readonly ConcurrentQueue<(string Email, DateTimeOffset ChangedAt)> changed = new();
 
+        /// <summary>管理员发起与自助申请的重置邮件（含发送失败的那次），按发送顺序。</summary>
         internal IReadOnlyList<SentMail> Sent => sent.ToArray();
+
+        /// <summary>「密码已修改」通知（含发送失败的那次）。</summary>
+        internal IReadOnlyList<(string Email, DateTimeOffset ChangedAt)> Changed => changed.ToArray();
 
         internal Func<SentMail, Task>? OnSend { get; set; }
 
-        public async Task SendLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+        internal Func<Task>? OnChanged { get; set; }
+
+        public Task SendLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+            => RecordAsync(new SentMail(email, link, expiresAt, PasswordResetRules.OriginAdmin));
+
+        public void EnsureConfigured() { }
+
+        public Task SendSelfServiceLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+            => RecordAsync(new SentMail(email, link, expiresAt, PasswordResetRules.OriginSelf));
+
+        public async Task SendPasswordChangedAsync(string email, DateTimeOffset changedAt, CancellationToken cancellationToken = default)
         {
-            var mail = new SentMail(email, link, expiresAt);
+            changed.Enqueue((email, changedAt));
+            if (OnChanged is { } hook) await hook();
+        }
+
+        private async Task RecordAsync(SentMail mail)
+        {
             sent.Enqueue(mail);
             if (OnSend is { } hook) await hook(mail);
         }
     }
 
-    internal sealed record SentMail(string Email, string Link, DateTimeOffset ExpiresAt)
+    internal sealed record SentMail(string Email, string Link, DateTimeOffset ExpiresAt, string Template = PasswordResetRules.OriginAdmin)
     {
         internal string Token => Uri.UnescapeDataString(Link[(Link.IndexOf("#token=", StringComparison.Ordinal) + "#token=".Length)..]);
     }

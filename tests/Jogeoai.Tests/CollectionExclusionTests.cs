@@ -22,6 +22,18 @@ public sealed class CollectionExclusionTests
     private static Guid Id(int n) => Guid.Parse($"00000000-0000-4000-8000-{n:D12}");
 
     [Fact]
+    public void MissingRowsCloseOnlyTheDomesticApiChannel()
+    {
+        // 2026-12-15 (D5): with the 060 table present, a missing api row reads as closed; app and Cloro Android stay open.
+        Assert.False(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.Api));
+        Assert.True(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.App));
+        Assert.True(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.CloroAndroid));
+        Assert.Equal([CollectionChannelSwitch.Api],
+            CollectionChannelRules.Switchable.Where(c => !CollectionChannelRules.EnabledWhenMissing(c)));
+        Assert.Throws<ArgumentOutOfRangeException>(() => CollectionChannelRules.EnabledWhenMissing((CollectionChannelSwitch)999));
+    }
+
+    [Fact]
     public void ChannelSwitchesCoverDomesticApiProvidersAndTheAppChannelOnly()
     {
         // Every domestic official API provider is under the API switch; Cloro, the domestic web collector and unknown ones never are.

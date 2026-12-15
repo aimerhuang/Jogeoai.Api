@@ -8,17 +8,22 @@ public sealed class CollectionExclusion
 {
     private static readonly IReadOnlySet<CollectionChannelSwitch> NoChannels = new HashSet<CollectionChannelSwitch>();
 
-    private CollectionExclusion(IReadOnlySet<string> disabledEngines, IReadOnlySet<CollectionChannelSwitch> disabledChannels)
+    private CollectionExclusion(IReadOnlySet<string> disabledEngines, IReadOnlySet<CollectionChannelSwitch> disabledChannels,
+        IReadOnlySet<string>? planExcludedEngines = null)
     {
         DisabledEngines = disabledEngines;
         DisabledChannels = disabledChannels;
+        PlanExcludedEngines = planExcludedEngines ?? ModelVisibilityRules.NoneDisabled;
     }
 
     /// <summary>什么都没停用（所有读取在迁移未执行时也得到它）。</summary>
     public static CollectionExclusion None { get; } = new(ModelVisibilityRules.NoneDisabled, NoChannels);
 
-    /// <summary>已停用的模型（引擎代码，小写）。</summary>
+    /// <summary>已停用的模型（引擎代码，小写）；按租户叠加套餐限制后也包含 <see cref="PlanExcludedEngines"/>。</summary>
     public IReadOnlySet<string> DisabledEngines { get; }
+
+    /// <summary>只因租户套餐不含而排除的模型（不含全系统停用的模型）；全局判定为空。见 <see cref="PlanModelRules"/>。</summary>
+    public IReadOnlySet<string> PlanExcludedEngines { get; }
 
     /// <summary>已关闭的采集来源开关。</summary>
     public IReadOnlySet<CollectionChannelSwitch> DisabledChannels { get; }
@@ -41,8 +46,48 @@ public sealed class CollectionExclusion
     /// <param name="disabledEngines">已停用的引擎代码集合。</param>
     public static CollectionExclusion FromEngines(IReadOnlySet<string>? disabledEngines) => Create(disabledEngines, null);
 
-    /// <summary>只保留模型维度的判定（国内网页采集等不受渠道开关控制的入口使用）。</summary>
-    public CollectionExclusion ModelsOnly => DisabledChannels.Count == 0 ? this : FromEngines(DisabledEngines);
+    /// <summary>只保留模型维度的判定（国内网页采集等不受渠道开关控制的入口使用）；保留套餐限制。</summary>
+    public CollectionExclusion ModelsOnly => DisabledChannels.Count == 0 ? this
+        : DisabledEngines.Count == 0 ? None : new(DisabledEngines, NoChannels, PlanExcludedEngines);
+
+    /// <summary>
+    /// 叠加租户生效套餐不含的模型（<see cref="PlanModelRules.ExcludedEngines"/>）：这些模型按停用处理（目录隐藏、不能新启用、采集剔除），
+    /// 已经全系统停用的模型仍按全系统停用说明。套餐包含全部模型时原样返回同一个实例。
+    /// </summary>
+    /// <param name="effectivePlanCode">生效套餐编码；为空（没有订阅行）表示不限制。</param>
+    public CollectionExclusion ForPlan(string? effectivePlanCode)
+    {
+        var restricted = PlanModelRules.ExcludedEngines(effectivePlanCode);
+        if (restricted.Count == 0) return this;
+        var planOnly = restricted.Where(engine => !DisabledEngines.Contains(engine)).ToHashSet(StringComparer.Ordinal);
+        if (planOnly.Count == 0) return this;
+        var engines = DisabledEngines.Concat(planOnly).ToHashSet(StringComparer.Ordinal);
+        return new(engines, DisabledChannels.Count == 0 ? NoChannels : DisabledChannels, planOnly);
+    }
+
+    /// <summary>模型是否只因套餐不含而被排除（全系统停用的模型为 false）。</summary>
+    /// <param name="engine">引擎代码（忽略首尾空白与大小写）。</param>
+    public bool IsPlanExcluded(string? engine) => ModelVisibilityRules.IsDisabled(PlanExcludedEngines, engine);
+
+    /// <summary>
+    /// 被排除模型的错误码：其中有全系统停用的模型时为 <see cref="ModelVisibilityRules.DisabledCode"/>，
+    /// 全部只因套餐不含时为 <see cref="PlanModelRules.NotIncludedCode"/>。
+    /// </summary>
+    /// <param name="engines">被排除的引擎代码。</param>
+    public string ModelErrorCode(IEnumerable<string?> engines)
+        => AllPlanExcluded(engines) ? PlanModelRules.NotIncludedCode : ModelVisibilityRules.DisabledCode;
+
+    /// <summary>被排除模型的原因短语：「已在全系统停用」，全部只因套餐不含时为 <see cref="PlanModelRules.NotIncludedReason"/>。</summary>
+    /// <param name="engines">被排除的引擎代码。</param>
+    public string ModelReason(IEnumerable<string?> engines)
+        => AllPlanExcluded(engines) ? PlanModelRules.NotIncludedReason : ModelVisibilityRules.DisabledReason;
+
+    private bool AllPlanExcluded(IEnumerable<string?> engines)
+    {
+        if (PlanExcludedEngines.Count == 0) return false;
+        var excluded = engines.Where(IsModelDisabled).ToArray();
+        return excluded.Length > 0 && excluded.All(IsPlanExcluded);
+    }
 
     /// <summary>引擎是否已在全系统停用。</summary>
     /// <param name="engine">引擎代码（忽略首尾空白与大小写）。</param>

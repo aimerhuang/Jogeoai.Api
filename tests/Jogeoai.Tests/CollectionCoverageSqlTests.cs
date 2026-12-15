@@ -18,20 +18,20 @@ namespace Jogeoai.Tests;
 [Collection(InstantCollectionSqlCollection.Name)]
 public sealed class CollectionCoverageSqlTests
 {
-    private const string Zone = "Asia/Shanghai";
-    private static readonly CloroVisibilityTarget ChatGpt = new("cloro", "chatgpt", "en-US", "US", "{}");
-    private static readonly CloroVisibilityTarget Gemini = new("cloro", "gemini", "en-US", "US", "{}");
+    internal const string Zone = "Asia/Shanghai";
+    internal static readonly CloroVisibilityTarget ChatGpt = new("cloro", "chatgpt", "en-US", "US", "{}");
+    internal static readonly CloroVisibilityTarget Gemini = new("cloro", "gemini", "en-US", "US", "{}");
     private static readonly CloroVisibilityTarget Doubao = new("doubao_api", "doubao", "zh-CN", "CN", "{}");
-    private static readonly string ChatGptKey = CollectionIdentity.TargetKey(ChatGpt);
-    private static readonly string GeminiKey = CollectionIdentity.TargetKey(Gemini);
+    internal static readonly string ChatGptKey = CollectionIdentity.TargetKey(ChatGpt);
+    internal static readonly string GeminiKey = CollectionIdentity.TargetKey(Gemini);
     private static readonly string DoubaoKey = CollectionIdentity.TargetKey(Doubao);
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
-    private static string ConnectionString()
+    internal static string ConnectionString()
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_ANSWER_MODE_TEST_CONNECTION")!;
         Assert.StartsWith("jogeoai_answer_mode_", new MySqlConnectionStringBuilder(connectionString).Database, StringComparison.Ordinal);
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     private static PromptMonitoringService Service(MySqlDatabase database, IAnswerProviderSettingsStore? settings = null,
@@ -45,7 +45,7 @@ public sealed class CollectionCoverageSqlTests
 
     // 2001-02-05 (Monday) local; 10:00 local = 02:00 UTC.
     private static readonly DateOnly Day = new(2001, 2, 5);
-    private const string DayKey = "20010205T0901";
+    private const string DayKey = "20010205T1201";
 
     [AnswerModeMySqlFact]
     public async Task OneFailedAndOneMissingPairAreExactlyTheMissingListWithTheirReasonCodes()
@@ -341,7 +341,7 @@ public sealed class CollectionCoverageSqlTests
 
     private static DateTimeOffset At(DateOnly day, int hourUtc) => new(day.ToDateTime(new TimeOnly(hourUtc, 0)), TimeSpan.Zero);
 
-    private static string TodayKey() => ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow).ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture) + "T0901";
+    internal static string TodayKey() => ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow).ToString("yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture) + "T1201";
 
     private static async Task<(string, int)> CodeAsync(Func<Task> call)
     {
@@ -350,17 +350,17 @@ public sealed class CollectionCoverageSqlTests
     }
 
     // Every prompt × target except one pair, as a frozen slot selection.
-    private static CollectionScheduleSelection WithoutPair(Guid[] prompts, Guid prompt, string key, params CloroVisibilityTarget[] targets)
+    internal static CollectionScheduleSelection WithoutPair(Guid[] prompts, Guid prompt, string key, params CloroVisibilityTarget[] targets)
         => MonitoringMatrix.BuildSelection(prompts.Select(id => id == prompt
             ? new MonitoringPromptScope(id, targets.Select(CollectionIdentity.TargetKey).Where(k => k != key).ToArray())
             : new MonitoringPromptScope(id)).ToArray(), targets, 1);
 
-    private static Task<CollectionScheduleView> CreatePlanAsync(MySqlDatabase database, Guid tenant, Guid site, Guid[] prompts,
+    internal static Task<CollectionScheduleView> CreatePlanAsync(MySqlDatabase database, Guid tenant, Guid site, Guid[] prompts,
         params CloroVisibilityTarget[] targets)
         => new CollectionScheduleStore(database).CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
             "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone, new CollectionScheduleSelection([.. prompts], targets), Enabled: true));
 
-    private static async Task<PendingCollectionSlot> InsertSlotAsync(string cs, Guid tenant, CollectionScheduleView plan, string key,
+    internal static async Task<PendingCollectionSlot> InsertSlotAsync(string cs, Guid tenant, CollectionScheduleView plan, string key,
         CollectionScheduleSelection selection, string status = "pending", string? code = null)
     {
         var id = Guid.NewGuid();
@@ -373,7 +373,7 @@ public sealed class CollectionCoverageSqlTests
     }
 
     // Inserts the slot and lets the slot store create its run (requested_by schedule:{plan}); returns the run id.
-    private static async Task<Guid> ProcessSlotAsync(string cs, MySqlDatabase database, CollectionScheduleView plan, Guid tenant, string key,
+    internal static async Task<Guid> ProcessSlotAsync(string cs, MySqlDatabase database, CollectionScheduleView plan, Guid tenant, string key,
         CollectionScheduleSelection selection)
     {
         var pending = await InsertSlotAsync(cs, tenant, plan, key, selection);
@@ -399,14 +399,14 @@ public sealed class CollectionCoverageSqlTests
             UPDATE visibility_checks SET created_at=@at WHERE site_id=UUID_TO_BIN(@site);
             """, ("@at", createdAt), ("@site", site.ToString()));
 
-    private static Task SetCheckAsync(string cs, Guid run, Guid prompt, string key, string status, string? code = null)
+    internal static Task SetCheckAsync(string cs, Guid run, Guid prompt, string key, string status, string? code = null)
         => ExecAsync(cs, """
             UPDATE visibility_checks c JOIN run_engines e ON e.id=c.run_target_id SET c.status=@status, c.error_code=@code
             WHERE c.run_id=UUID_TO_BIN(@run) AND c.prompt_id=UUID_TO_BIN(@prompt) AND e.target_key=@key;
             """, ("@status", status), ("@code", code), ("@run", run.ToString()), ("@prompt", prompt.ToString()), ("@key", key));
 
     // Keep rows for inspection, but never leave a due plan, a pending slot or runnable provider tasks behind.
-    private static async Task ParkAsync(string cs, Guid site)
+    internal static async Task ParkAsync(string cs, Guid site)
     {
         await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
         await ExecAsync(cs, """
@@ -419,7 +419,7 @@ public sealed class CollectionCoverageSqlTests
 
     // Tenant + active brand (Asia/Shanghai) + n enabled 'all' prompts (created in order) + Cloro chatgpt and gemini (daily, enabled
     // since 1980) + 1000 credits.
-    private static async Task<(Guid Tenant, Guid Site, Guid[] Prompts)> SeedAsync(string cs, int promptCount)
+    internal static async Task<(Guid Tenant, Guid Site, Guid[] Prompts)> SeedAsync(string cs, int promptCount)
     {
         var tenant = Guid.NewGuid();
         var site = Guid.NewGuid();
@@ -465,10 +465,10 @@ public sealed class CollectionCoverageSqlTests
         }
     }
 
-    private static async Task<long> CountAsync(string cs, string sql, params (string Name, object? Value)[] args)
+    internal static async Task<long> CountAsync(string cs, string sql, params (string Name, object? Value)[] args)
         => long.Parse((await RowsAsync(cs, sql, args))[0][0]!, System.Globalization.CultureInfo.InvariantCulture);
 
-    private static async Task ExecAsync(string cs, string sql, params (string Name, object? Value)[] args)
+    internal static async Task ExecAsync(string cs, string sql, params (string Name, object? Value)[] args)
     {
         await using var connection = new MySqlConnection(cs);
         await connection.OpenAsync();
@@ -477,7 +477,7 @@ public sealed class CollectionCoverageSqlTests
         await command.ExecuteNonQueryAsync();
     }
 
-    private static async Task<List<string?[]>> RowsAsync(string cs, string sql, params (string Name, object? Value)[] args)
+    internal static async Task<List<string?[]>> RowsAsync(string cs, string sql, params (string Name, object? Value)[] args)
     {
         await using var connection = new MySqlConnection(cs);
         await connection.OpenAsync();

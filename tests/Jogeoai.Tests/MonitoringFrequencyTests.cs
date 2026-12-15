@@ -2,7 +2,7 @@ using Jogeoai.Domain;
 
 namespace Jogeoai.Tests;
 
-/// <summary>采集频率：每周次数与时隙到期判定（主时隙 09:01、凌晨时隙 00:05）。</summary>
+/// <summary>采集频率：每周次数与时隙到期判定（主时隙 12:01、凌晨时隙 00:05）。</summary>
 public sealed class MonitoringFrequencyTests
 {
     private static DateOnly D(string value) => DateOnly.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
@@ -161,11 +161,11 @@ public sealed class MonitoringFrequencyTests
     {
         Assert.Equal("jogeoai:auto-prompt-monitoring:v1", PromptMonitoringIdentity.ScheduleName);
         Assert.Equal("jogeoai:auto-prompt-monitoring:night:v1", PromptMonitoringIdentity.NightScheduleName);
-        Assert.Equal("09:01", PromptMonitoringIdentity.MainLocalTime);
+        Assert.Equal("12:01", PromptMonitoringIdentity.MainLocalTime);
         Assert.Equal("00:05", PromptMonitoringIdentity.NightLocalTime);
     }
 
-    // ---- App slot (09:11; 11-16-app-channel-monitoring-api, every frequency since 11-30-monitoring-unified-frequency) ----
+    // ---- App slot (12:01; 11-16-app-channel-monitoring-api, every frequency since 11-30-monitoring-unified-frequency) ----
 
     private static bool App(MonitoringFrequency f, string? anchor, string slot)
         => MonitoringFrequencyRules.IsDue(f, anchor is null ? null : D(anchor), D(slot), MonitoringSlotKind.App);
@@ -284,7 +284,8 @@ public sealed class MonitoringFrequencyTests
     public void AppScheduleConstantsAreFixedAndStayOutOfTheMainAndNightHelpers()
     {
         Assert.Equal("jogeoai:auto-prompt-monitoring:app:v1", PromptMonitoringIdentity.AppScheduleName);
-        Assert.Equal("09:11", PromptMonitoringIdentity.AppLocalTime);
+        Assert.Equal("12:01", PromptMonitoringIdentity.AppLocalTime);
+        Assert.Equal("09:11", PromptMonitoringIdentity.LegacyAppLocalTime);
         Assert.True(PromptMonitoringIdentity.IsAppSchedule(PromptMonitoringIdentity.AppScheduleName));
         foreach (var name in new[] { PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.NightScheduleName, null, "",
                      "JOGEOAI:AUTO-PROMPT-MONITORING:APP:V1", " jogeoai:auto-prompt-monitoring:app:v1", "weekly report" })

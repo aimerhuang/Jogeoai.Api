@@ -106,7 +106,7 @@ public sealed partial class AppCreditSqlTests
         Assert.Equal([$"reserve|-10.000|990.000|{AppCreditReservations.ReserveReason}|{AppCreditReservations.ReserveReferencePrefix}{task.CheckId}|1"],
             await LedgerAsync(pool, task.CheckId));
         // Ledger → item → check → target key, and ledger → reservation → run → slot.
-        Assert.Equal($"{CollectionIdentity.AppTargetKey("doubao")}|20000103T0911|10.000|{cycle.Run}|app_collector|app", await pool.RowAsync("""
+        Assert.Equal($"{CollectionIdentity.AppTargetKey("doubao")}|20000103T1201|10.000|{cycle.Run}|app_collector|app", await pool.RowAsync("""
             SELECT e.target_key, s.local_slot_key, i.amount, BIN_TO_UUID(run.id), chk.provider, chk.capture_mode
             FROM credit_ledger l
             JOIN monitoring_credit_items i ON i.tenant_id = l.tenant_id AND i.check_id = l.monitoring_check_id

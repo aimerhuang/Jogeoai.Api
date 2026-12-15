@@ -1,3 +1,4 @@
+using Jogeoai.Application;
 using Jogeoai.Domain;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.CollectorSessionDispatch;
@@ -206,34 +207,26 @@ public sealed partial class AppCollectorPoolStore
         }, cancellationToken);
     }
 
-    private IReadOnlyList<Guid> OpenTenants()
-        => (appChannel?.Value.AppTenantIds ?? []).Select(value => Guid.TryParse(value, out var tenant) ? tenant : Guid.Empty)
-            .Where(tenant => tenant != Guid.Empty).Distinct().ToArray();
+    // The App channel's open tenants (AppChannelOptions.Scope): the list, or every tenant when AppChannel:OpenToAllTenants is on.
+    private AppTenantScope OpenTenants() => appChannel?.Value.Scope() ?? AppTenantScope.Closed;
 
-    // design 6.4: only App tasks of this platform, only tenants the channel is open for, not past the deadline. A lease that
-    // ran out with no result and no failure report counts as that attempt's failure, so the task is leasable again (5.6a:
-    // the web recovery skips App tasks); the device that held it is kept away by its attempt row, see NextCandidateAsync.
-    private const string LeasableStatus =
-        "(status IN ('pending', 'retryable_failed') OR (status IN ('leased', 'collecting') AND lease_until <= UTC_TIMESTAMP(6)))";
-    // An unresolved device could have sent until its lease ended; this is a fence, not a fabricated sent_at. The row of an
-    // expired lease stays unresolved after the task moved on, so that device's cooldown keeps running from the old lease_until.
-    private const string LastPossibleSend = "CASE WHEN sent_at IS NOT NULL THEN sent_at WHEN send_state = 'unknown' THEN failed_at WHEN send_state IS NULL THEN lease_until END";
+    // design 6.4: only App tasks of this platform, only tenants the channel is open for, not past the deadline. The shared
+    // fragments live in AppDispatchSql so that the candidate probe (tasks/wait) reads exactly the same conditions.
+    private const string LeasableStatus = AppDispatchSql.LeasableStatus;
+    private const string LastPossibleSend = AppDispatchSql.LastPossibleSend;
+    private const string HeldItemExists = AppDispatchSql.HeldItemExists;
 
-    private const string HeldItemExists = """
-        EXISTS (SELECT 1 FROM monitoring_credit_items held
-                WHERE held.tenant_id = task.tenant_id AND held.check_id = task.check_id AND held.status = 'held')
-        """;
+    private static string TenantLacksCredit(bool answerModes) => AppDispatchSql.TenantLacksCredit(answerModes);
 
-    // The tenant cannot pay for this check right now. Read without a lock; the reservation checks again under the lock. From 075
-    // the price is the task's own (AppChannelPricing: 15 for a deep task, 10 otherwise), so a tenant with 10 ≤ available < 15
-    // gets fast tasks but not deep ones; before 075 it is the one unit price and the new column is not referenced.
-    private static string TenantLacksCredit(bool answerModes)
-        => "COALESCE((SELECT account.available_credits FROM credit_accounts account WHERE account.tenant_id = task.tenant_id), 0) < "
-            + (answerModes ? $"CASE WHEN task.required_answer_mode = '{AnswerModeRules.Deep}' THEN @deepPrice ELSE @price END" : "@price");
+    private static IEnumerable<object> PriceParameters() => AppDispatchSql.PriceParameters();
 
-    // The price parameters of TenantLacksCredit (@deepPrice is not referenced before 075).
-    private static IEnumerable<object> PriceParameters()
-        => [("@price", AppChannelPricing.UnitPrice(AnswerMode.Fast)), ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep))];
+    /// <summary>
+    /// 生效的失败重试预算：配置 AppChannel:RetryPolicy:Enabled 为 true 且迁移 079 已执行时取配置值，否则为关闭（全部旧规则）。
+    /// </summary>
+    private async Task<AppRetryPolicy> RetryPolicyAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+        => appChannel?.Value.RetryPolicy is { Enabled: true } options && await AppChannelSchema.HasCollectorWaitAsync(c, t, ct)
+            ? options.ToPolicy()
+            : AppRetryPolicy.Disabled;
 
     /// <summary>
     /// 一次领取的回答模式闸门（迁移 075，design 2.5）。<see cref="Leasable"/>：这个绑定可以领带要求模式的任务（平台开关为 1，且绑定最近一次上报
@@ -278,12 +271,13 @@ public sealed partial class AppCollectorPoolStore
         ModeGate? mode, CancellationToken ct)
     {
         var tenants = OpenTenants();
-        if (tenants.Count == 0) return (null, false);
+        if (tenants.IsEmpty) return (null, false);
         await StampCreditBlockedAsync(c, t, platformCode, tenants, mode is not null, ct);
+        var policy = await RetryPolicyAsync(c, t, ct);
         var (broke, closed) = (new List<Guid>(), new List<Guid>());
         for (var examined = 0; examined < AppPoolRules.MaxLeaseCandidates; examined++)
         {
-            if (await NextCandidateAsync(c, t, nodeId, deviceId, platformCode, tenants, broke, closed, mode, ct) is not { } candidate) break;
+            if (await NextCandidateAsync(c, t, nodeId, deviceId, platformCode, tenants, broke, closed, mode, policy, ct) is not { } candidate) break;
             if (candidate.LeaseExpired) await RecordExpiredLeaseAsync(c, t, nodeId, platformCode, candidate, ct);
             switch (await AppCreditReservations.ReserveAsync(c, t, candidate.TenantId, candidate.RunId, candidate.CheckId, ct))
             {
@@ -305,7 +299,7 @@ public sealed partial class AppCollectorPoolStore
         // Only tasks this binding could have taken count: a task with a required answer mode it cannot take is not "credit_insufficient" for it.
         var blocked = await QuerySingleAsync(c, t, $"""
             SELECT 1 FROM collector_tasks task
-            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
               AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
               AND NOT {HeldItemExists} AND {TenantLacksCredit(mode is not null)}
             LIMIT 1;
@@ -320,31 +314,27 @@ public sealed partial class AppCollectorPoolStore
     // attempt was never resolved (send_state NULL: still leased, or its lease ran out with no report), so a device that went
     // silent cannot get the same task back. 'not_sent' failures say nothing about the question on this device and do not
     // exclude it, up to AppPoolRules.MaxNotSentAttemptsPerDevice of them, which keeps a device that keeps failing before
-    // the send from spinning on one task. From 075 a task with a required answer mode is a candidate only for a binding that
+    // the send from spinning on one task (AppChannel:RetryPolicy, from 079: at most NotSentPerDevice of them, NotSentGapSeconds
+    // apart; see AppDispatchSql.DeviceMayTake). From 075 a task with a required answer mode is a candidate only for a binding that
     // declared the mode switch on a platform whose switch is on (ModeGate), and its credit threshold is its own price.
-    private static async Task<Candidate?> NextCandidateAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode, IReadOnlyList<Guid> tenants,
-        List<Guid> broke, List<Guid> closed, ModeGate? mode, CancellationToken ct)
+    private static async Task<Candidate?> NextCandidateAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode, AppTenantScope tenants,
+        List<Guid> broke, List<Guid> closed, ModeGate? mode, AppRetryPolicy policy, CancellationToken ct)
     {
         var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
                    task.status IN ('leased', 'collecting'), task.failure_count, task.lease_owner,
                    BIN_TO_UUID(task.lease_app_binding_id), task.lease_version
             FROM collector_tasks task
-            WHERE channel = '{AppChannel}' AND platform_code = @platform AND tenant_id IN ({TenantList(tenants)})
+            WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
               AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
-              AND NOT EXISTS (SELECT 1 FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
-                   AND prev.node_id = @node AND prev.device_id = @device
-                   AND (prev.sent_at IS NOT NULL OR prev.send_state IS NULL OR prev.send_state <> 'not_sent'))
-              AND (SELECT COUNT(*) FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
-                   AND prev.node_id = @node AND prev.device_id = @device
-                   AND prev.send_state = 'not_sent' AND prev.sent_at IS NULL) < @maxNotSent
+              AND {AppDispatchSql.DeviceMayTake("@node", "@device", policy.NotSentGap > 0)}
               {(closed.Count == 0 ? "" : $"AND task.id NOT IN ({IdList("closed", closed)})")}
               AND ({HeldItemExists} OR (NOT {TenantLacksCredit(mode is not null)}{(broke.Count == 0 ? "" : $" AND task.tenant_id NOT IN ({IdList("broke", broke)})")}))
             ORDER BY fair_rank, created_at, id
             LIMIT 1
             FOR UPDATE OF task SKIP LOCKED;
             """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), .. PriceParameters(),
-                ("@maxNotSent", AppPoolRules.MaxNotSentAttemptsPerDevice), .. TenantParameters(tenants),
+                .. AppDispatchSql.DeviceMayTakeParameters(policy), .. TenantParameters(tenants),
                 .. IdParameters("closed", closed), .. IdParameters("broke", broke)]);
         return row is null ? null : new Candidate(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Flag(row[4]),
             Int(row[5]), row[6].Length == 0 ? null : row[6], row[7].Length == 0 ? null : Guid.Parse(row[7]), Int(row[8]));
@@ -374,9 +364,10 @@ public sealed partial class AppCollectorPoolStore
             }), ct);
     }
 
-    private static string TenantList(IReadOnlyList<Guid> tenants) => IdList("tenant", tenants);
+    // "tenant_id IN (UUID_TO_BIN(@tenant0), …)" for the list (the text it always was), TRUE when the channel is open to every tenant.
+    private static string TenantFilter(AppTenantScope tenants) => tenants.Filter("tenant_id", "tenant");
 
-    private static IEnumerable<object> TenantParameters(IReadOnlyList<Guid> tenants) => IdParameters("tenant", tenants);
+    private static IEnumerable<object> TenantParameters(AppTenantScope tenants) => tenants.Parameters("tenant").Select(parameter => (object)parameter);
 
     private static string IdList(string name, IReadOnlyList<Guid> ids) => string.Join(", ", ids.Select((_, i) => $"UUID_TO_BIN(@{name}{i})"));
 

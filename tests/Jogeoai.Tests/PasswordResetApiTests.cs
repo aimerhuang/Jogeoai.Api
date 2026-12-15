@@ -25,6 +25,9 @@ using Microsoft.Extensions.Options;
 namespace Jogeoai.Tests;
 
 /// <summary>
+/// 免登录的申请重置邮件接口（<c>POST /api/v1/auth/password-reset/request</c>，084）不连数据库的契约：匿名可达、按 IP 走
+/// <c>password-reset-request</c> 限流、已注册与未注册邮箱的状态码 / 响应体 / 响应头逐字节一致、只做与账号无关的检查（400 / 503）、
+/// 队列已满仍 202、后台服务逐条调用 Store；以及
 /// 免登录的确认重置接口（<c>POST /api/v1/auth/password-reset/confirm</c>）不连数据库的契约（AC20）：在默认会话策略下免登录可达、
 /// 按客户端 IP 走 <c>password-reset-confirm</c> 限流、响应带 <c>Cache-Control: no-store</c>、成功 204 且不写 Cookie、拒绝时只记
 /// 原因与地址（日志里没有令牌、密码），以及 <see cref="PasswordResetStore"/> 在打开连接之前完成的校验。
@@ -150,6 +153,148 @@ public sealed class PasswordResetApiTests
         Assert.Empty(mail.Sent);
     }
 
+    private const string RequestPath = "/api/v1/auth/password-reset/request";
+
+    [Fact]
+    public void RequestEndpointIsAnonymousRateLimitedAndNotCached()
+    {
+        var method = typeof(PasswordResetController).GetMethod(nameof(PasswordResetController.RequestSelfService))!;
+        Assert.NotNull(method.GetCustomAttribute<AllowAnonymousAttribute>());
+        Assert.Equal("password-reset-request", method.GetCustomAttribute<EnableRateLimitingAttribute>()!.PolicyName);
+        Assert.Equal("password-reset-request", PasswordResetController.RequestRateLimitPolicy);
+
+        // Program.cs: per client IP, 10 requests per 10 minutes; the queue and its consumer are API-only.
+        var directory = new DirectoryInfo(AppContext.BaseDirectory);
+        while (directory is not null && !File.Exists(System.IO.Path.Combine(directory.FullName, "Jogeoai.slnx"))) directory = directory.Parent;
+        Assert.NotNull(directory);
+        var program = File.ReadAllText(System.IO.Path.Combine(directory.FullName, "src", "Jogeoai.Api", "Program.cs"));
+        Assert.Contains("options.AddPolicy(\"password-reset-request\", context => PerClientIp(context, 10, TimeSpan.FromMinutes(10)));", program);
+        Assert.Contains("builder.Services.AddHostedService<PasswordResetSelfRequestService>();", program);
+        var worker = File.ReadAllText(System.IO.Path.Combine(directory.FullName, "src", "Jogeoai.Worker", "Program.cs"));
+        Assert.DoesNotContain("PasswordResetSelfRequest", worker, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task KnownAndUnknownEmailsGetByteIdenticalResponsesAndOnlyEnqueueTheNormalizedEmail()
+    {
+        await using var host = await Host.StartAsync();
+        var bodies = new List<string>();
+        var headers = new List<string>();
+        foreach (var email in new[] { "Known.User@Example.test", "nobody-here@example.test", "disabled@example.test" })
+        {
+            using var response = await host.RequestResetAsync(JsonSerializer.Serialize(new { email }));
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            Assert.False(response.Headers.Contains("Set-Cookie"));
+            Assert.Contains("no-store", response.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
+            bodies.Add(await response.Content.ReadAsStringAsync());
+            headers.Add(string.Join("\n", response.Headers.Concat(response.Content.Headers)
+                .Where(header => header.Key != "Date")
+                .OrderBy(header => header.Key, StringComparer.Ordinal)
+                .Select(header => $"{header.Key}: {string.Join(",", header.Value)}")));
+        }
+        Assert.Equal("{\"resendAfterSeconds\":60}", bodies[0]);
+        Assert.All(bodies, body => Assert.Equal(bodies[0], body));
+        Assert.All(headers, header => Assert.Equal(headers[0], header));
+
+        // The request never touches the store; the background consumer receives the normalized address.
+        Assert.Empty(host.Store.Calls);
+        Assert.Equal(["known.user@example.test", "nobody-here@example.test", "disabled@example.test"],
+            host.Drain().Select(item => item.NormalizedEmail));
+        foreach (var entry in host.Logs.Entries)
+            foreach (var secret in new[] { "known.user", "nobody-here", "disabled@" })
+                Assert.DoesNotContain(secret, entry.Message, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task AccountIndependentChecksAnswer400Or503AndEnqueueNothing()
+    {
+        await using var host = await Host.StartAsync();
+        foreach (var body in new[] { "{}", "{\"email\":\"\"}", "{\"email\":\"not-an-email\"}", "{\"email\":\"a@b\"}" })
+            using (var response = await host.RequestResetAsync(body))
+                await AssertErrorAsync(response, HttpStatusCode.BadRequest, "INVALID_EMAIL");
+
+        host.ResetOptions.SiteUrl = null;
+        using (var response = await host.RequestResetAsync("{\"email\":\"user@example.test\"}"))
+            await AssertErrorAsync(response, HttpStatusCode.ServiceUnavailable, PasswordResetRules.NotConfiguredCode);
+        host.ResetOptions.SiteUrl = "http://localhost:3000";
+
+        host.Mail.Configured = false;
+        using (var response = await host.RequestResetAsync("{\"email\":\"user@example.test\"}"))
+            await AssertErrorAsync(response, HttpStatusCode.ServiceUnavailable, "EMAIL_NOT_CONFIGURED");
+        host.Mail.Configured = true;
+
+        host.Schema.Migrated = false;
+        using (var response = await host.RequestResetAsync("{\"email\":\"user@example.test\"}"))
+        {
+            await AssertErrorAsync(response, HttpStatusCode.ServiceUnavailable, PasswordResetRules.SelfServiceSchemaNotMigratedCode);
+            Assert.Contains("no-store", response.Headers.CacheControl!.ToString(), StringComparison.Ordinal);
+        }
+        host.Schema.Migrated = true;
+
+        Assert.Empty(host.Drain());
+        Assert.Empty(host.Store.Calls);
+        using (var response = await host.RequestResetAsync("{\"email\":\"user@example.test\"}"))
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        Assert.Single(host.Drain());
+    }
+
+    [Fact]
+    public async Task RequestIsRateLimitedPerClientIpAndAFullQueueStillAnswers202()
+    {
+        await using var host = await Host.StartAsync();
+        for (var i = 0; i < 10; i++)
+            using (var response = await host.RequestResetAsync($"{{\"email\":\"user{i}@example.test\"}}", ip: "198.51.100.90"))
+                Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+        using (var response = await host.RequestResetAsync("{\"email\":\"user@example.test\"}", ip: "198.51.100.90"))
+        {
+            await AssertErrorAsync(response, HttpStatusCode.TooManyRequests, "RATE_LIMITED");
+            Assert.True(int.Parse(response.Headers.GetValues("Retry-After").Single()) >= 1);
+        }
+        Assert.Equal(10, host.Drain().Count);
+
+        // Fill the queue (no consumer runs in this host): the next request still gets the same 202 and a warning without the email.
+        for (var i = 0; i < PasswordResetSelfRequestQueue.Capacity; i++)
+            Assert.True(host.Queue.TryEnqueue(new PasswordResetSelfRequestItem($"filler{i}@example.test", DateTimeOffset.UtcNow)));
+        using (var response = await host.RequestResetAsync("{\"email\":\"overflow-user@example.test\"}", ip: "198.51.100.91"))
+        {
+            Assert.Equal(HttpStatusCode.Accepted, response.StatusCode);
+            Assert.Equal("{\"resendAfterSeconds\":60}", await response.Content.ReadAsStringAsync());
+        }
+        var dropped = Assert.Single(host.Logs.Entries, entry => entry.EventName == "PasswordResetSelfRequest");
+        Assert.Contains("outcome=Dropped", dropped.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("overflow-user", dropped.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(host.Drain(), item => item.NormalizedEmail == "overflow-user@example.test");
+    }
+
+    [Fact]
+    public async Task BackgroundServiceHandsEveryRequestToTheStoreInOrderAndSurvivesFailures()
+    {
+        var queue = new PasswordResetSelfRequestQueue();
+        var (store, proxy) = McpStoreProxy.Create<IPasswordResetStore>();
+        var handled = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        proxy.Handlers[nameof(IPasswordResetStore.RequestSelfServiceAsync)] = args =>
+        {
+            var email = (string)args[0]!;
+            handled.Enqueue(email);
+            if (email.StartsWith("boom", StringComparison.Ordinal)) throw new InvalidOperationException("store failure");
+            return Task.FromResult(PasswordResetSelfRequestOutcome.Sent);
+        };
+        var logs = new AuthLoginThrottleTests.CapturingLoggerProvider();
+        using var factory = LoggerFactory.Create(builder => builder.AddProvider(logs));
+        var service = new PasswordResetSelfRequestService(queue, store, factory.CreateLogger<PasswordResetSelfRequestService>());
+        await service.StartAsync(CancellationToken.None);
+        foreach (var email in new[] { "first@example.test", "boom-secret@example.test", "third@example.test" })
+            Assert.True(queue.TryEnqueue(new PasswordResetSelfRequestItem(email, DateTimeOffset.UtcNow)));
+        var deadline = DateTime.UtcNow.AddSeconds(10);
+        while (handled.Count < 3 && DateTime.UtcNow < deadline) await Task.Delay(20);
+        await service.StopAsync(CancellationToken.None);
+
+        Assert.Equal(["first@example.test", "boom-secret@example.test", "third@example.test"], handled);
+        var failure = Assert.Single(logs.Entries, entry => entry.EventName == "PasswordResetSelfRequest");
+        Assert.Contains("InvalidOperationException", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("boom-secret", failure.Message, StringComparison.Ordinal);
+    }
+
     private static async Task AssertCodeAsync(string code, int status, Func<Task> action)
     {
         var error = await Assert.ThrowsAsync<CollectorStoreException>(action);
@@ -173,6 +318,51 @@ public sealed class PasswordResetApiTests
             Sent.Add(link);
             return Task.CompletedTask;
         }
+
+        public void EnsureConfigured() { }
+
+        public Task SendSelfServiceLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+            => SendLinkAsync(email, link, expiresAt, cancellationToken);
+
+        public Task SendPasswordChangedAsync(string email, DateTimeOffset changedAt, CancellationToken cancellationToken = default)
+        {
+            Sent.Add("changed");
+            return Task.CompletedTask;
+        }
+    }
+
+    /// <summary>发信配置检查可切换的邮件替身（申请接口只调用 <see cref="IPasswordResetEmailSender.EnsureConfigured"/>）。</summary>
+    private sealed class SwitchableMail : IPasswordResetEmailSender
+    {
+        public bool Configured { get; set; } = true;
+
+        public void EnsureConfigured()
+        {
+            if (!Configured) throw new CollectorStoreException("EMAIL_NOT_CONFIGURED", "邮件服务尚未配置。", 503);
+        }
+
+        public Task SendLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("申请接口不应同步发信。");
+
+        public Task SendSelfServiceLinkAsync(string email, string link, DateTimeOffset expiresAt, CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("申请接口不应同步发信。");
+
+        public Task SendPasswordChangedAsync(string email, DateTimeOffset changedAt, CancellationToken cancellationToken = default)
+            => throw new InvalidOperationException("申请接口不应同步发信。");
+    }
+
+    /// <summary>迁移 084 探测替身。</summary>
+    internal sealed class SwitchableSchema : IPasswordSelfServiceSchema
+    {
+        public bool Migrated { get; set; } = true;
+
+        public int Probes;
+
+        public Task<bool> IsMigratedAsync(CancellationToken cancellationToken = default)
+        {
+            Interlocked.Increment(ref Probes);
+            return Task.FromResult(Migrated);
+        }
     }
 
     /// <summary>进程内宿主：真实会话中间件 + 默认会话策略 + 与 Program.cs 相同的限流策略；身份与重置存储为桩。</summary>
@@ -192,6 +382,20 @@ public sealed class PasswordResetApiTests
         internal HttpClient Client { get; }
         internal McpStoreProxy Store { get; }
         internal AuthLoginThrottleTests.CapturingLoggerProvider Logs { get; }
+        internal PasswordResetOptions ResetOptions => App.Services.GetRequiredService<IOptions<PasswordResetOptions>>().Value;
+        internal SwitchableMail Mail => (SwitchableMail)App.Services.GetRequiredService<IPasswordResetEmailSender>();
+        internal SwitchableSchema Schema => (SwitchableSchema)App.Services.GetRequiredService<IPasswordSelfServiceSchema>();
+        internal PasswordResetSelfRequestQueue Queue => App.Services.GetRequiredService<PasswordResetSelfRequestQueue>();
+
+        /// <summary>取出（并清空）队列里的全部申请；测试宿主不注册后台服务，申请只会留在队列里。</summary>
+        internal List<PasswordResetSelfRequestItem> Drain()
+        {
+            var items = new List<PasswordResetSelfRequestItem>();
+            var reader = typeof(PasswordResetSelfRequestQueue).GetProperty("Reader", BindingFlags.NonPublic | BindingFlags.Instance)!
+                .GetValue(Queue) as System.Threading.Channels.ChannelReader<PasswordResetSelfRequestItem>;
+            while (reader!.TryRead(out var item)) items.Add(item);
+            return items;
+        }
 
         internal static async Task<Host> StartAsync()
         {
@@ -225,6 +429,11 @@ public sealed class PasswordResetApiTests
 
             builder.Services.AddSingleton(identityStore);
             builder.Services.AddSingleton(resetStore);
+            builder.Services.AddSingleton(Options.Create(new PasswordResetOptions { SiteUrl = "http://localhost:3000" }));
+            builder.Services.AddSingleton<IPasswordResetEmailSender>(new SwitchableMail());
+            builder.Services.AddSingleton<IPasswordSelfServiceSchema>(new SwitchableSchema());
+            builder.Services.AddSingleton<PasswordResetSelfRequestQueue>();
+            builder.Services.AddSingleton(TimeProvider.System);
             builder.Services.AddJogeoaiSessionAuthorization();
             builder.Services.AddRateLimiter(options =>
             {
@@ -233,6 +442,9 @@ public sealed class PasswordResetApiTests
                 options.AddPolicy(PasswordResetController.RateLimitPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
                     context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
                     _ => new FixedWindowRateLimiterOptions { PermitLimit = 20, Window = TimeSpan.FromMinutes(10), QueueLimit = 0 }));
+                options.AddPolicy(PasswordResetController.RequestRateLimitPolicy, context => RateLimitPartition.GetFixedWindowLimiter(
+                    context.Connection.RemoteIpAddress?.ToString() ?? "unknown",
+                    _ => new FixedWindowRateLimiterOptions { PermitLimit = 10, Window = TimeSpan.FromMinutes(10), QueueLimit = 0 }));
             });
             builder.Services.AddControllers().AddApplicationPart(typeof(PasswordResetController).Assembly);
 
@@ -256,6 +468,14 @@ public sealed class PasswordResetApiTests
             using var request = new HttpRequestMessage(HttpMethod.Post, Path) { Content = JsonContent.Create(new { token, newPassword = password }) };
             if (ip is not null) request.Headers.Add(TestIpHeader, ip);
             if (cookie is not null) request.Headers.Add("Cookie", cookie);
+            return await Client.SendAsync(request);
+        }
+
+        internal async Task<HttpResponseMessage> RequestResetAsync(string? body, string? ip = null)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, RequestPath);
+            if (body is not null) request.Content = new StringContent(body, System.Text.Encoding.UTF8, "application/json");
+            if (ip is not null) request.Headers.Add(TestIpHeader, ip);
             return await Client.SendAsync(request);
         }
 

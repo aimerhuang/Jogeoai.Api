@@ -101,7 +101,7 @@ internal static class AutomaticMonitoringSelection
         string? ChannelMessage = null, CollectionScheduleSelection? BeforeChannelTrim = null);
 
     /// <summary>
-    /// Plans a slot of the 09:01 main or the 00:05 night schedule. <paramref name="reference"/> supplies the known (legacy
+    /// Plans a slot of the 12:01 main or the 00:05 night schedule. <paramref name="reference"/> supplies the known (legacy
     /// activation) target keys and the sample count: the main plan's own snapshot for both kinds, so a night slot follows the
     /// main plan's membership. The main plan snapshot keeps every configured cell; the night plan only twice_daily cells.
     /// The slot itself only takes cells due on <paramref name="slotLocalDate"/> (the slot's original local date). When the
@@ -368,7 +368,7 @@ internal static class AutomaticMonitoringSelection
     private sealed record MainPlan(Guid Id, CollectionScheduleSelection Selection, bool Enabled, string TimeZone);
 
     /// <summary>
-    /// Time zone of the brand's 09:01 main plan, or null before daily monitoring exists. Slot local dates (and therefore
+    /// Time zone of the brand's 12:01 main plan, or null before daily monitoring exists. Slot local dates (and therefore
     /// <see cref="MonitoringFrequencyRules.IsDue"/>) use the plan's zone, which does not follow later brand time-zone edits,
     /// so frequency anchors and target estimates must use the same zone. Plain read, no lock.
     /// </summary>

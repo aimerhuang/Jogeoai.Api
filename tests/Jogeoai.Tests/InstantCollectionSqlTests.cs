@@ -29,7 +29,7 @@ public sealed class InstantCollectionSqlTests
     {
         var connectionString = Environment.GetEnvironmentVariable("JOGEOAI_ANSWER_MODE_TEST_CONNECTION")!;
         Assert.StartsWith("jogeoai_answer_mode_", new MySqlConnectionStringBuilder(connectionString).Database, StringComparison.Ordinal);
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     // keyPool / providerSettings stay null: the pre-flight is advisory without them (covered by CollectionScheduleTests).
@@ -224,11 +224,11 @@ public sealed class InstantCollectionSqlTests
             // 1990 slots (Asia/Shanghai 09:01 = 01:01 UTC) keep this plan ahead of every other due plan of the isolated database.
             await ExecAsync(cs, "UPDATE site_targets SET monitoring_enabled_at='1980-01-01' WHERE site_id=UUID_TO_BIN(@site) AND enabled=TRUE;",
                 ("@site", site.ToString()));
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='1990-01-02 01:01:00' WHERE id=UUID_TO_BIN(@id);", ("@id", plan.Id.ToString()));
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='1990-01-02 04:01:00' WHERE id=UUID_TO_BIN(@id);", ("@id", plan.Id.ToString()));
 
             // (a) No instant run on 1990-01-02: the frozen slot equals the plan snapshot (the pre-change behaviour).
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 2, 1, 2, 0, TimeSpan.Zero), 1));
-            var day1 = await SlotAsync(cs, plan.Id, "19900102T0901");
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 2, 4, 2, 0, TimeSpan.Zero), 1));
+            var day1 = await SlotAsync(cs, plan.Id, "19900102T1201");
             Assert.Equal(("pending", (string?)null), (day1.Status, day1.SkipCode));
             Assert.Equal(await PlanJsonAsync(cs, plan.Id), day1.Json);
             Assert.Equal(new[] { seeded, added.PromptId }.Order(), day1.Selection.PromptIds);
@@ -241,8 +241,8 @@ public sealed class InstantCollectionSqlTests
                 UPDATE visibility_checks c JOIN run_engines e ON e.id=c.run_target_id SET c.status='failed'
                 WHERE c.run_id=UUID_TO_BIN(@run) AND e.target_key=@key;
                 """, ("@run", addedRun), ("@key", GeminiKey));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 3, 1, 2, 0, TimeSpan.Zero), 1));
-            var day2 = await SlotAsync(cs, plan.Id, "19900103T0901");
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 3, 4, 2, 0, TimeSpan.Zero), 1));
+            var day2 = await SlotAsync(cs, plan.Id, "19900103T1201");
             Assert.Equal(("pending", (string?)null), (day2.Status, day2.SkipCode));
             Assert.Equal(new[] { seeded, added.PromptId }.Order(), day2.Selection.PromptIds);
             var scope = Assert.Single(day2.Selection.PromptTargets!);
@@ -254,7 +254,7 @@ public sealed class InstantCollectionSqlTests
             Assert.Equal((2, 2), (planSelection.PromptIds.Count, planSelection.Targets.Count));
             var pending = Assert.Single(await schedules.GetPendingSlotsAsync(100), row => row.ScheduleId == plan.Id);
             Assert.True(await schedules.ProcessSlotAsync(pending, new CloroVisibilityStore(database)));
-            var completed = await SlotAsync(cs, plan.Id, "19900103T0901");
+            var completed = await SlotAsync(cs, plan.Id, "19900103T1201");
             Assert.Equal(("completed", "MONITORING_PAIRS_SKIPPED"), (completed.Status, completed.SkipCode));
             Assert.Contains("剔除目标 0 个、提问 0 个、检测 1 次", completed.SkipMessage);
             // Its checks belong to this historical slot, so today's new prompt still follows the instant path below.
@@ -268,8 +268,8 @@ public sealed class InstantCollectionSqlTests
                 ("@a", addedRun), ("@b", seededInstant.RunId!.Value.ToString()));
             var reservations = await CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE site_id=UUID_TO_BIN(@site);",
                 ("@site", site.ToString()));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 4, 1, 2, 0, TimeSpan.Zero), 1));
-            var day3 = await SlotAsync(cs, plan.Id, "19900104T0901");
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 4, 4, 2, 0, TimeSpan.Zero), 1));
+            var day3 = await SlotAsync(cs, plan.Id, "19900104T1201");
             Assert.Equal(("skipped", AutomaticMonitoringSelection.AlreadyCollectedCode, (string?)null), (day3.Status, day3.SkipCode, day3.RunId));
             Assert.Equal("本时隙的提问与模型当天已立即采集，未重复提交，也未预留积分。", day3.SkipMessage);
             Assert.DoesNotContain(await schedules.GetPendingSlotsAsync(100), s => s.ScheduleId == plan.Id);
@@ -338,10 +338,10 @@ public sealed class InstantCollectionSqlTests
                 INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,created_at,updated_at)
                 VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
                 """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", CollectionIdentity.TargetKey(doubao)));
-            await Process(normal, ChatGpt, "20990101T0901", "CREDIT_INSUFFICIENT", LogLevel.Warning);
-            await Process(pool, ChatGpt, "20990102T0901", "CLORO_KEY_POOL_EXHAUSTED", LogLevel.Warning);
-            await Process(provider, doubao, "20990103T0901", "TARGET_UNAVAILABLE", LogLevel.Warning);
-            await Process(normal, ChatGpt with { Engine = "invalid" }, "20990105T0901", "UNSUPPORTED_ENGINE", LogLevel.Warning);
+            await Process(normal, ChatGpt, "20990101T1201", "CREDIT_INSUFFICIENT", LogLevel.Warning);
+            await Process(pool, ChatGpt, "20990102T1201", "CLORO_KEY_POOL_EXHAUSTED", LogLevel.Warning);
+            await Process(provider, doubao, "20990103T1201", "TARGET_UNAVAILABLE", LogLevel.Warning);
+            await Process(normal, ChatGpt with { Engine = "invalid" }, "20990105T1201", "UNSUPPORTED_ENGINE", LogLevel.Warning);
 
             // An orphaned custom key yields a skipped slot at materialization, before ProcessSlotAsync can be called.
             await ExecAsync(cs, """
@@ -349,10 +349,10 @@ public sealed class InstantCollectionSqlTests
                 INSERT INTO prompt_target_scopes(tenant_id,site_id,prompt_id,target_key,created_at)
                 VALUES(UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@prompt),REPEAT('F',64),UTC_TIMESTAMP(6));
                 UPDATE site_targets SET monitoring_enabled_at='1980-01-01' WHERE site_id=UUID_TO_BIN(@site);
-                UPDATE collection_schedules SET next_slot_at='1990-01-02 01:01:00' WHERE id=UUID_TO_BIN(@id);
+                UPDATE collection_schedules SET next_slot_at='1990-01-02 04:01:00' WHERE id=UUID_TO_BIN(@id);
                 """, ("@prompt", prompt.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@id", plan.Id.ToString()));
-            Assert.Equal(1, await normal.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 2, 1, 2, 0, TimeSpan.Zero), 1));
-            var empty = await SlotAsync(cs, plan.Id, "19900102T0901");
+            Assert.Equal(1, await normal.MaterializeDueSlotsAsync(new DateTimeOffset(1990, 1, 2, 4, 2, 0, TimeSpan.Zero), 1));
+            var empty = await SlotAsync(cs, plan.Id, "19900102T1201");
             Assert.Equal(("skipped", "MONITORING_SELECTION_EMPTY"), (empty.Status, empty.SkipCode));
             var emptyLog = VerifyLog("MONITORING_SELECTION_EMPTY", LogLevel.Warning);
             var unmatched = VerifyLog("PROMPT_SCOPE_NO_MATCH", LogLevel.Information);
@@ -360,7 +360,7 @@ public sealed class InstantCollectionSqlTests
             Assert.Equal(emptyLog["SlotId"], unmatched["SlotId"]);
 
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE,next_slot_at=NULL WHERE id=UUID_TO_BIN(@id);", ("@id", plan.Id.ToString()));
-            await Process(normal, ChatGpt, "20990104T0901", "SCHEDULE_DISABLED", LogLevel.Information);
+            await Process(normal, ChatGpt, "20990104T1201", "SCHEDULE_DISABLED", LogLevel.Information);
         }
         finally { await ParkAsync(cs, site); }
 
@@ -448,7 +448,7 @@ public sealed class InstantCollectionSqlTests
             await AssertCloroOnly(instant.RunId!.Value);
 
             var slotId = Guid.NewGuid();
-            const string localKey = "20990101T0901";
+            const string localKey = "20990101T1201";
             var frozen = plan.Selection;
             var pending = new PendingCollectionSlot(slotId, plan.Id, tenant, site, localKey, frozen, 0);
             await ExecAsync(cs, """

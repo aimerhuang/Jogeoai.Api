@@ -13,7 +13,7 @@ namespace Jogeoai.Infrastructure;
 /// <see cref="GetPlatformCapacitiesAsync"/>。只读，不加锁。
 /// </summary>
 /// <param name="database">业务数据库。</param>
-/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds）；不提供时没有开放的租户，周需求都是 0。</param>
+/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds 与 AppChannel:OpenToAllTenants）；不提供时没有开放的租户，周需求都是 0。</param>
 public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null) : IAppCapacityQuery
 {
     /// <inheritdoc />
@@ -22,7 +22,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await AppChannelSchema.RequireAsync(connection, null, cancellationToken);
-        var snapshot = await ReadAsync(connection, null, appChannel?.Value.OpenTenantIds() ?? [], cancellationToken);
+        var snapshot = await ReadAsync(connection, null, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
         return AppChannelDefinition.Engines.Select(engine => AppCapacityRules.Compute(snapshot.Platforms[engine])).ToArray();
     }
 
@@ -57,7 +57,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     /// App target on the platform (active brands only), their enabled prompts that pass the App check, are not excluded by an
     /// operator and whose scope covers the platform, times the weekly runs of that target's frequency (weekly: × 1).
     /// </summary>
-    internal static async Task<Snapshot> ReadAsync(MySqlConnection c, MySqlTransaction? t, IReadOnlyList<Guid> openTenants, CancellationToken ct)
+    internal static async Task<Snapshot> ReadAsync(MySqlConnection c, MySqlTransaction? t, AppTenantScope openTenants, CancellationToken ct)
     {
         var demands = await DemandsAsync(c, t, openTenants, ct);
         // 075: on a platform whose deep-thinking switch is on every task carries a required answer mode, so only the bindings
@@ -107,16 +107,19 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     }
 
     private static async Task<Dictionary<string, List<BrandDemand>>> DemandsAsync(MySqlConnection c, MySqlTransaction? t,
-        IReadOnlyList<Guid> openTenants, CancellationToken ct)
+        AppTenantScope openTenants, CancellationToken ct)
     {
         var result = new Dictionary<string, List<BrandDemand>>(StringComparer.Ordinal);
-        if (openTenants.Count == 0) return result;
-        var tenants = string.Join(",", openTenants.Select((_, i) => $"UUID_TO_BIN(@tenant{i})"));
-        object[] parameters = [.. openTenants.Select((tenant, i) => (object)($"@tenant{i}", tenant.ToString())), ("@provider", AppChannelDefinition.Provider)];
+        if (openTenants.IsEmpty) return result;
+        // The list keeps its own text (joined with "," as it always was); every tenant when the channel is open to all.
+        var tenants = openTenants.All
+            ? "TRUE"
+            : $"st.tenant_id IN ({string.Join(",", openTenants.Tenants.Select((_, i) => $"UUID_TO_BIN(@tenant{i})"))})";
+        object[] parameters = [.. openTenants.Parameters("tenant").Select(parameter => (object)parameter), ("@provider", AppChannelDefinition.Provider)];
         var targets = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(st.tenant_id), BIN_TO_UUID(st.site_id), st.engine, st.frequency FROM site_targets st
             JOIN sites s ON s.id = st.site_id AND s.tenant_id = st.tenant_id
-            WHERE st.tenant_id IN ({tenants}) AND st.provider = @provider AND st.enabled = TRUE AND s.status = 'active'
+            WHERE {tenants} AND st.provider = @provider AND st.enabled = TRUE AND s.status = 'active'
             ORDER BY st.tenant_id, st.site_id, st.engine;
             """, ct, parameters);
         foreach (var brand in targets.Where(row => AppChannelDefinition.SupportsEngine(row[2]))

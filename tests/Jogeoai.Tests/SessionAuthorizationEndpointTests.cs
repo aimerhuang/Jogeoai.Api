@@ -43,6 +43,13 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AuthController", "Logout"),
         // 用户凭管理员发送的一次性重置链接设置新密码：此时用户没有会话；由链接令牌认证，并按客户端 IP 单独限流（password-reset-confirm）。
         ("PasswordResetController", "Confirm"),
+        // 忘记密码时申请重置邮件：此时用户没有会话。同步阶段只做与账号无关的检查，响应与邮箱是否注册无关；按客户端 IP 单独限流（password-reset-request）。
+        ("PasswordResetController", "RequestSelfService"),
+        // 谷歌登录（085，12-15-google-login）：登录页在登录前读取开关状态；发起与回调是浏览器整页跳转，用户此时没有会话。
+        // 回调由一次性流程行 + 浏览器绑定 Cookie + PKCE / nonce 认证；发起与回调按客户端 IP 限流（google-oauth，30 / 10 分钟）。
+        ("ExternalAuthController", "Providers"),
+        ("ExternalAuthController", "Start"),
+        ("ExternalAuthController", "Callback"),
         ("HealthController", "Live"),
         ("FreeCheckController", "Availability"),
         ("FreeCheckController", "Create"),
@@ -76,6 +83,9 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("AppCollectorController", "Heartbeat"),
         ("AppCollectorController", "Failure"),
         ("AppCollectorController", "Result"),
+        // 等待模式（迁移 079 之后，AppChannel:CandidateWait:Enabled）：同样由节点令牌认证；开关关闭时 404。
+        ("AppCollectorController", "TerminalHeartbeat"),
+        ("AppCollectorController", "Wait"),
         // 公开榜单页面（/rankings 下，迁移 076）：对所有访客相同的只读 HTML，只读已发布的结果，按 IP 限流（public-ranking-read）。
         ("PublicRankingPagesController", "Index"),
         ("PublicRankingPagesController", "Latest"),

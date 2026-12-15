@@ -30,7 +30,10 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             return new AppBindingReportResponse(result.Bindings.Select(binding => new AppBindingResponse(binding.DeviceId, binding.PlatformCode,
                 binding.BindingId, binding.Status, binding.StopReason, IsoUtc(binding.CooldownUntil),
                 binding.MinIntervalSeconds, binding.DailyQuota)).ToArray(), result.Rejected)
-                { TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices, Runtime = result.Runtime };
+            {
+                TerminalAccepted = result.TerminalAccepted, IgnoredDevices = result.IgnoredDevices, Runtime = result.Runtime,
+                Capabilities = result.Capabilities,
+            };
         }, cancellationToken);
 
     /// <summary>
@@ -100,6 +103,13 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             }
             if ((phase == CollectorPhase.Probe) != (task is null))
                 throw new CollectorStoreException("INVALID_FAILURE", "probe 阶段的失败不带 task；pre_send 与 post_send 必须带 task。", 400);
+            AppFailureDetail? detail = null;
+            if (request.FailureDetail is not null)
+            {
+                if (!Exact<AppFailureDetail>(request.FailureDetail, out var parsed))
+                    throw new CollectorStoreException("INVALID_FAILURE", "failureDetail 不是可上报的失败细因。", 400);
+                detail = parsed;
+            }
             if (AppFailureRules.PreSendOnly(failureCode) && phase != CollectorPhase.PreSend)
                 throw new CollectorStoreException("INVALID_FAILURE", $"{request.FailureCode} 只能在发题前（pre_send）上报。", 400);
             if (task is null && (request.SendState is not null || request.SentAt.HasValue)
@@ -109,7 +119,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
                 || (request.SendState == "sent") != request.SentAt.HasValue)
                 throw new CollectorStoreException("INVALID_FAILURE", "发送状态、阶段和发送时间不一致。", 400);
             var result = await store.ReportFailureAsync(new AppFailureCommand(nodeId, bindingId, failureCode, phase, task,
-                request.SendState, request.SentAt), cancellationToken);
+                request.SendState, request.SentAt, detail), cancellationToken);
             return new AppFailureResponse(result.BindingStatus, result.StopReason, IsoUtc(result.CooldownUntil),
                 result.TaskDisposition, result.PlatformPaused, result.PlatformUnavailable);
         }, cancellationToken);
@@ -128,6 +138,86 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             var result = await store.SubmitResultAsync(ToCommand(nodeId, request), cancellationToken);
             return new AppResultResponse(result.Disposition, result.CheckId);
         }, cancellationToken);
+
+    /// <summary>
+    /// 终端轻心跳（候选等待模式，能力 terminal-heartbeat-v1）：刷新终端与其已批准绑定的最近出现时间（不改健康状态与停止原因），
+    /// 返回当前运行参数；resync 为 true 时终端须立即重新做一次绑定上报（从未上报、运行标识不同或清单摘要不同）。
+    /// AppChannel:CandidateWait:Enabled 为 false 时返回 404 APP_CANDIDATE_WAIT_DISABLED。
+    /// </summary>
+    [HttpPost("terminal/heartbeat"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppTerminalHeartbeatResponse>(200)]
+    public Task<ActionResult<AppTerminalHeartbeatResponse>> TerminalHeartbeat([FromBody] AppTerminalHeartbeatRequest request,
+        [FromServices] IOptions<AppChannelOptions> options, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
+        {
+            RequireCandidateWait(options);
+            var result = await store.TerminalHeartbeatAsync(new AppTerminalHeartbeatCommand(nodeId, request.RunId, request.CollectorBuildRevision,
+                request.UptimeSeconds, request.HeartbeatIntervalSeconds, request.InventoryRevision,
+                HttpContext.Connection.RemoteIpAddress?.ToString()), cancellationToken);
+            return new AppTerminalHeartbeatResponse(result.Runtime, result.Resync);
+        }, cancellationToken);
+
+    /// <summary>
+    /// 候选等待（能力 candidate-wait-v1）：长轮询至多 waitSeconds（1–25，缺省或超出按 25）秒，返回本节点此刻可能领到任务的绑定提示。
+    /// 提示不是租约：kind 为 lease 时采集端检查目标设备后调用 /leases；为 recheck 时只检查设备是否在线并重新上报。
+    /// 每台设备最多一条、总条数不超过 capacity、同一平台的条数不超过该平台可领的任务数；不含题文、账号、品牌、租户或其他节点的信息。
+    /// 没有候选时等满后返回空集合；同一节点新的等待到达时旧的等待立即以空集合结束；等待期间不占用数据库连接，也不写入任何内容。
+    /// API 进程正在停止时返回空集合并带 retryAfterSeconds。AppChannel:CandidateWait:Enabled 为 false 时返回 404 APP_CANDIDATE_WAIT_DISABLED。
+    /// </summary>
+    [HttpPost("tasks/wait"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppCandidateWaitResponse>(200)]
+    public Task<ActionResult<AppCandidateWaitResponse>> Wait([FromBody] AppCandidateWaitRequest request,
+        [FromServices] IOptions<AppChannelOptions> options, [FromServices] AppCandidateWaitRegistry registry, CancellationToken cancellationToken)
+        => Run(request.NodeId, async nodeId =>
+        {
+            RequireCandidateWait(options);
+            var (seconds, capacity, unavailable) = ValidateWait(request);
+            if (capacity == 0) return new AppCandidateWaitResponse([], null);
+            var waiter = registry.Register(nodeId, capacity, unavailable);
+            IReadOnlyList<AppCandidate> hints = [];
+            try
+            {
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
+                hints = await waiter.Completion.WaitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException) { }
+            finally { registry.Unregister(waiter); }
+            var ttl = options.Value.CandidateWait.HintTtlSeconds;
+            return new AppCandidateWaitResponse(
+                hints.Select(hint => new AppCandidateHintResponse(hint.BindingId, hint.DeviceId, hint.PlatformCode, hint.Kind, ttl)).ToArray(),
+                registry.Stopping ? AppCandidateWaitResponse.StoppingRetryAfterSeconds : null);
+        }, cancellationToken);
+
+    private static void RequireCandidateWait(IOptions<AppChannelOptions> options)
+    {
+        if (!options.Value.CandidateWait.Enabled)
+            throw new CollectorStoreException("APP_CANDIDATE_WAIT_DISABLED", "候选等待模式未开启。", 404);
+    }
+
+    // Shape only; the server decides from the registered bindings what the node may be told.
+    private static (int Seconds, int Capacity, IReadOnlyCollection<AppCandidateUnavailable> Unavailable) ValidateWait(AppCandidateWaitRequest request)
+    {
+        static CollectorStoreException Invalid(string message) => new("INVALID_WAIT", message, 400);
+        if (request.CapabilityVersion is not null && request.CapabilityVersion != AppCollectorCapabilities.CandidateWait)
+            throw Invalid("capabilityVersion 必须是 candidate-wait-v1。");
+        if (request.RunId is not null && (request.RunId is not { Length: >= 16 and <= 64 } run
+                || !run.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_')))
+            throw Invalid("runId 必须为 16–64 个字母、数字、- 或 _。");
+        var seconds = AppCandidateWaitRules.EffectiveWaitSeconds(request.WaitSeconds) ?? throw Invalid("waitSeconds 必须是 1–25 的整数。");
+        var capacity = request.Capacity ?? 1;
+        if (capacity is < 0 or > AppCandidateWaitRules.MaxCapacity) throw Invalid("capacity 必须是 0–64 的整数。");
+        var items = request.Unavailable ?? [];
+        if (items.Count > AppCandidateWaitRules.MaxUnavailable) throw Invalid("unavailable 最多 256 项。");
+        var unavailable = new List<AppCandidateUnavailable>(items.Count);
+        foreach (var item in items)
+        {
+            if (item?.DeviceId?.Trim() is not { Length: >= 1 and <= 128 } device) throw Invalid("unavailable 的 deviceId 必须为 1–128 个字符。");
+            string? platform = null;
+            if (item.PlatformCode is not null)
+                platform = AppChannelDefinition.TryGetPlatform(item.PlatformCode.Trim())?.Code ?? throw Invalid("unavailable 的 platformCode 不是 App 渠道的平台。");
+            unavailable.Add(new AppCandidateUnavailable(device, platform));
+        }
+        return (seconds, capacity, unavailable);
+    }
 
     private async Task<ActionResult<T>> Run<T>(string? claimedNodeId, Func<string, Task<T>> action, CancellationToken cancellationToken)
     {
@@ -224,6 +314,53 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     private static string? IsoUtc(DateTimeOffset? value) => value is { } at ? IsoUtc(at) : null;
 }
 
+/// <summary>终端轻心跳（能力 terminal-heartbeat-v1）。</summary>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
+/// <param name="RunId">采集程序本次运行标识，16–64 个字母、数字、- 或 _。</param>
+/// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符，可省略。</param>
+/// <param name="UptimeSeconds">本次运行已运行的秒数（0–31536000），可省略。</param>
+/// <param name="HeartbeatIntervalSeconds">终端正在使用的心跳间隔（秒），只用于展示，可省略。</param>
+/// <param name="InventoryRevision">终端当前绑定清单的摘要：16 个小写十六进制字符，算法见 App 渠道说明；可省略。</param>
+public sealed record AppTerminalHeartbeatRequest(string? NodeId, string? RunId, string? CollectorBuildRevision = null, long? UptimeSeconds = null,
+    long? HeartbeatIntervalSeconds = null, string? InventoryRevision = null);
+
+/// <summary>终端轻心跳的响应。</summary>
+/// <param name="Runtime">当前的心跳间隔与网页探测间隔；采集端下一个周期起按心跳间隔运行。</param>
+/// <param name="Resync">为 true 时终端须立即重新做一次绑定上报（使用已有设备样本，不额外扫描）。</param>
+public sealed record AppTerminalHeartbeatResponse(CollectorRuntimeIntervals Runtime, bool Resync);
+
+/// <summary>候选等待请求（能力 candidate-wait-v1）。</summary>
+/// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
+/// <param name="RunId">采集程序本次运行标识（16–64 个字符），可省略。</param>
+/// <param name="CapabilityVersion">能力版本，省略或为 candidate-wait-v1；其他值返回 400。</param>
+/// <param name="WaitSeconds">最长等待秒数，1–25，缺省或超出按 25。</param>
+/// <param name="Capacity">可接单容量，0–64，缺省为 1；为 0 时立即返回空集合。</param>
+/// <param name="Unavailable">暂不可用的范围，最多 256 项；platformCode 为 null 表示整台设备。</param>
+public sealed record AppCandidateWaitRequest(string? NodeId, string? RunId = null, string? CapabilityVersion = null, int? WaitSeconds = null,
+    int? Capacity = null, IReadOnlyList<AppCandidateUnavailableRequest?>? Unavailable = null);
+
+/// <summary>终端声明暂不可用的一项。</summary>
+/// <param name="DeviceId">设备标识，1–128 个字符。</param>
+/// <param name="PlatformCode">平台代码；为 null 表示整台设备。</param>
+public sealed record AppCandidateUnavailableRequest(string? DeviceId, string? PlatformCode = null);
+
+/// <summary>候选等待的响应。两个字段总是出现。</summary>
+/// <param name="Candidates">候选提示；没有时为空数组。</param>
+/// <param name="RetryAfterSeconds">API 进程正在停止时建议多少秒后再等待；其余为 null。</param>
+public sealed record AppCandidateWaitResponse(IReadOnlyList<AppCandidateHintResponse> Candidates, int? RetryAfterSeconds)
+{
+    /// <summary>进程停止时返回的 retryAfterSeconds。</summary>
+    public const int StoppingRetryAfterSeconds = 5;
+}
+
+/// <summary>一条候选提示。提示不是租约，不保证领到。</summary>
+/// <param name="BindingId">绑定标识。</param>
+/// <param name="DeviceId">设备标识。</param>
+/// <param name="PlatformCode">平台代码。</param>
+/// <param name="Kind">lease：检查设备后调用 /leases；recheck：只检查设备是否在线并重新上报，不调用 /leases。</param>
+/// <param name="ExpiresInSeconds">提示的有效秒数。</param>
+public sealed record AppCandidateHintResponse(Guid BindingId, string DeviceId, string PlatformCode, AppCandidateKind Kind, int ExpiresInSeconds);
+
 /// <summary>App 采集节点的绑定上报。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="CollectorBuildRevision">采集器构建版本，1–128 个字符。</param>
@@ -246,6 +383,12 @@ public sealed record AppBindingReportResponse(IReadOnlyList<AppBindingResponse> 
     public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
     /// <summary>当前的心跳间隔与网页探测间隔，采集器下一个上报周期起按心跳间隔上报；未执行迁移 068 时为默认值 60 / 120。</summary>
     public CollectorRuntimeIntervals Runtime { get; init; } = CollectorRuntimeIntervals.Default;
+    /// <summary>
+    /// 控制面支持的能力：candidate-wait-v1 与 terminal-heartbeat-v1（AppChannel:CandidateWait:Enabled 为 true 时）、failure-detail-v1（已执行迁移 079 时）。
+    /// 没有任何能力时省略该字段（与旧版响应逐字节一致），缺失等同于空集合。
+    /// </summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Capabilities { get; init; }
 }
 
 /// <summary>一条绑定在控制面里的状态。限速值和停用以控制面为准，采集器不能放宽。</summary>
@@ -321,13 +464,18 @@ public sealed record AppHeartbeatRequest(string? NodeId, string? TaskId, int Lea
 /// <summary>App 采集器的分类失败上报。probe 阶段不带 task；pre_send / post_send 必须带 task。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">发生失败的绑定，必须属于该节点。</param>
-/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout、answer_mode_unconfirmed（没能切到或确认任务要求的回答模式，只能与 pre_send 同时出现）。</param>
+/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout、answer_mode_unconfirmed（没能切到或确认任务要求的回答模式，只能与 pre_send 同时出现）、citation_incomplete 与 recording_failed（能力 failure-detail-v1，处置同 collection_timeout）。</param>
 /// <param name="Phase">阶段：probe、pre_send、post_send。</param>
 /// <param name="Task">失败时持有的租约任务。</param>
 /// <param name="SendState">任务失败的发送状态；not_sent 仅发送前，sent 或 unknown 仅发送后。</param>
 /// <param name="SentAt">sent 时必须提供实际发送时间，其他状态不能填写。</param>
+/// <param name="FailureDetail">
+/// 可选的失败细因（能力 failure-detail-v1）：required_view_missing、selector_ambiguous、answer_container_missing、conversation_not_empty、
+/// composer_readback_differs、clipboard_unchanged、citation_list_unreadable、citation_list_partial、citation_limit、citation_url_unusable、
+/// citation_url_missing、completion_deadline、platform_declined、other；未知值返回 400 INVALID_FAILURE；未执行迁移 079 时忽略。
+/// </param>
 public sealed record AppFailureRequest(string? NodeId, string? BindingId, string? FailureCode, string? Phase,
-    CollectorReportedTaskRequest? Task = null, string? SendState = null, DateTimeOffset? SentAt = null);
+    CollectorReportedTaskRequest? Task = null, string? SendState = null, DateTimeOffset? SentAt = null, string? FailureDetail = null);
 
 /// <summary>失败上报的处理结果。可空字段总是出现，没有值时为 null。</summary>
 /// <param name="BindingStatus">处理后的绑定状态：active 或 stopped。</param>

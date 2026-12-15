@@ -45,13 +45,16 @@ internal static class PromptMonitoringScale
         // hidden key already in the stored scope is kept (it may be omitted or replayed); a hidden key that is not stored is refused
         // (400 MODEL_DISABLED when one of them belongs to a disabled model, otherwise 400 CHANNEL_DISABLED). The visible keys are
         // validated as before; the stored hidden keys are merged back into the result.
-        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
+        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, ct);
         var hiddenKeys = await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, exclusion, ct);
         var hidden = hiddenKeys.All;
         if (hidden.Count > 0)
         {
             var newly = ModelVisibilityRules.NewlyEnabledHidden(keys, stored, hidden);
-            if (newly.Any(hiddenKeys.ByModel.Contains))
+            var newlyByModel = newly.Where(hiddenKeys.ByModel.Contains).ToArray();
+            if (newlyByModel.Length > 0 && newlyByModel.All(hiddenKeys.ByPlan.Contains))
+                throw new CollectorStoreException(PlanModelRules.NotIncludedCode, "所选 AI 平台中有模型不在当前套餐内（体验版只含国内大模型），不能新加入平台范围。", 400);
+            if (newlyByModel.Length > 0)
                 throw new CollectorStoreException(ModelVisibilityRules.DisabledCode, "所选 AI 平台中有模型已在全系统停用，不能新加入平台范围。", 400);
             if (newly.Count > 0)
                 throw new CollectorStoreException(CollectionChannelRules.DisabledCode, "所选 AI 平台中有采集渠道已在全系统关闭，不能新加入平台范围。", 400);
@@ -110,7 +113,7 @@ internal static class PromptMonitoringScale
     internal static async Task<(IReadOnlySet<string> Required, IReadOnlySet<string> Optional)> FullScopeKeysAsync(
         MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId, bool appOpen, CancellationToken ct)
     {
-        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
+        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, ct);
         var apiTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
         var required = apiTargets.Where(t => !exclusion.IsExcluded(t.Engine, t.Provider, t.Device))
             .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
@@ -164,7 +167,7 @@ internal static class PromptMonitoringScale
         var enabled = Convert.ToInt32(await count.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
         // Match the automatic slot: Android added by 063 cannot block an otherwise valid desktop round while the switch is off.
         // The pre-existing model and domestic API exclusions retain their reserved capacity.
-        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, ct);
+        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, ct);
         var allTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
         var targets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion, t => t.Device);
         var capacityTargets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion.CloroAndroidOnly, t => t.Device);
@@ -261,7 +264,7 @@ internal static class PromptMonitoringScale
     }
 
     /// <summary>
-    /// 目标预估的纯计算：每周检测 = Σ 提问 × 有效单元格（提问平台范围取交集）× 采样数 × 每周轮数；下一轮取品牌时区下一个 09:01
+    /// 目标预估的纯计算：每周检测 = Σ 提问 × 有效单元格（提问平台范围取交集）× 采样数 × 每周轮数；下一轮取品牌时区下一个 12:01
     /// 与（存在 2次/天 单元格时）下一个 00:05 中较近者，只计到期单元格。Shortfall 按下一轮积分计算，只提示，不阻断。
     /// <paramref name="appTargets"/> 为草稿中已启用的 App 目标（租户未开放 App 渠道时没有）：它们不进入任何数字，只影响
     /// MONITORING_TARGETS_REQUIRED——草稿里有 App 单元格、且没有提问或至少一条提问的平台范围与它们有交集（即 App 渠道会采集）时

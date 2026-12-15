@@ -76,6 +76,12 @@ public sealed record PlanLimitsView(int? MaxBrands, int? MaxMembers, int? MaxPro
 /// <param name="GeoAgent">GEO Agent。</param>
 public sealed record PlanFeaturesView(bool DomainAnalysis, bool PromptRecommendation, bool ArticleRecommendation, bool GeoAgent);
 
+/// <summary>套餐展示价格；只用于套餐页展示，开通仍走卡密兑换或管理员指派。</summary>
+/// <param name="MonthlyPrice">月付价格（元）；null 表示未定价（不显示价格），0 表示免费。</param>
+/// <param name="QuarterlyDiscount">季付折扣，0.88 表示 8.8 折；null 表示不提供季付。</param>
+/// <param name="YearlyDiscount">年付折扣，0.78 表示 7.8 折；null 表示不提供年付。</param>
+public sealed record PlanPricingView(decimal? MonthlyPrice, decimal? QuarterlyDiscount, decimal? YearlyDiscount);
+
 /// <summary>套餐目录项。</summary>
 /// <param name="Code">套餐编码（free_trial / starter / basic / standard / pro），固定不可改。</param>
 /// <param name="Name">套餐名称。</param>
@@ -90,9 +96,10 @@ public sealed record PlanFeaturesView(bool DomainAnalysis, bool PromptRecommenda
 /// <param name="Features">功能标记。</param>
 /// <param name="Enabled">是否可被指派 / 生成卡密；停用的套餐仍对已订阅租户生效。</param>
 /// <param name="IsCurrent">是否为当前租户的生效套餐；无租户上下文时为 false。</param>
+/// <param name="Pricing">展示价格（迁移 081）。</param>
 public sealed record SubscriptionPlanView(string Code, string Name, string Tagline, int SortOrder, bool Recommended,
     PlanLimitsView Limits, decimal SignupCredits, decimal MonthlyCredits, int DailyMonitoringLimit, int EngineCount,
-    PlanFeaturesView Features, bool Enabled, bool IsCurrent);
+    PlanFeaturesView Features, bool Enabled, bool IsCurrent, PlanPricingView Pricing);
 
 /// <summary>当前额度周期。</summary>
 /// <param name="Index">周期序号，从 1 开始。</param>
@@ -236,9 +243,10 @@ public sealed record AssignSubscriptionRequest(string PlanCode, int? Months, Dat
 /// <param name="EngineCount">AI 引擎数量（仅展示）。</param>
 /// <param name="Features">功能标记（仅展示）。</param>
 /// <param name="Reason">修改原因（可选），最多 500 字符，写入后台审计记录。</param>
+/// <param name="Pricing">展示价格；提供时整体替换，项为 null 表示未定价 / 不提供该周期。价格 0–1,000,000，折扣大于 0 且不超过 1。</param>
 public sealed record SubscriptionPlanUpdate(string? Name = null, string? Tagline = null, bool? Recommended = null, bool? Enabled = null,
     PlanLimitsView? Limits = null, decimal? SignupCredits = null, decimal? MonthlyCredits = null, int? DailyMonitoringLimit = null,
-    int? EngineCount = null, PlanFeaturesView? Features = null, string? Reason = null);
+    int? EngineCount = null, PlanFeaturesView? Features = null, string? Reason = null, PlanPricingView? Pricing = null);
 
 /// <summary>套餐上限校验失败（409 PLAN_LIMIT_EXCEEDED），携带前端提示升级所需的结构化字段。</summary>
 public sealed class PlanLimitExceededException(string planCode, string planName, PlanLimitKind limit, int limitValue, int currentValue)

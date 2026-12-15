@@ -79,7 +79,7 @@ public sealed partial class AppCycleRunSqlTests
             """, ("@tenant", rig.Tenant.ToString()), ("@site", site.ToString())));
         // One check is still open: the run is running; failed_checks counts failed checks only, never the cancelled ones.
         Assert.Equal("running|7|1|0|1|0", await RunAsync(cs, run));
-        Assert.Equal(Footprint(1, 7), await FootprintAsync(cs, rig.Tenant));
+        Assert.Equal(Footprint(1, 7, 1, 7, 6, 980m), await FootprintAsync(cs, rig.Tenant));
 
         // A second pass has nothing to do: an overdue task is handled once, the leased one is still protected.
         Assert.Equal(0, await rig.App.ExpireOverdueTasksAsync());
@@ -104,8 +104,9 @@ public sealed partial class AppCycleRunSqlTests
             """, ("@run", idle.ToString())));
         Assert.Equal("partial_failed|7|1|0|1|1", await RunAsync(cs, run));
         Assert.Equal(0, await rig.App.ExpireOverdueTasksAsync());
-        // Still no provider task, reservation, credit item or ledger entry; the balance is untouched.
-        Assert.Equal(Footprint(2, 66), await FootprintAsync(cs, rig.Tenant));
+        // Still no provider task. Both cycles were reserved upfront; every cancelled check gave its 10 credits back (one release each);
+        // only the succeeded check of the first cycle still holds its 10.
+        Assert.Equal(Footprint(2, 66, 2, 66, 67, 990m), await FootprintAsync(cs, rig.Tenant));
     });
 
     // design 4.3: the App run status follows its checks; failed_checks counts failed only; completed_at is set when

@@ -2,6 +2,10 @@
 
 > 状态更新（2026-10-25）：024 的本机部署和真实验收已于 2026-10-19/20 完成，历史证据见下文。本次 031 已经用户授权、备份后执行到本机 `jogeoai`，pro 从 5/20 升为 **20/20**，随后执行 032 并重启 5260 API 与完整模式 Worker。停写前后仅 pro 品牌额度变化，其他权益、余额与订阅周期不变；套餐卡片上限与已用分开，隔离 SQL 边界/并发仍未验。原需求见 `.trellis/tasks/10-19-subscription-plans/`，本轮证据见 [20/20 集成验证](../.trellis/tasks/10-25-pro-plan-brand-onboarding/verification.md) 和 [本机部署记录](../.trellis/tasks/10-25-pro-plan-brand-onboarding/local-deployment.md)。
 
+> 状态更新（2026-12-14，邀请奖励）：任意套餐的团队邀请新用户注册成功后，给邀请方团队发放 `free_trial.referral_credits`（082 设为 500）积分，不限次数，只发给新 IP；账本引用 `referral:{inviteeUserId:N}`；依赖 [082](../db/migrations/082_referral_invites.sql)，未在任何业务库执行。规则与接口见 README「邀请注册奖励」。
+
+> 状态更新（2026-12-14）：目录调整为体验版 / 基础版 / 专业版三档并新增展示价格，依赖 [081](../db/migrations/081_plan_catalog_pricing.sql)，见下文「三档目录与展示价格（081）」。本机 `jogeoai` 已于 2026-12-14 15:55 备份后执行 081 并重建 API / Worker，见[本机状态核对](local-state-verification.md)。下文 024 / 031 的数值是 081 之前的目录。
+
 ## 概念
 
 - **每个租户任意时刻有且只有一个生效订阅**：`tenant_subscriptions` 一租户一行，变更原地更新，历史靠 `subscription_events`。
@@ -44,7 +48,7 @@
 
 - 升级不清零剩余可用积分，只立即发放新套餐额度并开启新周期（FR-10）；管理员通过 `POST /admin/tenants/{id}/credits/grants` 入账的额外积分视为本周期额度，周期结束同样清零（FR-7）。
 - 付费套餐已到期但 Worker 尚未降级时，`GET /subscription`、守卫与兑换都按免费体验版处理。
-- 账本引用固定：注册 `registration-{userId:N}`（不变）、开通 `plan-activate:{subscriptionId:N}:{eventId:N}`、周期发放 `plan-period:{subscriptionId:N}:{startedAt:yyyyMMddHHmmssffffff}:{periodIndex}`、清零 `plan-expire:{subscriptionId:N}:{startedAt:yyyyMMddHHmmssffffff}:{periodIndex}`；写入前先查引用是否存在并用 `INSERT IGNORE`，重复执行不重复入账。引用带开通时间 `started_at`，因为每次升级都会把 `period_index` 重置为 1，同一租户第二次开通时的周期引用不能与上一轮相同（否则会被幂等检查跳过而不发放）。
+- 账本引用固定：注册 `registration-{userId:N}`（不变）、邀请奖励 `referral:{inviteeUserId:N}`（082）、开通 `plan-activate:{subscriptionId:N}:{eventId:N}`、周期发放 `plan-period:{subscriptionId:N}:{startedAt:yyyyMMddHHmmssffffff}:{periodIndex}`、清零 `plan-expire:{subscriptionId:N}:{startedAt:yyyyMMddHHmmssffffff}:{periodIndex}`；写入前先查引用是否存在并用 `INSERT IGNORE`，重复执行不重复入账。引用带开通时间 `started_at`，因为每次升级都会把 `period_index` 重置为 1，同一租户第二次开通时的周期引用不能与上一轮相同（否则会被幂等检查跳过而不发放）。
 - 管理员把已到期但尚未被 Worker 降级的付费行指派为 `free_trial` 时，会把 `plan_code` 真正落到 `free_trial` 并清空周期，而不是只清空 `expires_at`。
 - 卡密格式 `JG-XXXX-XXXX-XXXX-XXXX`（32 字符 base32，去除 I / O / 0 / 1，80 bit `RandomNumberGenerator`）；只存 SHA-256 与末 4 位，明文只在批次响应中出现一次；输入大小写、空白、连字符不敏感，`JG` 前缀可省略；日志不记录卡密。
 - 兑换失败限流：进程内滑动窗口，按租户与客户端 IP 各计数，只计 `PLAN_CODE_INVALID / USED / REVOKED / EXPIRED` 失败，默认每小时 10 次（`Subscription:RedeemFailuresPerHour`）。多实例部署时各实例独立计数。
@@ -86,6 +90,23 @@
 2. `DowngradeExpiredAsync`：`expires_at <= now AND plan_code <> 'free_trial'` 的订阅降为免费体验版（`source='expiry'`，清空周期，不动积分），写 `expire_downgrade` 事件。
 
 异常后退避 1 分钟。配置节 `Subscription`：`RolloverInterval`（60 s）、`BatchSize`（100）、`RedeemFailuresPerHour`（10）。
+
+## 三档目录与展示价格（081，2026-12-14 用户确认）
+
+| 编码 | 名称 | 品牌 | 提问 | 积分 | `pricing` |
+| --- | --- | --- | --- | --- | --- |
+| `free_trial` | 体验版 | 1 | 10 | 一次性赠送 500 | `monthlyPrice: 0` |
+| `basic` | 基础版 | 1 | 20 | 每月 6,400（083） | `88`（083）/ `0.88` / `0.78` |
+| `pro` | 专业版 | 3 | 60 | 每月 16,800（083） | `189`（083）/ `0.88` / `0.78` |
+| `starter` / `standard` | 入门版 / 标准版 | 不变 | 不变 | 不变 | 停用（`enabled = false`） |
+
+- `pricing.monthlyPrice` 为 null 表示未定价（前端显示「价格待定」），0 表示免费；`quarterlyDiscount` / `yearlyDiscount` 为 null 表示不提供该周期。价格只用于展示，不参与兑换、卡密时长或积分。
+- `PUT /admin/plans/{code}` 可带 `pricing`（整体替换）；价格 0–1,000,000（两位小数），折扣大于 0 且不超过 1（三位小数），变化写入后台审计（`monthlyPrice` / `quarterlyDiscount` / `yearlyDiscount`）。
+- 停用的套餐不能指派或生成卡密，已订阅租户照常使用到到期；前端只在它是当前套餐时显示。
+- 上限只拦新增与重新启用，存量超额保持原状；执行前用 081 文件末尾的只读查询列出超额租户。
+- 083（纯数据）调整基础版 / 专业版的价格与每月积分；已开通周期保留原 `period_quota`，Worker 结转到下一周期时才按新额度发放。本机 `jogeoai` 已于 2026-12-14 21:04 备份后执行。
+- 模型范围：体验版只能采集国内大模型（无迁移，后端按租户剔除国外大模型，400 `PLAN_MODEL_NOT_INCLUDED`），付费套餐不限。`engine_count` 仍只用于展示。见 README「体验版只能采集国内大模型」。
+- 未做：隔离库 SQL 断言更新。邀请注册奖励另见迁移 082 的任务。
 
 ## 部署顺序与回滚
 

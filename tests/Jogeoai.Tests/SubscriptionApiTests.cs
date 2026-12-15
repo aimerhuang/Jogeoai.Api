@@ -267,7 +267,8 @@ public sealed class SubscriptionApiTests
     private sealed class FakeSubscriptionStore : ISubscriptionStore
     {
         private static readonly SubscriptionPlanView Plan = new("free_trial", "免费体验版", "新注册默认", 0, false,
-            new PlanLimitsView(1, 1, 20, 2), 500, 0, 1, 3, new PlanFeaturesView(true, true, true, false), true, true);
+            new PlanLimitsView(1, 1, 20, 2), 500, 0, 1, 3, new PlanFeaturesView(true, true, true, false), true, true,
+            new PlanPricingView(0, null, null));
         private static readonly PlanUsageView Usage = new(new(0, 1), new(1, 1), new(0, 20), [], 500, 0, 500, 0);
 
         internal List<(string Method, Guid TenantId)> Calls { get; } = [];

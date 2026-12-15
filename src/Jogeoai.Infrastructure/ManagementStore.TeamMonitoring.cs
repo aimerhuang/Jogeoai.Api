@@ -163,8 +163,14 @@ public sealed partial class ManagementStore
             .Select(r => StoredCell(r[0], r[1], r[2], r[3], r[4])).OfType<NormalizedTeamCell>().ToArray();
     }
 
-    // Computed on use: static initializers across the partial files have no guaranteed order.
-    private static NormalizedTeamCell[] BaselineCells => ValidateTeamCells([TeamMonitoringRules.Baseline]);
+    /// <summary>
+    /// 系统基线单元格（<see cref="TeamMonitoringRules.BaselineCells"/>，与首次开启监控的 <see cref="PromptMonitoringDefaults.Targets"/> 同一规则）：
+    /// 按租户目录生成，目录中没有可用的 App 国内平台与 Cloro 行时为空。
+    /// </summary>
+    internal static NormalizedTeamCell[] BaselineCells(IReadOnlyList<CollectionTargetView> catalog)
+        => TeamMonitoringRules.BaselineCells(catalog) is { Count: > 0 } cells
+            ? InCatalogOrder(ValidateTeamCells(cells, enforceMonitoringLimit: false)).ToArray()
+            : [];
 
     private static TeamMonitoringCellView CellView(NormalizedTeamCell cell)
         => new(cell.Provider, cell.Engine, TargetDisplayName(cell.Provider, cell.Engine), cell.Mode, cell.Frequency, CloroDeviceRules.ViewDevice(cell.Provider, cell.Device));
@@ -220,10 +226,14 @@ public sealed partial class ManagementStore
     /// tenants，主品牌是谁在事务内不会变），这里依次读 tenant_monitoring_defaults → sites / site_brand_settings → site_targets，
     /// 不在任何 site_targets 之后再锁 sites，保持 tenants → sites → site_targets 的锁顺序。
     /// <paramref name="appOpen"/> 为 false（租户未开放 App 渠道）时不返回 App 单元格（已保存的与主品牌的都一样）。
+    /// 系统基线按租户目录生成（<see cref="BaselineCells"/>），<paramref name="catalog"/> 只在回退到基线时读取。
     /// </summary>
     private static async Task<TeamDefault> ReadTeamDefaultAsync(MySqlConnection connection,
-        MySqlTransaction? transaction, Guid tenantId, bool locking, bool appOpen, CancellationToken cancellationToken)
+        MySqlTransaction? transaction, Guid tenantId, bool locking, bool appOpen, Func<Task<IReadOnlyList<CollectionTargetView>>> catalog,
+        CancellationToken cancellationToken)
     {
+        async Task<NormalizedTeamCell[]> Baseline()
+            => BaselineCells(await catalog()).Where(c => appOpen || !MonitoringProviders.IsApp(c.Provider)).ToArray();
         var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         var suffix = locking ? " FOR SHARE;" : ";";
         var row = await Row(connection, transaction, "SELECT config_version FROM tenant_monitoring_defaults WHERE tenant_id = UUID_TO_BIN(@tenant)" + suffix,
@@ -237,7 +247,7 @@ public sealed partial class ManagementStore
                 .Where(c => appOpen || !MonitoringProviders.IsApp(c.Provider));
             var ordered = InCatalogOrder(cells).ToArray();
             // A saved configuration always has at least one cell; an emptied row set falls back to the baseline (still "saved").
-            return new(uint.Parse(row[0]), TeamMonitoringDefaultSource.Saved, ordered.Length == 0 ? BaselineCells : ordered);
+            return new(uint.Parse(row[0]), TeamMonitoringDefaultSource.Saved, ordered.Length == 0 ? await Baseline() : ordered);
         }
         // Never saved: the main brand's enabled cells. Same brand scope and order as GET /team/summary and the brand list below.
         var main = await Row(connection, transaction, """
@@ -246,13 +256,13 @@ public sealed partial class ManagementStore
             WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.status = 'active'
             ORDER BY s.created_at, s.id LIMIT 1
             """ + suffix, cancellationToken, ("@tenant", tenantId.ToString()));
-        if (main is null) return new(0, TeamMonitoringDefaultSource.Baseline, BaselineCells);
+        if (main is null) return new(0, TeamMonitoringDefaultSource.Baseline, await Baseline());
         var mainCells = MainBrandCells((await Rows(connection, transaction,
                 $"SELECT provider, engine, answer_mode, frequency, {(deviceSchema ? "device" : "NULL")} FROM site_targets WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND enabled = TRUE"
                 + suffix, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", main[0])))
             .Select(r => (r[0], r[1], (string?)r[2], r[3], (string?)r[4])), appOpen);
         return mainCells.Length == 0
-            ? new(0, TeamMonitoringDefaultSource.Baseline, BaselineCells)
+            ? new(0, TeamMonitoringDefaultSource.Baseline, await Baseline())
             : new(0, TeamMonitoringDefaultSource.MainBrand, mainCells, Guid.Parse(main[0]), main[1]);
     }
 
@@ -325,10 +335,12 @@ public sealed partial class ManagementStore
         await connection.OpenAsync(cancellationToken);
         await TeamMonitoringSchema.RequireAsync(connection, null, cancellationToken);
         var appOpen = AppOpen(tenantId);
-        var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, appOpen, cancellationToken);
         // 057 / 060: cells of a model disabled system-wide or of a closed channel are hidden (the stored rows are kept and merged
         // back on save).
-        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        var exclusion = await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, cancellationToken);
+        // The baseline is generated from the same tenant catalog as the first monitoring start (MaterializeTeamDefaultAsync).
+        var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, appOpen,
+            () => TargetCatalogAsync(exclusion, cancellationToken, tenantId), cancellationToken);
         // Same brand scope as GET /team/summary: active brands of the tenant ordered by creation.
         var brands = await Rows(connection, null, """
             SELECT BIN_TO_UUID(s.id), s.display_name, b.monitoring_follows_default, b.target_config_version
@@ -374,7 +386,7 @@ public sealed partial class ManagementStore
         // 057 / 060: cells of a model disabled system-wide or of a closed channel are never written from a request: a stored one is
         // kept as it is (merged back below), a new one is refused with 400 MODEL_DISABLED / CHANNEL_DISABLED inside the
         // transaction. Only the visible cells are checked here.
-        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var exclusion = await CurrentExclusionAsync(tenantId, cancellationToken);
         var cells = requested.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         EnsureInCatalog(cells, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, cells, catalog, cancellationToken) : null);
@@ -472,7 +484,7 @@ public sealed partial class ManagementStore
         if (request is null) throw Error("CONFIG_VERSION_REQUIRED", "缺少 expectedVersion。", 400);
         var appOpen = AppOpen(tenantId);
         // 057 / 060: hidden cells of the default are skipped for this brand (its own rows of those models / channels are kept as stored).
-        var exclusion = await CurrentExclusionAsync(cancellationToken);
+        var exclusion = await CurrentExclusionAsync(tenantId, cancellationToken);
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         await using (var connection = database.CreateConnection())
         {
@@ -488,7 +500,12 @@ public sealed partial class ManagementStore
             // The effective default (saved ?? main brand ?? baseline) is what the team view shows. Its main-brand read locks the
             // brand rows (sites) and then the main brand's site_targets, before this brand's site_targets are locked for the write:
             // tenants → sites → site_targets. The main brand may be this brand itself.
-            var cells = (await ReadTeamDefaultAsync(connection, transaction, tenantId, true, appOpen, cancellationToken)).Cells;
+            var cells = (await ReadTeamDefaultAsync(connection, transaction, tenantId, true, appOpen, () => Task.FromResult(catalog),
+                cancellationToken)).Cells;
+            // Only the baseline can be empty (no available App platform or Cloro model in the catalog): following it would
+            // remove every monitoring target of the brand.
+            if (cells.Length == 0)
+                throw Error("MONITORING_PROVIDER_UNAVAILABLE", "监控服务尚未配置或不可用，请联系管理员。", 503);
             if (!migrated && cells.Any(c => c.StoredMode is not null || c.Frequency != MonitoringFrequency.Daily))
                 throw AnswerModeSchema.Missing();
             await ApplyTeamCellsAsync(connection, transaction, tenantId, siteId, site, cells, catalog, migrated, appOpen, exclusion,
@@ -536,20 +553,21 @@ public sealed partial class ManagementStore
             WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.id = UUID_TO_BIN(@site);
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
         if (brand is null || brand[0] != "active" || !Bool(brand[1])) return null;
-        var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, AppOpen(tenantId), cancellationToken);
-        // A team that never saved a default and whose main brand has no enabled monitoring cell keeps the historical baseline
-        // path (single ChatGPT target) in the caller. A saved default or the main brand's cells are materialized.
-        if (teamDefault.Source == TeamMonitoringDefaultSource.Baseline) return null;
         // 057 / 060: hidden cells are not handed to the brand (the caller writes through the public save path).
-        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        var exclusion = await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, cancellationToken);
+        IReadOnlyList<CollectionTargetView>? catalog = null;
+        async Task<IReadOnlyList<CollectionTargetView>> Catalog() => catalog ??= await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
+        // Saved default ?? main brand ?? baseline. The baseline (every available App platform and Cloro model of the tenant
+        // catalog) is materialized like the other two, so the first start writes exactly what the team view shows; an empty
+        // baseline is left to the caller (PromptMonitoringDefaults.Targets refuses it with 503).
+        var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, AppOpen(tenantId), Catalog, cancellationToken);
         var cells = teamDefault.Cells.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var existing = await ExistingTargetsAsync(connection, null, tenantId, siteId, false, cancellationToken);
         if (existing.Any(r => r.Enabled)) return null;
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
-        var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
-        return MaterializeCells(cells, existing, brand[2], catalog, enabledApps,
-            await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, cells, catalog, cancellationToken));
+        return MaterializeCells(cells, existing, brand[2], await Catalog(), enabledApps,
+            await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, cells, await Catalog(), cancellationToken));
     }
 
     /// <inheritdoc />
@@ -558,7 +576,7 @@ public sealed partial class ManagementStore
     {
         var appOpen = AppOpen(tenantId);
         // 057 / 060: the estimate never counts a model disabled system-wide or a closed channel (its cells are ignored, not refused).
-        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, cancellationToken);
+        var exclusion = await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, cancellationToken);
         var normalized = InCatalogOrder(ValidateTeamCells(cells, enforceMonitoringLimit: false))
             .Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);

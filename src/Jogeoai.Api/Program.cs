@@ -11,20 +11,34 @@ builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
 builder.Services.AddSingleton<IVisibilityRunQueryStore, VisibilityRunQueryStore>();
 // App 渠道的开放范围：Collector:AppTenantIds 的形态与解析同 Collector:ChinaTenantIds，但为空或缺失表示不对任何租户开放。
 // AppChannel:MaxLeaseTotalSeconds：一次 App 租约从领取起最多续到多少秒（900–86400，默认 1800）；取值无效时在这里启动失败。
+// AppChannel:OpenToAllTenants：App 渠道对全部租户开放（默认 false，与 Worker 必须同值；关闭时回到名单模式）；非布尔值在这里启动失败。
+var appOpenToAllTenants = AppChannelOptions.ParseOpenToAllTenants(builder.Configuration[AppChannelOptions.OpenToAllTenantsKey]);
 var appMaxLeaseTotalSeconds = AppChannelOptions.ParseMaxLeaseTotalSeconds(builder.Configuration[AppChannelOptions.MaxLeaseTotalSecondsKey]);
 var appAutoApproveBindings = AppChannelOptions.ParseAutoApproveBindings(builder.Configuration[AppChannelOptions.AutoApproveBindingsKey]);
 var appTerminalStaleSeconds = AppChannelOptions.ParseTerminalStaleSeconds(builder.Configuration[AppChannelOptions.TerminalStaleSecondsKey]);
+// AppChannel:CandidateWait（候选等待与终端轻心跳）与 AppChannel:RetryPolicy（失败重试预算）：默认全部关闭；取值无效时在这里启动失败。
+var (appCandidateWait, appRetryPolicy) = AppChannelOptions.ParseDispatchSections(
+    key => builder.Configuration[$"{AppCandidateWaitOptions.SectionName}:{key}"], key => builder.Configuration[$"{AppRetryPolicyOptions.SectionName}:{key}"]);
 builder.Services.Configure<AppChannelOptions>(options =>
 {
     options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? [];
+    options.OpenToAllTenants = appOpenToAllTenants;
     options.MaxLeaseTotalSeconds = appMaxLeaseTotalSeconds;
     options.AutoApproveBindings = appAutoApproveBindings;
     options.TerminalStaleSeconds = appTerminalStaleSeconds;
+    options.CandidateWait = appCandidateWait;
+    options.RetryPolicy = appRetryPolicy;
 });
+// 候选等待（POST internal/collector/app/tasks/wait，迁移 079 之后的等待模式）：进程内登记表同时是派单信号，结果、失败、绑定上报、
+// 运营恢复与免费体检建单提交后通知探测提前一轮。探测是只在 API 注册的后台服务：没有等待者时不查库，有等待者时每实例按固定节奏一次聚合查询。
+builder.Services.AddSingleton<AppCandidateWaitRegistry>();
+builder.Services.AddSingleton<IAppDispatchSignal>(sp => sp.GetRequiredService<AppCandidateWaitRegistry>());
+builder.Services.AddSingleton<IAppCandidateQuery, AppCandidateQuery>();
+builder.Services.AddHostedService<AppCandidateProbe>();
 builder.Services.AddOptions<FreeCheckOptions>().Bind(builder.Configuration.GetSection("FreeCheck"))
     .Validate(options => options.IsValid(), "FreeCheck 配额、时效或时区配置无效。")
     .Validate<IOptions<AppChannelOptions>>((options, appChannel) => !options.Enabled || appChannel.Value.IsOpen(FreeCheckDefinition.TenantId),
-        "启用 FreeCheck 时必须将体检内部租户加入 Collector:AppTenantIds。")
+        "启用 FreeCheck 时必须将体检内部租户加入 Collector:AppTenantIds（或开启 AppChannel:OpenToAllTenants）。")
     .ValidateOnStart();
 builder.Services.AddSingleton<IFreeCheckStore, FreeCheckStore>();
 builder.Services.AddSingleton<IFreeCheckReportService, FreeCheckReportService>();
@@ -69,6 +83,11 @@ builder.Services.AddSingleton<IPromptMonitoringService, PromptMonitoringService>
 builder.Services.AddSingleton<ICollectionCoverageService>(sp => new CollectionCoverageService(sp.GetRequiredService<MySqlDatabase>(),
     sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetRequiredService<IPromptMonitoringService>(),
     sp.GetService<ILogger<CollectionCoverageService>>()));
+// 后台「模型配置」的「补采今日」（POST /api/v1/admin/model-visibility/{engine}/backfill-today）：复用上面的补采核心，只补该模型的组合；
+// App 补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
+builder.Services.AddSingleton<IModelBackfillTodayService>(sp => new ModelBackfillTodayService(sp.GetRequiredService<MySqlDatabase>(),
+    sp.GetRequiredService<IPromptMonitoringService>(), sp.GetRequiredService<AdminAuditWriter>(),
+    sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetService<ILogger<ModelBackfillTodayService>>()));
 builder.Services.AddSingleton<IAnalysisStore, AnalysisStore>();
 builder.Services.AddSingleton<IAnalyticsQueryStore, AnalyticsQueryStore>();
 // 口碑补录任务与情感事实（迁移 038）；缺表时口碑接口返回 503 REPUTATION_SCHEMA_NOT_MIGRATED，其余接口不受影响。
@@ -93,6 +112,7 @@ builder.Services.TryAddSingleton(TimeProvider.System);
 builder.Services.AddSingleton<IMcpTokenStore, McpTokenStore>();
 builder.Services.Configure<SubscriptionOptions>(builder.Configuration.GetSection("Subscription"));
 builder.Services.AddSingleton<ISubscriptionStore, SubscriptionStore>();
+builder.Services.AddSingleton<IReferralStore, ReferralStore>();
 builder.Services.Configure<RegistrationEmailOptions>(builder.Configuration.GetSection("Email"));
 // 注册验证邮件与密码重置邮件共用一个 SMTP 发送器实例（配置节 Email）。
 builder.Services.AddSingleton<RegistrationEmailSender>();
@@ -103,8 +123,32 @@ builder.Services.AddSingleton<IPasswordResetEmailSender>(sp => sp.GetRequiredSer
 builder.Services.AddOptions<PasswordResetOptions>().Bind(builder.Configuration.GetSection(PasswordResetOptions.SectionName));
 builder.Services.AddSingleton<IAdminUserStore, AdminUserStore>();
 builder.Services.AddSingleton<IPasswordResetStore, PasswordResetStore>();
+// 自助找回密码与修改密码（迁移 084）：POST /api/v1/auth/password-reset/request 只做与账号无关的检查后入进程内队列（容量 256）并返回 202，
+// 查用户、60 秒间隔 / 每天 5 封与发信由后台服务完成（只在 API 注册，Worker 不注册）；POST /api/v1/auth/password/change 的当前密码错误计数
+// 存在 auth_login_throttle（scope = pwd_change），参数见 Auth:PasswordChange。未执行 084 时两个接口返回 503 PASSWORD_SELF_SERVICE_SCHEMA_NOT_MIGRATED。
+builder.Services.AddSingleton<IPasswordSelfServiceSchema, PasswordSelfServiceSchema>();
+builder.Services.AddSingleton<PasswordResetSelfRequestQueue>();
+builder.Services.AddHostedService<PasswordResetSelfRequestService>();
+builder.Services.AddOptions<PasswordChangeThrottleOptions>().Bind(builder.Configuration.GetSection(PasswordChangeThrottleOptions.SectionName))
+    .Validate(options => options.IsValid(),
+        "Auth:PasswordChange requires FailureThreshold 1–30, BaseBackoff >= 1 minute, MaxBackoff >= BaseBackoff and MaxBackoff >= 15 minutes.")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IAccountPasswordStore, AccountPasswordStore>();
+// 谷歌账号登录（迁移 085）：匿名 GET /api/v1/auth/providers、google/start、google/callback，已登录用户 POST / DELETE google/link，
+// 后台 /api/v1/admin/auth-providers/google。生效配置 = 后台保存的值逐项覆盖 Auth:Google:*（ClientId / ClientSecret 只放 User Secrets
+// 或环境变量），进程内缓存 30 秒。启动时只校验配置格式（Authority、RedirectUri），不访问谷歌；第一次登录时才拉发现文档与 JWKS（缓存 24 小时）。
+// 未执行 085 时：发起登录回到 /login?authError=GOOGLE_LOGIN_UNAVAILABLE，绑定 / 解绑 / 后台接口 503，开关状态取配置文件。Worker 不受影响。
+builder.Services.AddOptions<GoogleLoginOptions>().Bind(builder.Configuration.GetSection(GoogleLoginOptions.SectionName))
+    .Validate(options => options.IsValid(),
+        "Auth:Google 配置无效：Authority 必须是绝对 https 地址；RedirectUri 为空或是路径为 /api/v1/auth/google/callback、不带查询和片段的绝对地址（非本机必须 https）。")
+    .ValidateOnStart();
+builder.Services.AddSingleton<IGoogleLoginSettingsStore, GoogleLoginSettingsStore>();
+builder.Services.AddSingleton<IExternalIdentityEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
+builder.Services.AddSingleton<IExternalLoginStore, ExternalLoginStore>();
+builder.Services.AddSingleton<IGoogleOidcClient, GoogleOidcClient>();
+builder.Services.AddHttpClient(GoogleOidcClient.ClientName, client => client.Timeout = GoogleOidcClient.TokenTimeout);
 // 后台租户管理（/api/v1/admin/tenants）与全局品牌目录（/api/v1/admin/sites），仅系统管理员；没有新增迁移。冻结 / 恢复只改 tenants.status，
-// 写操作在同一事务内写后台审计（迁移 072，未迁移时照常执行并记警告）。App 开放名单取本进程的 Collector:AppTenantIds。
+// 写操作在同一事务内写后台审计（迁移 072，未迁移时照常执行并记警告）。App 开放范围取本进程的 Collector:AppTenantIds 与 AppChannel:OpenToAllTenants。
 builder.Services.AddSingleton<IAdminTenantStore, AdminTenantStore>();
 builder.Services.AddSingleton<IAdminSiteDirectoryStore, AdminSiteDirectoryStore>();
 // 系统管理员的跨租户只读视角（/api/v1/admin/view-sessions，迁移 077）：视图会话的创建、续期与结束，同事务写审计（072）。只在 API 注册，
@@ -134,6 +178,9 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy("registration-email", context => PerClientIp(context, 20, TimeSpan.FromHours(1)));
     options.AddPolicy("registration", context => PerClientIp(context, 30, TimeSpan.FromMinutes(10)));
     options.AddPolicy("password-reset-confirm", context => PerClientIp(context, 20, TimeSpan.FromMinutes(10)));
+    options.AddPolicy("password-reset-request", context => PerClientIp(context, 10, TimeSpan.FromMinutes(10)));
+    // 谷歌登录的发起与回调共用：按客户端 IP 每 10 分钟 30 次。
+    options.AddPolicy(ExternalAuthController.RateLimitPolicy, context => PerClientIp(context, 30, TimeSpan.FromMinutes(10)));
     options.AddPolicy(BrandRecognitionRateLimit.Policy, BrandRecognitionRateLimit.Partition);
     options.AddPolicy(PromptSuggestionsRateLimit.Policy, PromptSuggestionsRateLimit.Partition);
     options.AddMcpTokenPolicy();

@@ -89,7 +89,7 @@ internal static class AppMonitoringEstimate
     /// (<see cref="AppCapacityRules.ForBrand"/>, fed with the weekly demand of <see cref="WeeklyDemand"/>) only fills
     /// <c>platforms</c> (expectedUncollected) and <c>firstResultAt</c>;</item>
     /// <item>the top-level weekly figures are the sum of both; next slot, shortfall and blockers stay the API figures;</item>
-    /// <item><c>firstResultAt</c> is the earliest next due App slot (09:11, or 21:11 for twice_daily, in <paramref name="zone"/>)
+    /// <item><c>firstResultAt</c> is the earliest next due App slot (12:01, or 21:11 for twice_daily, in <paramref name="zone"/>)
     /// of a cell that gets at least one check, now for an instant cell, null when no cell does.</item>
     /// </list>
     /// Without App cells the API estimate is returned as it is.

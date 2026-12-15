@@ -237,8 +237,8 @@ public sealed record TagView(Guid TagId, string Name, string Status, uint Versio
 /// <param name="Frequency">每日监控采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。
 /// 取值无效返回 400 FREQUENCY_INVALID；迁移 055 未部署时，every_three_days（3天1次），以及 App 目标 weekly 以外的频率（含省略时的 daily）
 /// 返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
-/// App 目标（provider=app_collector）同样接受这五种频率，省略同样为 daily；App 周期随频率变化：twice_daily 为半天（本地 09:11 与 21:11），
-/// daily / every_other_day / every_three_days / weekly 分别为 1 / 2 / 3 / 7 天（本地 09:11）。
+/// App 目标（provider=app_collector）同样接受这五种频率，省略同样为 daily；App 周期随频率变化：twice_daily 为半天（本地 12:01 与 21:11），
+/// daily / every_other_day / every_three_days / weekly 分别为 1 / 2 / 3 / 7 天（本地 12:01）。
 /// App 目标的 captureMode 必须为 app，国家 / 语言必须为 CN / zh-CN。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record SiteTargetWrite(string Provider, string Engine, string CaptureMode = "scraped",

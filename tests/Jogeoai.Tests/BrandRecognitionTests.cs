@@ -173,6 +173,141 @@ public sealed class BrandRecognitionTests
     }
 
     [Fact]
+    public async Task ConnectionFailureRetriesOtherWwwFormAndReportsItsReason()
+    {
+        // 2026-12-15 clearofchina.com：裸域名 TLS 失败，www 对读取器返回 403；页面读不到时提示具体原因，再用搜索资料识别。
+        var fixture = new ServiceFixture { Found = new("巨鼎医疗是医学影像服务商。", [], null) };
+        fixture.HostFailures["clearofchina.com"] = ("SOURCE_UNREADABLE", "网页暂时无法读取。");
+        fixture.HostFailures["www.clearofchina.com"] = ("SOURCE_BLOCKED", "网页拒绝了读取请求。");
+        var result = await fixture.Service.RecognizeAsync(new(Url: "https://clearofchina.com", Name: "巨鼎医疗"));
+        Assert.Equal(["https://clearofchina.com/", "https://www.clearofchina.com/"], fixture.ReadUrls);
+        Assert.Contains("资料网页未能读取（网页拒绝了读取请求），已使用其他资料识别。", result.Warnings);
+        Assert.DoesNotContain("SOURCE_", string.Join('\n', result.Warnings));
+        Assert.DoesNotContain("【网页正文】", fixture.Source);
+
+        fixture = new ServiceFixture();
+        fixture.HostFailures["www.ulinktek.test"] = ("SOURCE_TIMEOUT", "网页读取超时。");
+        result = await fixture.Service.RecognizeAsync(new(Url: "https://www.ulinktek.test/about"));
+        Assert.Equal(["https://www.ulinktek.test/about", "https://ulinktek.test/about"], fixture.ReadUrls);
+        Assert.Equal("【网页正文】\n" + Source, fixture.Source);
+        Assert.DoesNotContain(result.Warnings, warning => warning.StartsWith("资料网页未能读取", StringComparison.Ordinal));
+
+        fixture = new ServiceFixture { Found = new("优联研发工业检测设备。", [], null) };
+        fixture.HostFailures["ulinktek.test"] = ("SOURCE_DNS_FAILED", "");
+        fixture.HostFailures["www.ulinktek.test"] = ("SOURCE_DNS_FAILED", "");
+        result = await fixture.Service.RecognizeAsync(new(Url: "https://ulinktek.test/", Name: "优联"));
+        Assert.Equal(2, fixture.ReaderCalls);
+        Assert.Contains("资料网页未能读取，已使用其他资料识别。", result.Warnings);
+    }
+
+    [Theory]
+    [InlineData("SOURCE_BLOCKED")]
+    [InlineData("SOURCE_PRIVATE_HOST")]
+    [InlineData("SOURCE_LOGIN_REQUIRED")]
+    [InlineData("SOURCE_UNSUPPORTED_TYPE")]
+    [InlineData("INVALID_SOURCE_URL")]
+    public async Task RefusedOrUnsafeSourcesAreNotRetriedOnAnotherHost(string code)
+    {
+        var fixture = new ServiceFixture { Found = new("优联研发工业检测设备。", [], null) };
+        fixture.HostFailures["ulinktek.test"] = (code, "网页拒绝了读取请求。");
+        await fixture.Service.RecognizeAsync(new(Url: "https://ulinktek.test/", Name: "优联"));
+        Assert.Equal(["https://ulinktek.test/"], fixture.ReadUrls);
+    }
+
+    [Theory]
+    [InlineData("https://www.ulinktek.test/a?b=1", "https://ulinktek.test/a?b=1")]
+    [InlineData("https://ulinktek.test/", "https://www.ulinktek.test/")]
+    [InlineData("http://shop.ulinktek.test/x", "http://www.shop.ulinktek.test/x")]
+    [InlineData("https://www.test/", null)]
+    [InlineData("https://localhost/", null)]
+    [InlineData("https://203.0.113.7/", null)]
+    [InlineData("not a url", null)]
+    public void AlternateHostTogglesOneLeadingWww(string url, string? expected)
+        => Assert.Equal(expected, BrandRecognitionService.AlternateHostUrl(url));
+
+    [Fact]
+    public void CompletedSearchWithoutCitationsIsUsedWithWarningAndCitationLinksAreStripped()
+    {
+        // 2026-12-15 真实重放：官网填裸域名时网关执行了 web_search_call，但最终文本没有附 url_citation。
+        static string Reply(string status, string text, object[] annotations) => JsonSerializer.Serialize(new
+        {
+            output = new object[]
+            {
+                new { type = "web_search_call", status },
+                new { type = "message", content = new[] { new { type = "output_text", text, annotations } } },
+            },
+        });
+        var result = LunaBrandSearchProvider.Parse(Reply("completed", "巨鼎医疗定位为医学影像服务商。官网：clearofchina.com", []));
+        Assert.Equal("巨鼎医疗定位为医学影像服务商。官网：clearofchina.com", result.Summary);
+        Assert.Empty(result.Sources);
+        Assert.Equal("联网搜索结果没有附来源链接，请核对识别结果。", result.Warning);
+        foreach (var status in new[] { "failed", "in_progress", "searching" })
+            Assert.Null(LunaBrandSearchProvider.Parse(Reply(status, "未经搜索的回答", [])).Summary);
+
+        result = LunaBrandSearchProvider.Parse(Reply("completed",
+            "运营主体为深圳市巨鼎医疗股份有限公司。官网：www.clearofchina.com ([clearofchina.com](https://www.clearofchina.com/?utm_source=openai))",
+            [new { type = "url_citation", url = "https://www.clearofchina.com/?utm_source=openai", title = "clearofchina.com" }]));
+        Assert.Equal("运营主体为深圳市巨鼎医疗股份有限公司。官网：www.clearofchina.com", result.Summary);
+        Assert.Null(result.Warning);
+        Assert.Equal([new BrandRecognitionSource("clearofchina.com", "https://www.clearofchina.com/")], result.Sources);
+        Assert.Equal("见官网与目录", LunaBrandSearchProvider.StripCitationLinks("见[官网](https://a.test/x)与目录 ([b.test](http://b.test/))"));
+        Assert.Equal("[非链接](ftp://a.test) 与 [空]", LunaBrandSearchProvider.StripCitationLinks("[非链接](ftp://a.test) 与 [空]"));
+    }
+
+    [Fact]
+    public void EvidenceToleratesOnlyWhitespaceDifferences()
+    {
+        const string source = "【联网搜索摘要】\n巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商，\n同时研发、生产医用胶片。";
+        string Output(string evidence) => JsonSerializer.Serialize(new
+        {
+            name = (object?)null, primaryDomain = (object?)null, aliases = Array.Empty<object>(),
+            description = new { value = "巨鼎医疗是医学影像服务商。", evidence },
+        });
+        Assert.Equal("巨鼎医疗是医学影像服务商。", LunaBrandRecognitionProvider.Normalize(
+            Output("巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商， 同时研发、生产医用胶片。"), source).Description);
+        Assert.Null(LunaBrandRecognitionProvider.Normalize(
+            Output("巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商，同时研发、生产医用干式胶片。"), source).Description);
+        Assert.Equal("a b c", LunaBrandRecognitionProvider.CollapseWhitespace("  a \n\t b   c \r\n"));
+    }
+
+    [Fact]
+    public void EvidenceMayBeSeveralExactFragmentsComparedAfterNfkc()
+    {
+        var source = LunaBrandRecognitionProvider.Comparable(
+            "巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商，同时研发、生产医用胶片。其客户包括医院。运营主体为深圳市巨鼎医疗股份有限公司。");
+        Assert.True(LunaBrandRecognitionProvider.QuoteInSource("巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商…运营主体为深圳市巨鼎医疗股份有限公司。", source));
+        Assert.True(LunaBrandRecognitionProvider.QuoteInSource("同时研发、生产医用胶片。\n运营主体为深圳市巨鼎医疗股份有限公司", source));
+        Assert.True(LunaBrandRecognitionProvider.QuoteInSource("巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商,同时研发", source));
+        Assert.False(LunaBrandRecognitionProvider.QuoteInSource("巨鼎医疗…医院", source));
+        Assert.False(LunaBrandRecognitionProvider.QuoteInSource("巨鼎医疗定位为医学影像服务商…运营主体为深圳市巨鼎医疗股份有限公司", source));
+        Assert.False(LunaBrandRecognitionProvider.QuoteInSource("…", source));
+    }
+
+    [Fact]
+    public async Task MissingDescriptionFallsBackToUsableSearchSummary()
+    {
+        // 2026-12-15 16:1x 真实页面：搜索带 1 条引用，但模型的介绍摘录核对不上被留空。
+        const string summary = "巨鼎医疗定位为医学影像和智慧医疗综合解决方案服务商，同时研发、生产医用胶片。主要产品包括医用干式胶片及配套打印终端、智能云影像、医院智慧服务和智慧医保。运营主体为深圳市巨鼎医疗股份有限公司。官网：www.clearofchina.com";
+        var missing = new BrandRecognitionView("巨鼎医疗", null, null, [],
+            ["部分建议缺少可核对的资料依据，已留空，请手动补充。", BrandRecognitionService.NoDescriptionWarning], "openai-compatible", "gpt-6-luna", []);
+        var fixture = new ServiceFixture { Found = new(summary, [new("巨鼎医疗", "https://www.clearofchina.com/")], null), Recognized = missing };
+        var result = await fixture.Service.RecognizeAsync(new(Name: "巨鼎医疗"));
+        Assert.Equal(summary[..summary.IndexOf("官网：", StringComparison.Ordinal)], result.Description);
+        Assert.Contains(BrandRecognitionService.SummaryDescriptionWarning, result.Warnings);
+        Assert.DoesNotContain(BrandRecognitionService.NoDescriptionWarning, result.Warnings);
+
+        fixture = new ServiceFixture { Found = new("搜索结果中未找到可靠的巨鼎医疗公司资料，无法确认其主营业务与运营主体，请人工补充品牌介绍与官网信息，以免误用同名公司的资料。", [], null), Recognized = missing };
+        result = await fixture.Service.RecognizeAsync(new(Name: "巨鼎医疗"));
+        Assert.Null(result.Description);
+        Assert.Contains(BrandRecognitionService.NoDescriptionWarning, result.Warnings);
+
+        fixture = new ServiceFixture { Found = new(summary, [], null), Recognized = missing with { Description = "模型介绍" } };
+        Assert.Equal("模型介绍", (await fixture.Service.RecognizeAsync(new(Name: "巨鼎医疗"))).Description);
+        Assert.Null(BrandRecognitionService.SummaryAsDescription("巨鼎医疗是医疗品牌。官网：clearofchina.com"));
+        Assert.Equal(2000, BrandRecognitionService.SummaryAsDescription(new string('甲', 2500))!.Length);
+    }
+
+    [Fact]
     public async Task NameOnlySearchesDescriptionOnlyDoesNotAndSearchFailureKeepsDescription()
     {
         var fixture = new ServiceFixture { Found = new("柯丽尔是医学影像品牌。", [new("来源", "https://a.test/")], null) };
@@ -383,6 +518,7 @@ public sealed class BrandRecognitionTests
         public BrandSearchQuery? Query { get; private set; }
         public BrandSearchResult Found { get; set; } = new(null, [], "联网搜索没有找到可引用的品牌资料。");
         public bool Searching { get; set; }
+        public BrandRecognitionView? Recognized { get; set; }
         public ServiceFixture()
         {
             var settings = DispatchProxy.Create<IResearchStore, TeamApiDocumentationTests.HandlerProxy>();
@@ -395,16 +531,22 @@ public sealed class BrandRecognitionTests
             };
             Service = new(settings, this, this, this);
         }
+        /// <summary>按主机指定读取失败（错误码、读取器提示）；未列出的主机按 <see cref="ReaderError"/> 处理。</summary>
+        public Dictionary<string, (string Code, string Message)> HostFailures { get; } = new(StringComparer.Ordinal);
+        public List<string> ReadUrls { get; } = [];
         public Task<ArticleSourceReadResult> ReadAsync(string url, CancellationToken cancellationToken = default)
         {
-            ReaderCalls++; Url = url;
+            ReaderCalls++; Url = url; ReadUrls.Add(url);
+            if (HostFailures.TryGetValue(new Uri(url).Host, out var failure))
+                return Task.FromResult(new ArticleSourceReadResult(url, url, "hash", failure.Code == "SOURCE_BLOCKED" ? "blocked" : "unreadable",
+                    null, null, null, [], failure.Code, failure.Message));
             return Task.FromResult(new ArticleSourceReadResult(url, url, "hash", ReaderError is null ? "ready" : "unreadable", null,
                 ReaderError is null ? Body : null, null, [], ReaderError, null));
         }
         public Task<BrandRecognitionView> RecognizeAsync(string sourceText, bool truncated, ResearchProviderConfiguration configuration, CancellationToken cancellationToken = default)
         {
             Source = sourceText; Truncated = truncated;
-            return Task.FromResult(new BrandRecognitionView("优联", "介绍", null, [], ["资料不足"], "openai-compatible", "gpt-6-luna", []));
+            return Task.FromResult(Recognized ?? new BrandRecognitionView("优联", "介绍", null, [], ["资料不足"], "openai-compatible", "gpt-6-luna", []));
         }
         public async Task<BrandSearchResult> SearchAsync(BrandSearchQuery query, ResearchProviderConfiguration configuration, CancellationToken cancellationToken = default)
         {

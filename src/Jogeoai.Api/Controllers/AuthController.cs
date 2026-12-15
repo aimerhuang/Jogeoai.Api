@@ -122,17 +122,56 @@ public sealed class AuthController(IIdentityStore identityStore, IHostEnvironmen
         return NoContent();
     });
 
-    /// <summary>读取当前会话用户及其有效租户成员关系。</summary>
+    /// <summary>
+    /// 读取当前会话用户及其有效租户成员关系，以及是否设置了密码（hasPassword）和谷歌账号绑定状态（google，邮箱脱敏；迁移 085 未执行时为未绑定）。
+    /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("me"), ProducesResponseType<AuthUserView>(200), ProducesResponseType(401)]
     [AdminViewReadable(AdminViewArea.Account)]
-    public IActionResult Me(CancellationToken cancellationToken)
+    public async Task<IActionResult> Me(CancellationToken cancellationToken)
     {
-        _ = cancellationToken;
         var context = SessionAuthenticationMiddleware.GetContext(HttpContext);
-        return context is null
-            ? Unauthorized(new { error = new { code = "AUTHENTICATION_REQUIRED", message = "请先登录。" } })
-            : Ok(context.User);
+        if (context is null) return Unauthorized(new { error = new { code = "AUTHENTICATION_REQUIRED", message = "请先登录。" } });
+        // The Google link is read here, not on every session validation (one round trip per request, spec authorization §11).
+        // Hosts that do not register the external login store (tests) answer "not linked".
+        var external = HttpContext.RequestServices.GetService<IExternalLoginStore>();
+        var google = external is null ? GoogleLinkView.NotLinked : await external.GetLinkAsync(context.User.UserId, cancellationToken);
+        return Ok(context.User with { Google = google });
+    }
+
+    /// <summary>
+    /// 已登录用户修改自己的密码（Cookie 或 Bearer 会话均可）。成功返回 204：当前会话继续有效（不重新签发、不改 Cookie），
+    /// 该用户的其他会话全部吊销，未使用的重置链接全部作废，并向注册邮箱发送「密码已修改」通知（发送失败不影响结果）。
+    /// 当前密码连续输错 5 次后锁定 5、10、20、40、60 分钟（上限 60 分钟），锁定期内返回 429 且不校验密码。
+    /// 租户被冻结时仍可调用；系统管理员的跨租户只读视角下被拒绝。依赖迁移 084。
+    /// </summary>
+    /// <param name="request">当前密码与新密码。</param>
+    /// <param name="store">修改密码存储。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <response code="204">密码已修改。</response>
+    /// <response code="400">新密码不是 8–128 个字符（INVALID_PASSWORD）、新密码与当前密码相同（PASSWORD_UNCHANGED），
+    /// 或当前密码不正确 / 账号没有可用的密码（INVALID_CURRENT_PASSWORD）。</response>
+    /// <response code="401">未登录或账号已不是启用状态（AUTHENTICATION_REQUIRED）。</response>
+    /// <response code="409">校验当前密码后、提交前密码已被其他请求修改（PASSWORD_CHANGED_CONCURRENTLY）。</response>
+    /// <response code="429">当前密码输错次数过多，处于锁定期（RATE_LIMITED）；Retry-After 给出剩余秒数。</response>
+    /// <response code="503">迁移 084 尚未部署（PASSWORD_SELF_SERVICE_SCHEMA_NOT_MIGRATED）或前置迁移 045 缺失（AUTH_THROTTLE_SCHEMA_NOT_MIGRATED）。</response>
+    [HttpPost("password/change"), TenantFreezeExempt(TenantFreezeExemption.UserScoped), ProducesResponseType(204)]
+    [ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(409), ProducesResponseType(429), ProducesResponseType(503)]
+    public async Task<IActionResult> ChangePassword([FromBody] PasswordChangeRequest request, [FromServices] IAccountPasswordStore store,
+        CancellationToken cancellationToken)
+    {
+        var context = SessionAuthenticationMiddleware.GetContext(HttpContext);
+        if (context is null)
+            return Unauthorized(new { error = new { code = "AUTHENTICATION_REQUIRED", message = "请先登录。" } });
+        try
+        {
+            var result = await store.ChangeAsync(context.User.UserId, context.SessionId,
+                request ?? new PasswordChangeRequest(null, null), cancellationToken);
+            if (result.Changed) return NoContent();
+            Response.Headers.RetryAfter = result.RetryAfterSeconds.ToString(CultureInfo.InvariantCulture);
+            return Error(StatusCodes.Status429TooManyRequests, PasswordChangeRules.RateLimitedCode, PasswordChangeRules.RateLimitedMessage);
+        }
+        catch (CollectorStoreException exception) { return Error(exception); }
     }
 
     private enum SessionDelivery { Cookie, Token }

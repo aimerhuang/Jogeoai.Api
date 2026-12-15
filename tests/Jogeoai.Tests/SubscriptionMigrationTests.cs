@@ -1,6 +1,9 @@
+using Jogeoai.Domain;
+using Jogeoai.Infrastructure;
+
 namespace Jogeoai.Tests;
 
-/// <summary>024 套餐结构与种子、031 专业版权益升级的精确迁移合同。</summary>
+/// <summary>024 套餐结构与种子、031 专业版权益升级、081 三档目录与价格的精确迁移合同。</summary>
 public sealed class SubscriptionMigrationTests
 {
     private static string Load()
@@ -102,5 +105,93 @@ public sealed class SubscriptionMigrationTests
         Assert.DoesNotContain("ENUM(", sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("DELETE FROM", sql, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("UPDATE credit_accounts", sql, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string LoadStatements(string relative)
+    {
+        var path = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../db/migrations/" + relative));
+        Assert.True(File.Exists(path), $"找不到 migration：{path}");
+        var sql = System.Text.RegularExpressions.Regex.Replace(File.ReadAllText(path), @"--[^\r\n]*", "");
+        return System.Text.RegularExpressions.Regex.Replace(sql, @"\s+", " ").Trim();
+    }
+
+    [Fact]
+    public void Migration081AddsNullablePricingColumnsAndAssignsTheThreeTierCatalog()
+    {
+        var sql = LoadStatements("081_plan_catalog_pricing.sql");
+
+        // 价格列只做加法、可空（NULL = 未定价 / 不提供该周期），重放时跳过已存在的列与约束。
+        Assert.Contains("ADD COLUMN monthly_price DECIMAL(12,2) NULL", sql, StringComparison.Ordinal);
+        Assert.Contains("ADD COLUMN quarterly_discount DECIMAL(4,3) NULL", sql, StringComparison.Ordinal);
+        Assert.Contains("ADD COLUMN yearly_discount DECIMAL(4,3) NULL", sql, StringComparison.Ordinal);
+        Assert.Equal(3, sql.Split("IF NOT EXISTS (SELECT 1 FROM information_schema.columns").Length - 1);
+        Assert.Contains("IF NOT EXISTS (SELECT 1 FROM information_schema.check_constraints", sql, StringComparison.Ordinal);
+
+        // 体验版 1 / 10、基础版 1 / 20（¥189，季付 8.8 折、年付 7.8 折）、专业版 3 / 60（价格未定），入门版与标准版停用。
+        Assert.Contains("SET name = '体验版', max_brands = 1, max_prompts = 10, monthly_price = 0, quarterly_discount = NULL, yearly_discount = NULL, updated_at = UTC_TIMESTAMP(6) WHERE code = 'free_trial';", sql, StringComparison.Ordinal);
+        Assert.Contains("enabled = TRUE, max_brands = 1, max_prompts = 20, monthly_price = 189, quarterly_discount = 0.880, yearly_discount = 0.780, updated_at = UTC_TIMESTAMP(6) WHERE code = 'basic';", sql, StringComparison.Ordinal);
+        Assert.Contains("enabled = TRUE, max_brands = 3, max_prompts = 60, monthly_price = NULL, quarterly_discount = 0.880, yearly_discount = 0.780, updated_at = UTC_TIMESTAMP(6) WHERE code = 'pro';", sql, StringComparison.Ordinal);
+        Assert.Contains("SET enabled = FALSE, updated_at = UTC_TIMESTAMP(6) WHERE code IN ('starter', 'standard');", sql, StringComparison.Ordinal);
+
+        // 不改积分、成员、竞品，不触及订阅、账本或卡密。
+        foreach (var forbidden in new[] { "signup_credits", "monthly_credits =", "max_members", "max_competitors_per_brand",
+                     "tenant_subscriptions SET", "credit_", "plan_codes", "DELETE FROM", "DROP TABLE", "DROP COLUMN" })
+            Assert.DoesNotContain(forbidden, sql, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void Rollback081DropsPricingAndRestoresTheSeedCatalog()
+    {
+        var sql = LoadStatements("rollback/081_plan_catalog_pricing_rollback.sql");
+
+        foreach (var column in new[] { "monthly_price", "quarterly_discount", "yearly_discount" })
+            Assert.Contains($"ALTER TABLE subscription_plans DROP COLUMN {column};", sql, StringComparison.Ordinal);
+        Assert.Contains("DROP CHECK ck_subscription_plans_pricing", sql, StringComparison.Ordinal);
+        Assert.Contains("SET name = '免费体验版', max_brands = 1, max_prompts = 20", sql, StringComparison.Ordinal);
+        Assert.Contains("max_brands = 3, max_prompts = NULL", sql, StringComparison.Ordinal);
+        Assert.Contains("max_brands = 20, max_prompts = NULL", sql, StringComparison.Ordinal);
+        Assert.Contains("SET enabled = TRUE, updated_at = UTC_TIMESTAMP(6) WHERE code IN ('starter', 'standard');", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Migration083OnlyAssignsBasicAndProPriceAndMonthlyCredits()
+    {
+        var sql = LoadStatements("083_plan_price_credits.sql");
+        Assert.Equal(
+            "UPDATE subscription_plans SET monthly_price = 88, monthly_credits = 6400, updated_at = UTC_TIMESTAMP(6) WHERE code = 'basic'; " +
+            "UPDATE subscription_plans SET monthly_price = 189, monthly_credits = 16800, updated_at = UTC_TIMESTAMP(6) WHERE code = 'pro';", sql);
+
+        var rollback = LoadStatements("rollback/083_plan_price_credits_rollback.sql");
+        Assert.Equal(
+            "UPDATE subscription_plans SET monthly_price = 189, monthly_credits = 42000, updated_at = UTC_TIMESTAMP(6) WHERE code = 'basic'; " +
+            "UPDATE subscription_plans SET monthly_price = NULL, monthly_credits = 1250000, updated_at = UTC_TIMESTAMP(6) WHERE code = 'pro';", rollback);
+    }
+
+    private static PlanPricingView Pricing(string? price, string? quarterly, string? yearly)
+    {
+        static decimal? Parse(string? value) => value is null ? null : decimal.Parse(value, System.Globalization.CultureInfo.InvariantCulture);
+        return new PlanPricingView(Parse(price), Parse(quarterly), Parse(yearly));
+    }
+
+    [Theory]
+    [InlineData(null, null, null)]
+    [InlineData("0", null, null)]
+    [InlineData("189", "0.88", "0.78")]
+    [InlineData("189.00", "0.880", "0.780")]
+    [InlineData("1000000", "1", "0.001")]
+    public void PricingValidationAcceptsNullFreeAndDiscountedPrices(string? price, string? quarterly, string? yearly)
+        => SubscriptionStore.ValidatePricing(Pricing(price, quarterly, yearly));
+
+    [Theory]
+    [InlineData("-1", null, null)]
+    [InlineData("1000001", null, null)]
+    [InlineData("189.001", null, null)]
+    [InlineData("189", "0", null)]
+    [InlineData("189", null, "1.01")]
+    [InlineData("189", "0.8805", null)]
+    public void PricingValidationRejectsOutOfRangeValues(string? price, string? quarterly, string? yearly)
+    {
+        var error = Assert.Throws<CollectorStoreException>(() => SubscriptionStore.ValidatePricing(Pricing(price, quarterly, yearly)));
+        Assert.Equal((400, "INVALID_PLAN"), (error.StatusCode, error.Code));
     }
 }

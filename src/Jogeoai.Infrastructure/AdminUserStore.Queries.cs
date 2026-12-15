@@ -32,7 +32,8 @@ public sealed partial class AdminUserStore
             SELECT BIN_TO_UUID(u.id), u.email, u.display_name, u.status, COALESCE(u.is_system_admin, FALSE), u.created_at,
                    (SELECT COUNT(*) FROM tenant_members m JOIN tenants t ON t.id = m.tenant_id
                      WHERE m.user_id = u.id AND t.deleted_at IS NULL),
-                   (SELECT MAX(s.last_seen_at) FROM auth_sessions s WHERE s.user_id = u.id)
+                   (SELECT MAX(s.last_seen_at) FROM auth_sessions s WHERE s.user_id = u.id),
+                   u.password_hash LIKE 'pbkdf2-sha256$%'
             FROM auth_users u
             WHERE 1 = 1
             """);
@@ -62,16 +63,18 @@ public sealed partial class AdminUserStore
             while (await reader.ReadAsync(cancellationToken))
                 rows.Add(new ListRow(Guid.Parse(reader.GetString(0)), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2),
                     reader.GetString(3), reader.GetBoolean(4), reader.GetDateTime(5),
-                    Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture), Utc(reader, 7)));
+                    Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture), Utc(reader, 7), reader.GetBoolean(8)));
 
         var page = rows.Take(limit).ToArray();
         var hashes = page.ToDictionary(row => row.UserId, row => LoginThrottleRules.AccountSubjectHash(row.Email));
         var throttle = await ReadThrottleStatesAsync(connection, null, hashes.Values.Distinct(StringComparer.Ordinal).ToArray(),
             cancellationToken);
+        var googleLinked = await ReadGoogleLinkedAsync(connection, page.Select(row => row.UserId).ToArray(), cancellationToken);
         var now = timeProvider.GetUtcNow();
         var items = page.Select(row => new AdminUserListItem(row.UserId, row.Email, row.DisplayName, row.Status, row.IsSystemAdmin,
             row.TenantCount, Utc(row.CreatedAt), row.LastActiveAt,
-            !LoginThrottleRules.Evaluate(throttle.GetValueOrDefault(hashes[row.UserId]), now).IsAllowed)).ToArray();
+            !LoginThrottleRules.Evaluate(throttle.GetValueOrDefault(hashes[row.UserId]), now).IsAllowed,
+            LoginMethodList(row.HasPassword, googleLinked.Contains(row.UserId)))).ToArray();
         var next = rows.Count > limit && page.Length > 0 ? EncodeCursor(page[^1].CreatedAt, page[^1].UserId) : null;
         return new AdminUserPage(items, next);
     }
@@ -83,14 +86,15 @@ public sealed partial class AdminUserStore
         await connection.OpenAsync(cancellationToken);
         var user = userId.ToString();
 
-        // 1. Account row. Never select password_hash.
+        // 1. Account row. Never select password_hash itself: only whether it is a usable PBKDF2 hash.
         string email, status;
         string? displayName;
-        bool isSystemAdmin;
+        bool isSystemAdmin, hasPassword;
         DateTimeOffset? emailVerifiedAt;
         DateTimeOffset createdAt, updatedAt;
         await using (var command = Command(connection, null, """
-            SELECT email, display_name, status, COALESCE(is_system_admin, FALSE), email_verified_at, created_at, updated_at
+            SELECT email, display_name, status, COALESCE(is_system_admin, FALSE), email_verified_at, created_at, updated_at,
+                   password_hash LIKE 'pbkdf2-sha256$%'
             FROM auth_users WHERE id = UUID_TO_BIN(@user);
             """, ("@user", user)))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -103,6 +107,7 @@ public sealed partial class AdminUserStore
             emailVerifiedAt = Utc(reader, 4);
             createdAt = Utc(reader.GetDateTime(5));
             updatedAt = Utc(reader.GetDateTime(6));
+            hasPassword = reader.GetBoolean(7);
         }
 
         // 2. Every membership, whatever its status or the tenant's status.
@@ -158,11 +163,70 @@ public sealed partial class AdminUserStore
             """, ("@user", user)))
             activeMcpTokenCount = Convert.ToInt32(await command.ExecuteScalarAsync(cancellationToken), CultureInfo.InvariantCulture);
 
-        // 6. Latest delivered reset request; null when 073 is not migrated.
+        // 6. Latest delivered reset request; null when 073 is not migrated, origin null when 084 is not migrated.
         var passwordReset = await ReadLatestResetAsync(connection, userId, now, cancellationToken);
 
+        // 7. Google link (085); null when not linked or 085 is not migrated.
+        var google = await ReadGoogleLinkAsync(connection, userId, cancellationToken);
+
         return new AdminUserDetailView(userId, email, displayName, status, isSystemAdmin, emailVerifiedAt, createdAt, updatedAt,
-            memberships, sessions, activeSessionCount, throttleView, activeMcpTokenCount, passwordReset);
+            memberships, sessions, activeSessionCount, throttleView, activeMcpTokenCount, passwordReset,
+            LoginMethodList(hasPassword, google is not null), google);
+    }
+
+    /// <summary>登录方式：有 PBKDF2 密码为 password，已绑定谷歌为 google（顺序固定）。</summary>
+    internal static IReadOnlyList<string> LoginMethodList(bool hasPassword, bool googleLinked)
+    {
+        var methods = new List<string>(2);
+        if (hasPassword) methods.Add(LoginMethods.Password);
+        if (googleLinked) methods.Add(LoginMethods.Google);
+        return methods;
+    }
+
+    /// <summary>一页用户中已绑定谷歌的用户；085 未执行（1146）时为空集合。</summary>
+    private static async Task<HashSet<Guid>> ReadGoogleLinkedAsync(MySqlConnection connection, IReadOnlyList<Guid> userIds,
+        CancellationToken cancellationToken)
+    {
+        var linked = new HashSet<Guid>();
+        if (userIds.Count == 0) return linked;
+        var names = userIds.Select((_, index) => $"@u{index}").ToArray();
+        var parameters = new List<(string Name, object? Value)> { ("@provider", ExternalLoginRules.GoogleProvider) };
+        parameters.AddRange(userIds.Select((id, index) => (names[index], (object?)id.ToString())));
+        try
+        {
+            await using var command = Command(connection, null, $"""
+                SELECT BIN_TO_UUID(user_id) FROM auth_external_identities
+                WHERE provider = @provider AND user_id IN ({string.Join(", ", names.Select(name => $"UUID_TO_BIN({name})"))});
+                """, parameters.ToArray());
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) linked.Add(Guid.Parse(reader.GetString(0)));
+        }
+        catch (MySqlException exception) when (exception.Number == 1146)
+        {
+            // 085 not applied: nobody is linked.
+        }
+        return linked;
+    }
+
+    /// <summary>用户的谷歌绑定详情（邮箱脱敏）；未绑定或 085 未执行时为空。</summary>
+    private static async Task<AdminUserGoogleLinkView?> ReadGoogleLinkAsync(MySqlConnection connection, Guid userId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            await using var command = Command(connection, null, """
+                SELECT email, linked_at, last_login_at FROM auth_external_identities
+                WHERE user_id = UUID_TO_BIN(@user) AND provider = @provider;
+                """, ("@user", userId.ToString()), ("@provider", ExternalLoginRules.GoogleProvider));
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            return new AdminUserGoogleLinkView(ExternalLoginRules.MaskEmail(reader.IsDBNull(0) ? null : reader.GetString(0)),
+                Utc(reader.GetDateTime(1)), Utc(reader, 2));
+        }
+        catch (MySqlException exception) when (exception.Number == 1146)
+        {
+            return null;
+        }
     }
 
     private static async Task<AdminUserPasswordResetView?> ReadLatestResetAsync(MySqlConnection connection, Guid userId,
@@ -170,22 +234,36 @@ public sealed partial class AdminUserStore
     {
         try
         {
-            await using var command = Command(connection, null, """
-                SELECT created_at, expires_at, consumed_at, voided_at FROM auth_password_resets
-                WHERE user_id = UUID_TO_BIN(@user) AND delivered_at IS NOT NULL
-                ORDER BY created_at DESC, id DESC
-                LIMIT 1;
-                """, ("@user", userId.ToString()));
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return null;
-            var expiresAt = Utc(reader.GetDateTime(1));
-            return new AdminUserPasswordResetView(Utc(reader.GetDateTime(0)), expiresAt,
-                PasswordResetRules.Status(Utc(reader, 2), Utc(reader, 3), expiresAt, now));
+            try
+            {
+                return await ReadLatestResetAsync(connection, userId, now, withOrigin: true, cancellationToken);
+            }
+            catch (MySqlException exception) when (exception.Number == 1054)
+            {
+                // 084 not applied: the origin column does not exist yet; read without it (origin null).
+                return await ReadLatestResetAsync(connection, userId, now, withOrigin: false, cancellationToken);
+            }
         }
         catch (MySqlException exception) when (exception.Number == 1146)
         {
             return null;
         }
+    }
+
+    private static async Task<AdminUserPasswordResetView?> ReadLatestResetAsync(MySqlConnection connection, Guid userId,
+        DateTimeOffset now, bool withOrigin, CancellationToken cancellationToken)
+    {
+        await using var command = Command(connection, null, $"""
+            SELECT created_at, expires_at, consumed_at, voided_at, {(withOrigin ? "origin" : "NULL")} FROM auth_password_resets
+            WHERE user_id = UUID_TO_BIN(@user) AND delivered_at IS NOT NULL
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1;
+            """, ("@user", userId.ToString()));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var expiresAt = Utc(reader.GetDateTime(1));
+        return new AdminUserPasswordResetView(Utc(reader.GetDateTime(0)), expiresAt,
+            PasswordResetRules.Status(Utc(reader, 2), Utc(reader, 3), expiresAt, now), reader.IsDBNull(4) ? null : reader.GetString(4));
     }
 
     /// <summary>按账号哈希批量读取登录频控行；045 未迁移时抛出 503 AUTH_THROTTLE_SCHEMA_NOT_MIGRATED。</summary>
@@ -277,5 +355,5 @@ public sealed partial class AdminUserStore
     }
 
     private sealed record ListRow(Guid UserId, string Email, string? DisplayName, string Status, bool IsSystemAdmin,
-        DateTime CreatedAt, int TenantCount, DateTimeOffset? LastActiveAt);
+        DateTime CreatedAt, int TenantCount, DateTimeOffset? LastActiveAt, bool HasPassword);
 }

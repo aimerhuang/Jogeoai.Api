@@ -27,7 +27,8 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
     private static readonly (string Path, string Method)[] CollectorOperations =
     [
         (CollectorPrefix + "activate", "post"), (CollectorPrefix + "bindings/report", "post"), (CollectorPrefix + "leases", "post"), (CollectorPrefix + "heartbeats", "post"),
-        (CollectorPrefix + "sent", "post"), (CollectorPrefix + "failures", "post"), (CollectorPrefix + "results", "post")
+        (CollectorPrefix + "sent", "post"), (CollectorPrefix + "failures", "post"), (CollectorPrefix + "results", "post"),
+        (CollectorPrefix + "terminal/heartbeat", "post"), (CollectorPrefix + "tasks/wait", "post")
     ];
 
     private static readonly (string Path, string Method)[] AdminOperations =

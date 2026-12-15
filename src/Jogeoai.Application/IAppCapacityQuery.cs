@@ -10,7 +10,7 @@ public interface IAppCapacityQuery
 {
     /// <summary>
     /// 读取每个已知 App 平台（按 <see cref="AppChannelDefinition.Platforms"/> 的顺序）的当前容量视图。
-    /// 周需求只统计 Collector:AppTenantIds 里的租户；名单为空时每个平台的周需求都是 0。迁移 049 未部署时返回 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED。
+    /// 周需求只统计 App 渠道开放范围里的租户（Collector:AppTenantIds，AppChannel:OpenToAllTenants 开启时为全部租户）；开关关闭且名单为空时每个平台的周需求都是 0。迁移 049 未部署时返回 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     Task<IReadOnlyList<AppPlatformCapacity>> GetPlatformCapacitiesAsync(CancellationToken cancellationToken = default);

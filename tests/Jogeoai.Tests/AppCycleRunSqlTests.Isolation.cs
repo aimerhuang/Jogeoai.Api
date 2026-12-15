@@ -133,19 +133,19 @@ public sealed partial class AppCycleRunSqlTests
             // Targets active before the year-2000 slots; the App target's cycle starts on Monday 2000-01-03.
             await ExecAsync(cs, "UPDATE site_targets SET monitoring_enabled_at = '1999-01-01' WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString()));
             await AnchorAppTargetsAsync(cs, site);
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 01:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", started.Schedule!.Id.ToString()));
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 04:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", started.Schedule!.Id.ToString()));
             return (site, started.Schedule.Id, started.AppSchedule?.Id);
         }
 
         var both = await BrandAsync(open, ChatGpt, App("doubao"));
         var apiOnly = await BrandAsync(closed, ChatGpt);
         Assert.Null(apiOnly.App);
-        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 01:11:00' WHERE id = UUID_TO_BIN(@id);", ("@id", both.App!.Value.ToString()));
+        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 04:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", both.App!.Value.ToString()));
         // After the first run both tenants look the same.
         Assert.Equal(await FootprintAsync(cs, closed.Tenant), await FootprintAsync(cs, open.Tenant));
 
         // The pass of one worker (the open tenant is the only one in its Collector:AppTenantIds).
-        Assert.Equal(3, await open.Schedules.MaterializeDueSlotsAsync(Utc(3, 3, 0), 10));
+        Assert.Equal(3, await open.Schedules.MaterializeDueSlotsAsync(Utc(3, 5, 0), 10));
         var slots = ((await open.Schedules.GetPendingSlotsAsync(100)).Regular())
             .Where(slot => slot.ScheduleId == both.Main || slot.ScheduleId == both.App || slot.ScheduleId == apiOnly.Main).ToArray();
         Assert.Equal(3, slots.Length);
@@ -163,7 +163,7 @@ public sealed partial class AppCycleRunSqlTests
                    (SELECT GROUP_CONCAT(DISTINCT CONCAT_WS(':', c.provider, c.engine, c.capture_mode, c.status, c.country, c.locale)) FROM visibility_checks c WHERE c.run_id = r.id),
                    (SELECT GROUP_CONCAT(CONCAT_WS(':', e.provider, e.engine, e.capture_mode, e.target_key) ORDER BY e.sort_order) FROM run_engines e WHERE e.run_id = r.id)
             FROM schedule_slots s JOIN visibility_runs r ON r.id = s.run_id
-            WHERE s.schedule_id = UUID_TO_BIN(@schedule) AND s.local_slot_key = '20000103T0901';
+            WHERE s.schedule_id = UUID_TO_BIN(@schedule) AND s.local_slot_key = '20000103T1201';
             """, ("@schedule", schedule.ToString()));
         var expected = await MainAsync(apiOnly.Main);
         Assert.StartsWith("completed|-|", expected, StringComparison.Ordinal);
@@ -177,16 +177,16 @@ public sealed partial class AppCycleRunSqlTests
             """, ("@id", schedule.ToString()));
         Assert.Equal(await PlanAsync(apiOnly.Main), await PlanAsync(both.Main));
 
-        // Tenant totals: the brand with App targets has one more run with two checks and two collector tasks. Provider
-        // tasks, reservations, credit items, ledger entries and the balance are the same in both tenants.
+        // Tenant totals: the brand with App targets has one more run with two checks and two collector tasks, reserved as a whole
+        // when its regular slot ran (one reservation, two items, one ledger entry, 20 credits). Provider tasks are the same.
         var (with, without) = (Parse(await FootprintAsync(cs, open.Tenant)), Parse(await FootprintAsync(cs, closed.Tenant)));
         Assert.Equal(new Dictionary<string, decimal>
         {
-            ["runs"] = 1, ["checks"] = 2, ["providerTasks"] = 0, ["collectorTasks"] = 2, ["reservations"] = 0, ["items"] = 0, ["ledger"] = 0, ["balance"] = 0,
+            ["runs"] = 1, ["checks"] = 2, ["providerTasks"] = 0, ["collectorTasks"] = 2, ["reservations"] = 1, ["items"] = 2, ["ledger"] = 1, ["balance"] = -20,
         }, with.ToDictionary(pair => pair.Key, pair => pair.Value - without[pair.Key]));
         Assert.Equal((2m, 4m, 960m), (without["runs"], without["providerTasks"], without["balance"]));
         // The extra run is the App cycle run.
-        var appRun = (await SlotAsync(cs, both.App.Value, "20000103T0911")).RunId!.Value;
+        var appRun = (await SlotAsync(cs, both.App.Value, "20000103T1201")).RunId!.Value;
         Assert.Equal("queued|2|0|0|0|0", await RunAsync(cs, appRun));
         Assert.Equal(2, (await PairsAsync(cs, appRun)).Length);
         foreach (var site in new[] { both.Site, apiOnly.Site }) await ParkSlotsAsync(cs, site);

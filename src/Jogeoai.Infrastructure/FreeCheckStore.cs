@@ -11,7 +11,12 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>在免费体检专用租户中检查名额、建立采集任务、归档过期品牌及登记首次认领。</summary>
-public sealed class FreeCheckStore(MySqlDatabase database, IOptions<FreeCheckOptions> options, TimeProvider? time = null)
+/// <param name="database">业务数据库。</param>
+/// <param name="options">免费体检配置。</param>
+/// <param name="time">时钟。</param>
+/// <param name="dispatchSignal">进程内派单信号：建单提交后通知候选探测提前一轮（只在 API 进程注册）。</param>
+public sealed class FreeCheckStore(MySqlDatabase database, IOptions<FreeCheckOptions> options, TimeProvider? time = null,
+    IAppDispatchSignal? dispatchSignal = null)
     : IFreeCheckStore
 {
     private const string DisabledCode = "FREE_CHECK_DISABLED";
@@ -81,6 +86,7 @@ public sealed class FreeCheckStore(MySqlDatabase database, IOptions<FreeCheckOpt
             ("@client", quota.ClientKey), ("@day", quota.Day), ("@site", site.ToString()), ("@run", run.ToString()),
             ("@total", total), ("@deadline", deadline.UtcDateTime), ("@expires", expires.UtcDateTime), ("@now", now.UtcDateTime));
         await t.CommitAsync(ct);
+        dispatchSignal?.Pulse();
         return new(token, total, platforms, deadline, expires);
     }
 

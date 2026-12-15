@@ -18,24 +18,56 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
     public async Task<LoginThrottleDecision> CheckAsync(string accountHash, DateTimeOffset now,
         CancellationToken cancellationToken = default)
     {
-        ValidateHash(accountHash);
         try
         {
-            await using var connection = database.CreateConnection();
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new MySqlCommand("""
-                SELECT locked_until FROM auth_login_throttle
-                WHERE scope = @scope AND subject_hash = @hash;
-                """, connection);
-            command.Parameters.AddWithValue("@scope", LoginThrottleRules.AccountScope);
-            command.Parameters.AddWithValue("@hash", accountHash);
-            var value = await command.ExecuteScalarAsync(cancellationToken);
-            if (value is null or DBNull) return LoginThrottleDecision.Allowed;
-            return LoginThrottleRules.Evaluate(new LoginThrottleState(0, Utc((DateTime)value)), now);
+            return await CheckScopeAsync(database, LoginThrottleRules.AccountScope, accountHash, now, cancellationToken);
         }
         catch (MySqlException exception) when (IsMissingSchema(exception))
         {
             throw NotMigrated();
+        }
+    }
+
+    /// <summary>
+    /// 只读判断一个计数主体是否处于锁定期（任意 scope；登录用 <c>account</c>，修改密码用 <c>pwd_change</c>）。
+    /// 缺表时原样抛出 MySQL 1146，由调用方决定错误码。
+    /// </summary>
+    internal static async Task<LoginThrottleDecision> CheckScopeAsync(MySqlDatabase database, string scope, string subjectHash,
+        DateTimeOffset now, CancellationToken cancellationToken)
+    {
+        ValidateHash(subjectHash);
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new MySqlCommand("""
+            SELECT locked_until FROM auth_login_throttle
+            WHERE scope = @scope AND subject_hash = @hash;
+            """, connection);
+        command.Parameters.AddWithValue("@scope", scope);
+        command.Parameters.AddWithValue("@hash", subjectHash);
+        var value = await command.ExecuteScalarAsync(cancellationToken);
+        if (value is null or DBNull) return LoginThrottleDecision.Allowed;
+        return LoginThrottleRules.Evaluate(new LoginThrottleState(0, Utc((DateTime)value)), now);
+    }
+
+    /// <summary>
+    /// 记录一次失败（任意 scope）：一个短事务内原子递增并按 <paramref name="options"/> 设置锁定截止时间；死锁或锁等待超时整体重试，
+    /// 最多 3 次。缺表时原样抛出 MySQL 1146。
+    /// </summary>
+    internal static async Task RecordScopeFailureAsync(MySqlDatabase database, string scope, string subjectHash, DateTimeOffset now,
+        LoginThrottleOptions options, CancellationToken cancellationToken)
+    {
+        ValidateHash(subjectHash);
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                await RecordFailureAsync(database, scope, subjectHash, now, options, cancellationToken);
+                return;
+            }
+            catch (MySqlException exception) when (IsRetryable(exception) && attempt < MaxDeadlockAttempts)
+            {
+                // 整个事务已回滚，本次失败尚未计入，重试不会重复计数。
+            }
         }
     }
 
@@ -51,18 +83,7 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
                 await ResetAsync(accountHash, now, cancellationToken);
                 return;
             }
-            for (var attempt = 1; ; attempt++)
-            {
-                try
-                {
-                    await RecordFailureAsync(accountHash, now, cancellationToken);
-                    return;
-                }
-                catch (MySqlException exception) when (IsRetryable(exception) && attempt < MaxDeadlockAttempts)
-                {
-                    // 整个事务已回滚，本次失败尚未计入，重试不会重复计数。
-                }
-            }
+            await RecordScopeFailureAsync(database, LoginThrottleRules.AccountScope, accountHash, now, options.Value, cancellationToken);
         }
         catch (MySqlException exception) when (IsMissingSchema(exception))
         {
@@ -70,7 +91,8 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
         }
     }
 
-    private async Task RecordFailureAsync(string accountHash, DateTimeOffset now, CancellationToken cancellationToken)
+    private static async Task RecordFailureAsync(MySqlDatabase database, string scope, string accountHash, DateTimeOffset now,
+        LoginThrottleOptions options, CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -82,7 +104,7 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
             ON DUPLICATE KEY UPDATE consecutive_failures = consecutive_failures + 1, updated_at = @now;
             """, connection, transaction))
         {
-            upsert.Parameters.AddWithValue("@scope", LoginThrottleRules.AccountScope);
+            upsert.Parameters.AddWithValue("@scope", scope);
             upsert.Parameters.AddWithValue("@hash", accountHash);
             upsert.Parameters.AddWithValue("@now", Db(now));
             await upsert.ExecuteNonQueryAsync(cancellationToken);
@@ -95,7 +117,7 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
             WHERE scope = @scope AND subject_hash = @hash FOR UPDATE;
             """, connection, transaction))
         {
-            read.Parameters.AddWithValue("@scope", LoginThrottleRules.AccountScope);
+            read.Parameters.AddWithValue("@scope", scope);
             read.Parameters.AddWithValue("@hash", accountHash);
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
@@ -104,7 +126,7 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
             current = reader.IsDBNull(1) ? null : Utc(reader.GetDateTime(1));
         }
 
-        var lockedUntil = LoginThrottleRules.LockedUntilAfterFailure(failures, now, options.Value);
+        var lockedUntil = LoginThrottleRules.LockedUntilAfterFailure(failures, now, options);
         if (lockedUntil is not null || current is not null)
         {
             await using var update = new MySqlCommand("""
@@ -112,7 +134,7 @@ public sealed class MySqlLoginThrottleStore(MySqlDatabase database, IOptions<Log
                 WHERE scope = @scope AND subject_hash = @hash;
                 """, connection, transaction);
             update.Parameters.AddWithValue("@locked", lockedUntil is { } value ? Db(value) : DBNull.Value);
-            update.Parameters.AddWithValue("@scope", LoginThrottleRules.AccountScope);
+            update.Parameters.AddWithValue("@scope", scope);
             update.Parameters.AddWithValue("@hash", accountHash);
             await update.ExecuteNonQueryAsync(cancellationToken);
         }

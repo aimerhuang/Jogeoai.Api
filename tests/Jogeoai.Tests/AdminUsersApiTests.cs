@@ -331,6 +331,8 @@ public sealed class AdminUsersApiTests
                 ("/api/v1/admin/users/{userId}/password-reset", "post", ["userId"], [200, 400, 401, 403, 404, 409, 429, 503]),
                 ("/api/v1/admin/users/{userId}/system-admin", "put", ["userId"], [200, 400, 401, 403, 404, 409]),
                 ("/api/v1/auth/password-reset/confirm", "post", [], [204, 400, 429, 503]),
+                ("/api/v1/auth/password-reset/request", "post", [], [202, 400, 429, 503]),
+                ("/api/v1/auth/password/change", "post", [], [204, 400, 401, 409, 429, 503]),
             };
             foreach (var (path, method, parameters, responses) in operations)
             {
@@ -360,7 +362,8 @@ public sealed class AdminUsersApiTests
                 nameof(AdminUserStatusRequest), nameof(AdminUserSessionsRevokeRequest), nameof(AdminUserReasonRequest),
                 nameof(AdminUserSystemAdminRequest), nameof(PasswordResetConfirmRequest), nameof(AdminUserStatusResult),
                 nameof(AdminUserSessionsRevokeResult), nameof(AdminUserUnlockResult), nameof(AdminUserPasswordResetResult),
-                nameof(AdminUserSystemAdminResult),
+                nameof(AdminUserSystemAdminResult), nameof(PasswordResetSelfRequest), nameof(PasswordResetRequestAccepted),
+                nameof(PasswordChangeRequest),
             };
             foreach (var dto in dtos)
             {
@@ -376,6 +379,20 @@ public sealed class AdminUsersApiTests
             }
         }
         finally { await app.StopAsync(); }
+    }
+
+    [Fact]
+    public void PasswordResetViewCarriesTheOriginAndNullBefore084()
+    {
+        var options = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var at = new DateTimeOffset(2026, 12, 15, 1, 0, 0, TimeSpan.Zero);
+        var self = JsonSerializer.SerializeToElement(new AdminUserPasswordResetView(at, at.AddMinutes(30), PasswordResetRules.Pending,
+            PasswordResetRules.OriginSelf), options);
+        Assert.Equal(["expiresAt", "origin", "requestedAt", "status"], self.EnumerateObject().Select(p => p.Name).Order().ToArray());
+        Assert.Equal("self", self.GetProperty("origin").GetString());
+        // 084 not applied: the field is present and null.
+        var legacy = JsonSerializer.SerializeToElement(new AdminUserPasswordResetView(at, at.AddMinutes(30), PasswordResetRules.Used), options);
+        Assert.Equal(JsonValueKind.Null, legacy.GetProperty("origin").ValueKind);
     }
 
     private static AdminUserStore OfflineUsers()

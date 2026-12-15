@@ -77,7 +77,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
                     new CollectionSelection(request.PromptIds, request.TagIds, request.TargetIds, request.SampleCount ?? 1),
                     request.PreviewId, cancellationToken);
                 // Disabled models and closed channels leave before the provider check: their connection state never refuses the rest.
-                var exclusion = await ExclusionAsync(cancellationToken);
+                var exclusion = await ExclusionAsync(tenantId, cancellationToken);
                 var resolvedTargets = VisibleTargets(resolved.Targets, exclusion);
                 // A preview is frozen as a whole (selection hash, expected checks and price): a subset of it can never be run
                 // from that preview, so a dropped target means "re-preview", not the store's 409 PREVIEW_EXPIRED.
@@ -97,7 +97,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
                 var requestedTargets = request.Targets.Select(ToTarget).ToArray();
                 // App targets are only expanded by the App plans; naming one in a manual run is refused, not ignored.
                 if (requestedTargets.Any(target => MonitoringProviders.IsApp(target.Provider))) return AppTargetNotAllowed();
-                var exclusion = await ExclusionAsync(cancellationToken);
+                var exclusion = await ExclusionAsync(tenantId, cancellationToken);
                 var targets = VisibleTargets(requestedTargets, exclusion);
                 if (targets.Count == 0) return Excluded(requestedTargets, exclusion);
                 if (await ProviderUnavailableAsync(targets, cancellationToken) is { } unavailable) return unavailable;
@@ -182,9 +182,10 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         throw ReplayConflict();
     }
 
-    // 057 / 060: the current exclusion (disabled models + closed channels, process cache); none without the store.
-    private async Task<CollectionExclusion> ExclusionAsync(CancellationToken cancellationToken)
-        => modelVisibility is null ? CollectionExclusion.None : await modelVisibility.GetExclusionAsync(cancellationToken);
+    // 057 / 060: the current exclusion (disabled models + closed channels, process cache) plus the models the tenant's plan does
+    // not include (体验版: foreign models); none without the store.
+    private async Task<CollectionExclusion> ExclusionAsync(Guid tenantId, CancellationToken cancellationToken)
+        => modelVisibility is null ? CollectionExclusion.None : await modelVisibility.GetTenantExclusionAsync(tenantId, cancellationToken);
 
     // Targets of models disabled system-wide or of closed channels are dropped from a manual run (same instance when none is excluded).
     private static IReadOnlyList<CloroVisibilityTarget> VisibleTargets(IReadOnlyList<CloroVisibilityTarget> targets, CollectionExclusion exclusion)
@@ -198,6 +199,10 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         if (models.Length > 0)
         {
             var names = ModelVisibilityRules.DisplayNames(models);
+            if (exclusion.ModelErrorCode(models) == PlanModelRules.NotIncludedCode)
+                return Invalid(PlanModelRules.NotIncludedCode, preview
+                    ? $"预览中的模型（{names}）{PlanModelRules.NotIncludedReason}，未创建运行。请升级套餐，或取消选择这些目标后重新预览。"
+                    : $"所选模型（{names}）{PlanModelRules.NotIncludedReason}，未创建运行。");
             return Invalid(ModelVisibilityRules.DisabledCode, preview
                 ? $"预览中的模型（{names}）已在全系统停用，未创建运行。请在该模型重新启用后重新预览，或取消选择这些目标后重新预览。"
                 : $"所选模型（{names}）已在全系统停用，未创建运行。");

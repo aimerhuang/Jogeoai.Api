@@ -338,7 +338,8 @@ public sealed class CollectorRateLimitTests
         await using var host = await CollectorPreauthTestHost.StartAsync();
 
         var endpoints = host.CollectorEndpoints;
-        Assert.Equal(13, endpoints.Count);
+        // 14 POST actions (including terminal/heartbeat and tasks/wait) plus health.
+        Assert.Equal(15, endpoints.Count);
         Assert.All(endpoints, item =>
         {
             Assert.Equal(CollectorRateLimit.Policy, item.Endpoint.Metadata.GetMetadata<EnableRateLimitingAttribute>()?.PolicyName);

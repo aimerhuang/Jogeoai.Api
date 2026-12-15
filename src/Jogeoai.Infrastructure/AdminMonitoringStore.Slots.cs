@@ -179,7 +179,7 @@ public sealed partial class AdminMonitoringStore
             new AdminMonitoringSiteRef(Guid.Parse(reader.GetString(4)), reader.GetString(5)),
             new AdminMonitoringScheduleRef(Guid.Parse(reader.GetString(6)), name, kind, AdminMonitoringRules.ScheduleVariant(name)),
             key, reader.GetString(10),
-            // 即时 / 补采时隙只对 App 计划有意义：每日监控的常规键（如 0901）按键格式也会被认成即时，所以只在 kind = app 时判定。
+            // 即时 / 补采时隙只对 App 计划有意义：每日监控的常规键（如 0005）按键格式也会被认成即时，所以只在 kind = app 时判定。
             kind == AdminMonitoringScheduleKinds.App && AppCycleRules.IsInstantSlotKey(key),
             UserAccountSql.Utc(reader.GetDateTime(11)), status, reader.GetString(13), Int64(reader, 14) != 0,
             skipped ? code : null, skipped ? message : null, skipped ? null : code, skipped ? null : message,

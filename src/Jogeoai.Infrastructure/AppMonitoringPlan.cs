@@ -12,19 +12,19 @@ namespace Jogeoai.Infrastructure;
 /// only while the brand has an enabled twice_daily App target, the App evening plan
 /// <see cref="PromptMonitoringIdentity.AppEveningScheduleName"/> at <see cref="PromptMonitoringIdentity.AppEveningLocalTime"/>
 /// (11-30-monitoring-unified-frequency). Each App target is due at these slots by its own frequency
-/// (<see cref="MonitoringFrequencyRules.IsDue"/>). The App plan is independent of the 09:01 main plan: a brand may have
+/// (<see cref="MonitoringFrequencyRules.IsDue"/>). The App plan is independent of the 12:01 main plan: a brand may have
 /// either plan or both. Their snapshots hold App cells only and are written with their own SQL — they never go through
 /// <c>CollectionScheduleStore.Normalize</c>, which refuses providers outside the API registry. Nothing here creates a run,
 /// a collector task or a credit reservation: a due slot is left pending and <see cref="AppCollectionStore.CreateCycleRunAsync"/>
 /// expands it into the cycle run.
-/// A tenant the App channel is not open for (Collector:AppTenantIds) is never read or written by this class.
+/// A tenant the App channel is not open for (Collector:AppTenantIds / AppChannel:OpenToAllTenants) is never read or written by this class.
 /// </summary>
 internal static class AppMonitoringPlan
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     private static readonly CollectionScheduleSelection Empty = new([], [], 1);
 
-    /// <summary>Slot skip code: the tenant is not listed in Collector:AppTenantIds.</summary>
+    /// <summary>Slot skip code: the App channel is not open for the tenant (not listed in Collector:AppTenantIds and AppChannel:OpenToAllTenants off).</summary>
     internal const string NotOpenCode = "APP_CHANNEL_NOT_OPEN";
 
     /// <summary>
@@ -60,7 +60,7 @@ internal static class AppMonitoringPlan
     internal static bool MirroredEnabled(bool? mainEnabled, bool appEnabled) => mainEnabled ?? appEnabled;
 
     /// <summary>
-    /// Decides one App slot (<paramref name="kind"/>: the 09:11 App slot or the 21:11 App evening slot). Skipped, in this
+    /// Decides one App slot (<paramref name="kind"/>: the 12:01 App slot or the 21:11 App evening slot). Skipped, in this
     /// order: tenant not open → <see cref="NotOpenCode"/>; main plan paused → <see cref="MainPausedCode"/>; no App target due
     /// on <paramref name="slotLocalDate"/> → MONITORING_NOT_DUE; more than 200 prompts → MONITORING_TOO_LARGE; no prompt ×
     /// due target pair → MONITORING_SELECTION_EMPTY. Otherwise the slot is left pending with the due selection frozen. The
@@ -149,7 +149,7 @@ internal static class AppMonitoringPlan
     /// <list type="bullet">
     /// <item>Missing plan: created when the brand has an enabled App target and either monitoring is being started
     /// (<paramref name="starting"/>) or the brand already monitors (its main plan exists). Created enabled like the main
-    /// plan (enabled without one), in the main plan's zone (brand zone without one), first slot at the next 09:11.</item>
+    /// plan (enabled without one), in the main plan's zone (brand zone without one), first slot at the next 12:01.</item>
     /// <item>Existing plan: the snapshot is refreshed, and the version only moves when something changed. With a main plan
     /// the enabled flag and the zone follow it; without one they are left alone. A brand without enabled App targets keeps
     /// its plan and its flag (its slots simply have nothing due).</item>
@@ -241,7 +241,7 @@ internal static class AppMonitoringPlan
             await tx.CommitAsync(ct);
             return;
         }
-        // Same next-slot rule as a schedule update: none while paused, the next 09:11 when resumed or re-zoned, else unchanged.
+        // Same next-slot rule as a schedule update: none while paused, the next 12:01 when resumed or re-zoned, else unchanged.
         var retime = wanted && (!enabled || zoneChanged);
         await using var update = new MySqlCommand($"""
             UPDATE collection_schedules SET enabled=@enabled, time_zone=@zone, selection_snapshot=@selection,
@@ -403,7 +403,7 @@ internal static class AppMonitoringPlan
     }
 
     // Tenant freeze (12-11-admin-tenant-brand-directory, design 6.4), a boolean SQL expression over the App plan row aliased
-    // "plan": the plan's latest slot was skipped as TENANT_FROZEN, or the latest slot of the brand's two App plans (09:11 and the
+    // "plan": the plan's latest slot was skipped as TENANT_FROZEN, or the latest slot of the brand's two App plans (12:01 and the
     // 21:11 evening plan) was. The second half covers a frozen evening slot, whose pairs are otherwise uncovered right after
     // 21:11 and would be collected by an instant slot at the first reconcile after the tenant is restored. Either way the stop
     // ends by itself with the next App slot, which is newer than the frozen one: the next regular slot, or a manual backfill
@@ -442,9 +442,12 @@ internal static class AppMonitoringPlan
     /// <see cref="FrozenSkipSql"/>). The tenant status is not read here: a backfill slot queued for a tenant that is frozen before
     /// the Worker expands it is skipped there as TENANT_FROZEN, and a replay of its key then returns that skipped slot.
     /// No run, task or reservation is written here. Returns null for a tenant the channel is not open for or before 049.
+    /// <para>The admin「补采今日」(task 12-15-model-reenable-admin-backfill) passes <paramref name="onlyEngine"/> (only that platform's
+    /// App target is kept, so no target of it → null) and <paramref name="requireFullCredits"/> (the balance must cover the estimated
+    /// credits of the kept pairs, not just one check). The defaults keep the brand-side backfill unchanged.</para>
     /// </summary>
     internal static async Task<CollectionBackfillAppResult?> InsertBackfillSlotAsync(MySqlDatabase database, Guid tenant, Guid site, bool open,
-        string keyDigest, CancellationToken ct, DateTimeOffset? nowUtc = null)
+        string keyDigest, CancellationToken ct, DateTimeOffset? nowUtc = null, string? onlyEngine = null, bool requireFullCredits = false)
     {
         if (!open) return null;
         var now = nowUtc ?? DateTimeOffset.UtcNow;
@@ -459,6 +462,8 @@ internal static class AppMonitoringPlan
                 throw new CollectorStoreException("RESOURCE_NOT_FOUND", "品牌不存在或已归档。", 404);
         var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, tx, ct);
         var targets = (await TargetsAsync(connection, tx, tenant, site, ct)).Where(target => !exclusion.IsExcluded(target.Value)).ToArray();
+        if (onlyEngine is not null)
+            targets = targets.Where(target => string.Equals(ModelCatalog.Normalize(target.Value.Engine), onlyEngine, StringComparison.Ordinal)).ToArray();
         (Guid Id, bool Enabled, string Zone, DateTimeOffset? Next)? plan = null;
         await using (var query = Scoped(connection, tx, """
             SELECT BIN_TO_UUID(id), enabled, time_zone, next_slot_at FROM collection_schedules
@@ -552,6 +557,10 @@ internal static class AppMonitoringPlan
             if (available < PromptMonitoringPricing.UnitPrice)
                 return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
                     "CREDIT_INSUFFICIENT", $"余额不足，未补采：当前可用 {available:0.###} 积分，不足一次检测（{PromptMonitoringPricing.UnitPrice:0} 积分）。", false);
+            // Admin「补采今日」: the whole batch must be affordable now (credits already held by the API backfill are not available).
+            if (requireFullCredits && available < estimated)
+                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
+                    "CREDIT_INSUFFICIENT", $"余额不足，未补采：本次需要 {estimated:0.###} 积分，当前可用 {available:0.###} 积分。", false);
         }
 
         var frozen = InstantCollectionPlanner.BuildRun(pairs.Select(pair => new PromptTargetPair(pair.PromptId, pair.TargetKey)).ToArray(),

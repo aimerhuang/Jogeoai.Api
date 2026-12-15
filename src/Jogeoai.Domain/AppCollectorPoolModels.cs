@@ -208,7 +208,25 @@ public sealed record AppBindingReportResult(IReadOnlyList<AppBindingState> Bindi
     public IReadOnlyList<AppIgnoredDevice> IgnoredDevices { get; init; } = [];
     /// <summary>当前的心跳间隔与网页探测间隔；未执行迁移 068 时为默认值 60 / 120。</summary>
     public CollectorRuntimeIntervals Runtime { get; init; } = CollectorRuntimeIntervals.Default;
+    /// <summary>控制面支持的能力（<see cref="AppCollectorCapabilities"/>）；没有任何能力时为空。</summary>
+    public IReadOnlyList<string>? Capabilities { get; init; }
 }
+
+/// <summary>终端轻心跳（POST terminal/heartbeat）。</summary>
+/// <param name="NodeId">令牌对应的节点。</param>
+/// <param name="RunId">采集程序本次运行标识，16–64 个字符（字母、数字、- 与 _）。</param>
+/// <param name="CollectorBuildRevision">采集器构建版本，可省略。</param>
+/// <param name="UptimeSeconds">本次运行已运行的秒数，可省略。</param>
+/// <param name="HeartbeatIntervalSeconds">终端正在使用的心跳间隔，可省略。</param>
+/// <param name="InventoryRevision">终端当前绑定清单的摘要（<see cref="AppInventoryRevision"/>），可省略。</param>
+/// <param name="RemoteIp">服务器观测到的请求来源地址。</param>
+public sealed record AppTerminalHeartbeatCommand(string NodeId, string? RunId, string? CollectorBuildRevision, long? UptimeSeconds,
+    long? HeartbeatIntervalSeconds, string? InventoryRevision, string? RemoteIp = null);
+
+/// <summary>终端轻心跳的结果。</summary>
+/// <param name="Runtime">当前的运行参数。</param>
+/// <param name="Resync">终端须立即重新做一次绑定上报。</param>
+public sealed record AppTerminalHeartbeatResult(CollectorRuntimeIntervals Runtime, bool Resync);
 
 /// <summary>App 绑定领取任务的请求。</summary>
 /// <param name="NodeId">令牌对应的节点。</param>
@@ -264,8 +282,9 @@ public sealed record AppHeartbeatCommand(string NodeId, Guid TaskId, int LeaseVe
 /// <param name="Task">失败时持有的租约任务。</param>
 /// <param name="SendState">任务尝试的发送状态：not_sent、sent 或 unknown；只用于设备冷却和审计，不决定任务去向。旧节点缺失时按 unknown 记录。</param>
 /// <param name="SentAt">仅 sent 时填写，必须与已有发送事实一致。</param>
+/// <param name="Detail">可选的失败细因（迁移 079）；未执行 079 时忽略。</param>
 public sealed record AppFailureCommand(string NodeId, Guid BindingId, AppFailureCode FailureCode, CollectorPhase Phase,
-    CollectorReportedTask? Task, string? SendState = null, DateTimeOffset? SentAt = null);
+    CollectorReportedTask? Task, string? SendState = null, DateTimeOffset? SentAt = null, AppFailureDetail? Detail = null);
 
 /// <summary>一次实际发题的不可变事实（按任务和租约版本幂等）。</summary>
 public sealed record AppSentCommand(string NodeId, Guid BindingId, Guid TaskId, int LeaseVersion, DateTimeOffset SentAt);

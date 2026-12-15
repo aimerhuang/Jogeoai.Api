@@ -12,6 +12,9 @@ x-dotnet-env: &dotnet-env
   Collector__AppTenantIds__0: ${COLLECTOR_APP_TENANT_ID_0:-}
   # Further App tenants: one comma-separated list (AppChannelOptions splits an entry on , ; and whitespace).
   Collector__AppTenantIds__1: ${COLLECTOR_APP_TENANT_IDS:-}
+  # true opens the App channel to every tenant (the lists above stop limiting it); false (default) = list mode / rollback.
+  # Shared by API and Worker through this anchor, so both always get the same value.
+  AppChannel__OpenToAllTenants: ${APP_CHANNEL_OPEN_TO_ALL_TENANTS:-false}
   Email__Host: ${EMAIL_HOST:-smtp.163.com}
   Email__Port: ${EMAIL_PORT:-465}
   Email__Username: ${EMAIL_USERNAME:-}

@@ -85,13 +85,18 @@ public sealed partial class AppSiteTargetsSqlTests
         Assert.Equal(["cloro|gemini|fast|daily"], saved.Cells.Select(Cell));
     });
 
+    // The baseline is generated from the tenant catalog (every available App platform and Cloro model). In the isolated database
+    // Cloro has no usable key, so an App-open tenant's baseline is the six available App platforms (fast, daily) and a closed
+    // tenant's baseline is empty.
+    private static readonly string AppBaseline = string.Join(";", AvailableApps.Select(a => $"app_collector|{a.Engine}|fast|daily"));
+
     [AppChannelMySqlFact]
     public Task MainBrandWithoutEnabledMonitoringCellsFallsBackToTheBaseline() => IsolatedAsync(async (cs, seedTenant) =>
     {
         // A tenant without any brand: baseline.
         var empty = await seedTenant();
         var none = await OpenStore(cs, empty).GetTeamMonitoringConfigAsync(empty);
-        Assert.Equal((0u, TeamMonitoringDefaultSource.Baseline, "cloro|chatgpt|fast|daily"),
+        Assert.Equal((0u, TeamMonitoringDefaultSource.Baseline, AppBaseline),
             (none.ConfigVersion, none.DefaultSource, string.Join(";", none.Cells.Select(Cell))));
 
         var tenant = await seedTenant();
@@ -104,13 +109,14 @@ public sealed partial class AppSiteTargetsSqlTests
 
         // Only disabled and web rows on the main brand: the baseline, even though another brand has cells.
         var config = await store.GetTeamMonitoringConfigAsync(tenant);
-        Assert.Equal((0u, TeamMonitoringDefaultSource.Baseline, (Guid?)null, (string?)null, "cloro|chatgpt|fast|daily"),
+        Assert.Equal((0u, TeamMonitoringDefaultSource.Baseline, (Guid?)null, (string?)null, AppBaseline),
             (config.ConfigVersion, config.DefaultSource, config.MainBrandSiteId, config.MainBrandDisplayName, string.Join(";", config.Cells.Select(Cell))));
-        // First monitoring keeps the historical baseline path; follow-default writes the baseline cell.
-        Assert.Null(await store.MaterializeTeamDefaultAsync(tenant, main));
+        // First monitoring materializes exactly the baseline the view shows (App surface CN / zh-CN / app); follow-default writes it.
+        var first = await store.MaterializeTeamDefaultAsync(tenant, main);
+        Assert.Equal(AvailableApps.Select(a => a with { Frequency = MonitoringFrequency.Daily, AnswerMode = AnswerMode.Fast }), first!);
         var targets = await store.GetSiteTargetsAsync(tenant, other);
         targets = await store.FollowTeamDefaultAsync(tenant, other, new FollowTeamDefaultRequest(targets.ConfigVersion));
-        Assert.Equal(["cloro|chatgpt|fast|daily"], EnabledMonitoringCells(targets));
+        Assert.Equal(AppBaseline.Split(';').Order(StringComparer.Ordinal), EnabledMonitoringCells(targets));
 
         // A main brand with App targets only: main_brand for a tenant the App channel is open for, the baseline for a closed one.
         targets = await store.GetSiteTargetsAsync(tenant, main);
@@ -120,7 +126,8 @@ public sealed partial class AppSiteTargetsSqlTests
             (config.DefaultSource, string.Join(";", config.Cells.Select(Cell))));
         var closed = new ManagementStore(new MySqlDatabase(cs));
         config = await closed.GetTeamMonitoringConfigAsync(tenant);
-        Assert.Equal((TeamMonitoringDefaultSource.Baseline, "cloro|chatgpt|fast|daily"), (config.DefaultSource, string.Join(";", config.Cells.Select(Cell))));
-        Assert.Null(await closed.MaterializeTeamDefaultAsync(tenant, other)); // other has an enabled target anyway
+        Assert.Equal((TeamMonitoringDefaultSource.Baseline, ""), (config.DefaultSource, string.Join(";", config.Cells.Select(Cell))));
+        // other follows now and (for a closed tenant) has no enabled API target: the empty baseline is all there is to materialize.
+        Assert.Empty((await closed.MaterializeTeamDefaultAsync(tenant, other))!);
     });
 }

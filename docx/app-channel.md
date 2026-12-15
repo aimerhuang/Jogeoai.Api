@@ -11,6 +11,32 @@
 
 > 对应 Trellis `11-16-app-channel-monitoring-api`（总 PRD 的子任务 A），迁移 [049](../db/migrations/049_app_channel.sql)，回滚 [rollback/049](../db/migrations/rollback/049_app_channel_rollback.sql)。本文按 2026-11-17 的源码和隔离库上的测试结果编写。每一项验证的命令和结果见 [verification.md](../.trellis/tasks/archive/2026-12/11-16-app-channel-monitoring-api/verification.md)，接口约定见 [contract.md](../.trellis/tasks/archive/2026-12/11-16-app-channel-monitoring-api/contract.md)（第 9 节给采集器，第 10 节给前端），设计见同目录的 `design.md`、`results.md`。
 
+## 等待模式、终端轻心跳与重试预算（079，2026-12-12；全部默认关闭；未在真实终端验证）
+
+Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dispatch` 的 API 部分）。线上契约见[共享契约](../.trellis/tasks/12-12-app-collector-idle-dispatch/design.md)，服务端实现与偏差见[任务设计](../.trellis/tasks/12-12-app-collector-wait-api/design.md)「实现偏差」。
+
+- **能力协商**：`bindings/report` 响应可带 `capabilities`。`AppChannel:CandidateWait:Enabled=true` 时含 `candidate-wait-v1`、`terminal-heartbeat-v1`；已执行 079 时含 `failure-detail-v1`。一个都没有时省略该字段（与旧版逐字节一致）。采集端只有同时协商到前两项、且本地 `APP_COLLECTOR_DISPATCH_MODE=wait` 时才进入等待模式。
+- **候选等待** `POST internal/collector/app/tasks/wait`（16 KiB，节点令牌）：长轮询至多 25 秒，返回 `{"candidates":[{bindingId, deviceId, platformCode, kind: lease|recheck, expiresInSeconds}], "retryAfterSeconds": null}`。等待期间不占数据库连接、不写任何内容、不进入领取事务；每个终端只保留一个在途等待（新的到达时旧的以空集合结束），客户端断开即注销。每个 API 实例只在有等待者时按 `ProbeIntervalMs`（默认 2 秒）跑一轮聚合只读查询（先 EXISTS 预检查），查询数与终端数、绑定数无关；结果、失败、绑定上报、运营恢复与免费体检建单之后进程内提前一轮。提示不是租约，正式领取仍走 `/leases`。提示不含题文、账号、品牌、租户、余额或其他节点信息。网关读超时须大于 40 秒，采集端此请求的超时不小于 `waitSeconds + 10`。
+- **终端轻心跳** `POST internal/collector/app/terminal/heartbeat`（16 KiB，节点令牌）：刷新终端与其已批准绑定的最近出现时间（不改健康状态与停止原因），返回 `runtime` 与 `resync`。`resync` 在终端从未上报运行标识、运行标识不同或清单摘要（`inventoryRevision`，算法见任务设计）不同时为 true，直到下一次绑定上报成功。终端失联阈值仍为 max(`AppChannel:TerminalStaleSeconds`, 3 × 心跳间隔)。
+- **失败细因**：`failures` 可带 `failureDetail`（受限枚举，未知值 400）；新失败码 `citation_incomplete`、`recording_failed` 处置同 `collection_timeout`、保留原码。后台尝试查询 `GET tasks/{taskId}/attempts` 的每条尝试多一个可空的 `failureDetail`。
+- **重试预算**（`AppChannel:RetryPolicy:Enabled=true` 且已执行 079 才生效）：同任务同设备 not_sent 最多 2 次、间隔 ≥ 60 秒；同一绑定 10 分钟内连续 3 次发题前 `contract_changed` → 冷却 15 分钟（事件 `contract_paused`），期满后的那一次试探再失败 → 停止 `contract_changed`（事件 `contract_review_required`），开关开启期间 ok 上报不解除，只能运营恢复；同一任务累计 4 次发题前 `contract_changed` → 停到截止（`last_block_reason = contract_retry_paused`，截止时记 `APP_NOT_COLLECTED_FAILED` 并释放积分）；同平台多设备同类异常只记一条聚合警告日志。更严格的停止原因与更长的冷却不被覆盖。截止前恢复被停任务没有入口（人工 SQL）。
+- **截止补齐阻塞原因**：等待模式下不再有空领取，`CandidateWait:Enabled=true` 时截止处理先给仍没有原因的到期任务补上 `platform_paused` / `platform_unavailable` / `binding_stopped` / `credit_insufficient`。开关关闭时不执行，与旧版相同。
+
+| 配置（API；Worker 读同名 `CandidateWait:Enabled`） | 默认 | 范围 |
+|---|---|---|
+| `AppChannel:CandidateWait:Enabled` | `false` | 关闭时两个新路由 404 `APP_CANDIDATE_WAIT_DISABLED` |
+| `AppChannel:CandidateWait:ProbeIntervalMs` | `2000` | 500–10000 |
+| `AppChannel:CandidateWait:HintTtlSeconds` | `20` | 5–120 |
+| `AppChannel:RetryPolicy:Enabled` | `false` | 关闭时全部旧规则（not_sent 每设备 3 次、契约异常不停绑定） |
+| `AppChannel:RetryPolicy:NotSentPerDevice` / `NotSentGapSeconds` | `2` / `60` | 1–10 / 0–3600 |
+| `AppChannel:RetryPolicy:BindingContractStreak` / `BindingContractWindowMinutes` / `BindingContractPauseMinutes` | `3` / `10` / `15` | 1–20 / 1–1440 / 1–1440 |
+| `AppChannel:RetryPolicy:TaskContractBudget` | `4` | 0–100（0 = 不限） |
+
+取值无效时 API / Worker 启动失败。环境变量写法如 `AppChannel__CandidateWait__Enabled=true`。
+
+- **079 发布顺序**：先执行 [079](../db/migrations/079_app_collector_wait.sql)（应用账号，`--default-character-set=utf8mb4`，依赖 049 / 051 / 075，只做加法、可重放；`collector_attempts` 的 CHECK 替换会重建该表一次）→ **同时**发布 API 与 Worker（两个开关保持默认关闭）→ 最后升级采集端。之后先在一个终端灰度：打开 `CandidateWait:Enabled`（API 与 Worker 同值），采集端设 `APP_COLLECTOR_DISPATCH_MODE=wait`；重试预算单独打开。回退只需把开关关回；需要移除结构时先回退采集端，再回退 API / Worker，最后执行 [079 回滚](../db/migrations/rollback/079_app_collector_wait_rollback.sql)（`collector_attempts` 已有新失败码的记录时拒绝执行）。
+- **已验证（2026-12-12）**：`dotnet build Jogeoai.slnx`；隔离库 `jogeoai_app_channel_test_wait` 上 079 执行、重放、回滚、回滚重放、再执行；不连库的规则、登记表与接口形状测试；隔离库上的候选探测（过滤与零写入、500 ms 节奏的后台探测在一个周期内发现新任务）、轻心跳与 resync、截止补齐、重试预算开 / 关两套与失败细因，以及受影响的既有 App 领取、派单、截止与积分 SQL 测试（开关关闭）。**未验证**：本机 `jogeoai` 未执行 079，5260 API / Worker 未重建；没有真实终端或采集端调用过两个新接口；网关长轮询超时、多实例与生产量级下的探测执行计划未核对；未发布。
+
 ## 0. 当前部署与历史记录
 
 **2026-12-07，App 补采时隙（Trellis `12-07-collection-completeness-coverage`，无迁移；隔离库 SQL 测试通过，本机 API / Worker 未重启，真实时隙与真实设备未验证）**。
@@ -74,7 +100,7 @@
 - **当日源码已完成，本机已部署，尚未对任何租户开放。** 阶段 0–10 的代码在隔离库（`jogeoai_app_channel_test` 等，名称都含 `_test` 或 `_app049`）上通过了各阶段的定向测试和兼容性回归；这些隔离库已在 2026-11-17 部署后按用户确认删除，重跑 SQL 测试时按 `research/preflight.md` 0.7 重建。
 - **本机 `jogeoai` 已执行 049（2026-11-17 22:16，用户确认后）。** 执行前用 root 备份到 `~/jogeoai-backups/jogeoai-pre049-20261117-221551.sql.gz`；用应用账号执行，1 秒完成。表从 118 张变为 124 张，现有各表的行数和关键内容哈希不变。API 与 Worker 已用新构建重启（Worker 为完整模式），`/health/live`、`/health/ready` 均为 200。详见 `verification.md`“闸门 7”。其他运行库没有执行 049。
 - **真实请求只做过只读核对。** 重启后对本机 API 做了几个只读请求：目录和站点目标里没有 App 行；App 采集状态为未开启；不带令牌调用采集节点接口、不带会话调用运营接口都返回 401。没有任何采集节点接入，也没有用真实设备做过端到端验证。
-- **默认不对任何租户开放。** `Collector:AppTenantIds` 默认为空。提问检查规则（DC-01）还没有经过用户确认，确认之前保持为空，或者只放测试租户。
+- **默认不对任何租户开放。** `Collector:AppTenantIds` 默认为空。提问检查规则（DC-01）还没有经过用户确认，确认之前保持为空，或者只放测试租户。（2026-12-15 更新：用户决定 App 渠道可对全部租户开放，见第 2 节 `AppChannel:OpenToAllTenants`；国内模型默认走 App 渠道。）
 - **当日的采集器和前端状态**：2026-11-17，采集器尚未接入这些接口，前端尚未展示 App 行。
 - 接口约定第 9 节（给采集器）已与源码逐项对照，还没有用 Collector 仓库的 zod 契约校验过，因为子任务 B 还没有提供契约。
 
@@ -88,19 +114,19 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 - **原有配置与旧客户端默认集合**：App 没有加入 `AnswerProviderDefinition.All`。主计划、夜间计划、立即采集、手动采集、默认统计口径都不包含 App。
   - 立即采集和手动采集里如果带了 App 目标，返回 400 `APP_TARGET_NOT_ALLOWED`。
   - 有三处文章相关功能不筛选来源，App 回答里带 URL 的引用照常计入：文章监控、文章列表的被引次数、引用发现。团队汇总的“被引用文章数”取自文章监控，所以也包含 App 引用（用户 2026-11-17 决定）。
-- **App 计划**：每个开启了监控的品牌有一个单独的 App 计划 `jogeoai:auto-prompt-monitoring:app:v1`，每天 09:11 物化，时区与主计划相同。目标按各自频率到期，到期后建一个周期 Run 和对应的任务；1周1次的截止时间是 7 天后，其他频率见下文「五档频率」。
+- **App 计划**：每个开启了监控的品牌有一个单独的 App 计划 `jogeoai:auto-prompt-monitoring:app:v1`，每天 12:01 物化（迁移 080 起，原 09:11；与每日监控主计划同时），时区与主计划相同。目标按各自频率到期，到期后建一个周期 Run 和对应的任务；1周1次的截止时间是 7 天后，其他频率见下文「五档频率」。
   - App 计划独立于主计划：只启用 App 目标的品牌也可以开启监控。
   - 品牌有主计划时，App 计划的启用状态跟随主计划；没有主计划时，App 计划自己的 `enabled` 就是开关。
   - 新启用的 App 目标、新增的提问立即开始第一个周期（即时时隙，2026-11-27 源码，见第 0 节）；之前是从次日开始。
 - **五档频率**（2026-11-30 源码，依赖 055）：
-  - **到期**：锚点为空的 App 目标不到期；时隙日期不早于锚点后，09:11 时隙上 1天2次与1天1次每天到期，2天1次、3天1次按（时隙日期 − 锚点）能被 2、3 整除时到期，1周1次与锚点同一星期几。锚点在目标首次启用或频率改为 2天1次 / 3天1次 / 1周1次时写为当天，规则同 API 目标。
+  - **到期**：锚点为空的 App 目标不到期；时隙日期不早于锚点后，12:01 时隙上 1天2次与1天1次每天到期，2天1次、3天1次按（时隙日期 − 锚点）能被 2、3 整除时到期，1周1次与锚点同一星期几。锚点在目标首次启用或频率改为 2天1次 / 3天1次 / 1周1次时写为当天，规则同 API 目标。
   - **App 晚间计划** `jogeoai:auto-prompt-monitoring:app-evening:v1`：本地 21:11，只包含 1天2次的 App 目标，所以 1天2次是两个 12 小时周期。只在 App 计划启用、且品牌有启用的 1天2次 App 目标时存在并启用，否则停用（不删除）；启停和时区跟随 App 计划，不能单独修改（`PATCH` 改启停返回 409 `APP_SCHEDULE_FOLLOWS_MAIN`，改其他字段返回 400 `INVALID_SCHEDULE`）。暂停只有 App 计划的品牌时，晚间计划在同一事务里一起停用。名称与其他三个监控计划名一样是保留名称。常规时隙键为 `yyyyMMddT2111`。
-  - **截止**：每个平台单独计算，等于该平台按其频率与锚点、在本时隙之后的下一个到期 App 时隙（09:11 / 21:11）；1周1次仍是时隙 + 7 天。即时时隙：先找该频率下即时时刻之后的下一个到期常规时隙，若它与即时时隙在同一个当地日期，截止取这个常规时隙自己的截止（当天这个时隙由即时周期覆盖），否则截止就是这个常规时隙。例如 1天2次在 09:11 之前的即时时隙截止为当天 21:11。
+  - **截止**：每个平台单独计算，等于该平台按其频率与锚点、在本时隙之后的下一个到期 App 时隙（12:01 / 21:11）；1周1次仍是时隙 + 7 天。即时时隙：先找该频率下即时时刻之后的下一个到期常规时隙，若它与即时时隙在同一个当地日期，截止取这个常规时隙自己的截止（当天这个时隙由即时周期覆盖），否则截止就是这个常规时隙。例如 1天2次在 12:01 之前的即时时隙截止为当天 21:11。
   - **改频率**：由低频改为高频（如每周改为每天）立即按新频率判定覆盖，按旧频率排出的长截止任务不再挡住新周期；过渡期同一「提问 × 平台」可能多采一次，按实际检测计费。旧任务照常领取和结算。
   - **容量、预估、状态**：周需求 = 通过检查的提问数 × 该频率每周轮数（14 / 7 / 3.5 / 7/3 / 1，向上取整），容量公平分配按需求加权；预估的每周检测数、积分和预计首次结果时间按单元格频率计算（2026-12-02 起每周检测数与积分按全部需求计算，不再取需求与容量分配的较小值；容量只体现在 `platforms` 的 `expectedUncollected` 与 `firstResultAt`，实际扣费仍按采到的检测）；采集状态的「当前周期 / 上一周期」以该目标频率的到期时隙为界，1天2次的 21:11 周期读晚间计划的时隙和 Run。每日汇报仍以「每周」为单位。
 - **采集节点**：一台电脑上运行一个采集节点。一条“绑定”是设备 × App × 账号。全部节点的绑定组成一个全局账号池，不属于任何租户，共同消化同一个任务队列。节点经 `/internal/collector/app/*` 领取和提交，用节点自己的令牌认证。
 - **设备间隔**：device-v1 下，一台模拟器同时只持有一个租约。发送已确认时，下一次提问最早在服务器登记发送的 100 秒后。
-- **计费**：按次预留。任务第一次被领取时，为这一条检测预留 10 积分；领取的条件是租户可用积分不少于 10，不为 API 监控留保护额。采到有效回答时结算，任务终态或到截止时释放。
+- **计费**（迁移 080 起，Trellis `12-14-monitoring-round-1201`）：常规时隙（12:01、21:11）在时隙执行时一次性预留整轮积分，形状与 API 整轮预留相同（一条预留、一条 reserve 流水 `monitoring:reserve:<runId>`），另为每条检测写一个 held 计费项（快速 10、深度 15）；余额不够整轮时时隙记 `skipped` / `CREDIT_INSUFFICIENT`，不建运行。12:01 这一轮还要求余额同时够每日监控主时隙（合并判断，见 README「每日监控轮次改 12:01」）。领取时见到 held 计费项不再预留。即时时隙、补采时隙和免费体检仍按次预留：任务第一次被领取时为这一条检测预留，领取的条件是租户可用积分不少于这一次的价格，不为 API 监控留保护额。采到有效回答时结算，任务终态或到截止时释放。
 - **未采集**：到截止还没有成功的检测，状态置为 `cancelled` 并写原因码（`APP_NOT_COLLECTED_CAPACITY` / `_CREDIT` / `_BINDING` / `_PLATFORM` / `_FAILED`），不计入失败数。
 - **结果**：回答写入 `visibility_checks`（`capture_mode=app`）。带 URL 的引用进入引用表；无链接来源在回答详情展示，并贡献新版报表的「有来源回答」与「仅无链接来源回答」覆盖数；域名、URL 和文章引用排行使用可验证链接。
 - 新版统计使用 [全渠道统计契约](all-channel-analytics.md)，App 历史默认进入新版报表。
@@ -124,6 +150,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 | 配置 | 进程 | 默认值 | 说明 |
 |---|---|---|---|
 | `Collector:AppTenantIds` | API 和 Worker | 空 | 已开放 App 渠道的租户 ID 数组，写法与 `Collector:ChinaTenantIds` 相同（环境变量用 `Collector__AppTenantIds__0`、`__1` …）。无法解析为 GUID 的条目会被忽略。为空、缺失或不含某个租户时，对该租户：目录、站点目标和团队默认里都不返回 App 行；保存或预估带 App 目标时返回 400 `TARGET_NOT_ALLOWED`；App 时隙按 `skipped / APP_CHANNEL_NOT_OPEN` 跳过，不生成任务。已有的 App 行保留，不会被停用或删除。**API 和 Worker 必须配置成相同的值。** |
+| `AppChannel:OpenToAllTenants` | API 和 Worker | `false` | 2026-12-15 新增（Trellis `12-15-new-user-monitoring-autostart`）。为 `true` 时 App 渠道对全部租户开放：每个租户都按已开放处理（目录、站点目标、团队默认、时隙、领取、容量、截止、后台目录），不再看 `Collector:AppTenantIds`；为 `false` 时按名单，与之前一致。非布尔值启动失败（只报键名）。环境变量 `AppChannel__OpenToAllTenants`，`deploy/compose.yml` 经 `APP_CHANNEL_OPEN_TO_ALL_TENANTS` 同时传给 API 与 Worker。**API 和 Worker 必须配置成相同的值**；回滚即两边同时改回 `false` 重启。按用户 2026-12-15 决定开启时跳过 DC-01 的前置约束；打开前先按生产数据量核对领取 / 容量 / 截止查询的执行计划。 |
 | `AppChannel:AutoApproveBindings` | API | `true` | 配额内的新绑定按健康状态自动批准。设为 `false` 时，须由运营逐条恢复批准。仅影响新登记的绑定。 |
 | `AppChannel:TerminalStaleSeconds` | API | `180` | 终端在线状态的失联阈值，60–3600 秒。仍有旧节点每 5 分钟上报时设为 660 秒；确认全部改为 60 秒全量上报后恢复 180 秒。原有 15 分钟失联告警口径沿用。2026-12-09 起这个值是下限：实际阈值 = max(配置值, 3 × 心跳间隔)，心跳间隔是后台「采集参数」里的值（见表后「采集参数」）。心跳间隔为默认 60 秒时，配置值不低于 180 的照旧，低于 180 的按 180 生效；心跳间隔调到上限 300 秒时阈值至少 900 秒。 |
 | `Collector:RateLimit:ActivationPermitPerMinute` | API | `10` | 短期授权码激活每分钟的请求上限，至少 1。可信客户端地址分别计数，无法辨认来源的请求共用一个桶。 |

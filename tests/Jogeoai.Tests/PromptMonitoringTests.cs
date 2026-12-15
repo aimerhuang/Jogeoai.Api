@@ -121,17 +121,72 @@ public sealed class PromptMonitoringTests
     }
 
     [Fact]
-    public void DefaultTargetUsesSupportedCatalogCountryWhileKeepingChinesePrompts()
+    public void DefaultTargetsUseSupportedCatalogCountryWhileKeepingChinesePrompts()
     {
         var catalog = new[] { new CollectionTargetView(null, "cloro", "chatgpt", "ChatGPT", "scraped",
             "observed_surface", "US", "en-US", true, "available", "supported", "conditional", "conditional") };
-        var target = PromptMonitoringDefaults.Target(catalog, "zh-CN");
-        Assert.Equal("US", target.Country);
-        Assert.Equal("zh-CN", target.Locale);
+        var target = Assert.Single(PromptMonitoringDefaults.Targets(catalog, "zh-CN"));
+        Assert.Equal(("cloro", "chatgpt", "US", "zh-CN"), (target.Provider, target.Engine, target.Country, target.Locale));
         Assert.True(target.Enabled);
-        Assert.Equal("chatgpt", PromptMonitoringDefaults.Target([catalog[0] with { Engine = "copilot" }, catalog[0] with { Engine = "gemini" }, catalog[0]], "zh-CN").Engine);
-        Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Target([], "zh-CN"));
-        Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Target([catalog[0] with { Availability = "unavailable" }], "zh-CN"));
+        Assert.Null(target.AnswerMode);
+        Assert.Equal(MonitoringFrequency.Daily, target.Frequency);
+        Assert.Equal("MONITORING_PROVIDER_UNAVAILABLE", Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Targets([], "zh-CN")).Code);
+        Assert.Equal(503, Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Targets([catalog[0] with { Availability = "unavailable" }], "zh-CN")).StatusCode);
+        Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Targets([catalog[0] with { Enabled = false }], "zh-CN"));
+    }
+
+    // A tenant catalog with every kind of row: Cloro (desktop and android), domestic API providers, the domestic web collector
+    // and App platforms (one of them unavailable).
+    internal static CollectionTargetView[] MixedCatalog(bool foreignModels)
+    {
+        static CollectionTargetView Row(string provider, string engine, string mode, string country, string locale, string availability = "available",
+            string? device = null)
+            => new(null, provider, engine, engine, mode, "observed_surface", country, locale, true, availability, "supported", "conditional", "conditional",
+                Device: device);
+        var rows = new List<CollectionTargetView>
+        {
+            Row("doubao_api", "doubao", "api", "CN", "zh-CN"),
+            Row("deepseek_api", "deepseek", "api", "CN", "zh-CN"),
+            Row("domestic_collector", "doubao", "scraped", "CN", "zh-CN"),
+            Row("app_collector", "kimi", "app", "CN", "zh-CN"),
+            Row("app_collector", "doubao", "app", "CN", "zh-CN"),
+            Row("app_collector", "ernie", "app", "CN", "zh-CN", "unavailable"),
+            Row("app_collector", "deepseek", "app", "CN", "zh-CN"),
+        };
+        if (foreignModels)
+            rows.InsertRange(0, [
+                Row("cloro", "gemini", "scraped", "US", "en-US"),
+                Row("cloro", "chatgpt", "scraped", "US", "en-US"),
+                Row("cloro", "copilot", "scraped", "US", "en-US", "unavailable"),
+                Row("cloro", "google-ai-mode", "scraped", "US", "en-US", device: "android"),
+                Row("cloro", "google-ai-mode", "scraped", "US", "en-US", device: "desktop"),
+            ]);
+        return rows.ToArray();
+    }
+
+    [Fact]
+    public void DefaultTargetsAreEveryAvailableAppPlatformAndCloroModelAndNeverDomesticApiOrWebRows()
+    {
+        // Trial plan: the catalog has no foreign model, so only the App platforms are written (fast, daily, CN / zh-CN / app).
+        var trial = PromptMonitoringDefaults.Targets(MixedCatalog(foreignModels: false), "zh-CN");
+        Assert.Equal(["app_collector:doubao", "app_collector:deepseek", "app_collector:kimi"], trial.Select(t => $"{t.Provider}:{t.Engine}"));
+        Assert.All(trial, t => Assert.Equal(("app", "CN", "zh-CN", MonitoringFrequency.Daily, (AnswerMode?)null, true),
+            (t.CaptureMode, t.Country, t.Locale, t.Frequency, t.AnswerMode, t.Enabled)));
+
+        // Paid plan: the available Cloro rows (android included as its own target) first, then the App platforms.
+        var paid = PromptMonitoringDefaults.Targets(MixedCatalog(foreignModels: true), "zh-CN");
+        Assert.Equal(["cloro:chatgpt:", "cloro:gemini:", "cloro:google-ai-mode:", "cloro:google-ai-mode:android",
+                "app_collector:doubao:", "app_collector:deepseek:", "app_collector:kimi:"],
+            paid.Select(t => $"{t.Provider}:{t.Engine}:{t.Device}"));
+        Assert.All(paid.Where(t => t.Provider == "cloro"), t => Assert.Equal(("scraped", "US", "zh-CN", MonitoringFrequency.Daily),
+            (t.CaptureMode, t.Country, t.Locale, t.Frequency)));
+        Assert.DoesNotContain(paid, t => t.Provider is "doubao_api" or "deepseek_api" or "domestic_collector");
+        // Every default target passes the site-target validation.
+        Assert.Equal(paid.Count, ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(1, paid)).Length);
+
+        // Only domestic API and web rows: nothing to start with.
+        Assert.Equal("MONITORING_PROVIDER_UNAVAILABLE", Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Targets(
+            MixedCatalog(false).Where(t => t.Provider != "app_collector").ToArray(), "zh-CN")).Code);
     }
 
     private static PromptView Prompt(Guid id, int version = 1) => new(id, "选中的问题", version, "zh-CN", true,

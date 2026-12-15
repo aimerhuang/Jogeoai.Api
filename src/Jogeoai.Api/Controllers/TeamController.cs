@@ -36,7 +36,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// 读取团队默认监控配置（模型 × 回答模式 × 采集频率）及团队内各启用品牌的跟随状态与已启用的监控单元格；所有角色可读，
     /// canEdit 只对团队所有者或管理员为 true。从未保存过时 configVersion 为 0，cells 取主品牌（团队内最早创建的启用品牌）当前启用的
     /// 监控单元格（defaultSource = main_brand，并返回主品牌标识与名称）；没有主品牌或主品牌没有启用的监控单元格时为系统基线
-    /// （ChatGPT 快速回答 1次/天，defaultSource = baseline）。
+    /// （团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空；defaultSource = baseline）。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">团队默认配置与品牌列表。</response>

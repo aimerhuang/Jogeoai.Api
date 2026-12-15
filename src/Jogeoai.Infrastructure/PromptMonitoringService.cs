@@ -16,13 +16,13 @@ namespace Jogeoai.Infrastructure;
 /// <param name="providerSettings">可选 API 回答 Provider 设置；提供时，目标预估按 Provider 当前全局配置检查回答模式能否采集，
 /// 立即采集也据此预检豆包、DeepSeek 等 Provider 是否已配置。</param>
 /// <param name="keyPool">可选 Cloro key 池；提供时，含 Cloro 目标且池耗尽的立即采集在预留积分前跳过（与时隙预检相同）。</param>
-/// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds）；不提供时 App 渠道不对任何租户开放。</param>
+/// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时 App 渠道不对任何租户开放。</param>
 /// <param name="logger">记录未建主计划及部分采集的原因。</param>
 public sealed class PromptMonitoringService(MySqlDatabase database, IManagementStore management,
     ICollectionScheduleStore schedules, ICloroVisibilityStore runs, IAnswerProviderSettingsStore? providerSettings = null,
     ICloroKeyPool? keyPool = null, IOptions<AppChannelOptions>? appChannel = null, ILogger<PromptMonitoringService>? logger = null) : IPromptMonitoringService
 {
-    // Same switch as ManagementStore: closed for everyone unless the tenant is listed in Collector:AppTenantIds.
+    // Same switch as ManagementStore: closed for everyone unless the tenant is listed in Collector:AppTenantIds or AppChannel:OpenToAllTenants is on.
     private bool AppOpen(Guid tenantId) => appChannel?.Value.IsOpen(tenantId) == true;
 
     private const int MonitoringLockSeconds = 5;
@@ -74,10 +74,11 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (prompts.Count > 200)
                 throw new CollectorStoreException("MONITORING_TOO_LARGE", "自动监控每个品牌最多支持 200 个问题。", 400);
 
-            var catalog = await management.GetTargetCatalogAsync(cancellationToken);
+            var catalog = await management.GetTargetCatalogAsync(cancellationToken, tenantId);
             var targets = await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken);
-            // A following brand of a team with a saved default and no enabled monitoring target starts with the team default
-            // (internal write: the follow flag is kept). Otherwise — virtual baseline, unmigrated 048 — the historical rule below.
+            // A following brand with no enabled monitoring target starts with the effective team default — saved ?? main brand ??
+            // baseline, the cells GET /team/monitoring-config shows (internal write: the follow flag is kept). Otherwise (an
+            // individually configured brand, unmigrated 048, an empty baseline) the same baseline rule below.
             if (appPlan is null
                 && await management.MaterializeTeamDefaultAsync(tenantId, siteId, cancellationToken) is { Count: > 0 } teamDefault)
             {
@@ -88,9 +89,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // brand is not "without targets" and never gets the baseline target added while its own models / channels are hidden.
             else if (appPlan is null && targets.Items.Count == 0 && !await HasHiddenTargetsAsync(connection, tenantId, siteId, cancellationToken))
             {
-                // 首次引导没有目标选择步骤；地区采用 Provider 目录，中文问题仍保持原文。
+                // 首次引导没有目标选择步骤：默认启用租户目录中全部可用的 App 国内平台与 Cloro 模型（与团队默认的系统基线同一规则）；
+                // Cloro 地区采用 Provider 目录，中文问题仍保持原文。没有可用行时 503 MONITORING_PROVIDER_UNAVAILABLE。
                 targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
-                    targets.ConfigVersion, [PromptMonitoringDefaults.Target(catalog, brand.DefaultLocale)]), cancellationToken);
+                    targets.ConfigVersion, PromptMonitoringDefaults.Targets(catalog, brand.DefaultLocale)), cancellationToken);
             }
             var selected = SelectMonitoringTargets(targets.Items);
             // KD-24: the App plan does not depend on the API side. It is ensured first, so that a refusal of the API side
@@ -273,7 +275,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         // 057 / 060: draft cells of a model disabled system-wide or of a closed channel are ignored (never counted, never refused):
         // the save keeps such stored rows as they are and the slots exclude them, so the estimate matches what will be reserved.
         var normalized = CollectionChannelRules.Visible(validated, t => t.Write.Engine, t => t.Write.Provider,
-            await ModelVisibilityStore.ExclusionAsync(database, cancellationToken), t => t.Write.Device).ToArray();
+            await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, cancellationToken), t => t.Write.Device).ToArray();
         var brand = await RequireBrand(tenantId, siteId, cancellationToken);
         var appOpen = AppOpen(tenantId);
         var catalog = await management.GetTargetCatalogAsync(cancellationToken, tenantId);
@@ -343,7 +345,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                             appAnchors.TryGetValue(engine, out var anchor) ? anchor : today, zone, frequency), zone)
                         : null))
                 .Select(pair => pair.Platform).ToHashSet(StringComparer.Ordinal);
-            appCapacity = await AppCapacityQuery.ReadAsync(connection, transaction, appChannel?.Value.OpenTenantIds() ?? [], cancellationToken);
+            appCapacity = await AppCapacityQuery.ReadAsync(connection, transaction, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
         var cells = PromptMonitoringScale.ProjectCells(drafts, existing, today);
@@ -412,7 +414,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // Both sides use the same current set of enabled monitoring cells.
             await using var connection = database.CreateConnection();
             await connection.OpenAsync(cancellationToken);
-            var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, null, cancellationToken);
+            var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, null, tenantId, cancellationToken);
             var cells = (await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, cancellationToken))
                 .Where(t => !exclusion.IsExcluded(t.Value))
                 .Select(t => CollectionIdentity.TargetKey(t.Value)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
@@ -478,9 +480,52 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         return result;
     }
 
-    // The API backfill (design「补采 / API 渠道」). Null when the brand has no enabled API monitoring target.
+    /// <inheritdoc />
+    public async Task<ModelBackfillChannelResult?> ModelBackfillAsync(Guid tenantId, Guid siteId, string engine, string runKey,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(engine);
+        ArgumentException.ThrowIfNullOrEmpty(runKey);
+        await RequireBrand(tenantId, siteId, cancellationToken);
+        var pairs = 0;
+        CollectionBackfillApiResult? result;
+        try
+        {
+            result = await BackfillCoreAsync(tenantId, siteId, runKey, count => pairs = count, cancellationToken, engine);
+        }
+        catch (CollectorStoreException exception) when (exception.StatusCode != 404)
+        {
+            result = BackfillSkipped(exception.Code, exception.Message);
+        }
+        if (result is null) return null;
+        // A started run (new or replayed) reports its own pairs; otherwise the missing pairs of the model that were considered.
+        if (result.Status == CollectionBackfillApiStatus.Started && result.RunId is { } runId) pairs = await RunPairCountAsync(runId, cancellationToken);
+        var status = result.Status switch
+        {
+            CollectionBackfillApiStatus.Started => ModelBackfillChannelStatus.Started,
+            CollectionBackfillApiStatus.NothingToBackfill => ModelBackfillChannelStatus.NothingToBackfill,
+            _ => ModelBackfillChannelStatus.Skipped,
+        };
+        var message = result.Replayed
+            ? $"今天已为该品牌补采过这个模型：{result.CheckCount} 次检测，不重复补采。"
+            : result.Message;
+        return new ModelBackfillChannelResult(status, result.ReasonCode, message, pairs, result.EstimatedCredits, result.Replayed);
+    }
+
+    private async Task<int> RunPairCountAsync(Guid runId, CancellationToken ct)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(ct);
+        await using var query = new MySqlCommand(
+            "SELECT COUNT(DISTINCT prompt_id, run_target_id) FROM visibility_checks WHERE run_id = UUID_TO_BIN(@run);", connection);
+        query.Parameters.AddWithValue("@run", runId.ToString());
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture);
+    }
+
+    // The API backfill (design「补采 / API 渠道」). Null when the brand has no enabled API monitoring target. engine (admin「补采今日」):
+    // only the missing pairs whose target is that model; null keeps the brand-side backfill of every missing pair.
     private async Task<CollectionBackfillApiResult?> BackfillCoreAsync(Guid tenantId, Guid siteId, string runKey, Action<int> pairCount,
-        CancellationToken ct)
+        CancellationToken ct, string? engine = null)
     {
         // Replay first: a run under this key is returned as it is, without recomputing anything.
         await using (var connection = database.CreateConnection())
@@ -510,6 +555,18 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (coverage is not { Started: true })
                 return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "还没到今天的定时采集时间，没有可补的组合；到期的组合会由定时采集采集。"));
             var missing = coverage.Classification.Missing;
+            if (engine is not null)
+            {
+                // Only this model's pairs: the expected targets of today's selection whose engine is the model.
+                var keys = coverage.Targets.Where(target => string.Equals(ModelCatalog.Normalize(target.Engine), engine, StringComparison.Ordinal))
+                    .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
+                if (keys.Count == 0)
+                    return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill,
+                        "该模型今天没有应采的组合（不在今天的采集频率内、渠道已关闭或不在提问的平台范围内），没有可补的组合。"));
+                missing = missing.Where(item => keys.Contains(item.Pair.TargetKey)).ToArray();
+                if (missing.Count == 0)
+                    return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "该模型今天没有缺失的组合，没有可补的组合。"));
+            }
             if (missing.Count == 0)
                 return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "今天没有缺失的组合，没有可补的组合。"));
             pairCount(missing.Count);
@@ -619,7 +676,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // Enabled prompts with their scope and every enabled monitoring cell; no frequency filter (instant ignores due dates).
             var prompts = await AutomaticMonitoringSelection.Prompts(connection, null, tenantId, siteId, ct);
             // 057 / 060: models disabled system-wide and closed channels are never collected instantly (uncached read, like the slot).
-            var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, null, ct);
+            var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, null, tenantId, ct);
             var targets = (await AutomaticMonitoringSelection.Targets(connection, null, tenantId, siteId, false, ct))
                 .Where(t => !exclusion.IsExcluded(t.Value))
                 .Select(t => t.Value).OrderBy(CollectionIdentity.TargetKey, StringComparer.Ordinal).ToArray();
@@ -721,7 +778,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     // excluded (or 057 / 060 not applied) no query runs and the baseline rule is exactly the pre-057 one (Items.Count == 0).
     private async Task<bool> HasHiddenTargetsAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
     {
-        var exclusion = await ModelVisibilityStore.ExclusionAsync(database, ct);
+        var exclusion = await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, ct);
         var engines = exclusion.DisabledEngines.ToArray();
         var providers = exclusion.DisabledProviders;
         if (exclusion.IsEmpty) return false;
@@ -879,7 +936,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             }
         }
         var run = id is null ? null : await runs.GetRunAsync(tenantId, Guid.Parse(id), ct);
-        var exclusion = await ModelVisibilityStore.ReadExclusionAsync(connection, null, ct);
+        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, null, tenantId, ct);
         var billing = await Billing(connection, tenantId, siteId, schedule, promptSummary, id, runCreatedAt, exclusion, ct);
         // Same capacity view as the slot: closed Cloro Android cells do not count, and open ones that alone exceed the limit are dropped.
         if (AutomaticMonitoringSelection.InvalidReason(AutomaticMonitoringSelection.CapacitySelection(schedule.Selection, exclusion)) is { } selectionError)
@@ -916,7 +973,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         CollectionScheduleView schedule, PromptSummaryView summary, string? runId, DateTimeOffset? runCreatedAt,
         CollectionExclusion exclusion, CancellationToken ct)
     {
-        // The next 09:01 slot only takes cells due that day (weekly / every_other_day off-days are skipped).
+        // The next 12:01 slot only takes cells due that day (weekly / every_other_day off-days are skipped).
         var planned = schedule.Selection;
         if (schedule.NextSlotAt is { } nextSlot)
         {

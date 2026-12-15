@@ -146,14 +146,29 @@ public sealed class TeamMonitoringConfigTests
     }
 
     [Fact]
-    public void BaselineIsTheFirstMonitoringTarget()
+    public void BaselineIsGeneratedFromTheTenantCatalogWithTheFirstMonitoringRule()
     {
-        var baseline = Assert.Single(ManagementStore.ValidateTeamCells([TeamMonitoringRules.Baseline]));
-        Assert.Equal("cloro|chatgpt||daily", baseline.Signature);
-        // Without any existing row the baseline materializes exactly as PromptMonitoringDefaults.Target does.
-        var target = Assert.Single(ManagementStore.MaterializeCells([baseline], [], "zh-CN", Catalog));
-        var legacy = PromptMonitoringDefaults.Target(Catalog, "zh-CN");
-        Assert.Equal(ManagementStore.NormalizeTarget(legacy).Key, ManagementStore.NormalizeTarget(target).Key);
+        // Trial catalog (no foreign model): the App platforms only; paid catalog: Cloro models and App platforms.
+        var trial = ManagementStore.BaselineCells(PromptMonitoringTests.MixedCatalog(foreignModels: false));
+        Assert.Equal(["app_collector|doubao||daily", "app_collector|deepseek||daily", "app_collector|kimi||daily"], trial.Select(c => c.Signature));
+        var paidCatalog = PromptMonitoringTests.MixedCatalog(foreignModels: true);
+        var paid = ManagementStore.BaselineCells(paidCatalog);
+        Assert.Equal(["cloro|chatgpt||daily", "cloro|gemini||daily", "cloro|google-ai-mode||daily", "cloro|google-ai-mode||daily|device=android",
+                "app_collector|doubao||daily", "app_collector|deepseek||daily", "app_collector|kimi||daily"],
+            paid.Select(c => c.Signature));
+        Assert.DoesNotContain(paid, c => c.Provider is "doubao_api" or "deepseek_api" or "domestic_collector");
+        Assert.Empty(ManagementStore.BaselineCells([]));
+        Assert.Equal(paid.Select(c => (c.Provider, c.Engine, c.Device)),
+            TeamMonitoringRules.BaselineCells(paidCatalog).Select(c => (c.Provider, c.Engine, c.Device)));
+
+        // AC-5: without any existing row the baseline materializes exactly as the first monitoring start writes it.
+        foreach (var (cells, catalog) in new[] { (trial, PromptMonitoringTests.MixedCatalog(false)), (paid, paidCatalog) })
+        {
+            var materialized = ManagementStore.MaterializeCells(cells, [], "zh-CN", catalog);
+            var first = PromptMonitoringDefaults.Targets(catalog, "zh-CN");
+            Assert.Equal(first.Select(t => ManagementStore.NormalizeTarget(t).Key), materialized.Select(t => ManagementStore.NormalizeTarget(t).Key));
+            Assert.Equal(first.Select(t => t.Frequency), materialized.Select(t => t.Frequency));
+        }
     }
 
     [Fact]

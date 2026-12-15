@@ -1,3 +1,4 @@
+using Jogeoai.Application;
 using System.Globalization;
 using System.Text;
 using Jogeoai.Domain;
@@ -49,8 +50,8 @@ public sealed partial class AdminTenantStore
         await connection.OpenAsync(cancellationToken);
         if (planCode is not null && !await PlanExistsAsync(connection, planCode, cancellationToken))
             throw AdminDirectorySql.InvalidQuery("planCode 不存在。");
-        // An empty open list: nobody is open, and an empty IN () is never generated.
-        if (query.AppChannelOpen == true && open.Count == 0) return new AdminTenantPage([], null);
+        // An empty open list: nobody is open, and an empty IN () is never generated. Open to every tenant: nobody is closed.
+        if ((query.AppChannelOpen == true && open.IsEmpty) || (query.AppChannelOpen == false && open.All)) return new AdminTenantPage([], null);
 
         // 2. The page. Dynamic WHERE, one extra row to know whether there is a next page.
         var sql = new StringBuilder("""
@@ -100,9 +101,9 @@ public sealed partial class AdminTenantStore
             parameters.Add(("@plan_code", planCode));
         }
         if (expiry is not null) sql.Append(" AND ").Append(expiry == ExpiryExpired ? ExpiredSql : ExpiringSql);
-        if (query.AppChannelOpen is { } wantOpen && open.Count > 0)
+        if (query.AppChannelOpen is { } wantOpen && !open.IsEmpty && !open.All)
             sql.Append(CultureInfo.InvariantCulture,
-                $" AND t.id {(wantOpen ? "IN" : "NOT IN")} ({AdminDirectorySql.IdList("@open", open, parameters)})");
+                $" AND t.id {(wantOpen ? "IN" : "NOT IN")} ({AdminDirectorySql.IdList("@open", open.Tenants, parameters)})");
         sql.Append(" ORDER BY t.created_at DESC, t.id DESC LIMIT @take;");
 
         var rows = new List<TenantRow>();
@@ -407,7 +408,8 @@ public sealed partial class AdminTenantStore
         return ExpiryNone;
     }
 
-    private IReadOnlyList<Guid> OpenTenants() => appChannel?.Value.OpenTenantIds() ?? [];
+    // The App channel's open tenants: the list, or every tenant when AppChannel:OpenToAllTenants is on.
+    private AppTenantScope OpenTenants() => appChannel?.Value.Scope() ?? AppTenantScope.Closed;
 
     private static string? NormalizeStatusFilter(string? status)
     {

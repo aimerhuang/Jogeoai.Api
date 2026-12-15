@@ -1,5 +1,6 @@
 using System.Data;
 using System.Globalization;
+using Jogeoai.Application;
 using Jogeoai.Domain;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
@@ -22,6 +23,7 @@ public sealed partial class AppCollectionStore
         await connection.OpenAsync(cancellationToken);
         // Before 049 there is neither a deadline column nor an App task.
         if (!await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken)) return 0;
+        if (appChannel?.Value is { CandidateWait.Enabled: true } options) await StampDeadlineBlockReasonsAsync(connection, options, cancellationToken);
         var expired = 0;
         for (var batch = 0; batch < MaxDeadlineBatches; batch++)
         {
@@ -31,6 +33,71 @@ public sealed partial class AppCollectionStore
         }
         return expired;
     }
+
+    /// <summary>截止前补齐阻塞原因时提前的秒数：截止时点在这之内的任务先补齐。</summary>
+    internal const int DeadlineStampLeadSeconds = 60;
+
+    /// <summary>
+    /// 等待模式（AppChannel:CandidateWait:Enabled）下截止核算前的一步：开放租户里截止时点已到或 60 秒内将到、仍在等待且还没有阻塞原因的任务，
+    /// 按此刻的状态补齐 platform_paused / platform_unavailable / binding_stopped（平台没有可用绑定，带要求模式的任务还要求可领它的绑定）/
+    /// credit_insufficient（<see cref="AppDeadlineBlockRules.Resolve"/>）。旧模式下空领取已经写下这些原因，这里只处理仍为空的行，幂等。
+    /// 一个事务，最多 <see cref="AppCollectorPoolStore.BlockReasonBatch"/> 条，跳过被别的事务锁住的任务。
+    /// </summary>
+    private static async Task StampDeadlineBlockReasonsAsync(MySqlConnection c, AppChannelOptions options, CancellationToken ct)
+    {
+        var tenants = options.Scope();
+        if (tenants.IsEmpty) return;
+        // The usable-binding check reads approved_at (052); without it the query would fail on every pass and so stop the deadline
+        // pass itself.
+        if (!await AppChannelSchema.HasBindingApprovalAsync(c, null, ct)) return;
+        var answerModes = await AppChannelSchema.HasAnswerModeControlAsync(c, null, ct);
+        await using var t = await c.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
+        var tasks = await QueryRowsAsync(c, t, $"""
+            SELECT BIN_TO_UUID(task.id), task.platform_code, {(answerModes ? "task.required_answer_mode IS NOT NULL" : "0")},
+                   NOT {AppDispatchSql.HeldItemExists} AND {AppDispatchSql.TenantLacksCredit(answerModes)}
+            FROM collector_tasks task
+            WHERE task.channel = '{AppChannelDefinition.CollectorChannel}' AND {tenants.Filter("task.tenant_id", "tenant")}
+              AND task.deadline_at <= UTC_TIMESTAMP(6) + INTERVAL {DeadlineStampLeadSeconds} SECOND AND task.last_block_reason IS NULL
+              AND (task.status IN ('pending', 'retryable_failed')
+                   OR (task.status IN ('leased', 'collecting') AND task.lease_until <= UTC_TIMESTAMP(6)))
+            ORDER BY task.deadline_at, task.id
+            LIMIT {AppCollectorPoolStore.BlockReasonBatch}
+            FOR UPDATE OF task SKIP LOCKED;
+            """, ct, [.. tenants.Parameters("tenant").Select(parameter => (object)parameter), .. AppDispatchSql.PriceParameters()]);
+        var platforms = new Dictionary<string, (bool Paused, bool Entry, bool Usable, bool ModeUsable)>(StringComparer.Ordinal);
+        foreach (var platform in tasks.Select(row => row[1]).Distinct(StringComparer.Ordinal))
+        {
+            var state = (await QuerySingleAsync(c, t, $"""
+                SELECT COALESCE((SELECT paused_at IS NOT NULL FROM collector_app_platform_states WHERE platform_code = @platform), 0),
+                       EXISTS (SELECT 1 FROM collector_platform_entries WHERE platform_code = @platform
+                               AND channel = '{AppChannelDefinition.CollectorChannel}' AND region = 'cn' AND enabled = TRUE),
+                       EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND status = 'active' AND approved_at IS NOT NULL
+                               AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE),
+                       {(answerModes ? """
+                           COALESCE((SELECT answer_mode_control FROM collector_app_platform_states WHERE platform_code = @platform), 0) = 1
+                           AND EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND answer_mode_control = 1
+                                       AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE)
+                           """ : "0")};
+                """, ct, ("@platform", platform), ("@offline", AppPoolRules.BindingOfflineMinutes)))!;
+            platforms[platform] = (Flag(state[0]), Flag(state[1]), Flag(state[2]), Flag(state[3]));
+        }
+        foreach (var group in tasks.Select(row =>
+                 {
+                     var p = platforms[row[1]];
+                     return (Id: row[0], Reason: AppDeadlineBlockRules.Resolve(p.Paused, p.Entry, Flag(row[2]) ? p.ModeUsable : p.Usable, Flag(row[3])));
+                 })
+                 .Where(item => item.Reason is not null).GroupBy(item => item.Reason!))
+        {
+            var ids = group.Select(item => item.Id).ToArray();
+            await ExecuteAsync(c, t, $"""
+                UPDATE collector_tasks SET last_block_reason = @reason, updated_at = UTC_TIMESTAMP(6)
+                WHERE id IN ({string.Join(", ", ids.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND last_block_reason IS NULL;
+                """, ct, [("@reason", group.Key), .. ids.Select((id, i) => (object)($"@id{i}", id))]);
+        }
+        await t.CommitAsync(ct);
+    }
+
+    private static bool Flag(string value) => value is "1" or "True" or "true";
 
     // One batch in one READ COMMITTED transaction. Lock order: task → the tenant's credit account (the reservation is
     // released) → check (and the brand's analysis state, inside AnalysisEnqueue) → run, runs in id order.

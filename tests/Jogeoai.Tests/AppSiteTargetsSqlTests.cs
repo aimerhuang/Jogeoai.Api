@@ -37,7 +37,7 @@ public sealed partial class AppSiteTargetsSqlTests
         var name = new MySqlConnectionStringBuilder(connectionString).Database;
         Assert.Contains("_test", name, StringComparison.Ordinal);
         Assert.NotEqual("jogeoai", name);
-        return connectionString;
+        return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
     private static DateOnly Today() => ManagementStore.BrandLocalDate(Zone, DateTimeOffset.UtcNow);

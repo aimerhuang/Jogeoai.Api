@@ -6,8 +6,10 @@ namespace Jogeoai.Tests;
 
 /// <summary>
 /// 隔离库（已执行 001–060、库名 jogeoai_collection_channel_*）上的采集渠道开关写路径：关闭「国内 API 提问」期间保存品牌目标时
-/// 隐藏的 API 行原样保留、Cloro 目标照常可见、新启用 API 目标被拒（400 CHANNEL_DISABLED），重新开启后原配置恢复；管理接口的 404 / 409。
-/// collection_channel_switches 是全局表：本类的用例顺序执行，每个用例结束时把渠道恢复为开启。每个用例使用新的租户与品牌，
+/// 隐藏的 API 行原样保留、Cloro 目标照常可见、新启用 API 目标被拒（400 CHANNEL_DISABLED），重新开启后原配置恢复；管理接口的 404 / 409；
+/// 缺 api 行按关闭（运行侧排除、管理视图、写入审计的当前有效值，2026-12-15 D5）。
+/// collection_channel_switches 是全局表：本类的用例顺序执行，每个用例结束时把渠道恢复为开启。新建隔离库执行 060 后 api 为关闭，
+/// 需要国内 API 目标的用例在准备阶段显式打开 api。每个用例使用新的租户与品牌，
 /// 不触碰共享 jogeoai 业务库；未配置 JOGEOAI_COLLECTION_CHANNEL_TEST_CONNECTION 时跳过。用例保留其测试行。
 /// </summary>
 public sealed class CollectionChannelSqlTests
@@ -35,6 +37,7 @@ public sealed class CollectionChannelSqlTests
         var visibility = new ModelVisibilityStore(database, TestAudit.Writer);
         var store = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
+        await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
         try
         {
             var view = await store.GetSiteTargetsAsync(tenant, site);
@@ -329,6 +332,7 @@ public sealed class CollectionChannelSqlTests
         var store = new ManagementStore(database);
         var (tenant, site) = await SeedAsync(cs);
         var google = new SiteTargetWrite("cloro", "google-ai-mode", Country: "DE", Locale: "de-DE", Enabled: false);
+        await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
         var targets = await store.GetSiteTargetsAsync(tenant, site);
         targets = await store.PutSiteTargetsAsync(tenant, site, new(targets.ConfigVersion, [google, ChatGpt, DeepSeekFast]));
         var chatKey = targets.Items.Single(t => t.Engine == "chatgpt").TargetKey!;
@@ -355,6 +359,61 @@ public sealed class CollectionChannelSqlTests
         var restored = await store.GetPromptAsync(tenant, site, prompt.PromptId);
         Assert.Equal(new[] { androidKey, DeepSeekKey }.Order(StringComparer.Ordinal), restored!.TargetKeys);
         Assert.DoesNotContain(androidKey, (await EnabledAsync(cs, site)).Keys);
+    }
+
+    [CollectionChannelMySqlFact]
+    public async Task MissingApiRowReadsAsClosedAndOnlyOpeningItIsAudited()
+    {
+        var cs = ConnectionString();
+        var database = new MySqlDatabase(cs);
+        var channels = new CollectionChannelStore(database, TestAudit.Writer);
+        var visibility = new ModelVisibilityStore(database, TestAudit.Writer);
+        var store = new ManagementStore(database);
+        var (tenant, site) = await SeedAsync(cs);
+        await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
+        var view = await store.GetSiteTargetsAsync(tenant, site);
+        await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [DeepSeekFast, ChatGpt], SiteTargetsScope.Monitoring));
+        try
+        {
+            await ExecAsync(cs, "DELETE FROM collection_channel_switches WHERE channel = 'api';");
+            ModelVisibilityStore.Invalidate(database);
+            // Runtime exclusion (direct read and the process cache) drops the domestic API channel only.
+            await using (var connection = database.CreateConnection())
+            {
+                await connection.OpenAsync();
+                Assert.Equal([CollectionChannelSwitch.Api], await CollectionChannelStore.ReadDisabledChannelsAsync(connection, null, default));
+                var direct = await ModelVisibilityStore.ReadExclusionAsync(connection, null, default);
+                Assert.True(direct.IsTargetChannelDisabled("deepseek_api", "deepseek", null));
+                Assert.False(direct.IsTargetChannelDisabled("cloro", "chatgpt", null));
+            }
+            Assert.Equal(CollectionChannelSwitch.Api, Assert.Single((await visibility.GetExclusionAsync()).DisabledChannels));
+            view = await store.GetSiteTargetsAsync(tenant, site);
+            Assert.DoesNotContain(view.Items, i => i.Provider == "deepseek_api");
+            Assert.Contains(view.Items, i => i.Provider == "cloro");
+            Assert.True((await EnabledAsync(cs, site))[DeepSeekKey]);
+            // The admin view shows the missing api row as closed (never modified); app stays open.
+            var list = await channels.ListAsync();
+            var api = list.Items.Single(i => i.Channel == CollectionChannelSwitch.Api);
+            Assert.Equal((false, (DateTimeOffset?)null, (Guid?)null), (api.Enabled, api.UpdatedAt, api.UpdatedBy));
+            Assert.True(list.Items.Single(i => i.Channel == CollectionChannelSwitch.App).Enabled);
+
+            // Closing a missing api row is not a change: no audit, but the row is written so the state is recorded.
+            var closer = Guid.NewGuid();
+            var closed = await channels.SetAsync("api", false, null, TestAudit.Actor(closer), null);
+            Assert.Equal((false, closer), (closed.Enabled, closed.UpdatedBy));
+            Assert.NotNull(closed.UpdatedAt);
+            Assert.Equal(0L, await AuditCountAsync(cs, closer));
+
+            // Opening a missing api row is a change from the effective "closed": one audit.
+            await ExecAsync(cs, "DELETE FROM collection_channel_switches WHERE channel = 'api';");
+            var opener = Guid.NewGuid();
+            var opened = await channels.SetAsync("api", true, null, TestAudit.Actor(opener), null);
+            Assert.True(opened.Enabled);
+            Assert.Equal(1L, await AuditCountAsync(cs, opener));
+            Assert.DoesNotContain(CollectionChannelSwitch.Api, (await visibility.GetExclusionAsync()).DisabledChannels);
+            Assert.Contains((await store.GetSiteTargetsAsync(tenant, site)).Items, i => i.Provider == "deepseek_api" && i.Enabled);
+        }
+        finally { await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
     }
 
     [CollectionChannelMySqlFact]
@@ -398,6 +457,19 @@ public sealed class CollectionChannelSqlTests
         await using var reader = await command.ExecuteReaderAsync();
         while (await reader.ReadAsync()) result[reader.GetString(0)] = reader.GetBoolean(1);
         return result;
+    }
+
+    private static async Task<long> AuditCountAsync(string cs, Guid actor)
+    {
+        await using var connection = new MySqlConnection(cs);
+        await connection.OpenAsync();
+        await using var command = new MySqlCommand("""
+            SELECT COUNT(*) FROM admin_audit_events
+            WHERE actor_user_id = UUID_TO_BIN(@actor) AND action = @action AND target_id = 'api';
+            """, connection);
+        command.Parameters.AddWithValue("@actor", actor.ToString());
+        command.Parameters.AddWithValue("@action", AdminAuditActions.CollectionChannelSet);
+        return Convert.ToInt64(await command.ExecuteScalarAsync());
     }
 
     private static async Task ExecAsync(string cs, string sql, params (string Name, object? Value)[] args)

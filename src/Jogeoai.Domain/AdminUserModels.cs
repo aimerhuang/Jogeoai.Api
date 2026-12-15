@@ -19,8 +19,9 @@ public sealed record AdminUserListQuery(string? Q = null, string? Status = null,
 /// <param name="CreatedAt">注册时间（UTC）。</param>
 /// <param name="LastActiveAt">最近活跃时间：该用户全部会话（含已吊销、已过期）最近活跃时间的最大值，精度 60 秒；从未登录为空。</param>
 /// <param name="IsLoginLocked">是否处于登录锁定期（连续输错密码后的锁定截止时间晚于当前时间）。</param>
+/// <param name="LoginMethods">登录方式：password（有密码）、google（已绑定谷歌账号），可以两者都有；迁移 085 未执行时只看密码。</param>
 public sealed record AdminUserListItem(Guid UserId, string Email, string? DisplayName, string Status, bool IsSystemAdmin,
-    int TenantCount, DateTimeOffset CreatedAt, DateTimeOffset? LastActiveAt, bool IsLoginLocked);
+    int TenantCount, DateTimeOffset CreatedAt, DateTimeOffset? LastActiveAt, bool IsLoginLocked, IReadOnlyList<string>? LoginMethods = null);
 
 /// <summary>后台用户列表分页（按注册时间倒序，同一时间按用户标识倒序）。</summary>
 /// <param name="Items">本页用户。</param>
@@ -42,11 +43,14 @@ public sealed record AdminUserPage(IReadOnlyList<AdminUserListItem> Items, strin
 /// <param name="LoginThrottle">登录频控状态；没有频控记录时为 0 / 空 / 否。</param>
 /// <param name="ActiveMcpTokenCount">该用户创建的有效 MCP 访问令牌数量（未吊销且未过期）；禁用账号时会全部吊销。</param>
 /// <param name="PasswordReset">最近一次已发出的密码重置请求；没有请求或迁移 073 未执行时为空。</param>
+/// <param name="LoginMethods">登录方式：password（有密码）、google（已绑定谷歌账号），可以两者都有；迁移 085 未执行时只看密码。</param>
+/// <param name="Google">谷歌绑定信息（脱敏邮箱、绑定时间、最近一次谷歌登录时间）；未绑定或迁移 085 未执行时为空。</param>
 public sealed record AdminUserDetailView(Guid UserId, string Email, string? DisplayName, string Status, bool IsSystemAdmin,
     DateTimeOffset? EmailVerifiedAt, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt,
     IReadOnlyList<AdminUserMembershipView> Memberships,
     IReadOnlyList<AdminUserSessionView> Sessions, int ActiveSessionCount,
-    AdminUserLoginThrottleView LoginThrottle, int ActiveMcpTokenCount, AdminUserPasswordResetView? PasswordReset);
+    AdminUserLoginThrottleView LoginThrottle, int ActiveMcpTokenCount, AdminUserPasswordResetView? PasswordReset,
+    IReadOnlyList<string>? LoginMethods = null, AdminUserGoogleLinkView? Google = null);
 
 /// <summary>用户的一条租户成员关系。</summary>
 /// <param name="TenantId">租户标识。</param>
@@ -80,7 +84,8 @@ public sealed record AdminUserLoginThrottleView(int ConsecutiveFailures, DateTim
 /// <param name="RequestedAt">发起时间（UTC）。</param>
 /// <param name="ExpiresAt">链接过期时间（UTC）。</param>
 /// <param name="Status">状态：pending（待使用）、used（已使用）、expired（已过期）、voided（已作废）之一。</param>
-public sealed record AdminUserPasswordResetView(DateTimeOffset RequestedAt, DateTimeOffset ExpiresAt, string Status);
+/// <param name="Origin">来源：admin（管理员在后台发起）或 self（用户自助申请）；迁移 084 未执行时为空。</param>
+public sealed record AdminUserPasswordResetView(DateTimeOffset RequestedAt, DateTimeOffset ExpiresAt, string Status, string? Origin = null);
 
 /// <summary>禁用或启用账号的请求。</summary>
 /// <param name="Status">目标状态：active（启用）或 disabled（禁用）；缺失或其他值返回 400 INVALID_STATUS。</param>
@@ -106,6 +111,21 @@ public sealed record AdminUserSystemAdminRequest(bool? IsSystemAdmin, string? Re
 /// <param name="Token">重置链接中的令牌（链接片段 #token= 之后的部分），最多 128 字符。</param>
 /// <param name="NewPassword">新密码，8–128 个字符（与注册规则相同）。</param>
 public sealed record PasswordResetConfirmRequest(string? Token, string? NewPassword);
+
+/// <summary>忘记密码时申请重置邮件的请求（免登录）。</summary>
+/// <param name="Email">注册邮箱；只校验格式，不论是否注册都返回相同的响应。</param>
+public sealed record PasswordResetSelfRequest(string? Email);
+
+/// <summary>
+/// 申请已受理（202）。不论邮箱是否注册、账号状态如何，响应都完全相同；只有 active 账号会真正收到邮件。
+/// </summary>
+/// <param name="ResendAfterSeconds">建议前端等待多少秒后才允许再次申请：60。</param>
+public sealed record PasswordResetRequestAccepted(int ResendAfterSeconds);
+
+/// <summary>已登录用户修改密码的请求。</summary>
+/// <param name="CurrentPassword">当前密码。</param>
+/// <param name="NewPassword">新密码，8–128 个字符（与注册规则相同），不能与当前密码相同。</param>
+public sealed record PasswordChangeRequest(string? CurrentPassword, string? NewPassword);
 
 /// <summary>禁用 / 启用账号的结果。</summary>
 /// <param name="UserId">用户标识。</param>

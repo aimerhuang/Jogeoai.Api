@@ -50,6 +50,9 @@ public static class AdminAuditActions
     /// <summary>修改 App 平台的深度思考开关（迁移 075；目标为平台代码）。</summary>
     public const string AppAnswerModeControlSet = "feature_flag.app_answer_mode_control.set";
 
+    /// <summary>对用到某个采集模型、今天还没采到的品牌各补采一次（后台「模型配置」的「补采今日」；目标为引擎代码，摘要只含计数）。</summary>
+    public const string ModelBackfillToday = "collection.model_backfill_today";
+
     /// <summary>禁用用户账号（同时吊销其有效会话、创建的有效 MCP 令牌，作废未使用的重置链接）。</summary>
     public const string UserDisable = "user.disable";
 
@@ -136,6 +139,12 @@ public static class AdminAuditActions
 
     /// <summary>把一个未分类引用域名退回待识别（迁移 078）。</summary>
     public const string CitationDomainRequeue = "citation_domain.requeue";
+
+    /// <summary>
+    /// 修改后台「登录方式」页面的谷歌登录配置（迁移 085）；目标类型 <see cref="AdminAuditTargetTypes.FeatureFlag"/>，
+    /// 目标 ID <c>auth_provider.google</c>；摘要只有开关、客户端 ID、回调地址与密钥提示，不含密钥。
+    /// </summary>
+    public const string AuthProviderGoogleUpdate = "auth_provider.google.update";
 }
 
 /// <summary>后台审计目标类型白名单（与迁移 072 的 CHECK 约束一致；collector 由迁移 074 加入，public_ranking 由迁移 076 加入，citation_domain 由迁移 078 加入）。</summary>
@@ -156,7 +165,7 @@ public static class AdminAuditTargetTypes
     /// <summary>租户订阅。</summary>
     public const string Subscription = "subscription";
 
-    /// <summary>功能开关（模型显示开关、采集渠道开关）。</summary>
+    /// <summary>功能开关（模型显示开关、采集渠道开关）与全局登录方式配置（谷歌登录，目标 ID auth_provider.google）。</summary>
     public const string FeatureFlag = "feature_flag";
 
     /// <summary>系统管理员的跨租户只读视角（视图会话，迁移 077）：目标 ID 为视图会话 ID，租户为被查看的租户。不是可写的代登录。</summary>
@@ -176,7 +185,6 @@ public static class AdminAuditTargetTypes
 
     /// <summary>未分类引用域名的识别候选（迁移 078 起合法），目标标识为候选域名。</summary>
     public const string CitationDomain = "citation_domain";
-
     /// <summary>全部合法目标类型。</summary>
     public static IReadOnlyList<string> All { get; } = [User, Tenant, Site, Credit, Subscription, FeatureFlag, Impersonation, Plan, PlanCode, Collector,
         PublicRanking, CitationDomain];

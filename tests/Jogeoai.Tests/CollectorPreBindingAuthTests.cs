@@ -110,7 +110,7 @@ public sealed class CollectorPreBindingAuthTests : IAsyncLifetime
         using var response = await host.PostAsync(path, route.ValidBody, route.Token);
 
         Assert.True(response.StatusCode == HttpStatusCode.OK, $"{path}：{(int)response.StatusCode} {await response.Content.ReadAsStringAsync()}");
-        Assert.Equal((isApp ? 1 : 0, isApp ? 0 : 1), (host.AppStoreWork, host.WebStoreWork));
+        Assert.Equal((isApp ? route.StoreCalls : 0, isApp ? 0 : route.StoreCalls), (host.AppStoreWork, host.WebStoreWork));
         // 过滤器查过一次节点表，动作从 HttpContext.Items 读取，不再查第二次。
         Assert.Equal(isApp ? 1 : 0, host.NodeLookups);
     }
@@ -353,7 +353,8 @@ public sealed class CollectorPreBindingAuthTests : IAsyncLifetime
     public void NoActionBypassesItsFilter()
     {
         var endpoints = host.CollectorEndpoints;
-        Assert.Equal(13, endpoints.Count);
+        // 14 POST actions (the App controller's 8 include terminal/heartbeat and tasks/wait) plus health.
+        Assert.Equal(15, endpoints.Count);
         foreach (var (endpoint, action) in endpoints)
         {
             var isApp = action.ControllerTypeInfo.AsType() == typeof(AppCollectorController);

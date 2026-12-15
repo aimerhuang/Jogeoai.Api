@@ -1,6 +1,7 @@
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 
@@ -69,7 +70,7 @@ public sealed class LunaBrandSearchProvider(IHttpClientFactory clients) : IBrand
         return Encoding.UTF8.GetString(buffer.ToArray());
     }
 
-    /// <summary>只取最终 message 文本与 url_citation；没有引用的文本视为未经搜索，不作为资料。</summary>
+    /// <summary>只取最终 message 文本与 url_citation；既没有引用、也没有已完成搜索调用的文本视为未经搜索，不作为资料。</summary>
     public static BrandSearchResult Parse(string rawBody)
     {
         try
@@ -79,8 +80,12 @@ public sealed class LunaBrandSearchProvider(IHttpClientFactory clients) : IBrand
                 return new(null, [], Unavailable);
             var text = new StringBuilder();
             var sources = new List<BrandRecognitionSource>();
+            var searched = false;
             foreach (var item in output.EnumerateArray())
             {
+                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("type", out var callType) && callType.GetString() == "web_search_call"
+                    && item.TryGetProperty("status", out var callStatus) && callStatus.ValueKind == JsonValueKind.String
+                    && callStatus.GetString() == "completed") searched = true;
                 if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("type", out var type) || type.GetString() != "message"
                     || !item.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array) continue;
                 foreach (var part in content.EnumerateArray())
@@ -102,13 +107,29 @@ public sealed class LunaBrandSearchProvider(IHttpClientFactory clients) : IBrand
                     }
                 }
             }
-            var summary = text.ToString().Trim();
-            if (summary.Length == 0 || sources.Count == 0) return new(null, [], NoCitation);
+            var summary = StripCitationLinks(text.ToString()).Trim();
+            // 网关是否给最终文本附 url_citation 不稳定（同一品牌只因官网带不带 www 就会不同）；已完成搜索调用的文本
+            // 仍是搜索结果，可作为资料，但没有可展示的来源。既无引用又没有搜索调用的文本视为未经搜索，仍丢弃。
+            if (summary.Length == 0 || sources.Count == 0 && !searched) return new(null, [], NoCitation);
             if (summary.Length > MaxSummaryCharacters) summary = summary[..MaxSummaryCharacters];
-            return new(summary, sources.Take(MaxSources).ToArray(), null);
+            return new(summary, sources.Take(MaxSources).ToArray(), sources.Count == 0 ? Unattributed : null);
         }
         catch (JsonException) { return new(null, [], Unavailable); }
+        catch (RegexMatchTimeoutException) { return new(null, [], Unavailable); }
     }
+
+    /// <summary>
+    /// 去掉 Responses API 插入正文的行内引用链接：「([标题](网址))」整段删除，其余「[文字](网址)」只留文字。
+    /// 来源另由 url_citation 返回；链接留在资料里时，模型跨过它的长摘录很难逐字复制，会被摘录校验丢弃。
+    /// </summary>
+    internal static string StripCitationLinks(string text)
+        => MarkdownLink.Replace(ParenthesizedLink.Replace(text, string.Empty), "$1");
+
+    private static readonly Regex ParenthesizedLink = new(@"[ \t]*\(\[[^\]\r\n]{0,300}\]\(https?://[^\s()]{1,2000}\)\)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
+    private static readonly Regex MarkdownLink = new(@"\[([^\]\r\n]{0,300})\]\(https?://[^\s()]{1,2000}\)",
+        RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
+    private const string Unattributed = "联网搜索结果没有附来源链接，请核对识别结果。";
 
     private static BrandRecognitionSource? Source(string url, string? title)
     {

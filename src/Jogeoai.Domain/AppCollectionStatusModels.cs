@@ -1,7 +1,7 @@
 namespace Jogeoai.Domain;
 
 /// <summary>一个 App 周期的采集统计（GET /sites/{siteId}/app-collection/status）。</summary>
-/// <param name="StartsAt">周期开始（UTC）：该目标按其采集频率到期的 App 时隙（计划时区 09:11，2次/天 还有 21:11）；
+/// <param name="StartsAt">周期开始（UTC）：该目标按其采集频率到期的 App 时隙（计划时区 12:01，2次/天 还有 21:11）；
 /// 由即时采集开始的周期为即时采集的时刻。</param>
 /// <param name="EndsAt">周期截止（UTC）：该目标按其采集频率的下一个到期时隙，即下一个周期的开始（2次/天 为半天后，1次/天、每2天1次、
 /// 每3天1次、1次/周 分别为 1、2、3、7 天后）；到点仍未成功的检测记为未采集。</param>
@@ -35,6 +35,6 @@ public sealed record AppTargetCollectionStatus(Guid TargetId, string Engine, str
     DateTimeOffset? ExpectedFirstResultAt);
 
 /// <summary>品牌的 App 渠道采集状态。团队未开放 App 渠道、或迁移 049 未部署时，<see cref="Targets"/> 为空列表。</summary>
-/// <param name="PlanActive">品牌的 App 采集计划（09:11）是否存在且启用（只启用 App 目标的品牌，监控已开启即为 true）。</param>
+/// <param name="PlanActive">品牌的 App 采集计划（12:01）是否存在且启用（只启用 App 目标的品牌，监控已开启即为 true）。</param>
 /// <param name="Targets">每个已启用的 App 目标，按目录顺序排列。</param>
 public sealed record AppCollectionStatusView(bool PlanActive, IReadOnlyList<AppTargetCollectionStatus> Targets);

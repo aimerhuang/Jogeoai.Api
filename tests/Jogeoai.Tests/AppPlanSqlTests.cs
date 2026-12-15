@@ -165,11 +165,11 @@ public sealed partial class AppPlanSqlTests
         // Billing stays the API round: nothing started, nothing estimated.
         Assert.Equal(("not_started", 0m, 0, 2), (started.Billing!.Status, started.Billing.EstimatedCredits, started.Billing.TargetCount, started.Billing.ActivePromptCount));
         var plan = Assert.Single(await PlansAsync(cs, site)).Value;
-        Assert.Equal((AppName, 1, true, "daily", "09:11", PlanZone, NextAppSlot()),
+        Assert.Equal((AppName, 1, true, "daily", "12:01", PlanZone, NextAppSlot()),
             (plan.Name, plan.Version, plan.Enabled, plan.Cadence, plan.LocalTime, plan.TimeZone, plan.NextSlotAt));
         AssertSameJson(Snapshot(prompts, [AppTarget("doubao"), AppTarget("kimi")]), plan.Snapshot);
         var view = started.AppSchedule!;
-        Assert.Equal((plan.Id, AppName, true, 1, "09:11", prompts.Length, 2),
+        Assert.Equal((plan.Id, AppName, true, 1, "12:01", prompts.Length, 2),
             (view.Id, view.Name, view.Enabled, view.Version, view.LocalTime, view.Selection.PromptIds.Count, view.Selection.Targets.Count));
         // No baseline target, no run, no check, no provider or collector task, no reservation, no ledger entry.
         Assert.Equal(["app_collector:doubao", "app_collector:kimi"], await EnabledTargetsAsync(cs, site));
@@ -232,10 +232,10 @@ public sealed partial class AppPlanSqlTests
         var plans = await PlansAsync(cs, site);
         Assert.Equal(new[] { AppName, NightName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
         var (main, night, app) = (plans[MainName], plans[NightName], plans[AppName]);
-        Assert.Equal((1, true, "09:01", PlanZone), (main.Version, main.Enabled, main.LocalTime, main.TimeZone));
+        Assert.Equal((1, true, "12:01", PlanZone), (main.Version, main.Enabled, main.LocalTime, main.TimeZone));
         AssertSameJson(Snapshot(prompts, [ChatGptTarget, GeminiTarget]), main.Snapshot);
         AssertSameJson(Snapshot(prompts, [GeminiTarget]), night.Snapshot);
-        Assert.Equal((1, true, "09:11", PlanZone, NextAppSlot()), (app.Version, app.Enabled, app.LocalTime, app.TimeZone, app.NextSlotAt));
+        Assert.Equal((1, true, "12:01", PlanZone, NextAppSlot()), (app.Version, app.Enabled, app.LocalTime, app.TimeZone, app.NextSlotAt));
         AssertSameJson(Snapshot(prompts, [AppTarget("doubao"), AppTarget("qwen")]), app.Snapshot);
         Assert.DoesNotContain("app_collector", main.Snapshot + night.Snapshot, StringComparison.Ordinal);
         Assert.DoesNotContain("cloro", app.Snapshot, StringComparison.Ordinal);

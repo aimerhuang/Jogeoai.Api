@@ -24,8 +24,8 @@ public sealed partial class AppCycleRunSqlTests
         var (main, app) = (started.Schedule!.Id, started.AppSchedule!.Id);
         await ExecAsync(cs, "UPDATE site_targets SET monitoring_enabled_at = '1999-01-01' WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString()));
         await AnchorAppTargetsAsync(cs, site);
-        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 01:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", main.ToString()));
-        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 01:11:00' WHERE id = UUID_TO_BIN(@id);", ("@id", app.ToString()));
+        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 04:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", main.ToString()));
+        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = '2000-01-03 04:01:00' WHERE id = UUID_TO_BIN(@id);", ("@id", app.ToString()));
 
         // ---- The App verification breaker on doubao: two bindings on two nodes report a challenge within 60 minutes.
         var store = pool.Store(rig.Tenant);
@@ -38,13 +38,13 @@ public sealed partial class AppCycleRunSqlTests
             "SELECT paused_at IS NOT NULL, pause_reason FROM collector_app_platform_states WHERE platform_code = 'doubao';"));
 
         // ---- One worker pass over the brand's two due slots.
-        Assert.True(await rig.Schedules.MaterializeDueSlotsAsync(Utc(3, 3, 0), 10) >= 2);
+        Assert.True(await rig.Schedules.MaterializeDueSlotsAsync(Utc(3, 5, 0), 10) >= 2);
         var slots = ((await rig.Schedules.GetPendingSlotsAsync(100)).Regular()).Where(slot => slot.ScheduleId == main || slot.ScheduleId == app).ToArray();
         Assert.Equal(2, slots.Length);
         foreach (var slot in slots) Assert.True(await rig.Schedules.ProcessSlotAsync(slot, rig.Runs));
 
         // The main slot made its API run as usual: 2 checks on Cloro ChatGPT, 2 provider tasks, no collector task, 20 credits reserved.
-        var mainSlot = await SlotAsync(cs, main, "20000103T0901");
+        var mainSlot = await SlotAsync(cs, main, "20000103T1201");
         Assert.Equal(("completed", (string?)null), (mainSlot.Status, mainSlot.SkipCode));
         var apiRun = mainSlot.RunId!.Value;
         Assert.Equal("2|2|0|20.000|cloro:chatgpt:scraped", await RowAsync(cs, """
@@ -61,7 +61,7 @@ public sealed partial class AppCycleRunSqlTests
         Assert.All(leased, task => Assert.Equal(apiRun, task.RunId));
 
         // The App cycle run is created too; only its leases are held back by the paused platform.
-        var appSlot = await SlotAsync(cs, app, "20000103T0911");
+        var appSlot = await SlotAsync(cs, app, "20000103T1201");
         Assert.Equal(2, (await PairsAsync(cs, appSlot.RunId!.Value)).Length);
         await pool.AgePlatformAsync("doubao");
         AppLeaseSqlTests.AssertEmpty(await store.LeaseAsync(new AppLeaseCommand(nodeA, c, 60)), AppLeaseEmptyReason.PlatformPaused, 600, 600);

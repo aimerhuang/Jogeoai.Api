@@ -191,6 +191,82 @@ public enum AppFailureCode
     /// </summary>
     [JsonStringEnumMemberName("answer_mode_unconfirmed")]
     AnswerModeUnconfirmed,
+
+    /// <summary>
+    /// 已读到回答但引用来源不完整（迁移 079，能力 failure-detail-v1）：处置与采集超时相同（绑定状态不变，任务重新排队），保留原失败码。
+    /// 旧采集端继续上报 collection_timeout。
+    /// </summary>
+    [JsonStringEnumMemberName("citation_incomplete")]
+    CitationIncomplete,
+
+    /// <summary>
+    /// 录制或留证失败（迁移 079，能力 failure-detail-v1）：处置与采集超时相同（绑定状态不变，任务重新排队），保留原失败码。
+    /// </summary>
+    [JsonStringEnumMemberName("recording_failed")]
+    RecordingFailed,
+}
+
+/// <summary>
+/// 失败上报的可选细因（迁移 079 collector_app_device_attempts.failure_detail，能力 failure-detail-v1）。受限枚举：未知取值返回 400；
+/// 未执行 079 时请求里的细因被忽略。细因只用于诊断与后台尝试查询，不改变失败的处置。
+/// </summary>
+public enum AppFailureDetail
+{
+    /// <summary>契约要求的界面元素没有出现。</summary>
+    [JsonStringEnumMemberName("required_view_missing")]
+    RequiredViewMissing,
+
+    /// <summary>选择器匹配到多个元素，无法确定目标。</summary>
+    [JsonStringEnumMemberName("selector_ambiguous")]
+    SelectorAmbiguous,
+
+    /// <summary>找不到回答容器。</summary>
+    [JsonStringEnumMemberName("answer_container_missing")]
+    AnswerContainerMissing,
+
+    /// <summary>发题前对话不是空白的新对话。</summary>
+    [JsonStringEnumMemberName("conversation_not_empty")]
+    ConversationNotEmpty,
+
+    /// <summary>输入框回读的内容与批准的题文不一致（不发题）。</summary>
+    [JsonStringEnumMemberName("composer_readback_differs")]
+    ComposerReadbackDiffers,
+
+    /// <summary>复制后剪贴板内容没有变化。</summary>
+    [JsonStringEnumMemberName("clipboard_unchanged")]
+    ClipboardUnchanged,
+
+    /// <summary>引用列表无法读取。</summary>
+    [JsonStringEnumMemberName("citation_list_unreadable")]
+    CitationListUnreadable,
+
+    /// <summary>引用列表只读到一部分。</summary>
+    [JsonStringEnumMemberName("citation_list_partial")]
+    CitationListPartial,
+
+    /// <summary>引用条数超过可读取的上限。</summary>
+    [JsonStringEnumMemberName("citation_limit")]
+    CitationLimit,
+
+    /// <summary>引用链接不可用。</summary>
+    [JsonStringEnumMemberName("citation_url_unusable")]
+    CitationUrlUnusable,
+
+    /// <summary>引用缺少链接。</summary>
+    [JsonStringEnumMemberName("citation_url_missing")]
+    CitationUrlMissing,
+
+    /// <summary>回答在完成时限内没有结束。</summary>
+    [JsonStringEnumMemberName("completion_deadline")]
+    CompletionDeadline,
+
+    /// <summary>平台拒绝回答。</summary>
+    [JsonStringEnumMemberName("platform_declined")]
+    PlatformDeclined,
+
+    /// <summary>其他原因。</summary>
+    [JsonStringEnumMemberName("other")]
+    Other,
 }
 
 /// <summary>App 回答的引用来源读取状态。</summary>

@@ -7,7 +7,12 @@ namespace Jogeoai.Domain;
 /// <param name="Password">登录密码。</param>
 /// <param name="EmailCode">发送到该邮箱的 6 位注册验证码。</param>
 /// <param name="DisplayName">团队和用户显示名称。</param>
-public sealed record RegisterRequest(string Email, string Password, string EmailCode, string? DisplayName = null);
+/// <param name="InviteCode">
+/// 可选邀请码（来自邀请链接）。有效时记录邀请关系，并按规则给邀请方团队发放一次奖励积分（依赖迁移 082）；
+/// 无效、不存在或迁移未执行时忽略，注册照常成功。
+/// </param>
+public sealed record RegisterRequest(string Email, string Password, string EmailCode, string? DisplayName = null,
+    string? InviteCode = null);
 
 /// <summary>发送注册邮箱验证码。</summary>
 /// <param name="Email">待验证的注册邮箱。</param>
@@ -44,8 +49,14 @@ public sealed record TenantMembershipView(Guid TenantId, string TenantName, stri
 /// <param name="Status">用户状态。</param>
 /// <param name="Memberships">用户所属的有效租户（成员关系 active，租户未删除且状态为 active 或 frozen）；冻结的团队也在其中，以 TenantStatus 区分。</param>
 /// <param name="IsSystemAdmin">是否为系统管理员；决定前端是否显示兑换码管理等管理员入口。</param>
+/// <param name="HasPassword">
+/// 账号是否设置了密码。只用谷歌注册的账号为 false：不能用密码登录、不能修改密码（应通过「忘记密码」设置），也不能解绑谷歌账号。
+/// </param>
+/// <param name="Google">
+/// 谷歌账号绑定状态。<c>GET /auth/me</c>、登录与注册响应总是返回；迁移 085 未执行时为未绑定。
+/// </param>
 public sealed record AuthUserView(Guid UserId, string Email, string? DisplayName, string Status,
-    IReadOnlyList<TenantMembershipView> Memberships, bool IsSystemAdmin = false);
+    IReadOnlyList<TenantMembershipView> Memberships, bool IsSystemAdmin = false, bool HasPassword = true, GoogleLinkView? Google = null);
 
 /// <summary>注册或登录成功后的会话响应。</summary>
 /// <param name="SessionToken">

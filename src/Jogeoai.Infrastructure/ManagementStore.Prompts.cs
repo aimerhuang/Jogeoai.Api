@@ -326,7 +326,7 @@ public sealed partial class ManagementStore
     {
         if (!hasCustomScope) return ModelVisibilityStore.HiddenTargetKeys.None;
         return await ModelVisibilityStore.HiddenTargetKeysAsync(connection, null, tenantId, siteId,
-            await ModelVisibilityStore.ExclusionAsync(database, ct), ct);
+            await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, ct), ct);
     }
 
     // Prompts with an active operator exclusion from the App channel; null when the prompt views of this tenant carry no

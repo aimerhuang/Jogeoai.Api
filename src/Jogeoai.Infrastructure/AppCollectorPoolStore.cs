@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
@@ -19,10 +20,12 @@ namespace Jogeoai.Infrastructure;
 /// 每一次状态变化都向 collector_app_events 追加一行；这里没有对该表的 UPDATE 或 DELETE。
 /// </summary>
 /// <param name="database">业务数据库。</param>
-/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds）；不提供时没有任何租户的任务可以被领取。</param>
+/// <param name="appChannel">App 渠道的开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时没有任何租户的任务可以被领取。</param>
 /// <param name="audit">后台审计写入（迁移 072）：平台深度思考开关实际变化时在同一事务内追加一条记录；不提供时只写 collector_app_events。</param>
+/// <param name="dispatchSignal">进程内派单信号（只在 API 进程注册）：结果、失败、绑定上报与运营恢复提交之后通知候选探测提前一轮。</param>
+/// <param name="logger">日志（同平台多设备发题前契约异常的聚合告警）；不提供时不记。</param>
 public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null,
-    AdminAuditWriter? audit = null)
+    AdminAuditWriter? audit = null, IAppDispatchSignal? dispatchSignal = null, ILogger<AppCollectorPoolStore>? logger = null)
     : IAppCollectorPoolStore
 {
     /// <summary>绑定不存在或不属于令牌对应的节点（403）。</summary>
@@ -157,6 +160,13 @@ public sealed partial class AppCollectorPoolStore(MySqlDatabase database, IOptio
     private static Outcome<T> Done<T>(T value) => new(value, null);
 
     private static Outcome<T> Reject<T>(CollectorStoreException rejection) => new(default!, rejection);
+
+    /// <summary>事务提交之后通知候选探测（没有注册信号时什么都不做）。</summary>
+    private T Pulsed<T>(T value)
+    {
+        dispatchSignal?.Pulse();
+        return value;
+    }
 
     /// <summary>READ COMMITTED 事务；InnoDB 死锁（1213）整体重试，最多 3 次。未执行 049 时返回 503。</summary>
     private async Task<T> InTransactionAsync<T>(Func<MySqlConnection, MySqlTransaction, CancellationToken, Task<Outcome<T>>> work,

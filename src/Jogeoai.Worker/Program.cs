@@ -34,7 +34,8 @@ if (PromptScopeRepairCommand.Requested(args))
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; cancellation.Cancel(); };
     var appOptions = new AppChannelOptions
     {
-        AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? []
+        AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? [],
+        OpenToAllTenants = AppChannelOptions.ParseOpenToAllTenants(builder.Configuration[AppChannelOptions.OpenToAllTenantsKey]),
     };
     Environment.ExitCode = await PromptScopeRepairCommand.RunAsync(database, appOptions, historyArguments,
         researchOnly || monitoringOnly || reputationOnly || reconcileRunId is not null || AnalyticsHistoryCommand.Action(historyArguments) is not null,
@@ -51,10 +52,21 @@ if (AnalyticsHistoryCommand.Action(historyArguments) is { } historyAction)
 builder.Services.AddSingleton(database);
 builder.Services.AddSingleton<IVisibilityCollectorStore, DomesticCollectorStore>();
 builder.Services.AddSingleton<ICloroVisibilityStore, CloroVisibilityStore>();
-// App 渠道的开放范围：与 API 进程相同的绑定（Collector:AppTenantIds，为空或缺失表示不对任何租户开放）。
+// App 渠道的开放范围：与 API 进程相同的绑定（Collector:AppTenantIds，为空或缺失表示不对任何租户开放；
+// AppChannel:OpenToAllTenants 开启时对全部租户开放，必须与 API 同值，非布尔值在这里启动失败）。
 // Worker 里读取它的是 CollectionScheduleStore（App 计划的时隙与惰性对账）和 ManagementStore。
+// AppChannel:CandidateWait:Enabled（与 API 同值）：开启时截止处理先为仍没有阻塞原因的 App 任务补齐原因（等待模式下没有空领取替它们写）。
+// Worker 不注册候选探测与派单信号；重试预算只在 API 的失败上报里执行，这里解析只为与 API 同样拒绝无效配置。
+var appOpenToAllTenants = AppChannelOptions.ParseOpenToAllTenants(builder.Configuration[AppChannelOptions.OpenToAllTenantsKey]);
+var (appCandidateWait, appRetryPolicy) = AppChannelOptions.ParseDispatchSections(
+    key => builder.Configuration[$"{AppCandidateWaitOptions.SectionName}:{key}"], key => builder.Configuration[$"{AppRetryPolicyOptions.SectionName}:{key}"]);
 builder.Services.Configure<AppChannelOptions>(options =>
-    options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? []);
+{
+    options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? [];
+    options.OpenToAllTenants = appOpenToAllTenants;
+    options.CandidateWait = appCandidateWait;
+    options.RetryPolicy = appRetryPolicy;
+});
 builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>();
 builder.Services.AddSingleton<IAppCollectionStore, AppCollectionStore>();
 builder.Services.AddSingleton<IAnalysisStore, AnalysisStore>();

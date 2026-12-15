@@ -8,7 +8,7 @@ public sealed record AppChannelPlatform(string Code, string DisplayName);
 /// <summary>
 /// App 采集渠道的静态定义：由自研安卓模拟器采集器在手机 App 里提问得到的回答。
 /// 它与 <see cref="AnswerProviderDefinition"/> 并列，<b>不加入</b> <see cref="AnswerProviderDefinition.All"/>：
-/// App 目标不进入 API 的 Run、不占每轮 20 个目标的名额、不参与立即采集和手动采集，只由 App 计划（09:11，2次/天 另有 21:11 的
+/// App 目标不进入 API 的 Run、不占每轮 20 个目标的名额、不参与立即采集和手动采集，只由 App 计划（12:01，2次/天 另有 21:11 的
 /// App 晚间计划）按各目标的采集频率展开。
 /// 平台是否可用（入口是否启用、不可用原因）来自数据库的 consumer_app 入口，不在这里。
 /// </summary>
@@ -105,7 +105,7 @@ public static class AppChannelDefinition
 
     /// <summary>
     /// App 目标是否接受指定采集频率：全部五档（2次/天、1次/天、每2天1次、每3天1次、1次/周）都接受，未定义的取值不接受。
-    /// App 周期随频率变化：2次/天为半天（09:11 与 21:11），其余为 1 / 2 / 3 / 7 天（09:11）。
+    /// App 周期随频率变化：2次/天为半天（12:01 与 21:11），其余为 1 / 2 / 3 / 7 天（12:01）。
     /// </summary>
     /// <param name="frequency">采集频率。</param>
     public static bool SupportsFrequency(MonitoringFrequency frequency) => MonitoringFrequencyRules.All.Contains(frequency);

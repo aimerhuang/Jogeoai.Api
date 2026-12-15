@@ -27,7 +27,8 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
     private const string PlanColumns = """
         code, name, tagline, sort_order, recommended, max_brands, max_members, max_prompts, max_competitors_per_brand,
         signup_credits, monthly_credits, daily_monitoring_limit, engine_count,
-        feature_domain_analysis, feature_prompt_recommendation, feature_article_recommendation, feature_geo_agent, enabled
+        feature_domain_analysis, feature_prompt_recommendation, feature_article_recommendation, feature_geo_agent, enabled,
+        monthly_price, quarterly_discount, yearly_discount
         """;
 
     private const string SubscriptionColumns = """
@@ -44,11 +45,13 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
 
     private sealed record PlanRow(string Code, string Name, string Tagline, int SortOrder, bool Recommended, int? MaxBrands,
         int? MaxMembers, int? MaxPrompts, int? MaxCompetitors, decimal SignupCredits, decimal MonthlyCredits, int DailyMonitoringLimit,
-        int EngineCount, bool DomainAnalysis, bool PromptRecommendation, bool ArticleRecommendation, bool GeoAgent, bool Enabled)
+        int EngineCount, bool DomainAnalysis, bool PromptRecommendation, bool ArticleRecommendation, bool GeoAgent, bool Enabled,
+        decimal? MonthlyPrice, decimal? QuarterlyDiscount, decimal? YearlyDiscount)
     {
         public SubscriptionPlanView ToView(bool isCurrent) => new(Code, Name, Tagline, SortOrder, Recommended,
             new PlanLimitsView(MaxBrands, MaxMembers, MaxPrompts, MaxCompetitors), SignupCredits, MonthlyCredits, DailyMonitoringLimit,
-            EngineCount, new PlanFeaturesView(DomainAnalysis, PromptRecommendation, ArticleRecommendation, GeoAgent), Enabled, isCurrent);
+            EngineCount, new PlanFeaturesView(DomainAnalysis, PromptRecommendation, ArticleRecommendation, GeoAgent), Enabled, isCurrent,
+            new PlanPricingView(MonthlyPrice, QuarterlyDiscount, YearlyDiscount));
     }
 
     private sealed record SubscriptionRow(Guid Id, Guid TenantId, string PlanCode, string Source, DateTime StartedAt, DateTime? ExpiresAt,
@@ -237,6 +240,7 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
                 if (limit is < 0 or > 1_000_000) throw new CollectorStoreException("INVALID_PLAN", "上限必须为 null（不限）或 0–1,000,000。", 400);
         if (update.DailyMonitoringLimit is < 0 or > 1000 || update.EngineCount is < 0 or > 100)
             throw new CollectorStoreException("INVALID_PLAN", "展示属性超出范围。", 400);
+        ValidatePricing(update.Pricing);
         return Translate(async () =>
         {
             await using var connection = database.CreateConnection();
@@ -261,6 +265,9 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
                 PromptRecommendation = update.Features?.PromptRecommendation ?? current.PromptRecommendation,
                 ArticleRecommendation = update.Features?.ArticleRecommendation ?? current.ArticleRecommendation,
                 GeoAgent = update.Features?.GeoAgent ?? current.GeoAgent,
+                MonthlyPrice = update.Pricing is null ? current.MonthlyPrice : update.Pricing.MonthlyPrice,
+                QuarterlyDiscount = update.Pricing is null ? current.QuarterlyDiscount : update.Pricing.QuarterlyDiscount,
+                YearlyDiscount = update.Pricing is null ? current.YearlyDiscount : update.Pricing.YearlyDiscount,
             };
             if (next.Code == FreeTrial && !next.Enabled)
                 throw new CollectorStoreException("INVALID_PLAN", "免费体验版不能停用。", 400);
@@ -269,13 +276,15 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
                     max_brands = @brands, max_members = @members, max_prompts = @prompts, max_competitors_per_brand = @competitors,
                     signup_credits = @signup, monthly_credits = @monthly, daily_monitoring_limit = @daily, engine_count = @engines,
                     feature_domain_analysis = @domain, feature_prompt_recommendation = @prompt_rec,
-                    feature_article_recommendation = @article_rec, feature_geo_agent = @geo, updated_at = UTC_TIMESTAMP(6)
+                    feature_article_recommendation = @article_rec, feature_geo_agent = @geo,
+                    monthly_price = @price, quarterly_discount = @quarterly, yearly_discount = @yearly, updated_at = UTC_TIMESTAMP(6)
                 WHERE code = @code;
                 """, cancellationToken, ("@name", next.Name), ("@tagline", next.Tagline), ("@recommended", next.Recommended),
                 ("@enabled", next.Enabled), ("@brands", next.MaxBrands), ("@members", next.MaxMembers), ("@prompts", next.MaxPrompts),
                 ("@competitors", next.MaxCompetitors), ("@signup", next.SignupCredits), ("@monthly", next.MonthlyCredits),
                 ("@daily", next.DailyMonitoringLimit), ("@engines", next.EngineCount), ("@domain", next.DomainAnalysis),
                 ("@prompt_rec", next.PromptRecommendation), ("@article_rec", next.ArticleRecommendation), ("@geo", next.GeoAgent),
+                ("@price", next.MonthlyPrice), ("@quarterly", next.QuarterlyDiscount), ("@yearly", next.YearlyDiscount),
                 ("@code", planCode));
             // 目录级修改没有租户上下文，不写租户事件；有字段实际变化时写一条后台审计记录（只含变化字段）。
             var (before, after) = PlanDiff(current, next);
@@ -646,6 +655,9 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
         Compare("promptRecommendation", current.PromptRecommendation, next.PromptRecommendation);
         Compare("articleRecommendation", current.ArticleRecommendation, next.ArticleRecommendation);
         Compare("geoAgent", current.GeoAgent, next.GeoAgent);
+        Compare("monthlyPrice", current.MonthlyPrice, next.MonthlyPrice);
+        Compare("quarterlyDiscount", current.QuarterlyDiscount, next.QuarterlyDiscount);
+        Compare("yearlyDiscount", current.YearlyDiscount, next.YearlyDiscount);
         return (before, after);
     }
 
@@ -793,7 +805,19 @@ public sealed class SubscriptionStore(MySqlDatabase database, IOptions<Subscript
     }
 
     private static PlanRow ToPlan(object?[] row) => new(S(row[0]), S(row[1]), S(row[2]), I(row[3]), B(row[4]), NI(row[5]), NI(row[6]), NI(row[7]),
-        NI(row[8]), D(row[9]), D(row[10]), I(row[11]), I(row[12]), B(row[13]), B(row[14]), B(row[15]), B(row[16]), B(row[17]));
+        NI(row[8]), D(row[9]), D(row[10]), I(row[11]), I(row[12]), B(row[13]), B(row[14]), B(row[15]), B(row[16]), B(row[17]),
+        ND(row[18]), ND(row[19]), ND(row[20]));
+
+    /// <summary>价格 0–1,000,000（最多两位小数）；折扣大于 0 且不超过 1（最多三位小数）。</summary>
+    internal static void ValidatePricing(PlanPricingView? pricing)
+    {
+        if (pricing is null) return;
+        if (pricing.MonthlyPrice is { } price && (price is < 0 or > 1_000_000 || decimal.Round(price, 2) != price))
+            throw new CollectorStoreException("INVALID_PLAN", "月付价格必须在 0–1,000,000，最多两位小数。", 400);
+        foreach (var discount in new[] { pricing.QuarterlyDiscount, pricing.YearlyDiscount })
+            if (discount is { } value && (value is <= 0 or > 1 || decimal.Round(value, 3) != value))
+                throw new CollectorStoreException("INVALID_PLAN", "折扣必须大于 0 且不超过 1，最多三位小数。", 400);
+    }
 
     private static PlanCodeView ToCodeView(object?[] row, DateTime now)
     {

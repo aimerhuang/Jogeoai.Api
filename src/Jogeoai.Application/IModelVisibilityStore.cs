@@ -36,4 +36,13 @@ public interface IModelVisibilityStore
     /// <param name="cancellationToken">取消令牌。</param>
     async Task<CollectionExclusion> GetExclusionAsync(CancellationToken cancellationToken = default)
         => CollectionExclusion.FromEngines(await GetDisabledEnginesAsync(cancellationToken));
+
+    /// <summary>
+    /// 租户的采集排除判定：全系统判定叠加租户生效套餐不含的模型（体验版不含国外大模型，见 <see cref="PlanModelRules"/>）。
+    /// 默认实现不叠加套餐限制（供替身实现使用）。
+    /// </summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    async Task<CollectionExclusion> GetTenantExclusionAsync(Guid tenantId, CancellationToken cancellationToken = default)
+        => await GetExclusionAsync(cancellationToken);
 }

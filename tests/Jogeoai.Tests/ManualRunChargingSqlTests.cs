@@ -258,7 +258,7 @@ public sealed class ManualRunChargingSqlTests
                 PromptMonitoringIdentity.ScheduleName, "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone,
                 new CollectionScheduleSelection(brand.Prompts, [ChatGpt, Gemini]), Enabled: true));
             var manualRun = await runs.CreateRunAsync(ManualCommand(brand, $"manual-charge-{Guid.NewGuid():N}", requestedBy));
-            var key = $"{TimeZoneInfo.ConvertTime(manualRun.CreatedAt, zone).ToString("yyyyMMdd", CultureInfo.InvariantCulture)}T0901";
+            var key = $"{TimeZoneInfo.ConvertTime(manualRun.CreatedAt, zone).ToString("yyyyMMdd", CultureInfo.InvariantCulture)}T1201";
             return (plan, await InsertPendingSlotAsync(cs, brand, plan, key));
         }
 
