@@ -3,7 +3,7 @@ using Jogeoai.Infrastructure;
 
 namespace Jogeoai.Tests;
 
-/// <summary>每日监控时隙按采集频率过滤（09:01 主计划 / 00:05 凌晨计划）的纯函数部分；SQL 端到端见 AnswerModeSqlTests。</summary>
+/// <summary>每日监控时隙按采集频率过滤（每天一轮的主计划；凌晨计划已退役）的纯函数部分；SQL 端到端见 AnswerModeSqlTests。</summary>
 public sealed class MonitoringScheduleFrequencyTests
 {
     private static readonly DateTimeOffset Activated = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -23,9 +23,10 @@ public sealed class MonitoringScheduleFrequencyTests
     public void ScheduleNamesMapToSlotKinds()
     {
         Assert.Equal(MonitoringSlotKind.Main, PromptMonitoringIdentity.SlotKind(PromptMonitoringIdentity.ScheduleName));
-        Assert.Equal(MonitoringSlotKind.Night, PromptMonitoringIdentity.SlotKind(PromptMonitoringIdentity.NightScheduleName));
+        // The retired night plan has no slot kind any more and is not an automatic plan (it is never created or run again).
+        Assert.Null(PromptMonitoringIdentity.SlotKind(PromptMonitoringIdentity.NightScheduleName));
         Assert.Null(PromptMonitoringIdentity.SlotKind("weekly report"));
-        Assert.True(PromptMonitoringIdentity.IsAutomaticSchedule(PromptMonitoringIdentity.NightScheduleName));
+        Assert.False(PromptMonitoringIdentity.IsAutomaticSchedule(PromptMonitoringIdentity.NightScheduleName));
         Assert.False(PromptMonitoringIdentity.IsAutomaticSchedule(null));
         Assert.Equal(new DateOnly(2026, 11, 10), AutomaticMonitoringSelection.SlotLocalDate("20261110T0901"));
     }
@@ -37,17 +38,17 @@ public sealed class MonitoringScheduleFrequencyTests
         var targets = new[]
         {
             Cell(ChatGpt, MonitoringFrequency.Daily), Cell(DeepSeekFast, MonitoringFrequency.Weekly),
-            Cell(DeepSeekDeep, MonitoringFrequency.EveryOtherDay), Cell(new("cloro", "gemini", "en-US", "US", "{}"), MonitoringFrequency.TwiceDaily),
+            Cell(DeepSeekDeep, MonitoringFrequency.EveryThreeDays), Cell(new("cloro", "gemini", "en-US", "US", "{}"), MonitoringFrequency.Daily),
         };
-        // Tuesday after a Monday anchor: weekly and every_other_day are off.
+        // Tuesday after a Monday anchor: weekly and every_three_days are off.
         var tuesday = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, targets, Anchor.AddDays(1), Nominal);
         Assert.Null(tuesday.SkipCode);
         Assert.Equal(4, tuesday.Current.Targets.Count);
         Assert.Equal(new[] { "chatgpt", "gemini" }, tuesday.Selected.Targets.Select(t => t.Engine).Order());
         Assert.Equal(4, MonitoringMatrix.CountChecks(tuesday.Selected));
 
-        // Two days later every_other_day is due again; a week later weekly is due as well.
-        var thursday = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, targets, Anchor.AddDays(2), Nominal);
+        // Three days later every_three_days is due again; a week later weekly is due as well (every_three_days is off then).
+        var thursday = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, targets, Anchor.AddDays(3), Nominal);
         Assert.Equal(3, thursday.Selected.Targets.Count);
         Assert.Contains(thursday.Selected.Targets, t => t.AnswerMode == "deep");
         var nextMonday = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, targets, Anchor.AddDays(7), Nominal);
@@ -56,7 +57,7 @@ public sealed class MonitoringScheduleFrequencyTests
     }
 
     [Fact]
-    public void EveryThreeDaysCellsJoinTheMainSlotOnlyEveryThirdDayAndNeverTheNightSlot()
+    public void EveryThreeDaysCellsJoinTheMainSlotOnlyEveryThirdDay()
     {
         var prompts = new[] { new MonitoringPromptScope(Guid.NewGuid()) };
         var targets = new[] { Cell(ChatGpt, MonitoringFrequency.Daily), Cell(DeepSeekDeep, MonitoringFrequency.EveryThreeDays) };
@@ -75,9 +76,9 @@ public sealed class MonitoringScheduleFrequencyTests
             AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, alone, Anchor.AddDays(1), Nominal).SkipCode);
         Assert.Equal(AutomaticMonitoringSelection.NotDueCode,
             AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, Reference(), prompts, alone, Anchor.AddDays(-3), Nominal).SkipCode);
-        // The night slot only ever takes twice_daily cells.
-        Assert.Equal("MONITORING_SELECTION_EMPTY", AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Night,
-            new CollectionScheduleSelection([], [DeepSeekDeep], 1), prompts, alone, Anchor, Nominal).SkipCode);
+        // The main plan is the only automatic plan: any other slot kind is a programming error.
+        Assert.Throws<ArgumentOutOfRangeException>(() => AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.App,
+            new CollectionScheduleSelection([], [DeepSeekDeep], 1), prompts, alone, Anchor, Nominal));
     }
 
     [Fact]
@@ -120,33 +121,6 @@ public sealed class MonitoringScheduleFrequencyTests
     }
 
     [Fact]
-    public void NightSlotOnlyTakesTwiceDailyCellsAndFollowsTheMainPlanMembership()
-    {
-        var all = new MonitoringPromptScope(Guid.NewGuid());
-        var deepOnly = new MonitoringPromptScope(Guid.NewGuid(), [CollectionIdentity.TargetKey(DeepSeekDeep)]);
-        var chatOnly = new MonitoringPromptScope(Guid.NewGuid(), [CollectionIdentity.TargetKey(ChatGpt)]);
-        // The deep cell is a legacy member (no activation time) of the main plan; the night slot still treats it as known.
-        var targets = new[]
-        {
-            Cell(ChatGpt, MonitoringFrequency.Daily), Cell(DeepSeekFast, MonitoringFrequency.Weekly),
-            new AutomaticMonitoringSelection.Target(Guid.NewGuid(), DeepSeekDeep, null, MonitoringFrequency.TwiceDaily, null),
-        };
-        var main = new CollectionScheduleSelection([], [ChatGpt, DeepSeekFast, DeepSeekDeep], 2);
-        var night = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Night, main, [all, deepOnly, chatOnly], targets, Anchor, Nominal);
-        Assert.Null(night.SkipCode);
-        Assert.Equal(DeepSeekDeep, Assert.Single(night.Selected.Targets));
-        Assert.Equal(DeepSeekDeep, Assert.Single(night.Current.Targets));
-        // Custom scopes intersect: the ChatGPT-only prompt has no night cell and is dropped; the main plan's sample count applies.
-        Assert.Equal(new[] { all.PromptId, deepOnly.PromptId }.Order(), night.Selected.PromptIds);
-        Assert.Equal(2, night.Selected.SampleCount);
-        Assert.Equal(4, MonitoringMatrix.CountChecks(night.Selected));
-
-        // Without twice_daily cells the night slot is empty (the reconcile disables the night plan in that case).
-        var none = AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Night, main, [all], targets.Take(2).ToArray(), Anchor, Nominal);
-        Assert.Equal("MONITORING_SELECTION_EMPTY", none.SkipCode);
-    }
-
-    [Fact]
     public void DueSelectionFiltersThePlanForTheNextMainSlot()
     {
         var a = Guid.NewGuid(); var b = Guid.NewGuid();
@@ -166,7 +140,7 @@ public sealed class MonitoringScheduleFrequencyTests
     }
 
     [Fact]
-    public void NightSlotRunsAreChargedAutomaticMonitoringRunsOfTheirOwnPlan()
+    public void ALeftoverNightSlotStillRunsAsAChargedMonitoringRunOfItsOwnPlan()
     {
         var tenant = Guid.NewGuid(); var site = Guid.NewGuid(); var night = Guid.NewGuid();
         var key = CollectionIdentity.TargetKey(DeepSeekDeep);
@@ -176,7 +150,8 @@ public sealed class MonitoringScheduleFrequencyTests
         Assert.True(command.ChargeMonitoringCredits);
         Assert.True(command.RequireEnabledTargets);
         Assert.Same(selection.PromptTargets, command.PromptTargetKeys);
-        // The night plan's own requester: the main plan's "already ran today" guard never sees night runs.
+        // A night slot materialized before the plan was retired ends on its old path (per-prompt scopes, its own requester; the main
+        // plan's "already ran today" guard never sees night runs).
         Assert.Equal($"schedule:{night:N}", command.RequestedBy);
         Assert.Equal($"schedule:{night:N}:20261110T0005", command.IdempotencyKey);
     }

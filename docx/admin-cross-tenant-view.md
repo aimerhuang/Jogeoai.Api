@@ -84,11 +84,11 @@
 
 ## 放行清单
 
-共 57 个 action，全部是 GET，路径相对 `api/v1`。源 PRD 4.5 表里的 51 个，加上 2026-12-12 定稿补充的 5 个（标「补充」），以及 2026-12-12 补登记的 `analytics/prompt-matrix`（标「补登记」：只读视角保留的洞察分析页调用它，读路径与品牌概览相同，只有下文「已知限制」里的技术性写入）。登记方式是 action 上的 `[AdminViewReadable(AdminViewArea.…)]`，清单由 `AdminViewEndpointTests.ReadableEndpointsMatchTheReviewedList` 对账。
+共 58 个 action，全部是 GET，路径相对 `api/v1`。源 PRD 4.5 表里的 51 个，加上 2026-12-12 定稿补充的 5 个（标「补充」）、2026-12-12 补登记的 `analytics/prompt-matrix`（标「补登记」：只读视角保留的洞察分析页调用它，读路径与品牌概览相同，只有下文「已知限制」里的技术性写入），以及 2026-12-16 随迁移 086 新增的回答长截图读图（标「086」）。登记方式是 action 上的 `[AdminViewReadable(AdminViewArea.…)]`，清单由 `AdminViewEndpointTests.ReadableEndpointsMatchTheReviewedList` 对账。
 
 **品牌与配置（16 个，`Configuration`）**：`sites`、`sites/{siteId}`（补充）、`sites/{siteId}/prompts`、`sites/{siteId}/prompts/summary`（补充）、`sites/{siteId}/prompts/{promptId}`（补充）、`sites/{siteId}/prompt-groups`、`sites/{siteId}/tags`、`sites/{siteId}/competitors`、`sites/{siteId}/targets`、`collection-targets`、`sites/{siteId}/collection-schedules`、`sites/{siteId}/prompt-monitoring`、`team/summary`、`team/monitoring-config`、`subscription`、`plans`。
 
-**监控（11 个，`Monitoring`）**：`sites/{siteId}/monitoring/` 下的 `task-status`、`summary`、`models`、`records`、`records/{checkId}`；`sites/{siteId}/visibility-runs`、`visibility-runs/{runId}`、`visibility-runs/{runId}/checks`、`visibility-checks/{checkId}`、`sites/{siteId}/collection-coverage`、`sites/{siteId}/app-collection/status`。
+**监控（12 个，`Monitoring`）**：`sites/{siteId}/monitoring/` 下的 `task-status`、`summary`、`models`、`records`、`records/{checkId}`、`records/{checkId}/screenshot`（086）；`sites/{siteId}/visibility-runs`、`visibility-runs/{runId}`、`visibility-runs/{runId}/checks`、`visibility-checks/{checkId}`、`sites/{siteId}/collection-coverage`、`sites/{siteId}/app-collection/status`。
 
 **分析（29 个，`Analytics`，前缀 `sites/{siteId}/analytics/`）**：`prompts`（补充）、`brand-dashboard`、`brand-dashboard/breakdowns`、`prompt-matrix`（补登记）、`overview`、`visibility`、`share-of-voice`、`share-of-voice/leaderboard`、`reputation`、`query-fanout`、`query-fanout/queries`、`query-fanout/queries/{queryHash}`、`query-fanout/terms`、`query-fanout/evidence`、`citations`、`citations/urls`、`citations/urls/{urlHash}`、`citations/domains`、`citations/domains/{domain}`、`citations/changes`、`citations/gaps`、`citations/google-internal`、`citations/evidence`，以及 `citation-domain-summary` 与它的 `domains`、`urls`、`evidence`、`domain-detail`、`url-prompts`。
 

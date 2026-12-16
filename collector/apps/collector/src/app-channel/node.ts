@@ -1055,22 +1055,15 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           : undefined;
       // The control plane decides whether a task is asked again: a newer lease supersedes the
       // earlier attempt whatever its send state was, and an earlier answer that was not
-      // accepted stays with its own lease as stale. Still refused, because the control plane
-      // never grants them: a task whose answer was accepted, and the same device again after
-      // an attempt that sent, may have sent, or was never delivered as a failure report. The
-      // same device may take a task back after an attempt that certainly did not send and
-      // whose report was delivered without a conflict: the control plane grants that, up to a
-      // few times, since a failure before the send says nothing about the question here
-      // (Jogeoai.Api 12-02-app-not-sent-retry-and-coverage).
+      // accepted stays with its own lease as stale. Since Jogeoai.Api 2026-12-15 the control
+      // plane also grants the same device a task again five minutes after its last attempt
+      // could have sent the question (sent, may have sent, not sent, or never reported), so
+      // the node asks it again instead of refusing it as app_crashed; otherwise a task that
+      // every usable device had tried stayed queued with nobody able to take it. Still
+      // refused: a task whose answer was accepted.
       // A task that a verification or rate-limit stop closed is never moved to another
       // device; only the stopped binding itself may take it up again, once its report was
       // delivered and nothing can have been sent.
-      const retriableHere =
-        saved.state === "reported" &&
-        saved.sendState === "not_sent" &&
-        saved.sentAt === undefined &&
-        saved.failure?.pending === false &&
-        saved.deliveryConflicts === undefined;
       const refused = closing
         ? saved.state !== "reported" ||
           closing.pending ||
@@ -1079,7 +1072,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           !sameDevice ||
           saved.bindingKey !== binding.key ||
           closing.bindingId.toLowerCase() !== task.bindingId.toLowerCase()
-        : (sameDevice && !retriableHere) || saved.state === "submitted";
+        : saved.state === "submitted";
       if (refused) {
         // A refused new lease has its own accurately not-sent attempt; it cannot modify the
         // earlier send fact.

@@ -15,7 +15,7 @@ public sealed partial class ManagementStore
     /// 站点目标经规范化后的写入形态：<see cref="StoredMode"/> 为 site_targets.answer_mode（默认模式折叠为 NULL），
     /// <see cref="Key"/> 为含模式段的目标键，<see cref="Eligible"/> 表示可参与每日监控（已注册的 API 回答 Provider）。
     /// <see cref="App"/> 表示 App 目标（app_collector）：它参与每周的 App 计划，但 <see cref="Eligible"/> 为 false，
-    /// 因此不占每轮 20 个目标的名额，也不进入每日监控的预估、主计划和凌晨计划。
+    /// 因此不占每轮 20 个目标的名额，也不进入每日监控的预估与主计划。
     /// </summary>
     internal sealed record NormalizedSiteTarget(SiteTargetWrite Write, string? StoredMode, string Key, bool Eligible, bool App = false);
 
@@ -55,7 +55,7 @@ public sealed partial class ManagementStore
         else if (MonitoringProviders.IsApp(provider)) return NormalizeAppTarget(target, engine, capture, country, locale);
         else throw Error("TARGET_NOT_ALLOWED", "Provider 不受支持。", 400);
         if (!Enum.IsDefined(target.Frequency))
-            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 twice_daily、daily、every_other_day、every_three_days 或 weekly。", 400);
+            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 daily、every_three_days 或 weekly。", 400);
         var (supported, defaultMode) = AnswerModeCapabilities(provider);
         if (target.AnswerMode is { } mode && (!Enum.IsDefined(mode) || !supported.Contains(mode)))
             throw new CollectorStoreException(AnswerModeRules.AnswerModeUnsupported,
@@ -71,7 +71,7 @@ public sealed partial class ManagementStore
     /// <summary>
     /// App 目标（app_collector）的校验与规范化（design 3.4）：除平台、采集频率与是否开启深度思考外全部取值固定。平台不是已知的 App 平台、
     /// 采集模式不是 app、国家 / 语言不是 CN / zh-CN → 400 TARGET_NOT_ALLOWED；回答模式不是 fast / deep → 400 ANSWER_MODE_UNSUPPORTED；
-    /// 频率不是五种已定义的取值 → 400 FREQUENCY_INVALID。五种频率都接受（11-30-monitoring-unified-frequency），省略与 API 目标一样为 daily。
+    /// 频率不是三种已定义的取值 → 400 FREQUENCY_INVALID。三种频率都接受（12-16-monitoring-three-rounds），省略与 API 目标一样为 daily。
     /// 回答模式是目标的属性而不是另一个目标：快速回答（省略或 fast）不存储，深度思考存为 <c>deep</c>，两者的目标键相同（不含模式段），
     /// 同一平台重复提交仍是 DUPLICATE_TARGET。平台是否可用、是否开放深度思考需要目录，见 <see cref="EnsureAppTargetsAllowed"/> 与
     /// <see cref="EnsureAppDeepAllowed"/>。
@@ -86,7 +86,7 @@ public sealed partial class ManagementStore
             throw new CollectorStoreException(AnswerModeRules.AnswerModeUnsupported,
                 $"{AppChannelDefinition.DisplayName} 不支持回答模式 {(Enum.IsDefined(mode) ? AnswerModeRules.ToStorage(mode) : mode.ToString())}。", 400);
         if (!Enum.IsDefined(target.Frequency) || !AppChannelDefinition.SupportsFrequency(target.Frequency))
-            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 twice_daily、daily、every_other_day、every_three_days 或 weekly。", 400);
+            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 daily、every_three_days 或 weekly。", 400);
         // Fast is the default: nothing is stored, exactly as before deep thinking existed. Deep thinking is an attribute of the
         // same target (stored as "deep"), so the key has no mode segment either way.
         var deep = target.AnswerMode == AnswerMode.Deep;
@@ -579,15 +579,15 @@ public sealed partial class ManagementStore
         return await GetSiteTargetsAsync(tenantId, siteId, cancellationToken);
     }
 
-    // The 00:05 night plan follows twice_daily cells right away (only once daily monitoring exists for the brand).
+    // The retired night plan (old twice_daily second round) is disabled right away if it is still enabled; it is never created.
     // Best effort: the saved targets are committed, and the lazy reconcile before each slot and on
     // GET/POST prompt-monitoring repeats this, so a failure here is logged and never fails the save.
     private async Task ReconcileNightAfterSaveAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken)
     {
-        try { await AutomaticMonitoringSelection.ReconcileNightScheduleAsync(database, tenantId, siteId, cancellationToken); }
+        try { await AutomaticMonitoringSelection.RetireNightScheduleAsync(database, tenantId, siteId, cancellationToken); }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            logger?.LogWarning(exception, "站点目标已保存，但凌晨监控计划同步失败，将在下一次监控计划检查时重试。site={SiteId}", siteId);
+            logger?.LogWarning(exception, "站点目标已保存，但停用凌晨监控计划失败，将在下一次监控计划检查时重试。site={SiteId}", siteId);
         }
         // The App plan follows App targets the same way (design 4.1): for a brand that already monitors it is created when
         // the brand now has App targets; its snapshot is refreshed and its pause flag follows the main plan. Never creates
@@ -657,7 +657,7 @@ public sealed partial class ManagementStore
             var write = target.Write;
             // A newly enabled App target is anchored to the enabling day like an API target (11-27-app-first-cycle-now): its
             // first cycle starts at once through an instant slot of the App plan and runs to the target's next due App slot on a
-            // later date (weekly: the same weekday's 12:01 next week), after which the regular slots of its frequency take over. The SQL below only takes this value when the
+            // later date (weekly: the same weekday's main round next week), after which the regular slots of its frequency take over. The SQL below only takes this value when the
             // target is newly enabled, so re-saving an enabled App target keeps its anchor.
             var anchor = today;
             (string, object?)[] parameters = [("@id", Guid.NewGuid().ToString()), ("@tenant", tenantId.ToString()),
@@ -667,8 +667,9 @@ public sealed partial class ManagementStore
                 ("@device", write.Device), ("@frequency", MonitoringFrequencyRules.ToStorage(write.Frequency)), ("@today", anchor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))];
             // ON DUPLICATE KEY UPDATE assigns left to right, so the anchor and the activation boundary read the old
             // enabled / frequency before they are overwritten. The anchor moves to today when the target is newly enabled
-            // or its frequency changes to an anchored one (MonitoringFrequencyRules.IsAnchored: every_other_day /
-            // every_three_days / weekly); otherwise it is kept (daily / twice_daily ignore it).
+            // or its frequency changes to an anchored one (MonitoringFrequencyRules.IsAnchored: every_three_days / weekly);
+            // otherwise it is kept (daily ignores it). A stored legacy value is compared as what it reads as (every_other_day →
+            // every_three_days keeps its anchor, as migration 088 does), so re-saving such a row before 088 does not move the anchor.
             // The answer mode of an App target is an attribute of the row (its key has no mode segment), so a save that only
             // switches deep thinking on or off lands on the existing row and has to write it; for every other provider the mode
             // is part of the key, the row found always has the same mode, and it is left untouched.
@@ -681,7 +682,7 @@ public sealed partial class ManagementStore
                     IF(@enabled, @today, NULL){(deviceSchema ? ", @device" : "")}, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
                 ON DUPLICATE KEY UPDATE
                     frequency_anchor = IF((NOT enabled AND VALUES(enabled))
-                        OR (VALUES(frequency) IN ({AnchoredFrequenciesSql}) AND frequency <> VALUES(frequency)),
+                        OR (VALUES(frequency) IN ({AnchoredFrequenciesSql}) AND {CurrentFrequencySql("frequency")} <> VALUES(frequency)),
                         VALUES(frequency_anchor), frequency_anchor),
                     monitoring_enabled_at = IF(NOT enabled AND VALUES(enabled), UTC_TIMESTAMP(6), monitoring_enabled_at),
                     answer_mode = IF(provider = '{AppChannelDefinition.Provider}', VALUES(answer_mode), answer_mode),
@@ -755,12 +756,22 @@ public sealed partial class ManagementStore
             : null;
 
     /// <summary>
-    /// 有锚点的频率的 SQL 字面量列表（<c>'every_other_day', 'every_three_days', 'weekly'</c>），由
+    /// 有锚点的频率的 SQL 字面量列表（<c>'every_three_days', 'weekly'</c>），由
     /// <see cref="MonitoringFrequencyRules.IsAnchored"/> 生成，与预估的锚点推算同一处定义。取值是固定的存储字符串，不含用户输入。
     /// </summary>
     internal static string AnchoredFrequenciesSql
         => string.Join(", ", MonitoringFrequencyRules.All.Where(MonitoringFrequencyRules.IsAnchored)
             .Select(f => $"'{MonitoringFrequencyRules.ToStorage(f)}'"));
+
+    /// <summary>
+    /// 把存储的频率列按 <see cref="MonitoringFrequencyRules.TryParse"/> 的旧值映射折算成当前取值的 SQL 表达式
+    /// （<c>twice_daily</c> → <c>daily</c>，<c>every_other_day</c> → <c>every_three_days</c>，其他原样）。迁移 088 之前的库里，
+    /// 判断「频率是否变化」时用它，避免读出来是同一频率的旧行在重新保存时被当作改了频率。
+    /// </summary>
+    /// <param name="column">频率列（固定的列名，不含用户输入）。</param>
+    internal static string CurrentFrequencySql(string column)
+        => $"CASE {column} WHEN '{MonitoringFrequencyRules.LegacyTwiceDaily}' THEN '{MonitoringFrequencyRules.ToStorage(MonitoringFrequency.Daily)}' "
+           + $"WHEN '{MonitoringFrequencyRules.LegacyEveryOtherDay}' THEN '{MonitoringFrequencyRules.ToStorage(MonitoringFrequency.EveryThreeDays)}' ELSE {column} END";
 
     /// <summary>品牌时区的当地日期；时区无效时退回 Asia/Shanghai（与团队汇总的默认时区一致）。</summary>
     internal static DateOnly BrandLocalDate(string? timeZone, DateTimeOffset utcNow)

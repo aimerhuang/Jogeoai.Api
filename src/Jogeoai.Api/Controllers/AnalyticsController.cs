@@ -194,6 +194,43 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         });
 
     /// <summary>
+    /// 读取一条 App 回答的长截图存证原图（迁移 086）。鉴权与回答详情相同（需要登录，按租户与品牌工作区隔离，团队任一成员可读）；
+    /// 检测不属于该品牌工作区或租户、不是 App 回答、没有存证或文件读不到时返回 404；迁移 086 未执行时返回 503 APP_SCREENSHOT_SCHEMA_NOT_MIGRATED。
+    /// 响应是图片字节（image/png、image/jpeg 或 image/webp），带 ETag（文件的 SHA-256），If-None-Match 相同时返回 304；
+    /// 内容不可变，Cache-Control 为 private, max-age=86400，并带 X-Content-Type-Options: nosniff。不需要列表快照。
+    /// </summary>
+    /// <param name="siteId">品牌工作区标识。</param>
+    /// <param name="checkId">检测标识。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    [HttpGet("monitoring/records/{checkId:guid}/screenshot"), ProducesResponseType<FileResult>(200, "image/png", "image/jpeg", "image/webp")]
+    [ProducesResponseType(304), ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(404), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    [AdminViewReadable(AdminViewArea.Monitoring)]
+    public Task<IActionResult> MonitoringAnswerScreenshot(Guid siteId, Guid checkId, CancellationToken cancellationToken)
+        => Execute(async () =>
+        {
+            var tenant = Tenant();
+            static ObjectResult Missing() => new NotFoundObjectResult(new { error = new { code = "RESOURCE_NOT_FOUND", message = "截图不存在。" } });
+            if (await queries.AppScreenshotAsync(tenant, siteId, checkId, cancellationToken) is not { } shot) return Missing();
+            var etag = new Microsoft.Net.Http.Headers.EntityTagHeaderValue($"\"{shot.Sha256}\"");
+            Response.Headers["X-Content-Type-Options"] = "nosniff";
+            Response.Headers.CacheControl = "private, max-age=86400";
+            Response.Headers.ETag = etag.ToString();
+            if (Request.GetTypedHeaders().IfNoneMatch is { Count: > 0 } match
+                && match.Any(tag => tag.Equals(Microsoft.Net.Http.Headers.EntityTagHeaderValue.Any) || tag.Compare(etag, useStrongComparison: false)))
+                return StatusCode(StatusCodes.Status304NotModified);
+            var storage = HttpContext.RequestServices.GetRequiredService<IObjectStorage>();
+            if (await storage.OpenReadAsync(shot.StorageKey, cancellationToken) is not { } stream)
+            {
+                Response.Headers.Remove("ETag");
+                Response.Headers.Remove("Cache-Control");
+                return Missing();
+            }
+            Response.Headers.ContentDisposition = "inline";
+            return File(stream, shot.ContentType);
+        });
+
+    /// <summary>
     /// 品牌口碑：KPI（健康度 = 正面占比 × 100 + 中性占比 × 50，覆盖率不乘入）、环比、趋势、平台（provider + engine + captureMode）、
     /// 监测问题、问题 × 平台热力图、情感因子（按主要极性分组的印象词，每组前 10）和质量，全部来自同一筛选与同一快照；口碑迁移 038 未部署时返回 503 REPUTATION_SCHEMA_NOT_MIGRATED。
     /// </summary>

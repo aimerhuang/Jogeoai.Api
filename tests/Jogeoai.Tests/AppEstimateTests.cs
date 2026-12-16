@@ -161,22 +161,22 @@ public sealed class AppEstimateTests
     public void TheCycleCalendarFollowsTheAnchorAndTheTwelveOhOneSlot()
     {
         var anchor = new DateOnly(2026, 11, 10);
-        Assert.Equal("20261110T1201", AppCycleCalendar.SlotKey(anchor));
-        Assert.Equal(new DateTimeOffset(2026, 11, 10, 4, 1, 0, TimeSpan.Zero), AppCycleCalendar.SlotUtc(anchor, Shanghai));
+        Assert.Equal("20261110T1201", AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, anchor));
+        Assert.Equal(new DateTimeOffset(2026, 11, 10, 4, 1, 0, TimeSpan.Zero), AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, anchor, Shanghai));
         // Before the anchor's slot: no current cycle, the first one is next.
         foreach (var now in new[] { BeforeMain, new DateTimeOffset(2026, 11, 10, 4, 0, 59, TimeSpan.Zero) })
-            Assert.Equal(((DateOnly?)null, (DateOnly?)anchor), (AppCycleCalendar.CurrentCycleStart(anchor, now, Shanghai),
-                AppCycleCalendar.NextCycleStart(anchor, now, Shanghai)));
+            Assert.Equal(((DateOnly?)null, (DateOnly?)anchor), (AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, anchor, now, Shanghai),
+                AppCycleCalendar.NextCycleStart(MonitoringRoundTimes.Default, anchor, now, Shanghai)));
         var at = new DateTimeOffset(2026, 11, 10, 4, 1, 0, TimeSpan.Zero);
-        Assert.Equal(((DateOnly?)anchor, (DateOnly?)anchor.AddDays(7)), (AppCycleCalendar.CurrentCycleStart(anchor, at, Shanghai),
-            AppCycleCalendar.NextCycleStart(anchor, at, Shanghai)));
+        Assert.Equal(((DateOnly?)anchor, (DateOnly?)anchor.AddDays(7)), (AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, anchor, at, Shanghai),
+            AppCycleCalendar.NextCycleStart(MonitoringRoundTimes.Default, anchor, at, Shanghai)));
         // A week later, a minute before the slot, the first cycle is still the current one; a few weeks later the latest.
-        Assert.Equal(anchor, AppCycleCalendar.CurrentCycleStart(anchor, new DateTimeOffset(2026, 11, 17, 4, 0, 0, TimeSpan.Zero), Shanghai));
-        Assert.Equal(anchor.AddDays(14), AppCycleCalendar.CurrentCycleStart(anchor, new DateTimeOffset(2026, 11, 25, 2, 0, 0, TimeSpan.Zero), Shanghai));
-        Assert.Null(AppCycleCalendar.CurrentCycleStart(null, at, Shanghai));
-        Assert.Null(AppCycleCalendar.NextCycleStart(null, at, Shanghai));
+        Assert.Equal(anchor, AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, anchor, new DateTimeOffset(2026, 11, 17, 4, 0, 0, TimeSpan.Zero), Shanghai));
+        Assert.Equal(anchor.AddDays(14), AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, anchor, new DateTimeOffset(2026, 11, 25, 2, 0, 0, TimeSpan.Zero), Shanghai));
+        Assert.Null(AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, null, at, Shanghai));
+        Assert.Null(AppCycleCalendar.NextCycleStart(MonitoringRoundTimes.Default, null, at, Shanghai));
         // The deadline of a cycle run is the next cycle's slot.
-        Assert.Equal(AppCycleRules.DeadlineUtc(AppCycleCalendar.SlotKey(anchor), Shanghai), AppCycleCalendar.SlotUtc(anchor.AddDays(7), Shanghai));
+        Assert.Equal(AppCycleRules.DeadlineUtc(AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, anchor), Shanghai), AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, anchor.AddDays(7), Shanghai));
     }
 
     // ---- the App part of the target estimate ----
@@ -272,9 +272,9 @@ public sealed class AppEstimateTests
         // An existing anchor: a target anchored on a Monday two weeks ago has its next cycle today (08:00 now, 12:01 slot),
         // and an hour after the slot the one a week later.
         var kept = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday.AddDays(-14))], Share, BeforeMain, Shanghai);
-        Assert.Equal(AppCycleCalendar.SlotUtc(Monday, Shanghai), kept.Channels!.App.FirstResultAt);
+        Assert.Equal(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, Monday, Shanghai), kept.Channels!.App.FirstResultAt);
         var later = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday.AddDays(-14))], Share, BeforeMain.AddHours(5), Shanghai);
-        Assert.Equal(AppCycleCalendar.SlotUtc(Monday.AddDays(7), Shanghai), later.Channels!.App.FirstResultAt);
+        Assert.Equal(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, Monday.AddDays(7), Shanghai), later.Channels!.App.FirstResultAt);
         // Nothing expected to be collected (no binding): still costed, but no first result and all of it expected uncollected;
         // a brand over 200 prompts has its App slots skipped, so nothing is costed.
         var none = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("kimi", Monday.AddDays(1))], Share, BeforeMain, Shanghai);
@@ -329,8 +329,7 @@ public sealed class AppEstimateTests
         var api = ApiEstimate(prompts);
         // Plenty of capacity on doubao: 3 prompts × weekly runs of the cell's frequency.
         AppBrandCapacityShare Wide(string engine, long demand) => AppCapacityRules.ForBrand(Input(engine, bindings: 1), [], demand);
-        foreach (var (frequency, runs) in new[] { (MonitoringFrequency.TwiceDaily, 14m), (MonitoringFrequency.Daily, 7m),
-                     (MonitoringFrequency.EveryOtherDay, 3.5m), (MonitoringFrequency.EveryThreeDays, 7m / 3m), (MonitoringFrequency.Weekly, 1m) })
+        foreach (var (frequency, runs) in new[] { (MonitoringFrequency.Daily, 7m), (MonitoringFrequency.EveryThreeDays, 7m / 3m), (MonitoringFrequency.Weekly, 1m) })
         {
             var estimate = AppMonitoringEstimate.Combine(api, new(prompts, false), [new("doubao", Monday, false, frequency)], Wide, BeforeMain, Shanghai);
             var cell = Assert.Single(estimate.Cells);
@@ -344,11 +343,10 @@ public sealed class AppEstimateTests
             // The capacity sees whole checks a week (7/3 rounded up).
             Assert.Equal(AppMonitoringEstimate.WeeklyDemand(3, frequency), estimate.Channels.App.Platforms[0].WeeklyDemand);
             // Anchored today, before 12:01: the first result is today's 12:01 slot for every frequency.
-            Assert.Equal(AppCycleCalendar.SlotUtc(Monday, Shanghai), estimate.Channels.App.FirstResultAt);
+            Assert.Equal(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, Monday, Shanghai), estimate.Channels.App.FirstResultAt);
         }
-        Assert.Equal((3L, 7L, 21L, 42L), (AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Weekly),
-            AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.EveryThreeDays), AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Daily),
-            AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.TwiceDaily)));
+        Assert.Equal((3L, 7L, 21L), (AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Weekly),
+            AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.EveryThreeDays), AppMonitoringEstimate.WeeklyDemand(3, MonitoringFrequency.Daily)));
         Assert.Equal(3L, AppMonitoringEstimate.WeeklyDemand(1, MonitoringFrequency.EveryThreeDays));
         // Two prompts every three days: 14/3 checks a week, reported as 4.67 (credits 46.70), not 28 decimals.
         var twoEveryThree = AppMonitoringEstimate.Combine(api, new(prompts[..2], false),
@@ -356,11 +354,9 @@ public sealed class AppEstimateTests
         Assert.Equal((4.67m, 46.70m), (twoEveryThree.WeeklyChecks, twoEveryThree.WeeklyCredits));
         Assert.Equal("4.67", twoEveryThree.WeeklyChecks.ToString(System.Globalization.CultureInfo.InvariantCulture));
 
-        // After 12:01: a twice_daily cell's next slot is today's 21:11, a daily cell's tomorrow's 12:01.
+        // After 12:01: a daily cell's next slot is tomorrow's 12:01 (one App round a day, no evening slot).
         var afterMorning = BeforeMain.AddHours(5);
-        Assert.Equal(new DateTimeOffset(2026, 11, 9, 13, 11, 0, TimeSpan.Zero), AppMonitoringEstimate.Combine(api, new(prompts, false),
-            [new("doubao", Monday, false, MonitoringFrequency.TwiceDaily)], Wide, afterMorning, Shanghai).Channels!.App.FirstResultAt);
-        Assert.Equal(AppCycleCalendar.SlotUtc(Monday.AddDays(1), Shanghai), AppMonitoringEstimate.Combine(api, new(prompts, false),
+        Assert.Equal(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, Monday.AddDays(1), Shanghai), AppMonitoringEstimate.Combine(api, new(prompts, false),
             [new("doubao", Monday, false, MonitoringFrequency.Daily)], Wide, afterMorning, Shanghai).Channels!.App.FirstResultAt);
 
         // A tight platform: the whole demand is still costed; the shortfall is the platform's expectedUncollected.
@@ -377,17 +373,16 @@ public sealed class AppEstimateTests
         var anchor = Monday.AddDays(-14);
         foreach (var now in new[] { BeforeMain, BeforeMain.AddHours(2), BeforeMain.AddDays(3), BeforeMain.AddDays(-20) })
         {
-            Assert.Equal(AppCycleCalendar.CurrentCycleStart(anchor, now, Shanghai),
-                AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } current ? DateOnly.FromDateTime(current) : null);
-            Assert.Equal(AppCycleCalendar.NextCycleStart(anchor, now, Shanghai),
-                AppCycleCalendar.NextCycleStart(MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } next ? DateOnly.FromDateTime(next) : null);
+            Assert.Equal(AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, anchor, now, Shanghai),
+                AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } current ? DateOnly.FromDateTime(current) : null);
+            Assert.Equal(AppCycleCalendar.NextCycleStart(MonitoringRoundTimes.Default, anchor, now, Shanghai),
+                AppCycleCalendar.NextCycleStart(MonitoringRoundTimes.Default, MonitoringFrequency.Weekly, anchor, now, Shanghai) is { } next ? DateOnly.FromDateTime(next) : null);
         }
-        // twice_daily: after 21:11 the current cycle is the evening one; daily: the morning one.
+        // After 21:11 the current daily cycle is still the one that started at the day's round (no evening cycle any more).
         var night = new DateTimeOffset(2026, 11, 9, 14, 0, 0, TimeSpan.Zero); // 22:00 Shanghai
-        Assert.Equal(Monday.ToDateTime(new TimeOnly(21, 11)), AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.TwiceDaily, Monday, night, Shanghai));
-        Assert.Equal(Monday.ToDateTime(new TimeOnly(12, 1)), AppCycleCalendar.CurrentCycleStart(MonitoringFrequency.Daily, Monday, night, Shanghai));
+        Assert.Equal(Monday.ToDateTime(new TimeOnly(12, 1)), AppCycleCalendar.CurrentCycleStart(MonitoringRoundTimes.Default, MonitoringFrequency.Daily, Monday, night, Shanghai));
         Assert.Equal("20261109T2111", AppCycleCalendar.SlotKey(Monday.ToDateTime(new TimeOnly(21, 11))));
-        Assert.Equal(AppCycleCalendar.SlotKey(Monday), AppCycleCalendar.SlotKey(Monday.ToDateTime(new TimeOnly(12, 1))));
+        Assert.Equal(AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, Monday), AppCycleCalendar.SlotKey(Monday.ToDateTime(new TimeOnly(12, 1))));
     }
 
     [Fact]

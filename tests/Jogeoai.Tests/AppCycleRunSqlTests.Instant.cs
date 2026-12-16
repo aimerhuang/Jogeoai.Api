@@ -49,14 +49,14 @@ public sealed partial class AppCycleRunSqlTests
     // Materializes and processes the plan's regular 09:11 slot of a local date (driven at 09:12 of that day).
     private static async Task<string> RegularSlotAsync(Rig rig, Guid plan, DateOnly date)
     {
-        var slotAt = AppCycleCalendar.SlotUtc(date, Shanghai);
+        var slotAt = AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, date, Shanghai);
         await ExecAsync(rig.Cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);",
             ("@id", plan.ToString()), ("@at", Sql(slotAt)));
         Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(slotAt.AddMinutes(1), 1));
         var pending = Assert.Single(await rig.Schedules.GetPendingSlotsAsync(100), slot => slot.ScheduleId == plan);
-        Assert.Equal(AppCycleCalendar.SlotKey(date), pending.LocalSlotKey);
+        Assert.Equal(AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, date), pending.LocalSlotKey);
         await rig.Schedules.ProcessSlotAsync(pending, rig.Runs);
-        return Assert.Single((await PlanSlotsAsync(rig.Cs, plan)).Where(slot => slot.StartsWith(AppCycleCalendar.SlotKey(date) + "|", StringComparison.Ordinal)));
+        return Assert.Single((await PlanSlotsAsync(rig.Cs, plan)).Where(slot => slot.StartsWith(AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, date) + "|", StringComparison.Ordinal)));
     }
 
     // Starting monitoring queues the brand's App targets at once; the first cycle runs to the same weekday's 09:11 next week.
@@ -74,7 +74,7 @@ public sealed partial class AppCycleRunSqlTests
         var plan = (await rig.Service.EnsureAsync(rig.Tenant, site)).AppSchedule!.Id;
         var today = PlanToday();
         var run = await ProcessInstantAsync(rig, plan);
-        var firstDeadline = AppCycleCalendar.SlotUtc(today.AddDays(AppCycleRules.CycleDays), Shanghai);
+        var firstDeadline = AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, today.AddDays(AppCycleRules.CycleDays), Shanghai);
         Assert.Equal(Expected(firstDeadline, (first, "doubao"), (second, "doubao")), await TaskDeadlinesAsync(cs, run));
         Assert.True((await RunAuditAsync(cs, run)).GetProperty("instant").GetBoolean());
         Assert.Equal(Unreserved(1, 2), await FootprintAsync(cs, rig.Tenant));
@@ -90,12 +90,12 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal(today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture), (await RowsAsync(cs,
             "SELECT DATE_FORMAT(frequency_anchor, '%Y-%m-%d') FROM site_targets WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';",
             ("@site", site.ToString())))[0][0]);
-        Assert.Equal($"{AppCycleCalendar.SlotKey(today)}|skipped|{AutomaticMonitoringSelection.AlreadyCollectedCode}|-",
+        Assert.Equal($"{AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, today)}|skipped|{AutomaticMonitoringSelection.AlreadyCollectedCode}|-",
             await RegularSlotAsync(rig, plan, today));
         Assert.Equal(Unreserved(1, 2), await FootprintAsync(cs, rig.Tenant));
 
         // Next week's regular slot: the instant cycle ended exactly there, so the weekly cycle collects every pair again.
-        Assert.Equal($"{AppCycleCalendar.SlotKey(today.AddDays(7))}|completed|-|run", await RegularSlotAsync(rig, plan, today.AddDays(7)));
+        Assert.Equal($"{AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, today.AddDays(7))}|completed|-|run", await RegularSlotAsync(rig, plan, today.AddDays(7)));
         Assert.Equal(Footprint(2, 4, 1, 2, 1, 980m), await FootprintAsync(cs, rig.Tenant));
     });
 
@@ -119,13 +119,13 @@ public sealed partial class AppCycleRunSqlTests
         var second = await SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
         await rig.Service.SyncAppPlanAsync(rig.Tenant, site);
         var run = await ProcessInstantAsync(rig, plan);
-        Assert.Equal(Expected(AppCycleCalendar.SlotUtc(today.AddDays(1), Shanghai), (second, "doubao")), await TaskDeadlinesAsync(cs, run));
+        Assert.Equal(Expected(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, today.AddDays(1), Shanghai), (second, "doubao")), await TaskDeadlinesAsync(cs, run));
 
         // A newly enabled platform: both prompts on kimi, nothing again on doubao. Its own anchor is today.
         await Task.Delay(1100);
         await rig.PutAsync(site, App("doubao"), App("kimi"));
         run = await ProcessInstantAsync(rig, plan);
-        Assert.Equal(Expected(AppCycleCalendar.SlotUtc(today.AddDays(7), Shanghai), (first, "kimi"), (second, "kimi")),
+        Assert.Equal(Expected(AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, today.AddDays(7), Shanghai), (first, "kimi"), (second, "kimi")),
             await TaskDeadlinesAsync(cs, run));
         Assert.Equal(Unreserved(3, 4), await FootprintAsync(cs, rig.Tenant));
 
@@ -152,7 +152,7 @@ public sealed partial class AppCycleRunSqlTests
         // The first slot expands its frozen selection (the first prompt only), then the Worker inserts the follow-up slot.
         var today = PlanToday();
         var run = await ProcessInstantAsync(rig, plan);
-        var deadline = AppCycleCalendar.SlotUtc(today.AddDays(AppCycleRules.CycleDays), Shanghai);
+        var deadline = AppCycleCalendar.SlotUtc(MonitoringRoundTimes.Default, today.AddDays(AppCycleRules.CycleDays), Shanghai);
         Assert.Equal(Expected(deadline, (first, "doubao")), await TaskDeadlinesAsync(cs, run));
         run = await ProcessInstantAsync(rig, plan);
         Assert.Equal(Expected(deadline, (second, "doubao")), await TaskDeadlinesAsync(cs, run));

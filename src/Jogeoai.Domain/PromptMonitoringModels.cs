@@ -36,11 +36,10 @@ public sealed record InstantCollectionView(InstantCollectionStatus Status, Guid?
 
 /// <summary>所选问题的每日监控状态；任务状态由真实采集运行提供。</summary>
 /// <param name="PromptIds">每日监控计划（Schedule）覆盖的问题标识；没有每日监控计划时为空列表。</param>
-/// <param name="Schedule">每日监控计划（API 渠道的 12:01 主计划）；尚未启动、或品牌只启用了 App 目标时为空。</param>
+/// <param name="Schedule">每日监控计划（API 渠道的主计划，在每日监控时刻执行：默认 12:01，可在后台系统设置修改）；尚未启动、或品牌只启用了 App 目标时为空。</param>
 /// <param name="Run">当前正在执行或最近结束的监控运行（只含 API 渠道的运行）。</param>
 /// <param name="Billing">当前轮次的服务端费用估算与结算摘要（只含 API 渠道的每日监控，不含 App 检测）。</param>
-/// <param name="AppSchedule">App 渠道的采集计划（每天 12:01 检查按各自采集频率到期的 App 目标；1天2次 的目标另由系统维护的 App 晚间计划在 21:11 采集，
-/// 不在这里返回）；品牌没有 App 采集计划、
+/// <param name="AppSchedule">App 渠道的采集计划（每天每日监控时刻检查按各自采集频率到期的 App 目标，默认 12:01，可在后台系统设置修改）；品牌没有 App 采集计划、
 /// 或团队未开放 App 渠道时为空。只启用了 App 目标的品牌 Schedule 为空而本字段有值，表示监控已开启。
 /// 暂停与恢复：品牌有 Schedule 时操作 Schedule，App 计划随之暂停或恢复；只有 AppSchedule 时操作 AppSchedule。</param>
 public sealed record PromptMonitoringView(IReadOnlyList<Guid> PromptIds,
@@ -101,7 +100,7 @@ public sealed record MonitoringTargetsEstimateRequest(IReadOnlyList<SiteTargetWr
 /// <param name="Engine">模型（引擎）标识。</param>
 /// <param name="AnswerMode">实际回答模式（省略时为 Provider 默认模式）。</param>
 /// <param name="Frequency">采集频率。</param>
-/// <param name="WeeklyRuns">每周采集轮数：2次/天 14、1次/天 7、每2天1次 3.5、每3天1次 7/3（约 2.33）、1次/周 1。</param>
+/// <param name="WeeklyRuns">每周采集轮数：1天1次 7、3天1次 7/3（约 2.33）、1周1次 1。</param>
 /// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。App 单元格只数通过进入 App 渠道检查的提问。</param>
 /// <param name="Channel">单元格所属渠道：api 或 app。只在草稿含已启用的 App 单元格时出现（此时每个单元格都带）；没有 App 单元格时不出现，
 /// 响应与引入 App 渠道之前完全相同。</param>
@@ -116,10 +115,10 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// 余额不足只体现在 Shortfall，不作为阻断项。
 /// </summary>
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
-/// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（每2天1次按 3.5、每3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
+/// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
 /// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价；草稿含开启深度思考的 App 单元格时，这些单元格的检测按每次 15 积分计
 /// （见 Channels 中 App 的 weeklyCredits）。</param>
-/// <param name="NextSlotChecks">下一轮时隙（凌晨 00:05 与中午 12:01 中较近者，品牌时区）按采集频率过滤后的实际检测次数。</param>
+/// <param name="NextSlotChecks">下一轮时隙（下一个每日监控时刻，品牌时区；默认 12:01，可在后台系统设置修改）按采集频率过滤后的实际检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
 /// <param name="Cells">已启用且可参与每日监控的单元格明细，按目标键排序。</param>
 /// <param name="Balance">团队当前可用积分。</param>
@@ -130,7 +129,7 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// <param name="UnitPrice">每次检测的基础积分单价（10）；App 开启深度思考的检测每次另加 5，不体现在这个字段。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="NextSlotAt">下一轮时隙的 UTC 时间。</param>
-/// <param name="NextSlotKind">下一轮时隙种类：main（12:01）或 night（00:05，仅在存在 2次/天 单元格时参与比较）。</param>
+/// <param name="NextSlotKind">下一轮时隙种类：每天只有一轮，固定为 main（每日监控时刻）。</param>
 /// <param name="Channels">渠道分项（API 与 App）。只在草稿含已启用的 App 单元格时出现，此时顶层 WeeklyChecks / WeeklyCredits 是 API 与 App
 /// 可执行部分之和，Cells 在 API 单元格之后按目录顺序列出 App 单元格；NextSlot*、Shortfall、Blockers 仍只指 API 的每日监控。
 /// 没有 App 单元格时不出现，响应与引入 App 渠道之前完全相同。</param>
@@ -160,80 +159,77 @@ public static class PromptMonitoringIdentity
     /// <summary>保留给自动监控的计划名称。</summary>
     public const string ScheduleName = "jogeoai:auto-prompt-monitoring:v1";
 
-    /// <summary>保留给自动监控凌晨轮（只包含 2次/天 的单元格）的计划名称。</summary>
+    /// <summary>
+    /// 已停用的凌晨计划名称（原「1天2次」API 第二轮）。每天只有一轮监控后不再新建、启用或运行：对账与 Worker 领取到它时停用；
+    /// 名称继续保留（租户不能占用），停用前已物化的时隙按原路径收尾，历史时隙照常显示。
+    /// </summary>
     public const string NightScheduleName = "jogeoai:auto-prompt-monitoring:night:v1";
 
     /// <summary>
-    /// 主计划的本地时刻（品牌时区，HH:mm）。迁移 080 起由 09:01 改为 12:01，与 App 计划（<see cref="AppLocalTime"/>）同时开始，
-    /// 两个渠道这一轮的积分合并判断（不够时两边都不执行）。
+    /// 保留给 App 渠道计划（只包含 App 目标，每天每日监控时刻一个时隙，目标按各自频率到期）的计划名称。主计划与 App 计划都在每日监控时刻
+    /// （<see cref="MonitoringRoundTimes.Main"/>，默认 12:01，可在后台系统设置修改）开始，两个渠道这一轮的积分合并判断。
     /// </summary>
-    public const string MainLocalTime = "12:01";
-
-    /// <summary>凌晨计划的本地时刻（品牌时区，HH:mm）；同一本地日期内先于主计划执行。</summary>
-    public const string NightLocalTime = "00:05";
-
-    /// <summary>保留给 App 渠道计划（只包含 App 目标，每天 12:01 一个时隙，目标按各自频率到期）的计划名称。</summary>
     public const string AppScheduleName = "jogeoai:auto-prompt-monitoring:app:v1";
 
     /// <summary>
-    /// App 计划的本地时刻（主计划时区，HH:mm）。迁移 080 起由 09:11 改为 12:01，与主计划同时开始：两个渠道不再靠先后保护积分，
-    /// 改为在时隙执行时合并判断这一轮的积分，App 常规时隙也一次性预留整轮积分。
-    /// </summary>
-    public const string AppLocalTime = "12:01";
-
-    /// <summary>迁移 080 之前 App 计划的本地时刻；不再产生时隙，只用于识别历史 <c>T0911</c> 时隙键（<see cref="AppCycleRules.RegularSlotSuffixes"/>）。</summary>
-    public const string LegacyAppLocalTime = "09:11";
-
-    /// <summary>
-    /// 保留给 App 渠道晚间计划（只包含 2次/天 的 App 目标）的计划名称。只在品牌有启用的 2次/天 App 目标时存在并启用，
-    /// 启停与时区跟随 App 计划（与 API 凌晨计划跟随主计划的方式相同）。
+    /// 已停用的 App 晚间计划名称（原「1天2次」App 第二轮）。处理方式与 <see cref="NightScheduleName"/> 相同：不再新建、启用或运行，
+    /// 名称继续保留，停用前已物化的时隙按 App 路径收尾。
     /// </summary>
     public const string AppEveningScheduleName = "jogeoai:auto-prompt-monitoring:app-evening:v1";
 
-    /// <summary>App 晚间计划的本地时刻（HH:mm）。原与 09:11 相隔 12 小时；迁移 080 把早间时刻改为 12:01 后未调整，2次/天 的两个周期不再等长。</summary>
-    public const string AppEveningLocalTime = "21:11";
+    /// <summary>已停用的系统计划名称（凌晨计划、App 晚间计划）。</summary>
+    public static IReadOnlyList<string> RetiredScheduleNames { get; } = [NightScheduleName, AppEveningScheduleName];
 
     /// <summary>
-    /// 是否为 App 渠道的计划（12:01）。App 计划有自己的时隙处理路径：<see cref="SlotKind"/> 对它返回 null，
-    /// <see cref="IsAutomaticSchedule"/> 对它返回 false，主计划与凌晨计划的任何分支都不会把它当作自己的时隙。
+    /// 全部系统保留的计划名称（主计划、凌晨计划、App 计划、App 晚间计划，含已停用的两个）。按名称识别自定义计划、拒绝租户占用保留名称的 SQL
+    /// 都从这里取参数，不再各自写死。
+    /// </summary>
+    public static IReadOnlyList<string> ReservedScheduleNames { get; } = [ScheduleName, NightScheduleName, AppScheduleName, AppEveningScheduleName];
+
+    /// <summary>是否为已停用的系统计划（凌晨计划或 App 晚间计划）：不能再启用或修改，到期时由 Worker 停用并跳过。</summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static bool IsRetiredSchedule(string? scheduleName) => scheduleName is NightScheduleName or AppEveningScheduleName;
+
+    /// <summary>
+    /// 是否为 App 渠道的计划（每日监控时刻）。App 计划有自己的时隙处理路径：<see cref="SlotKind"/> 对它返回 null，
+    /// <see cref="IsAutomaticSchedule"/> 对它返回 false，主计划的任何分支都不会把它当作自己的时隙。
     /// </summary>
     /// <param name="scheduleName">计划名称。</param>
     public static bool IsAppSchedule(string? scheduleName) => scheduleName == AppScheduleName;
 
-    /// <summary>是否为 App 渠道的晚间计划（21:11）。与 App 计划一样走自己的时隙路径，不是自动监控计划。</summary>
-    /// <param name="scheduleName">计划名称。</param>
-    public static bool IsAppEveningSchedule(string? scheduleName) => scheduleName == AppEveningScheduleName;
-
     /// <summary>
-    /// App 渠道计划对应的时隙种类：App 计划 → <see cref="MonitoringSlotKind.App"/>，App 晚间计划 → <see cref="MonitoringSlotKind.AppEvening"/>，
-    /// 其他计划返回 null。与 <see cref="SlotKind"/> 分开，使 <see cref="IsAutomaticSchedule"/> 对 App 渠道计划仍为 false。
+    /// 时隙是否走 App 渠道的处理路径（App 计划与已停用的 App 晚间计划）：停用前已物化的 App 晚间时隙仍按 App 路径建周期运行与 App 任务，
+    /// 不会被当作自建计划走 API 路径。也用于拒绝把自建计划命名或改名为这两个名称（400 INVALID_SCHEDULE_NAME）。
     /// </summary>
     /// <param name="scheduleName">计划名称。</param>
-    public static MonitoringSlotKind? AppSlotKind(string? scheduleName) => scheduleName switch
-    {
-        AppScheduleName => MonitoringSlotKind.App,
-        AppEveningScheduleName => MonitoringSlotKind.AppEvening,
-        _ => null,
-    };
-
-    /// <summary>自动监控计划（12:01 主计划或 00:05 凌晨计划）对应的时隙种类；其他计划（包括 App 计划与 App 晚间计划，见 <see cref="AppSlotKind"/>）返回 null。</summary>
-    /// <param name="scheduleName">计划名称。</param>
-    public static MonitoringSlotKind? SlotKind(string? scheduleName) => scheduleName switch
-    {
-        ScheduleName => MonitoringSlotKind.Main,
-        NightScheduleName => MonitoringSlotKind.Night,
-        _ => null,
-    };
+    public static bool IsAppChannelPlan(string? scheduleName) => scheduleName is AppScheduleName or AppEveningScheduleName;
 
     /// <summary>
-    /// 是否为自动监控计划（主计划或凌晨计划）：按自动选择重算时隙、按提问的平台范围展开。是否预占积分与计划名称无关，
-    /// 所有计划的时隙运行都预占。
+    /// 时隙运行是否按每日监控方式处理（品牌监控锁、按提问的平台范围展开）：主计划与已停用的凌晨计划
+    /// （其停用前已物化的时隙按原路径收尾）。只用于处理已存在的时隙，不决定计划是否由系统维护。
+    /// </summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static bool IsMonitoringRunPlan(string? scheduleName) => scheduleName is ScheduleName or NightScheduleName;
+
+    /// <summary>
+    /// App 渠道计划对应的时隙种类：App 计划 → <see cref="MonitoringSlotKind.App"/>，其他计划（包括已停用的 App 晚间计划）返回 null。
+    /// 与 <see cref="SlotKind"/> 分开，使 <see cref="IsAutomaticSchedule"/> 对 App 渠道计划仍为 false。
+    /// </summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static MonitoringSlotKind? AppSlotKind(string? scheduleName) => scheduleName == AppScheduleName ? MonitoringSlotKind.App : null;
+
+    /// <summary>自动监控计划（每日监控时刻的主计划）对应的时隙种类；其他计划（包括 App 计划与已停用的凌晨计划）返回 null。</summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static MonitoringSlotKind? SlotKind(string? scheduleName) => scheduleName == ScheduleName ? MonitoringSlotKind.Main : null;
+
+    /// <summary>
+    /// 是否为自动监控计划（主计划）：按自动选择重算时隙、按提问的平台范围展开。是否预占积分与计划名称无关，所有计划的时隙运行都预占。
     /// </summary>
     /// <param name="scheduleName">计划名称。</param>
     public static bool IsAutomaticSchedule(string? scheduleName) => SlotKind(scheduleName) is not null;
 
     /// <summary>
-    /// 名称是否与系统保留的计划名称（每日监控主计划、凌晨计划、App 采集计划、App 晚间计划）冲突。除完全相同外，仅大小写、全角 / 半角、
+    /// 名称是否与系统保留的计划名称（每日监控主计划、App 采集计划，以及已停用的凌晨计划、App 晚间计划）冲突。除完全相同外，仅大小写、全角 / 半角、
     /// 重音符号、数字写法或不可见字符不同的写法也算冲突：计划名称列使用不区分大小写与重音的排序规则，这些写法在按名称查询计划时
     /// 与保留名称相等。只用于拒绝自定义计划使用这些名称；判断一个计划是否由系统维护仍用
     /// <see cref="IsAutomaticSchedule"/> 与 <see cref="IsAppSchedule"/> 的精确比较。
@@ -248,7 +244,7 @@ public static class PromptMonitoringIdentity
         try { folded = FoldScheduleName(scheduleName); }
         // Not valid Unicode (a lone surrogate): it cannot equal an ASCII reserved name.
         catch (ArgumentException) { return false; }
-        return folded is ScheduleName or NightScheduleName or AppScheduleName or AppEveningScheduleName;
+        return ReservedScheduleNames.Contains(folded, StringComparer.Ordinal);
     }
 
     // Compatibility decomposition (full-width and styled letters), then drop combining marks and invisible characters,

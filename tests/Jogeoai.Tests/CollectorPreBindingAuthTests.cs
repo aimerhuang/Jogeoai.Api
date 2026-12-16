@@ -353,8 +353,8 @@ public sealed class CollectorPreBindingAuthTests : IAsyncLifetime
     public void NoActionBypassesItsFilter()
     {
         var endpoints = host.CollectorEndpoints;
-        // 14 POST actions (the App controller's 8 include terminal/heartbeat and tasks/wait) plus health.
-        Assert.Equal(15, endpoints.Count);
+        // 14 POST actions (the App controller's 8 include terminal/heartbeat and tasks/wait), the App screenshot PUT (086) and health.
+        Assert.Equal(16, endpoints.Count);
         foreach (var (endpoint, action) in endpoints)
         {
             var isApp = action.ControllerTypeInfo.AsType() == typeof(AppCollectorController);

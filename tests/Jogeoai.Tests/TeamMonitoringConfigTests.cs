@@ -17,11 +17,11 @@ public sealed class TeamMonitoringConfigTests
     public void DefaultModesFoldToEmptyAndNonDefaultModesAreKept()
     {
         var cells = ManagementStore.ValidateTeamCells([
-            new("cloro", "ChatGPT"), new(" DeepSeek_API ", "deepseek", AnswerMode.Deep, MonitoringFrequency.TwiceDaily),
+            new("cloro", "ChatGPT"), new(" DeepSeek_API ", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays),
             new("deepseek_api", "deepseek", AnswerMode.Fast), new("doubao_api", "doubao", AnswerMode.Deep), new("doubao_api", "doubao", AnswerMode.Fast)]);
         Assert.Equal(("cloro", "chatgpt", (string?)null, AnswerMode.Fast, MonitoringFrequency.Daily),
             (cells[0].Provider, cells[0].Engine, cells[0].StoredMode, cells[0].Mode, cells[0].Frequency));
-        Assert.Equal(("deepseek_api", "deep", AnswerMode.Deep, MonitoringFrequency.TwiceDaily),
+        Assert.Equal(("deepseek_api", "deep", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays),
             (cells[1].Provider, cells[1].StoredMode, cells[1].Mode, cells[1].Frequency));
         Assert.Equal(((string?)null, AnswerMode.Fast), (cells[2].StoredMode, cells[2].Mode));
         // Doubao defaults to deep: deep folds, fast is stored.
@@ -29,7 +29,7 @@ public sealed class TeamMonitoringConfigTests
         Assert.Equal(("fast", AnswerMode.Fast), (cells[4].StoredMode, cells[4].Mode));
 
         Assert.Equal("cloro|chatgpt||daily", cells[0].Signature);
-        Assert.Equal("deepseek_api|deepseek|deep|twice_daily", cells[1].Signature);
+        Assert.Equal("deepseek_api|deepseek|deep|every_three_days", cells[1].Signature);
         Assert.Equal("doubao_api|doubao|fast|daily", TeamMonitoringRules.Signature("doubao_api", "doubao", "fast", MonitoringFrequency.Daily));
     }
 
@@ -184,18 +184,18 @@ public sealed class TeamMonitoringConfigTests
     public void WireShapesUseCamelCaseAndStorageEnumNames()
     {
         var write = JsonSerializer.Deserialize<TeamMonitoringConfigWrite>(
-            """{"expectedVersion":0,"cells":[{"provider":"cloro","engine":"chatgpt"},{"provider":"deepseek_api","engine":"deepseek","answerMode":"deep","frequency":"twice_daily"}]}""", Api)!;
+            """{"expectedVersion":0,"cells":[{"provider":"cloro","engine":"chatgpt"},{"provider":"deepseek_api","engine":"deepseek","answerMode":"deep","frequency":"every_three_days"}]}""", Api)!;
         Assert.Equal(0u, write.ExpectedVersion);
         Assert.Equal((null, MonitoringFrequency.Daily), (write.Cells[0].AnswerMode, write.Cells[0].Frequency));
-        Assert.Equal((AnswerMode.Deep, MonitoringFrequency.TwiceDaily), (write.Cells[1].AnswerMode, write.Cells[1].Frequency));
+        Assert.Equal((AnswerMode.Deep, MonitoringFrequency.EveryThreeDays), (write.Cells[1].AnswerMode, write.Cells[1].Frequency));
 
-        var view = new TeamMonitoringConfigView(3, true, [new("cloro", "chatgpt", "chatgpt", AnswerMode.Fast, MonitoringFrequency.EveryOtherDay)],
+        var view = new TeamMonitoringConfigView(3, true, [new("cloro", "chatgpt", "chatgpt", AnswerMode.Fast, MonitoringFrequency.Weekly)],
             [new(Guid.Empty, "优联", false, true, 12, [])]);
         var json = JsonSerializer.Serialize(view, Api);
         Assert.Contains("\"configVersion\":3", json);
         Assert.Contains("\"canEdit\":true", json);
         Assert.Contains("\"answerMode\":\"fast\"", json);
-        Assert.Contains("\"frequency\":\"every_other_day\"", json);
+        Assert.Contains("\"frequency\":\"weekly\"", json);
         Assert.Contains("\"followsTeamDefault\":false", json);
         Assert.Contains("\"monitoringStarted\":true", json);
         Assert.Contains("\"targetConfigVersion\":12", json);

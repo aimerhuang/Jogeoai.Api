@@ -311,7 +311,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     // ---- 放行清单（波次 5） ----
 
     /// <summary>
-    /// 只读视角的放行清单（Controller 类型名, 方法名）→ 分组，按 action 逐条列（设计 7.1–7.4，57 个）。新增放行必须同时改 action 上的
+    /// 只读视角的放行清单（Controller 类型名, 方法名）→ 分组，按 action 逐条列（设计 7.1–7.4，59 个）。新增放行必须同时改 action 上的
     /// <see cref="AdminViewReadableAttribute"/>、这里和 authorization.md 的表；会写库的 GET 加进来之前先写明它写什么。
     /// </summary>
     private static readonly IReadOnlyDictionary<(string Controller, string Action), AdminViewArea> Readable = BuildReadable();
@@ -331,9 +331,11 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
         Add(AdminViewArea.Configuration, "PromptMonitoringController", "Get");
         Add(AdminViewArea.Configuration, "TeamController", "Summary", "MonitoringConfig");
         Add(AdminViewArea.Configuration, "SubscriptionController", "Current", "Plans");
-        // 7.2 监控（11）。
+        // 2026-12-16 登记（12-16-monitoring-round-time-api）：系统级的三个监控轮次时刻，不是租户数据，只读设置缓存或默认值，不写任何东西。
+        Add(AdminViewArea.Configuration, "MonitoringRoundTimesController", "Get");
+        // 7.2 监控（12）；MonitoringAnswerScreenshot 为 2026-12-16 登记（App 回答长截图原图，迁移 086，纯读：只读存证行与对象存储）。
         Add(AdminViewArea.Monitoring, "AnalyticsController", "MonitoringTaskStatus", "MonitoringSummary", "MonitoringModels", "MonitoringRecords",
-            "MonitoringAnswerDetail");
+            "MonitoringAnswerDetail", "MonitoringAnswerScreenshot");
         Add(AdminViewArea.Monitoring, "VisibilityRunsController", "ListSiteRuns", "Get", "Checks");
         Add(AdminViewArea.Monitoring, "VisibilityChecksController", "Get");
         Add(AdminViewArea.Monitoring, "CollectionCoverageController", "Get");
@@ -352,7 +354,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     [Fact]
     public void ReadableEndpointsMatchTheReviewedList()
     {
-        Assert.Equal(57, Readable.Count);
+        Assert.Equal(59, Readable.Count);
         var endpoints = host.ControllerEndpoints();
         var seen = new HashSet<(string Controller, string Action)>();
         var problems = new List<string>();
@@ -426,14 +428,15 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     }
 
     /// <summary>
-    /// 放行接口到达 Store 时用的是目标租户：每条放行路由（auth/me 除外）带有效视图会话请求一次，记录这次请求里的业务 Store 调用，
+    /// 放行接口到达 Store 时用的是目标租户：每条放行路由（auth/me 与系统级的监控轮次时刻除外）带有效视图会话请求一次，记录这次请求里的业务 Store 调用，
     /// 每一次调用的参数里都有目标租户（直接是参数，或参数对象的 TenantId），没有管理员自己的租户。不断言状态码（桩没有返回值时是 500）。
     /// </summary>
     [Fact]
     public async Task ReadableRoutesReachTheStoresWithTheTargetTenant()
     {
-        var routes = host.ReadRoutes().Where(endpoint => endpoint.Readable && endpoint.Controller != "AuthController").ToArray();
-        Assert.Equal(Readable.Count - 1, routes.Select(route => route.Key).Distinct().Count());
+        var routes = host.ReadRoutes().Where(endpoint => endpoint.Readable && endpoint.Controller is not ("AuthController" or "MonitoringRoundTimesController"))
+            .ToArray();
+        Assert.Equal(Readable.Count - 2, routes.Select(route => route.Key).Distinct().Count());
 
         var failures = new List<string>();
         foreach (var endpoint in routes)
@@ -449,6 +452,19 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
 
         Assert.True(failures.Count == 0, string.Join(Environment.NewLine, failures));
         output.WriteLine($"放行路由 {routes.Length} 条到达 Store 时都是目标租户。");
+    }
+
+    /// <summary>系统级的监控轮次时刻在只读视角下返回 200，只调用设置读取，不带任何租户参数。</summary>
+    [Fact]
+    public async Task MonitoringRoundTimesAreReadableInTheAdminViewWithoutATenant()
+    {
+        Handle<IMonitoringRoundSettingsStore>(nameof(IMonitoringRoundSettingsStore.GetAsync), _ => Task.FromResult(MonitoringRoundTimes.Default));
+        host.ClearCalls();
+        var viewed = await host.SendAsync("GET", "/api/v1/monitoring/round-times", AdminToken, view: Target.ToString());
+        Assert.True(viewed.Status == HttpStatusCode.OK && viewed.Matched == "MonitoringRoundTimesController.Get", viewed.ToString());
+        Assert.Contains("\"mainLocalTime\":\"12:01\"", viewed.Text, StringComparison.Ordinal);
+        var calls = host.BusinessStores.SelectMany(item => item.Value.Calls.Select(call => (Store: item.Key, call.Method))).ToArray();
+        Assert.Equal([(typeof(IMonitoringRoundSettingsStore), nameof(IMonitoringRoundSettingsStore.GetAsync))], calls);
     }
 
     [Fact]
@@ -733,7 +749,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
             typeof(IPromptMonitoringService), typeof(ICollectionScheduleStore), typeof(ITeamSummaryQuery), typeof(ISubscriptionStore),
             typeof(IAnalyticsQueryStore), typeof(IAnalysisStore), typeof(ICloroVisibilityStore), typeof(ICloroSettingsStore), typeof(ICloroKeyPool),
             typeof(IAnswerProviderSettingsStore), typeof(IVisibilityRunQueryStore), typeof(IAppCollectionStore), typeof(IModelVisibilityStore),
-            typeof(ICollectionCoverageService), typeof(IAppCollectionStatusQuery),
+            typeof(ICollectionCoverageService), typeof(IAppCollectionStatusQuery), typeof(IMonitoringRoundSettingsStore),
         ];
 
         /// <summary>除会话校验（<see cref="IIdentityStore"/>）之外的全部 Store 桩。</summary>

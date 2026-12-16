@@ -45,7 +45,7 @@ internal static class AutomaticMonitoringSelection
             && !(oldKeys.Contains(CollectionIdentity.TargetKey(t.Value)) && newKeys.Contains(CollectionIdentity.TargetKey(t.Value)))).ToArray();
     }
 
-    /// <summary>The slot has no cell due by frequency (weekly / every_other_day off-days); nothing is submitted or reserved.</summary>
+    /// <summary>The slot has no cell due by frequency (every_three_days / weekly off-days); nothing is submitted or reserved.</summary>
     internal const string NotDueCode = "MONITORING_NOT_DUE";
 
     /// <summary>Every prompt × cell of a main slot was already instantly collected that local day; nothing is submitted or reserved.</summary>
@@ -101,10 +101,9 @@ internal static class AutomaticMonitoringSelection
         string? ChannelMessage = null, CollectionScheduleSelection? BeforeChannelTrim = null);
 
     /// <summary>
-    /// Plans a slot of the 12:01 main or the 00:05 night schedule. <paramref name="reference"/> supplies the known (legacy
-    /// activation) target keys and the sample count: the main plan's own snapshot for both kinds, so a night slot follows the
-    /// main plan's membership. The main plan snapshot keeps every configured cell; the night plan only twice_daily cells.
-    /// The slot itself only takes cells due on <paramref name="slotLocalDate"/> (the slot's original local date). When the
+    /// Plans a slot of the main schedule (the only automatic plan since 12-16-monitoring-three-rounds: one round a day).
+    /// <paramref name="reference"/> supplies the known (legacy activation) target keys and the sample count (the main plan's own
+    /// snapshot). The main plan snapshot keeps every configured cell. The slot itself only takes cells due on <paramref name="slotLocalDate"/> (the slot's original local date). When the
     /// frequency filter alone empties an otherwise valid slot, it is skipped as <see cref="NotDueCode"/>. When open Cloro Android
     /// cells alone push the plan over the per-round limit, the slot runs without them (<see cref="CloroAndroidOverLimitMessage"/>).
     /// </summary>
@@ -112,9 +111,8 @@ internal static class AutomaticMonitoringSelection
         IReadOnlyList<MonitoringPromptScope> prompts, IReadOnlyList<Target> targets, DateOnly slotLocalDate, DateTimeOffset nominalSlot,
         CollectionExclusion? exclusion = null)
     {
-        var planTargets = kind == MonitoringSlotKind.Night
-            ? targets.Where(t => t.Frequency == MonitoringFrequency.TwiceDaily).ToArray()
-            : targets.ToArray();
+        if (kind != MonitoringSlotKind.Main) throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
+        var planTargets = targets.ToArray();
         var knownKeys = reference.Targets.Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
         var androidGate = exclusion?.CloroAndroidOnly;
         var current = Select(prompts,
@@ -308,7 +306,7 @@ internal static class AutomaticMonitoringSelection
     }
 
     // The coordinator owns Site -> Target -> Schedule locks. No Run, slot or credit is created here.
-    // Also reconciles the 00:05 night plan (create / enable / disable) after the main plan in the same transaction.
+    // Also retires the night plan (an enabled one is disabled) after the main plan in the same transaction.
     internal static async Task ReconcileAsync(MySqlDatabase database, Guid tenant, Guid site, CancellationToken ct)
     {
         await using var connection = database.CreateConnection();
@@ -317,6 +315,7 @@ internal static class AutomaticMonitoringSelection
         await using var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         if (!await LockActiveSiteAsync(connection, tx, tenant, site, ct)) return;
         var targets = await Targets(connection, tx, tenant, site, true, ct);
+        // No round-time read: this path never creates a plan, and the main plan keeps its own aligned local_time.
         if (await MainPlanAsync(connection, tx, tenant, site, ct) is not { } main) return;
         var prompts = await Prompts(connection, tx, tenant, site, ct);
         var old = main.Selection;
@@ -344,31 +343,29 @@ internal static class AutomaticMonitoringSelection
             update.Parameters.AddWithValue("@selection", JsonSerializer.Serialize(selection, Json));
             await update.ExecuteNonQueryAsync(ct);
         }
-        await ReconcileNightAsync(connection, tx, tenant, site, prompts, targets, main with { Selection = selection }, ct);
+        await RetireNightAsync(connection, tx, tenant, site, ct);
         await tx.CommitAsync(ct);
     }
 
     /// <summary>
-    /// Night-plan-only reconcile, called right after a site-target PUT commits (the lazy <see cref="ReconcileAsync"/> before
-    /// each slot and on prompt-monitoring GET/POST covers a failure here). Does nothing without the main plan, i.e. before
-    /// daily monitoring has been set up for the brand. Never touches the main plan, activation boundaries, runs or credits.
+    /// Night-plan-only retirement check, called right after a site-target PUT commits (the lazy <see cref="ReconcileAsync"/> before
+    /// each main slot and on prompt-monitoring GET/POST does the same): an enabled night plan of the brand is disabled. The night plan
+    /// (the second API round of the retired twice_daily frequency) is never created or enabled again. Never touches the main plan,
+    /// activation boundaries, runs or credits.
     /// </summary>
-    internal static async Task ReconcileNightScheduleAsync(MySqlDatabase database, Guid tenant, Guid site, CancellationToken ct)
+    internal static async Task RetireNightScheduleAsync(MySqlDatabase database, Guid tenant, Guid site, CancellationToken ct)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
         await using var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         if (!await LockActiveSiteAsync(connection, tx, tenant, site, ct)) return;
-        var targets = await Targets(connection, tx, tenant, site, false, ct);
-        if (await MainPlanAsync(connection, tx, tenant, site, ct) is not { } main) return;
-        await ReconcileNightAsync(connection, tx, tenant, site, await Prompts(connection, tx, tenant, site, ct), targets, main, ct);
-        await tx.CommitAsync(ct);
+        if (await RetireNightAsync(connection, tx, tenant, site, ct)) await tx.CommitAsync(ct);
     }
 
     private sealed record MainPlan(Guid Id, CollectionScheduleSelection Selection, bool Enabled, string TimeZone);
 
     /// <summary>
-    /// Time zone of the brand's 12:01 main plan, or null before daily monitoring exists. Slot local dates (and therefore
+    /// Time zone of the brand's main plan, or null before daily monitoring exists. Slot local dates (and therefore
     /// <see cref="MonitoringFrequencyRules.IsDue"/>) use the plan's zone, which does not follow later brand time-zone edits,
     /// so frequency anchors and target estimates must use the same zone. Plain read, no lock.
     /// </summary>
@@ -411,87 +408,18 @@ internal static class AutomaticMonitoringSelection
     }
 
     /// <summary>
-    /// The 00:05 night plan exists only for twice_daily cells: created (daily, brand time zone of the main plan) or enabled
-    /// while the main plan is enabled and at least one enabled monitoring target is twice_daily, disabled otherwise. Enabling
-    /// always starts at the next 00:05 after now (no initial or catch-up run). Before 047 every target reads as daily, so the
-    /// night plan is never created. The snapshot is the main-plan selection restricted to twice_daily cells.
+    /// The night plan is retired (12-16-monitoring-three-rounds: one monitoring round a day, no twice_daily): every enabled night
+    /// plan row of the brand is disabled (<c>enabled = FALSE</c>, <c>next_slot_at = NULL</c>); nothing is created or enabled. Its
+    /// slots materialized before this keep their own path to the end. Returns whether a row changed. Lock order site → plan, as before.
     /// </summary>
-    private static async Task ReconcileNightAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant, Guid site,
-        IReadOnlyList<MonitoringPromptScope> prompts, IReadOnlyList<Target> targets, MainPlan main, CancellationToken ct)
+    internal static async Task<bool> RetireNightAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenant, Guid site, CancellationToken ct)
     {
-        var twiceDaily = targets.Where(t => t.Frequency == MonitoringFrequency.TwiceDaily).ToArray();
-        var wanted = main.Enabled && twiceDaily.Length > 0;
-        Guid? nightId = null;
-        var enabled = false;
-        string? zone = null;
-        CollectionScheduleSelection? old = null;
-        await using (var query = Scoped(connection, tx, """
-            SELECT BIN_TO_UUID(id), enabled, time_zone, selection_snapshot FROM collection_schedules
-            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name ORDER BY created_at, id LIMIT 1 FOR UPDATE;
-            """, tenant, site))
-        {
-            query.Parameters.AddWithValue("@name", PromptMonitoringIdentity.NightScheduleName);
-            await using var reader = await query.ExecuteReaderAsync(ct);
-            if (await reader.ReadAsync(ct))
-            {
-                nightId = Guid.Parse(reader.GetString(0));
-                enabled = reader.GetBoolean(1);
-                zone = reader.GetString(2);
-                old = JsonSerializer.Deserialize<CollectionScheduleSelection>(reader.GetString(3), Json);
-            }
-        }
-        if (nightId is null && !wanted) return;
-        var now = DateTimeOffset.UtcNow;
-        if (!wanted)
-        {
-            if (!enabled) return;
-            await using var disable = new MySqlCommand("""
-                UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL, version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);
-                """, connection, tx);
-            disable.Parameters.AddWithValue("@id", nightId!.Value.ToString());
-            disable.Parameters.AddWithValue("@now", now.UtcDateTime);
-            await disable.ExecuteNonQueryAsync(ct);
-            return;
-        }
-        var selection = Select(prompts, twiceDaily, main.Selection);
-        var json = JsonSerializer.Serialize(selection, Json);
-        var next = CollectionScheduleCalendar.NextAfter("daily", null,
-            CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.NightLocalTime),
-            CollectionScheduleCalendar.ParseTimeZone(main.TimeZone), now);
-        if (nightId is null)
-        {
-            await using var insert = new MySqlCommand("""
-                INSERT INTO collection_schedules
-                    (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone,
-                     selection_snapshot, enabled, next_slot_at, missed_slots, created_at, updated_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @name, 'daily', NULL,
-                        @local, @zone, @selection, TRUE, @next, 0, @now, @now);
-                """, connection, tx);
-            insert.Parameters.AddWithValue("@id", Guid.NewGuid().ToString());
-            insert.Parameters.AddWithValue("@tenant", tenant.ToString());
-            insert.Parameters.AddWithValue("@site", site.ToString());
-            insert.Parameters.AddWithValue("@name", PromptMonitoringIdentity.NightScheduleName);
-            insert.Parameters.AddWithValue("@local", PromptMonitoringIdentity.NightLocalTime);
-            insert.Parameters.AddWithValue("@zone", main.TimeZone);
-            insert.Parameters.AddWithValue("@selection", json);
-            insert.Parameters.AddWithValue("@next", next.UtcDateTime);
-            insert.Parameters.AddWithValue("@now", now.UtcDateTime);
-            await insert.ExecuteNonQueryAsync(ct);
-            return;
-        }
-        // An enabled plan keeps its pending next slot unless the brand time zone moved; a re-enabled plan starts at the next 00:05.
-        var retime = !enabled || !string.Equals(zone, main.TimeZone, StringComparison.Ordinal);
-        if (!retime && old is not null && CollectionIdentity.SelectionHash(old) == CollectionIdentity.SelectionHash(selection)) return;
-        await using var update = new MySqlCommand($"""
-            UPDATE collection_schedules SET enabled=TRUE, time_zone=@zone, selection_snapshot=@selection,
-                {(retime ? "next_slot_at=@next, " : "")}version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);
-            """, connection, tx);
-        update.Parameters.AddWithValue("@id", nightId.Value.ToString());
-        update.Parameters.AddWithValue("@zone", main.TimeZone);
-        update.Parameters.AddWithValue("@selection", json);
-        update.Parameters.AddWithValue("@next", next.UtcDateTime);
-        update.Parameters.AddWithValue("@now", now.UtcDateTime);
-        await update.ExecuteNonQueryAsync(ct);
+        await using var disable = Scoped(connection, tx, """
+            UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL, version=version+1, updated_at=UTC_TIMESTAMP(6)
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name AND enabled=TRUE;
+            """, tenant, site);
+        disable.Parameters.AddWithValue("@name", PromptMonitoringIdentity.NightScheduleName);
+        return await disable.ExecuteNonQueryAsync(ct) > 0;
     }
 
     private static MySqlCommand Scoped(MySqlConnection connection, MySqlTransaction? tx, string sql, Guid tenant, Guid site)

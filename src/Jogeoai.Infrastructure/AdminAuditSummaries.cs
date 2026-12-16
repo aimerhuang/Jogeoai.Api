@@ -101,3 +101,11 @@ internal sealed record ImpersonationViewEndAuditSummary(DateTimeOffset EndedAt);
 
 /// <summary>auth_provider.google.update（目标类型 feature_flag、目标 ID auth_provider.google）的 before / after：开关、客户端 ID、回调地址与密钥提示，不含密钥。</summary>
 internal sealed record AuthProviderAuditSummary(bool Enabled, string? ClientId, string? RedirectUri, string? CredentialHint);
+
+// Monitoring round times (Trellis 12-16-monitoring-round-time-api, design §4.6).
+
+/// <summary>monitoring_round_times.update 的 before：每日监控时刻（HH:mm）。</summary>
+internal sealed record MonitoringRoundTimesAuditSummary(string MainLocalTime);
+
+/// <summary>monitoring_round_times.update 的 after：新的每日监控时刻（HH:mm）、本次对齐的系统计划数与截止移到新时刻的 App 任务数。</summary>
+internal sealed record MonitoringRoundTimesAfterAuditSummary(string MainLocalTime, int AlignedPlanCount, int AdjustedTaskCount);

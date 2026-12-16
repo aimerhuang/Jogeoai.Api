@@ -89,7 +89,7 @@ internal static class AppMonitoringEstimate
     /// (<see cref="AppCapacityRules.ForBrand"/>, fed with the weekly demand of <see cref="WeeklyDemand"/>) only fills
     /// <c>platforms</c> (expectedUncollected) and <c>firstResultAt</c>;</item>
     /// <item>the top-level weekly figures are the sum of both; next slot, shortfall and blockers stay the API figures;</item>
-    /// <item><c>firstResultAt</c> is the earliest next due App slot (12:01, or 21:11 for twice_daily, in <paramref name="zone"/>)
+    /// <item><c>firstResultAt</c> is the earliest next due App slot (the main round of <paramref name="times"/> in <paramref name="zone"/>)
     /// of a cell that gets at least one check, now for an instant cell, null when no cell does.</item>
     /// </list>
     /// Without App cells the API estimate is returned as it is.
@@ -100,9 +100,12 @@ internal static class AppMonitoringEstimate
     /// <param name="share">The capacity share of the brand on a platform, given the brand's demand there.</param>
     /// <param name="nowUtc">Now.</param>
     /// <param name="zone">The zone of the App plan's slots.</param>
+    /// <param name="times">The current round times (cached read); null reads as the defaults.</param>
     internal static MonitoringTargetsEstimateView Combine(MonitoringTargetsEstimateView api, BrandPrompts prompts, IReadOnlyList<AppCell> appCells,
-        Func<string, long, AppBrandCapacityShare> share, DateTimeOffset nowUtc, TimeZoneInfo zone)
+        Func<string, long, AppBrandCapacityShare> share, DateTimeOffset nowUtc, TimeZoneInfo zone, MonitoringRoundTimes? times = null)
     {
+        // The service always passes the current round times; pure tests may leave them at the defaults.
+        times ??= MonitoringRoundTimes.Default;
         if (appCells.Count == 0) return api;
         var ordered = appCells.DistinctBy(cell => cell.Engine, StringComparer.Ordinal)
             .OrderBy(cell => Position(cell.Engine)).ThenBy(cell => cell.Engine, StringComparer.Ordinal).ToArray();
@@ -126,7 +129,7 @@ internal static class AppMonitoringEstimate
             // only in the platform's expectedUncollected.
             appChecks += demand * runs;
             if (platform.Scheduled > 0 && (cell.Instant ? nowUtc
-                    : AppCycleCalendar.NextCycleStart(cell.Frequency, cell.Anchor, nowUtc, zone) is { } next ? AppCycleRules.LocalToUtc(next, zone)
+                    : AppCycleCalendar.NextCycleStart(times, cell.Frequency, cell.Anchor, nowUtc, zone) is { } next ? AppCycleRules.LocalToUtc(next, zone)
                     : (DateTimeOffset?)null) is { } slot)
                 if (firstResult is null || slot < firstResult) firstResult = slot;
         }

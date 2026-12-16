@@ -12,6 +12,17 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## App 回答长截图存证（迁移 086；2026-12-16，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 086，5260 未重建，未在真实终端验证；前端源码完成并经夹具走查、未连真实后端；未发布）
+
+Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot` 的 API 部分）。App 采集端采完一条回答后上传整条回答的长截图，API 校验后永久保存，租户在回答详情里查看。
+
+- 086 新建 `app_answer_screenshots`（一条回答最多一张）；文件写入现有对象存储 `Knowledge:Storage`，对象键 `app-screenshots/{tenantId:N}/{checkId:N}`。状态不落库：结果声明的 `screenshotSha256` 为空是 `none`，有哈希无存证行是 `pending`，有行是 `stored`；历史回答不回填。
+- 采集端上传 `PUT /internal/collector/app/results/{taskId}/screenshot?leaseVersion={n}`（节点令牌，原始图片字节 + `X-Content-Sha256`，≤ 20 MiB，PNG / JPEG / WebP 以文件头为准，宽 ≤ 4096、高 ≤ 30000）：只接受本节点在该租约版本上被接受、且声明了相同哈希的结果；重复上传幂等，已存后换文件 409；上传窗口 `AppChannel:Screenshot:UploadWindowHours`（默认 168）。不修改任务、检测、结果或积分。
+- 回答详情新增 `screenshot`（状态、格式、字节数、宽高、时间、读取地址）；原图 `GET /api/v1/sites/{siteId}/monitoring/records/{checkId}/screenshot`（登录、租户隔离、ETag / 304、nosniff，管理员只读视角可读）。未迁移时两个新接口 503 `APP_SCREENSHOT_SCHEMA_NOT_MIGRATED`，详情的 `screenshot` 为 `null`，其他接口不受影响。
+- **发布**：执行 086（应用账号、utf8mb4）→ 发布 API（Worker 不需要）→ 核对网关对上传路径的请求体上限 ≥ 21 MiB → 升级采集端 → 重新生成前端类型并发布前端。错误码、回滚与验证范围见 [App 渠道说明](docx/app-channel.md)「长截图存证」。
+- **验证边界**：构建、不连库的定向测试与隔离库 `jogeoai_app_channel_test_shot` 上的迁移（执行、重放、回滚、再执行）与 SQL 测试。未在本机 `jogeoai` 执行 086，5260 未重建，没有真实采集端上传，网关与 S3 未核对，未发布。
+- **前端**（Trellis `12-16-app-screenshot-frontend`，`Jogeoai.web`）：回答详情按 `screenshot.status` 显示，`stored` 点击「查看长截图」后才经请求库以 Blob 读取原图（带租户 / 只读视角请求头），限高滚动、可切换原始尺寸与适应宽度、新标签页打开；`pending` 一行说明，`none` 不显示。2026-12-16 源码、定向 vitest（7 个文件 170 项）与构建通过；夹具走查（3003 / 5272）核对了 stored 普通图与 360 × 29800 窄长图（适应宽度只缩小不放大、限高滚动、页面不撑宽，375 宽手机同样）、pending、none、非 App 记录不显示、读图 404 的错误与重试，以及只在点击后才请求原图；「新标签页打开」只核对了 Blob 地址可读，没有在真实新标签页里打开。未连真实后端，未发布。见前端 README 同名一条。
+
 ## 新用户引导完成即开始采集、默认目标改为 App 国内 + Cloro、App 渠道可对全部租户开放（无迁移；2026-12-15，源码、定向单测与隔离库 SQL 测试；本机 5260 的 API / Worker 已于 19:15（北京时间）同时重建并打开开关，真实走查一次；前端未发布）
 
 Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成引导后，品牌没有任何采集目标、监控计划和运行，回答记录页却显示「今日任务采集已完成」。
@@ -91,9 +102,34 @@ Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成�
 - 发布顺序：先记录目标库现值并执行 [081](db/migrations/081_plan_catalog_pricing.sql)（应用账号、utf8mb4，可重放；会覆盖管理员对上述字段的修改），再**同时**发布 API / Worker（新代码读取价格列，未迁移时套餐接口与周期结转报错），最后发布前端。回滚见 [081 回滚](db/migrations/rollback/081_plan_catalog_pricing_rollback.sql)（先回退代码；恢复的是 024 / 031 默认值）。
 - 已验证：测试项目构建；`SubscriptionMigrationTests`、`SubscriptionApiTests` 28 项。本机部署见[本机状态核对](docx/local-state-verification.md)「2026-12-14 15:55」：执行后 ulinktek（专业版 4 个品牌）和一个体验版租户（20 条提问）超出新上限，保持原状。未验证：登录后 `/plans` 的真实响应，隔离库 SQL（`SubscriptionStoreSqlTests` 仍按 001–032 的旧目录断言专业版 20 品牌 / 体验版 20 提问，执行 081 后需改断言）、真实运行库。详见 [套餐说明](docx/subscription-plans.md)。
 
+## 每日监控改为单轮，频率只留 1天1次 / 3天1次 / 1周1次（修改 087、新增迁移 088；2026-12-16，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 2026-12-16 15:56 备份后按切换顺序执行（旧版 087 回滚 → 同时重建 5260 API / Worker → 新版 087 → 088），其他环境未执行，未发布）
+
+Trellis `12-16-monitoring-three-rounds-api`（父任务 `12-16-monitoring-three-rounds`，口径 S1–S7，用户 2026-12-16 定稿）。每天只有一轮监控（每日监控时刻，默认 12:01，后台仍可修改），官方接口（含 Cloro 国外大模型）与手机 App 都在这一轮采集，继续合并判断积分（080 口径不变）。
+
+- **频率**：两个渠道都只剩 `daily`（默认）/ `every_three_days` / `weekly`，每周次数 7 / 7⁄3 / 1。`twice_daily`、`every_other_day` 写入返回 400（JSON 绑定阶段，与其他未知值相同）；库里的旧值读取时按 `twice_daily → daily`、`every_other_day → every_three_days` 解释（宁可少采），不会落到 daily / weekly 兜底。`MonitoringFrequency` 删除两个成员，OpenAPI 枚举只剩三值；`MonitoringSlotKind` 只剩 `main` / `app`，预估的 `nextSlotKind` 恒为 `main`。
+- **凌晨计划与 App 晚间计划退役**：不再新建、启用或运行；对账（保存目标后、主时隙前、`prompt-monitoring` GET / POST、App 对账）把已启用的行停用（`enabled = FALSE`、`next_slot_at = NULL`），Worker 领取到仍启用且到期的退役计划时停用并跳过、不建时隙（不会落进自建计划路径）；经计划接口修改返回 400 `INVALID_SCHEDULE`。名称继续保留，租户不能占用；同日去重、采集完成度、补采「定时采集进行中」判定仍读它们（发布当天已跑过的时隙照常计入）；后台任务监控的 `night` / `app_evening` variant 保留给历史时隙。退役前已物化的时隙：计划行仍启用时按原路径收尾，已停用时按 `SCHEDULE_DISABLED` 跳过；已建的运行与任务照常结束，截止为旧 21:11 的 App 任务不改写。
+- **App 周期**：每天一个 App 时隙；截止 = 该频率下一个到期的时刻（次日 / 3 天后 / 7 天后），即时时隙与补采规则不变。
+- **修改 087（未发布，直接改）**：`monitoring_round_settings` 只留 `main_local_time`（加 `updated_at` / `updated_by`）；校验只剩整分钟；保存时对齐主计划与 App 计划，在途 App 截止只做「旧时刻 → 新时刻」；后台与租户接口只返回 / 接收 `mainLocalTime`（删除 `nightLocalTime`、`appEveningLocalTime`、`constraints`），审计只记 `mainLocalTime`。087 回滚脚本兼容旧版三列表（凌晨 / 晚间时刻不是默认值时也拒绝）。
+- **迁移 088**（[088](db/migrations/088_monitoring_single_round_frequency.sql)，root、utf8mb4，可重放）：前置 055（缺少时 SIGNAL）→ `site_targets` 与 `tenant_monitoring_default_cells` 的旧频率改写（锚点、跟随标记不动）→ 两个退役计划的启用行停用 → 两个频率 CHECK 收为三值。头部注释列出执行前的只读 SELECT。回滚 [rollback/088](db/migrations/rollback/088_monitoring_single_round_frequency_rollback.sql) 只把 CHECK 放宽回五值，不恢复数据。
+- **发布**（先代码后数据）：（新版）087 → **同时**发布 API / Worker → root 执行 088 → 重新生成前端类型并发布前端。已执行旧版 087 的库（本机 `jogeoai`）：备份 → 旧版 087 回滚（三个时刻须为默认值）→ 同时发布 API / Worker → 新版 087 → 088；旧版代码运行时不能执行新版 087（未知列错误）。旧 API 仍在运行时不能执行 088（旧 API 保存 `twice_daily` 会因 CHECK 失败返回 500）。**回滚**：088 回滚（只放宽 CHECK，对新代码无影响）→ 前端 → 同时回滚 API / Worker →（需要时）087 回滚；同一原因，不能先回滚 API 再回滚 088。有「1天2次」的客户切换后每天少采一次，「2天1次」的改为 3 天 1 次，需在发布说明中告知。
+- **验证边界**：构建；不连库的定向测试；5 个隔离库（`jogeoai_app_channel_test_single`、`jogeoai_answer_mode_test_single`、`jogeoai_team_monitoring_test_single`、`jogeoai_admin_tenants_test`、`jogeoai_admin_monitoring_test`）上 087 / 088 执行、重放、回滚、再执行与定向 SQL 测试（含旧 `twice_daily` 存量 + 启用的凌晨 / 晚间计划被停用、次日只在主轮采集一次）。本机部署见 [本机状态核对](docx/local-state-verification.md) 2026-12-16 15:56 一节；前端源码完成（定向 vitest、构建、夹具走查）。未验证：单轮代码下真实 12:01 轮次、管理员会话下真实保存时刻、其他环境。命令与结果见任务 `verification.md`，口径见 [品牌监控配置](docx/brand-monitoring-config.md) §3 / §5–§7、[App 渠道说明](docx/app-channel.md)「三档频率」与 [监控轮次时刻说明](docx/monitoring-round-times.md)。
+
+## 监控轮次时刻可配置（迁移 087；2026-12-16，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 11:43 执行 087 并同时重建 API / Worker，真实接口、页面与主轮往返修改已核对；未发布）
+
+> 同日已改为单轮（见上一节）：下文的凌晨轮、App 晚间轮、三个时刻与相邻间隔规则是旧版 087 的口径，单轮版本只剩一个「每日监控时刻」。
+
+Trellis `12-16-monitoring-round-time-api`（父任务 `12-16-monitoring-round-time-config`）。三个系统监控时刻改为后台系统设置，存 087 新建的单行表 `monitoring_round_settings`，API 与 Worker 读同一份：主轮（默认 12:01，每日监控主计划与 App 计划共用）、凌晨轮（默认 00:05，API 凌晨计划）、App 晚间轮（默认 21:11，App 晚间计划）。规则：整分钟，凌晨 < 主轮 < 晚间，相邻至少 60 分钟，晚间不晚于 23:00。免费体检、公开品牌榜与用户自建计划不受影响。
+
+- 后台 `GET / PUT /api/v1/admin/system-settings/monitoring-round-times`（系统管理员，乐观并发 409，写 072 审计 `monitoring_round_times.update`）；租户只读 `GET /api/v1/monitoring/round-times`。租户经 `PATCH /collection-schedules/{id}` 改主 / 凌晨计划的时刻返回 400 `SYSTEM_SCHEDULE_TIME_LOCKED`。
+- 保存时在同一事务里对齐四类系统计划（保留 `next_slot_at` 的本地日期、换成新时刻，同一本地日期不多跑一轮），并把 App 计划 / App 晚间计划所建、截止正好落在旧时刻的任务截止移到新时刻（改早不丢轮）。App 即时时隙改为只认 15 位键。
+- 未执行 087 时按默认时刻运行，只有后台接口返回 503 `MONITORING_ROUND_TIMES_SCHEMA_NOT_MIGRATED`。
+- **发布**：在目标库执行只读核对 SQL（最迟在首次修改时刻前）→ 执行 087（应用账号、utf8mb4）→ **同时**发布 API / Worker → 发布前端。**回滚**：先在后台改回 12:01 / 00:05 / 21:11，再回退代码，最后执行 087 回滚脚本（时刻不是默认值时脚本拒绝执行）。
+- **前端**（`Jogeoai.web`，Trellis `12-16-monitoring-round-time-frontend`）：后台 `/admin/system-settings`「系统设置」页的「监控轮次时刻」卡片（本地校验、确认框说明影响、带 `expectedUpdatedAt` 保存；成功提示对齐计划数与任务数，409 重新读取，400 显示后端说明，503 提示未迁移 087），审计动作显示「监控轮次时刻」；监控配置的执行时间说明、预估下一轮时刻与任务监控逾期计划的计划名改读 `GET /api/v1/monitoring/round-times`（失败退回默认值）。类型于 2026-12-16 对新构建的临时 API（5280）重新生成。只有定向测试、构建与内存夹具走查，未连真实后端，未发布。
+- **验证边界**：构建、定向单测与隔离库上 087 执行 / 重放 / 回滚 / 再执行和定向 SQL 测试。本机 `jogeoai` 已执行 087、5260 的 API / Worker 已同时重建（回滚镜像 `pre-087-20261216`），12:01 轮次在新代码上执行，主轮 12:01→12:31→12:01 往返对齐 7 个计划、87 个 App 任务截止并留两条审计；改为非默认时刻后的真实轮次未验证，未发布。接口、保存规则、并发与已知问题见 [监控轮次时刻说明](docx/monitoring-round-times.md)。
+
 ## 每日监控轮次改 12:01，两个渠道合并判断积分（迁移 080；2026-12-14，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 10:29 执行 080 并同时重建 API / Worker，真实 12:01 轮次未验证；前端未发布）
 
-每日监控主计划（Cloro 等 API 渠道）由 09:01 改为 12:01，App 计划由 09:11 改为 12:01，两个渠道同时开始。12:01 这一轮执行时把两个渠道需要的积分加总，与可用余额比较：不够时两个时隙都记 `skipped` / `CREDIT_INSUFFICIENT`，都不预留；够时各自预留整轮。App 常规时隙（12:01、21:11）改为在时隙执行时一次性预留整轮积分（每条检测一个 held 计费项，没采到的到截止释放），领取时不再预留；即时时隙、补采时隙和免费体检仍在领取时逐条预留。凌晨 00:05、App 晚间 21:11 时刻不变（2次/天 的 App 两个周期因此不再等长）。历史 `T0911` App 时隙键仍按常规时隙识别。
+每日监控主计划（Cloro 等 API 渠道）由 09:01 改为 12:01，App 计划由 09:11 改为 12:01，两个渠道同时开始。12:01 这一轮执行时把两个渠道需要的积分加总，与可用余额比较：不够时两个时隙都记 `skipped` / `CREDIT_INSUFFICIENT`，都不预留；够时各自预留整轮。App 常规时隙（12:01、21:11）改为在时隙执行时一次性预留整轮积分（每条检测一个 held 计费项，没采到的到截止释放），领取时不再预留；即时时隙、补采时隙和免费体检仍在领取时逐条预留。凌晨 00:05、App 晚间 21:11 时刻不变（2次/天 的 App 两个周期因此不再等长）。历史 `T0911` App 时隙键仍按常规时隙识别。087 起这三个时刻是默认值，可在后台系统设置修改，见上一节「监控轮次时刻可配置」。
 
 - 发布顺序：先执行 [080](db/migrations/080_monitoring_round_1201.sql)（应用账号、utf8mb4，可重放；只改两个系统计划的时刻并顺延 `next_slot_at`，任何时刻执行当天都不会多跑一轮），再**同时**发布 API / Worker，最后发布前端（文案）。回滚见 [080 回滚](db/migrations/rollback/080_monitoring_round_1201_rollback.sql)（先回退代码）。
 - 切换当天已跑过 09:01 的品牌，采集完成度当天按 12:01 查不到主时隙，次日恢复。
@@ -102,7 +138,7 @@ Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成�
 
 ## App 采集终端等待模式、轻心跳与失败重试预算（迁移 079；2026-12-12，源码、定向单测与隔离库 SQL 测试；全部默认关闭；本机 `jogeoai` 未执行 079，5260 API / Worker 未重建，未在真实终端验证）
 
-新增 `POST internal/collector/app/tasks/wait`（候选等待，长轮询不占库连接、空队列零写入）与 `POST internal/collector/app/terminal/heartbeat`（终端轻心跳，返回 `runtime` 与 `resync`），由 `AppChannel:CandidateWait:Enabled` 控制（关闭时 404）；`AppChannel:RetryPolicy:Enabled` 控制 not_sent 每设备 2 次、绑定连续契约异常暂停 / 停止、任务契约预算；失败上报可带 `failureDetail` 与新码 `citation_incomplete` / `recording_failed`。发布顺序：先执行 079，再同时发布 API / Worker，最后升级采集端。配置、契约与已验证范围见 [App 渠道说明](docx/app-channel.md)「等待模式、终端轻心跳与重试预算」；后台尝试查询新增可空字段 `failureDetail`，前端类型未重新生成。
+新增 `POST internal/collector/app/tasks/wait`（候选等待，长轮询不占库连接、空队列零写入）与 `POST internal/collector/app/terminal/heartbeat`（终端轻心跳，返回 `runtime` 与 `resync`），由 `AppChannel:CandidateWait:Enabled` 控制（关闭时 404）；`AppChannel:RetryPolicy:Enabled` 控制 not_sent 重领间隔、绑定连续契约异常暂停 / 停止、任务契约预算（2026-12-15 起同一设备对同一任务一律 5 分钟后可重领、不限次数，`NotSentPerDevice` 已删除，见 App 渠道说明同日一节）；失败上报可带 `failureDetail` 与新码 `citation_incomplete` / `recording_failed`。发布顺序：先执行 079，再同时发布 API / Worker，最后升级采集端。配置、契约与已验证范围见 [App 渠道说明](docx/app-channel.md)「等待模式、终端轻心跳与重试预算」；后台尝试查询新增可空字段 `failureDetail`，前端类型未重新生成。
 
 ## 未分类引用来源每日识别与后台审核（迁移 078；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 未执行 078，5260 API / Worker 未重建，未调用真实模型）
 
@@ -354,7 +390,7 @@ Trellis `12-01-model-visibility-toggle`。后台「模型配置」页把采集�
   - 管理员会话下的开关写入（只有进程内测试覆盖）；
   - 前端真实 API 页面（只做了夹具预览）。
 - **补采今日**（2026-12-15，Trellis `12-15-model-reenable-admin-backfill`）：
-  - 开关重新开启后不会自动补当天错过 12:01 的采集。
+  - 开关重新开启后不会自动补当天错过主轮（默认 12:01，可在后台系统设置修改）的采集。
   - 新增 `POST /api/v1/admin/model-visibility/{engine}/backfill-today`：对用到该模型的品牌只补这个模型今天缺的组合，API 与 App 分开判断积分，不够的渠道不补；重复点击只重放。
   - 没有迁移；先发布 API，再发布前端，Worker 不需要发布。
   - 已验证：构建；隔离库 `jogeoai_answer_mode_test_1215` / `jogeoai_app_channel_test_1215`（001–084）上定向测试 84 项全部通过。
@@ -530,7 +566,7 @@ Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A�
 - 增加一种监控目标：安卓模拟器上的消费级 App。Provider 是 `app_collector`，采集模式是 `app`，固定 CN / zh-CN，只支持快速回答，049 发布时仅支持每周一次，055 起支持全部五档频率。
 - 可用的平台有 6 个：豆包、DeepSeek、元宝、千问、Kimi、智谱清言。文心一言的入口种子就是停用的。
 - 原生 App 使用独立计划，不占主计划的 20 个目标，也不参加普通夜间计划、立即采集与手动采集。新版 Web 的全渠道报表包含 App 历史回答；旧客户端省略 `collectionScope` 时保留各接口原口径，其中部分文章引用功能原已包含 App。
-- App 主计划 `jogeoai:auto-prompt-monitoring:app:v1` 每天 12:01（080 起，原 09:11）检查到期目标，与每日监控主计划同时开始；每日两次另有 21:11 晚间时隙。截止取各目标的下一个到期时隙，每周频率为 7 天。到截止仍未采到的记为未采集（`cancelled`）。
+- App 主计划 `jogeoai:auto-prompt-monitoring:app:v1` 每天在主轮时刻（默认 12:01，可在后台系统设置修改，见[监控轮次时刻说明](docx/monitoring-round-times.md)；080 起，原 09:11）检查到期目标，与每日监控主计划同时开始；每日两次另有 App 晚间轮时隙（默认 21:11）。截止取各目标的下一个到期时隙，每周频率为 7 天。到截止仍未采到的记为未采集（`cancelled`）。
 
 **接口**
 
@@ -986,7 +1022,7 @@ Trellis 任务 `11-09-content-domain-detail-ownership`，无 migration：
 
 旧版 Worker 曾将外部任务已完成、但本地已超时的记录标为失败时，可用 `dotnet run --project src/Jogeoai.Worker -- --ReconcileCloroRun=<runId>` 对指定 Run 做一次外部状态重核；该命令只修复带外部任务 ID 且错误码为本地超时的 Check，完成后退出。正常 Worker 启动不再批量重开历史失败任务。
 
-前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日 12:01 主计划（047 起由 09:00 改为 09:01，080 起改为 12:01）；品牌有「2次/天」的监控单元格时，另有品牌时区 00:05 的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时，2026-11-30 起写入主品牌当前启用的监控单元格；主品牌也没有启用单元格时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
+前端进入已登录工作空间时，`POST /api/v1/sites/{siteId}/prompt-monitoring` 幂等建立当前已启用问题的首轮采集和品牌时区每日主轮时刻的主计划（047 起由 09:00 改为 09:01，080 起改为 12:01；087 起 12:01 为默认值，可在后台系统设置修改，见[监控轮次时刻说明](docx/monitoring-round-times.md)）；品牌有「2次/天」的监控单元格时，另有品牌时区凌晨轮时刻（默认 00:05）的凌晨计划，只采这些单元格（见上文「品牌监控模型配置：回答模式 × 采集频率」）。已有计划的 POST/GET 会对账未来选择并返回当前/最近运行，不另建首轮或补跑；暂停的计划不会被登录自动启用。首轮键绑定问题版本、品牌分析配置与采集选择；跨实例 MySQL 命名锁防止重复建立计划。首次开启时，跟随团队默认配置且没有启用的可监控目标的品牌写入团队默认配置（048 起，见上文「团队默认监控配置」）；团队从未保存过默认配置时，2026-11-30 起写入主品牌当前启用的监控单元格；主品牌也没有启用单元格时仍按原规则：首次无目标时从目录选择 ChatGPT 的支持地区（当前 US）并保留提问语言，不能直接将品牌的 CN 地区作为 ChatGPT 采集地区。已有目标保持原配置。
 
 2026-10-08 的 Gemini 增量复用这些表，新增 [021 加法迁移](db/migrations/021_gemini_result_quality.sql) 保存回答/来源质量及目标启用时间。Gemini 须由品牌显式启用，进入未来自动轮次，不加入启用前遗漏时隙；自定义计划和已冻结轮次不自动扩展。Check、监控列表和回答详情新增 `resultQuality`，区分明确空来源、未暴露、异常、安全过滤与截断，历史质量保持未知。021 已经用户授权部署至本机 `jogeoai`；优联科技 5 个原问题的 Gemini 单样本真实采集 **5/5 成功，保存 47 条引用**，数据库、Check、监控列表及同快照详情回查一致。实测暴露并修复了列表按长正文分组导致的 MySQL 排序内存错误，追加 87 项定向测试及单节点编译通过。原 169 项代码验证与本次真实验收分别记录；6 项隔离 SQL 套件仍未执行，不能据此声称所有数据库场景通过。手动采集当时的入口不扣项目积分（2026-11-27 起代码改为与自动监控同价预占，见下文「手动采集与采集计划计费」），Cloro 真实用量新增 5；自动监控仍为 10 积分/问题/目标/采样。已知 Run 汇总分析字段仍为旧常量，应以监控列表/详情判断本批实际分析完成状态。合同、结果全文及证据入口见 [Gemini 回答记录说明](docx/gemini-answer-recording.md)。
 

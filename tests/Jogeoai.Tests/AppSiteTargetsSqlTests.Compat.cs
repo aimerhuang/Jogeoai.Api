@@ -10,12 +10,12 @@ using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 
 namespace Jogeoai.Tests;
 
-/// <summary>兼容性（design 第 1、12 节）：没有 App 目标的品牌不变；有 App 目标的品牌其主计划、凌晨计划、账单视图与 API 预估不变；首轮、立即采集、手动采集不含 App 目标（隔离库）。</summary>
+/// <summary>兼容性（design 第 1、12 节）：没有 App 目标的品牌不变；有 App 目标的品牌其主计划、账单视图与 API 预估不变；首轮、立即采集、手动采集不含 App 目标（隔离库）。</summary>
 public sealed partial class AppSiteTargetsSqlTests
 {
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static readonly JsonSerializerOptions Api = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
-    private static readonly SiteTargetWrite DeepSeekTwice = new("deepseek_api", "deepseek", "api", "CN", "zh-CN", true, null, MonitoringFrequency.TwiceDaily);
+    private static readonly SiteTargetWrite DeepSeekDaily = new("deepseek_api", "deepseek", "api", "CN", "zh-CN", true, null, MonitoringFrequency.Daily);
     private static readonly string DeepSeekKey = CollectionIdentity.TargetKey("deepseek_api", "deepseek", "api", "CN", "zh-CN");
     private static readonly string[] NewFields = ["channel", "fixedFrequency", "unavailableReason"];
 
@@ -30,7 +30,7 @@ public sealed partial class AppSiteTargetsSqlTests
 
     private static Task CreateMainPlanAsync(MySqlDatabase database, Guid tenant, Guid site, Guid[] prompts, params SiteTargetWrite[] targets)
         => new CollectionScheduleStore(database).CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
-            "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone, new CollectionScheduleSelection(prompts, targets.Select(Target).ToArray()), Enabled: true));
+            "daily", null, "12:01", Zone, new CollectionScheduleSelection(prompts, targets.Select(Target).ToArray()), Enabled: true));
 
     // The site-target response with the three new fields removed from every item (optionally only the non-App items, without the version).
     private static string Legacy(SiteTargetsView view, bool apiRowsOnly = false)
@@ -74,7 +74,6 @@ public sealed partial class AppSiteTargetsSqlTests
             "hash=" + CollectionIdentity.SelectionHash(main),
             "targets=" + JsonSerializer.Serialize(targets, Api),
             "main=" + JsonSerializer.Serialize(AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Main, main, prompts, targets, slotDate, nominal), Web),
-            "night=" + JsonSerializer.Serialize(AutomaticMonitoringSelection.PlanSlot(MonitoringSlotKind.Night, main, prompts, targets, slotDate, nominal), Web),
             "billing=" + JsonSerializer.Serialize((await service.GetAsync(tenant, site)).Billing, Api),
             "estimate=" + estimate.ToJsonString(),
             "promptEstimate=" + JsonSerializer.Serialize(await service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(1)), Api));
@@ -116,12 +115,12 @@ public sealed partial class AppSiteTargetsSqlTests
         await SeedTargetAsync(cs, tenant, plain, "deepseek_api", "deepseek", "CN", "zh-CN", enabled: true);
         await SeedTargetAsync(cs, tenant, plain, "domestic_collector", "doubao", "CN", "zh-CN", enabled: true);
         await SeedPromptAsync(cs, plain);
-        SiteTargetWrite[] plainDrafts = [ChatGpt, DeepSeekTwice with { Frequency = MonitoringFrequency.Daily }];
+        SiteTargetWrite[] plainDrafts = [ChatGpt, DeepSeekDaily with { Frequency = MonitoringFrequency.Daily }];
         await CreateMainPlanAsync(database, tenant, plain, await PromptIdsAsync(cs, plain), plainDrafts);
 
-        // Brand B: two daily cells and a twice_daily cell (so it also has the night plan), one 'all' and one custom prompt.
+        // Brand B: three daily cells, one 'all' and one custom prompt.
         var brand = await SeedBrandAsync(cs, tenant, "有 App", follows: false, locale: "zh-CN", created: "2026-05-07");
-        SiteTargetWrite[] apiDrafts = [ChatGpt, Gemini, DeepSeekTwice];
+        SiteTargetWrite[] apiDrafts = [ChatGpt, Gemini, DeepSeekDaily];
         var saved = await store.PutSiteTargetsAsync(tenant, brand, new SiteTargetsWrite((await store.GetSiteTargetsAsync(tenant, brand)).ConfigVersion, apiDrafts),
             markIndividual: true);
         await SeedPromptAsync(cs, brand);
@@ -137,7 +136,6 @@ public sealed partial class AppSiteTargetsSqlTests
         var plainBefore = await ApiStateAsync(cs, database, service, tenant, plain, plainDrafts);
         var before = await ApiStateAsync(cs, database, service, tenant, brand, apiDrafts);
         Assert.Equal(before, await ApiStateAsync(cs, database, service, tenant, brand, apiDrafts));
-        Assert.Contains(PromptMonitoringIdentity.NightScheduleName, before, StringComparison.Ordinal);
         Assert.Contains("promptTargets", before, StringComparison.Ordinal);
 
         // Brand A's response: every pre-App field has the value the pre-App projection gave it; only the three fields are new.

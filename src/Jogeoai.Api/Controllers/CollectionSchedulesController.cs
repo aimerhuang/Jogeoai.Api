@@ -18,7 +18,7 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <summary>
     /// 创建自定义采集计划；未指定 enabled 时保持关闭。计划的每个时隙运行都按每日监控同价预占积分（检测数 × 10），余额不足时该时隙
     /// 被跳过（CREDIT_INSUFFICIENT），计划保持启用。App 采集计划的名称为系统保留，使用它返回 400 INVALID_SCHEDULE_NAME；
-    /// 每日监控主计划与凌晨计划的名称（含仅大小写、全角或重音不同的写法）返回 409 SCHEDULE_NAME_RESERVED；
+    /// 每日监控主计划与已停用的凌晨计划的名称（含仅大小写、全角或重音不同的写法）返回 409 SCHEDULE_NAME_RESERVED；
     /// 站点的自定义计划数量达到上限（默认 20）时返回 409 SCHEDULE_LIMIT_REACHED。Cloro 安卓开关关闭期间，新计划选择安卓目标返回 400 CHANNEL_DISABLED。
     /// </summary>
     /// <param name="siteId">站点标识。</param>
@@ -41,11 +41,12 @@ public sealed class CollectionSchedulesController(ICollectionScheduleStore sched
     /// <summary>
     /// 修改计划配置或启停状态；已领取的时隙仍使用领取时快照。App 采集计划（jogeoai:auto-prompt-monitoring:app:v1）由系统维护，
     /// 只能修改 enabled，修改其他属性返回 400 INVALID_SCHEDULE；品牌已有每日监控计划时它的启停跟随每日监控计划，
-    /// 单独修改返回 409 APP_SCHEDULE_FOLLOWS_MAIN。App 晚间计划（jogeoai:auto-prompt-monitoring:app-evening:v1，本地 21:11，只包含 1天2次 的 App 目标）
-    /// 同样由系统维护：修改 enabled 以外的属性返回 400 INVALID_SCHEDULE，它的启停跟随 App 采集计划，修改 enabled 返回 409 APP_SCHEDULE_FOLLOWS_MAIN。
+    /// 单独修改返回 409 APP_SCHEDULE_FOLLOWS_MAIN。已停用的凌晨计划（jogeoai:auto-prompt-monitoring:night:v1）与 App 晚间计划
+    /// （jogeoai:auto-prompt-monitoring:app-evening:v1）随「每天只有一轮监控」退役，不能再修改（任何字段都返回 400 INVALID_SCHEDULE）。
     /// Cloro 安卓开关关闭期间，自定义计划新增安卓目标或重新启用含安卓目标的计划返回 400 CHANNEL_DISABLED。原计划可暂停和编辑。
-    /// 每日监控主计划与凌晨计划不能改名（409 SCHEDULE_NAME_LOCKED）；
-    /// 自定义计划不能改名为系统保留的计划名称（409 SCHEDULE_NAME_RESERVED，两个 App 计划名称为 400 INVALID_SCHEDULE_NAME）。
+    /// 每日监控主计划不能改名（409 SCHEDULE_NAME_LOCKED）；它的时刻由后台系统设置的每日监控时刻决定，localTime 与当前值不同时返回
+    /// 400 SYSTEM_SCHEDULE_TIME_LOCKED（与当前值相同视为未修改），时区与启停照常可改；
+    /// 自定义计划不能改名为系统保留的计划名称（含已停用的两个；409 SCHEDULE_NAME_RESERVED，App 计划与 App 晚间计划名称为 400 INVALID_SCHEDULE_NAME）。
     /// </summary>
     /// <param name="siteId">站点标识。</param>
     /// <param name="id">计划标识。</param>
@@ -89,7 +90,7 @@ public sealed record CreateCollectionScheduleRequest(string Name, string Cadence
 
 /// <summary>修改采集计划的请求；null 属性保持原值。</summary>
 /// <param name="ExpectedVersion">当前配置版本，版本不匹配返回 409。</param>
-/// <param name="Name">新的名称；每日监控主计划与凌晨计划不能改名，自定义计划不能改为系统保留的计划名称。</param>
+/// <param name="Name">新的名称；每日监控主计划不能改名，已停用的凌晨 / App 晚间计划不能修改，自定义计划不能改为系统保留的计划名称。</param>
 /// <param name="Cadence">新的 daily 或 weekly 频率。</param>
 /// <param name="DayOfWeek">新的每周执行日。</param>
 /// <param name="LocalTime">新的当地时刻。</param>

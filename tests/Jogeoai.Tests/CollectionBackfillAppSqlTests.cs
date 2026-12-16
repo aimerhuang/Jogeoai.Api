@@ -194,21 +194,29 @@ public sealed class CollectionBackfillAppSqlTests
     });
 
     // The App evening plan's 21:11 slot is a regular slot: while it is due or pending the backfill waits, so it never queues that
-    // evening cycle ahead of it (trellis-check 2026-12-07).
+    // evening cycle ahead of it (trellis-check 2026-12-07). The plan is retired (12-16-monitoring-three-rounds) but stays a read-only
+    // source of this check: on the release day an evening slot made by the old Worker may still be pending.
     [AppChannelMySqlFact]
-    public Task ADueOrPendingEveningSlotIsAScheduledCollectionInProgress()
+    public Task ADueOrPendingSlotOfTheRetiredEveningPlanIsAScheduledCollectionInProgress()
         => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
         var coverage = Coverage(rig);
-        var site = await SeedAppBrandAsync(rig, "每天两次补采", App("doubao", MonitoringFrequency.TwiceDaily));
+        var site = await SeedAppBrandAsync(rig, "旧晚间计划补采", App("doubao", MonitoringFrequency.Daily));
         var p1 = await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var (plan, run) = await StartAndExpandAsync(rig, site);
         await TaskOfAsync(cs, run, p1, "doubao", WrittenOff);
-        var evening = (await EveningPlanAsync(cs, site))!.Value.Id.ToString();
+        // An App evening plan row left by the old code (never created any more), not yet retired.
+        var evening = Guid.NewGuid().ToString();
+        await ExecAsync(cs, """
+            INSERT INTO collection_schedules (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone,
+                selection_snapshot, enabled, next_slot_at, missed_slots, created_at, updated_at)
+            SELECT UUID_TO_BIN(@id), tenant_id, site_id, @name, 'daily', NULL, '21:11', time_zone, selection_snapshot, TRUE,
+                '2099-01-01', 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+            FROM collection_schedules WHERE id = UUID_TO_BIN(@plan);
+            """, ("@id", evening), ("@name", PromptMonitoringIdentity.AppEveningScheduleName), ("@plan", plan.ToString()));
         var slots = await SlotCountAsync(cs, plan);
-        var next = (await RowsAsync(cs, "SELECT DATE_FORMAT(next_slot_at, '%Y-%m-%d %H:%i:%s.%f') FROM collection_schedules WHERE id = UUID_TO_BIN(@id);",
-            ("@id", evening)))[0][0]!;
+        var next = "2099-01-01 00:00:00.000000";
 
         // 21:11 due, not materialized yet.
         await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = UTC_TIMESTAMP(6) - INTERVAL 1 MINUTE WHERE id = UUID_TO_BIN(@id);", ("@id", evening));

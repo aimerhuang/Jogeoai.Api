@@ -58,12 +58,13 @@ public static class BlogVideoKeys
             && Guid.TryParseExact(key.AsSpan(Prefix.Length), "N", out _);
 }
 
-/// <summary>由服务端生成、可经 <see cref="IObjectStorage.PutAtAsync"/> 写入的非知识库对象键：编辑器图片及官网文章的图片、视频。</summary>
+/// <summary>由服务端生成、可经 <see cref="IObjectStorage.PutAtAsync"/> 写入的非知识库对象键：编辑器图片、官网文章的图片与视频、App 回答长截图。</summary>
 public static class ServerObjectKeys
 {
-    /// <summary>是否为编辑器图片或官网文章媒体的对象键。</summary>
+    /// <summary>是否为编辑器图片、官网文章媒体或 App 回答长截图（迁移 086）的对象键。</summary>
     /// <param name="key">对象键。</param>
-    public static bool IsValid(string? key) => ContentImageKeys.IsValid(key) || BlogImageKeys.IsValid(key) || BlogVideoKeys.IsValid(key);
+    public static bool IsValid(string? key)
+        => ContentImageKeys.IsValid(key) || BlogImageKeys.IsValid(key) || BlogVideoKeys.IsValid(key) || AppScreenshotKeys.IsValid(key);
 }
 
 /// <summary>按文件头魔数识别 PNG / JPEG / WebP / GIF 并读取像素尺寸；不信任文件扩展名或客户端 Content-Type。</summary>

@@ -98,12 +98,10 @@ public sealed partial class AppSiteTargetsTests
         Assert.StartsWith(AppChannelDefinition.DisplayName, exception.Message, StringComparison.Ordinal);
     }
 
-    // Matrix row 3 (11-30-monitoring-unified-frequency): every frequency is accepted and kept as written, for enabled and
+    // Matrix row 3 (11-30-monitoring-unified-frequency; three frequencies since 12-16-monitoring-three-rounds): every frequency is accepted and kept as written, for enabled and
     // disabled targets alike; an undefined value is still invalid.
     [Theory]
     [InlineData(MonitoringFrequency.Daily)]
-    [InlineData(MonitoringFrequency.TwiceDaily)]
-    [InlineData(MonitoringFrequency.EveryOtherDay)]
     [InlineData(MonitoringFrequency.EveryThreeDays)]
     [InlineData(MonitoringFrequency.Weekly)]
     public void EveryFrequencyIsAcceptedAndKept(MonitoringFrequency frequency)

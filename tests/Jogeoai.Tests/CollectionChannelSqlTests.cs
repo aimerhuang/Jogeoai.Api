@@ -210,7 +210,7 @@ public sealed class CollectionChannelSqlTests
         var version = (await management.GetSiteTargetsAsync(tenant, site)).ConfigVersion;
         await management.PutSiteTargetsAsync(tenant, site, new(version, [.. desktop, web with { Enabled = false, Device = "android" }]));
         var main = await schedules.CreateAutomaticPlanAsync(new(tenant, site, PromptMonitoringIdentity.ScheduleName,
-            "daily", null, PromptMonitoringIdentity.MainLocalTime, "UTC",
+            "daily", null, "12:01", "UTC",
             new([prompt.PromptId], [new("cloro", web.Engine, web.Locale, web.Country)]), true));
         // Reproduce a twenty-cell brand after 063. The nominal date predates the other fixtures in this isolated database.
         await ExecAsync(cs, """
@@ -274,7 +274,7 @@ public sealed class CollectionChannelSqlTests
         var version = (await management.GetSiteTargetsAsync(tenant, site)).ConfigVersion;
         await management.PutSiteTargetsAsync(tenant, site, new(version, [.. desktop, web with { Enabled = false, Device = "android" }]));
         var main = await schedules.CreateAutomaticPlanAsync(new(tenant, site, PromptMonitoringIdentity.ScheduleName,
-            "daily", null, PromptMonitoringIdentity.MainLocalTime, "UTC",
+            "daily", null, "12:01", "UTC",
             new([prompt.PromptId], [new("cloro", web.Engine, web.Locale, web.Country)]), true));
         // Twenty desktop cells plus the open Android cell 063 adds: 21 targets. The nominal date predates the other fixtures.
         await ExecAsync(cs, """

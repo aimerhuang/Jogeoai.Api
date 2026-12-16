@@ -112,8 +112,8 @@ public sealed partial class AppCollectorPoolStore
             {
                 // The send state is validated and kept on the attempt row: it drives the device cooldown and the audit trail,
                 // not the task's fate. A report without one (an old node) is recorded as unknown; answer_mode_unconfirmed is
-                // pre-send by definition (only a node that knows it sends it), so without one it is recorded as not sent: it
-                // counts towards that device's AppPoolRules.MaxNotSentAttemptsPerDevice and does not keep the device away for good.
+                // pre-send by definition (only a node that knows it sends it), so without one it is recorded as not sent. Whatever the
+                // state, the same device may take the task again AppPoolRules.SameTaskRetrySeconds later (AppDispatchSql.DeviceMayTake).
                 var state = command.SendState ?? (AppFailureRules.PreSendOnly(command.FailureCode) ? "not_sent" : "unknown");
                 if (state is not ("not_sent" or "sent" or "unknown") || (state == "sent") != command.SentAt.HasValue
                     || state == "not_sent" && command.Phase != CollectorPhase.PreSend

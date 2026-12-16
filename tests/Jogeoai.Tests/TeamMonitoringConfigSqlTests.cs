@@ -62,11 +62,11 @@ public sealed class TeamMonitoringConfigSqlTests
             initial.Brands[0].Cells.Select(Cell));
 
         var view = await store.PutTeamMonitoringConfigAsync(tenant, Guid.NewGuid(), new TeamMonitoringConfigWrite(0, [
-            new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.TwiceDaily),
+            new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays),
             new("cloro", "chatgpt", null, MonitoringFrequency.Weekly), new("cloro", "gemini")]));
         Assert.Equal(1u, view.ConfigVersion);
         // Catalog order, resolved modes.
-        var expected = new[] { "cloro|chatgpt|fast|weekly", "cloro|gemini|fast|daily", "deepseek_api|deepseek|deep|twice_daily" };
+        var expected = new[] { "cloro|chatgpt|fast|weekly", "cloro|gemini|fast|daily", "deepseek_api|deepseek|deep|every_three_days" };
         Assert.Equal(expected, view.Cells.Select(Cell));
         Assert.Equal(expected, view.Brands.Single(b => b.SiteId == follower).Cells.Select(Cell));
         Assert.Equal(expected, view.Brands.Single(b => b.SiteId == empty).Cells.Select(Cell));
@@ -77,7 +77,7 @@ public sealed class TeamMonitoringConfigSqlTests
         // Existing regions are kept; the anchor moves for the change to weekly and for the newly enabled cell, not for daily gemini.
         Assert.Equal((true, (string?)null, "weekly", (DateOnly?)today), rows[Key("cloro", "chatgpt", "JP", "ja-JP")]);
         Assert.Equal((true, (string?)null, "daily", (DateOnly?)new DateOnly(2026, 1, 1)), rows[Key("cloro", "gemini", "DE", "de-DE")]);
-        Assert.Equal((true, "deep", "twice_daily", (DateOnly?)today), rows[Key("deepseek_api", "deepseek", "CN", "zh-CN", "deep")]);
+        Assert.Equal((true, "deep", "every_three_days", (DateOnly?)today), rows[Key("deepseek_api", "deepseek", "CN", "zh-CN", "deep")]);
         Assert.False(rows[Key("cloro", "perplexity", "US", "en-US")].Enabled);
         Assert.True(rows[DomesticKey].Enabled);
         // No existing row: Cloro takes the catalog country and the brand locale, pinned providers their fixed surface.
@@ -110,6 +110,74 @@ public sealed class TeamMonitoringConfigSqlTests
         Assert.Equal(("MONITORING_TARGETS_REQUIRED", 400), (empty400.Code, empty400.StatusCode));
         Assert.Equal(2u, (await store.GetTeamMonitoringConfigAsync(tenant)).ConfigVersion);
         Assert.Equal(after[follower] + 1, (await VersionsAsync(cs, tenant))[follower]);
+    }
+
+    // 12-16-monitoring-three-rounds / 088: following is the stored flag (monitoring_follows_default), never a comparison of cell
+    // signatures. A database before 088 (simulated by the 088 rollback) with legacy values on one side only — an individual brand
+    // with a custom twice_daily cell while the team default is daily, a following brand and a team default cell on every_other_day —
+    // reads the legacy values as daily / every_three_days, keeps every flag through 088's rewrite, and the next team save still
+    // skips the individual brand and keeps the anchor of the rewritten following cell.
+    [TeamMonitoringMySqlFact]
+    public async Task TheFollowFlagSurvivesTheLegacyFrequencyRewriteOnEitherSide()
+    {
+        var cs = ConnectionString();
+        var tenant = await SeedTenantAsync(cs);
+        var follower = await SeedBrandAsync(cs, tenant, "跟随", follows: true, locale: "zh-CN", created: "2026-05-01");
+        var individual = await SeedBrandAsync(cs, tenant, "单独", follows: false, locale: "zh-CN", created: "2026-05-02");
+        await SeedTargetAsync(cs, tenant, individual, "cloro", "chatgpt", "US", "zh-CN", enabled: true, anchor: "2026-01-01");
+        var store = new ManagementStore(new MySqlDatabase(cs));
+        await store.PutTeamMonitoringConfigAsync(tenant, Guid.NewGuid(), new TeamMonitoringConfigWrite(0, [
+            new("cloro", "chatgpt"), new("cloro", "gemini", null, MonitoringFrequency.EveryThreeDays)]));
+        var chatGpt = Key("cloro", "chatgpt", "US", "zh-CN");
+        var gemini = Key("cloro", "gemini", "US", "zh-CN");
+        await MonitoringFrequencyMigrationSqlTests.RunFileAsync(cs, MonitoringFrequencyMigrationTests.Rollback088);
+        try
+        {
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='twice_daily' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
+                ("@site", individual.ToString()), ("@key", chatGpt));
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='every_other_day', frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
+                ("@site", follower.ToString()), ("@key", gemini));
+            await ExecAsync(cs, "UPDATE tenant_monitoring_default_cells SET frequency='every_other_day' WHERE tenant_id=UUID_TO_BIN(@tenant) AND engine='gemini';",
+                ("@tenant", tenant.ToString()));
+            var versions = await VersionsAsync(cs, tenant);
+
+            // Before 088: legacy values read through the S5 mapping; the flags are untouched.
+            var view = await store.GetTeamMonitoringConfigAsync(tenant);
+            Assert.Equal(["cloro|chatgpt|fast|daily", "cloro|gemini|fast|every_three_days"], view.Cells.Select(Cell));
+            Assert.Equal(view.Cells.Select(Cell), view.Brands.Single(b => b.SiteId == follower).Cells.Select(Cell));
+            // The individual brand now shows the same cell as the default, yet it still does not follow.
+            Assert.Equal(["cloro|chatgpt|fast|daily"], view.Brands.Single(b => b.SiteId == individual).Cells.Select(Cell));
+            Assert.Equal((true, false), (view.Brands.Single(b => b.SiteId == follower).FollowsTeamDefault,
+                view.Brands.Single(b => b.SiteId == individual).FollowsTeamDefault));
+
+            await MonitoringFrequencyMigrationSqlTests.RunFileAsync(cs, MonitoringFrequencyMigrationTests.Migration088);
+            Assert.Equal(("daily", (DateOnly?)new DateOnly(2026, 1, 1)), ((await TargetRowsAsync(cs, individual))[chatGpt].Frequency,
+                (await TargetRowsAsync(cs, individual))[chatGpt].Anchor));
+            Assert.Equal(("every_three_days", (DateOnly?)new DateOnly(2026, 1, 1)), ((await TargetRowsAsync(cs, follower))[gemini].Frequency,
+                (await TargetRowsAsync(cs, follower))[gemini].Anchor));
+            view = await store.GetTeamMonitoringConfigAsync(tenant);
+            Assert.Equal(["cloro|chatgpt|fast|daily", "cloro|gemini|fast|every_three_days"], view.Cells.Select(Cell));
+            Assert.Equal((true, false), (view.Brands.Single(b => b.SiteId == follower).FollowsTeamDefault,
+                view.Brands.Single(b => b.SiteId == individual).FollowsTeamDefault));
+            // 088 does not bump brand target versions.
+            Assert.Equal(versions, await VersionsAsync(cs, tenant));
+
+            // The next team save: the follower takes it (the unchanged every_three_days cell keeps its anchor), the individual is skipped.
+            view = await store.PutTeamMonitoringConfigAsync(tenant, Guid.NewGuid(), new TeamMonitoringConfigWrite(view.ConfigVersion, [
+                new("cloro", "chatgpt", null, MonitoringFrequency.Weekly), new("cloro", "gemini", null, MonitoringFrequency.EveryThreeDays)]));
+            var rows = await TargetRowsAsync(cs, follower);
+            Assert.Equal((true, (string?)null, "weekly", (DateOnly?)Today()), rows[chatGpt]);
+            Assert.Equal((true, (string?)null, "every_three_days", (DateOnly?)new DateOnly(2026, 1, 1)), rows[gemini]);
+            Assert.Equal((true, (string?)null, "daily", (DateOnly?)new DateOnly(2026, 1, 1)), (await TargetRowsAsync(cs, individual))[chatGpt]);
+            var after = await VersionsAsync(cs, tenant);
+            Assert.Equal((versions[follower] + 1, versions[individual]), (after[follower], after[individual]));
+            Assert.Equal((true, false), (view.Brands.Single(b => b.SiteId == follower).FollowsTeamDefault,
+                view.Brands.Single(b => b.SiteId == individual).FollowsTeamDefault));
+        }
+        finally
+        {
+            await MonitoringFrequencyMigrationSqlTests.RunFileAsync(cs, MonitoringFrequencyMigrationTests.Migration088);
+        }
     }
 
     // A-8 and both save orders: a public brand save makes the brand individual (later team saves skip it); a team save that

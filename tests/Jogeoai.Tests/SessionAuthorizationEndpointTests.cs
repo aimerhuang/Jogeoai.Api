@@ -86,6 +86,8 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         // 等待模式（迁移 079 之后，AppChannel:CandidateWait:Enabled）：同样由节点令牌认证；开关关闭时 404。
         ("AppCollectorController", "TerminalHeartbeat"),
         ("AppCollectorController", "Wait"),
+        // 长截图存证上传（迁移 086）：同样由节点令牌认证，只接受本节点被接受的结果。
+        ("AppCollectorController", "UploadScreenshot"),
         // 公开榜单页面（/rankings 下，迁移 076）：对所有访客相同的只读 HTML，只读已发布的结果，按 IP 限流（public-ranking-read）。
         ("PublicRankingPagesController", "Index"),
         ("PublicRankingPagesController", "Latest"),

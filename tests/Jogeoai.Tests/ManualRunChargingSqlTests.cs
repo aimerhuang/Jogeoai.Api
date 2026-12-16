@@ -157,10 +157,16 @@ public sealed class ManualRunChargingSqlTests
             new UpdateCollectionScheduleCommand(brand.Tenant, brand.Site, main.Id, main.Version, Name: "renamed-monitoring"))));
         Assert.Equal(("SCHEDULE_NAME_LOCKED", 409), await RefusedAsync(() => schedules.UpdateAsync(
             new UpdateCollectionScheduleCommand(brand.Tenant, brand.Site, main.Id, main.Version, Name: PromptMonitoringIdentity.NightScheduleName))));
+        // The monitoring plan takes the system round time whatever the command says (12-16-monitoring-round-time-api), and its time
+        // cannot be changed here (D6).
+        Assert.Equal("12:01", main.LocalTime);
+        Assert.Equal((MonitoringRoundTimes.ScheduleTimeLockedCode, 400), await RefusedAsync(() => schedules.UpdateAsync(
+            new UpdateCollectionScheduleCommand(brand.Tenant, brand.Site, main.Id, main.Version, LocalTime: "09:01"))));
         // Sending the unchanged name with another change is not a rename.
         var retimed = await schedules.UpdateAsync(new UpdateCollectionScheduleCommand(brand.Tenant, brand.Site, main.Id, main.Version,
-            Name: PromptMonitoringIdentity.ScheduleName, LocalTime: "09:01"));
-        Assert.Equal((PromptMonitoringIdentity.ScheduleName, "09:01", main.Version + 1), (retimed!.Name, retimed.LocalTime, retimed.Version));
+            Name: PromptMonitoringIdentity.ScheduleName, LocalTime: "12:01", TimeZone: "Asia/Tokyo"));
+        Assert.Equal((PromptMonitoringIdentity.ScheduleName, "12:01", "Asia/Tokyo", main.Version + 1),
+            (retimed!.Name, retimed.LocalTime, retimed.TimeZone, retimed.Version));
 
         // A custom plan can be renamed, but not to a reserved name; the App plan name keeps its own 400.
         var custom = await schedules.CreateAsync(Create("custom-a"));
@@ -180,10 +186,19 @@ public sealed class ManualRunChargingSqlTests
         Assert.Equal(("SCHEDULE_LIMIT_REACHED", 409), await RefusedAsync(() => schedules.CreateAsync(Create("custom-e"))));
         Assert.Equal(4, await PlansAsync());
         Assert.Equal(0, await PlansAsync("name='custom-e'"));
-        // The internal path is not capped: the night plan is created next to three custom plans.
-        var night = await schedules.CreateAutomaticPlanAsync(Create(PromptMonitoringIdentity.NightScheduleName));
-        Assert.Equal(PromptMonitoringIdentity.NightScheduleName, night.Name);
+        // The internal path only creates the main plan: the retired night plan is never created again (a programming error).
+        await Assert.ThrowsAsync<ArgumentException>(() => schedules.CreateAutomaticPlanAsync(Create(PromptMonitoringIdentity.NightScheduleName)));
+        Assert.Equal(4, await PlansAsync());
+        // A night plan row the old code left behind (disabled): still a reserved name, never a custom plan, not capped.
+        await ExecAsync(cs, """
+            INSERT INTO collection_schedules (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone,
+                selection_snapshot, enabled, next_slot_at, missed_slots, created_at, updated_at)
+            SELECT UUID_TO_BIN(UUID()), tenant_id, site_id, @name, 'daily', NULL, '00:05', time_zone, selection_snapshot, FALSE, NULL, 0,
+                UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+            FROM collection_schedules WHERE id = UUID_TO_BIN(@main);
+            """, ("@name", PromptMonitoringIdentity.NightScheduleName), ("@main", main.Id.ToString()));
         Assert.Equal(5, await PlansAsync());
+        Assert.Equal(("SCHEDULE_LIMIT_REACHED", 409), await RefusedAsync(() => schedules.CreateAsync(Create("custom-e"))));
         // Another brand of the same deployment has its own count; the default cap is 20.
         var other = brands[1];
         var defaults = new CollectionScheduleStore(database);
@@ -255,7 +270,7 @@ public sealed class ManualRunChargingSqlTests
         async Task<(CollectionScheduleView Plan, PendingCollectionSlot Slot)> MainSlotAfterAsync(Brand brand, string requestedBy)
         {
             var plan = await schedules.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(brand.Tenant, brand.Site,
-                PromptMonitoringIdentity.ScheduleName, "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone,
+                PromptMonitoringIdentity.ScheduleName, "daily", null, "12:01", Zone,
                 new CollectionScheduleSelection(brand.Prompts, [ChatGpt, Gemini]), Enabled: true));
             var manualRun = await runs.CreateRunAsync(ManualCommand(brand, $"manual-charge-{Guid.NewGuid():N}", requestedBy));
             var key = $"{TimeZoneInfo.ConvertTime(manualRun.CreatedAt, zone).ToString("yyyyMMdd", CultureInfo.InvariantCulture)}T1201";

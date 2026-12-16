@@ -7,7 +7,7 @@ namespace Jogeoai.Api.Controllers;
 public sealed class AppCollectionStatusController(IAppCollectionStatusQuery status, TenantContextResolver tenants) : JogeoaiController
 {
     /// <summary>
-    /// 读取品牌每个已启用 App 目标的采集状态：当前周期（包含现在的那个周期，长度随目标的采集频率：2次/天 半天，其余 1 / 2 / 3 / 7 天）的起止、计划数、已采集数、进行中数、未采集数及原因分布、
+    /// 读取品牌每个已启用 App 目标的采集状态：当前周期（包含现在的那个周期，长度随目标的采集频率：1天1次 / 3天1次 / 1周1次 分别为 1 / 3 / 7 天）的起止、计划数、已采集数、进行中数、未采集数及原因分布、
     /// 不进入 App 渠道的提问数，预计首次结果时间，以及最近一个已结束周期的同样统计。所有角色可读（含 viewer）。
     /// 团队未开放 App 渠道、或迁移 049 未部署时返回空的目标列表。只读，不创建计划或任务。
     /// </summary>

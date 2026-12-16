@@ -52,8 +52,9 @@ public sealed class CollectorRequestLimitTests : IAsyncLifetime
     [Fact]
     public void ConstantsEqualTheDesignValues()
     {
-        Assert.Equal((16_384L, 1_048_576L, 4_194_304L, 6_291_456L),
-            (CollectorRequestLimits.SmallBody, CollectorRequestLimits.AppBindingReport, CollectorRequestLimits.AppResult, CollectorRequestLimits.WebResult));
+        Assert.Equal((16_384L, 1_048_576L, 4_194_304L, 6_291_456L, 21_037_056L),
+            (CollectorRequestLimits.SmallBody, CollectorRequestLimits.AppBindingReport, CollectorRequestLimits.AppResult, CollectorRequestLimits.WebResult,
+                CollectorRequestLimits.AppScreenshot));
         Assert.Equal(DesignLimits.OrderBy(pair => pair.Key, StringComparer.Ordinal),
             CollectorPreauthTestHost.Routes.ToDictionary(route => route.Path, route => route.Limit).OrderBy(pair => pair.Key, StringComparer.Ordinal));
     }
@@ -79,9 +80,42 @@ public sealed class CollectorRequestLimitTests : IAsyncLifetime
             // 测试宿主的路由表与控制器一致：同一路径、同一动作。
             Assert.Equal((controller, method.Name), (CollectorPreauthTestHost.Route(path).Controller, CollectorPreauthTestHost.Route(path).Action));
         }
-        // 其余动作只有不带请求体的 GET（health）。
-        Assert.All(actions.Except(posts), method => Assert.NotNull(method.GetCustomAttribute<HttpGetAttribute>()));
-        Assert.Equal(controller == typeof(CollectorController) ? 1 : 0, actions.Length - posts.Length);
+        // 其余动作：网页采集器只有不带请求体的 GET（health）；App 采集器只有长截图的 PUT（原始图片字节，迁移 086），上限 20 MiB + 64 KiB。
+        var others = actions.Except(posts).ToArray();
+        Assert.Single(others);
+        if (controller == typeof(CollectorController))
+            Assert.NotNull(others[0].GetCustomAttribute<HttpGetAttribute>());
+        else
+        {
+            Assert.Equal(("results/{taskId}/screenshot", nameof(AppCollectorController.UploadScreenshot)),
+                (Assert.IsType<HttpPutAttribute>(Assert.Single(others[0].GetCustomAttributes<HttpMethodAttribute>())).Template, others[0].Name));
+            Assert.Equal(CollectorRequestLimits.AppScreenshot,
+                ((IRequestSizeLimitMetadata)Assert.Single(others[0].GetCustomAttributes<RequestSizeLimitAttribute>())).MaxRequestBodySize);
+        }
+    }
+
+    [Fact]
+    public async Task AScreenshotPutDeclaringOneByteOverItsLimitIs413WithoutSendingAnyBody()
+    {
+        var target = $"/internal/collector/app/results/{Guid.NewGuid()}/screenshot?leaseVersion=1";
+
+        // A well-formed request apart from its size: the hash header is present, so the size is what is rejected.
+        var response = await host.RawAsync("PUT", target, CollectorPreauthTestHost.NodeToken,
+            ContentLength(CollectorRequestLimits.AppScreenshot + 1) + "\r\nX-Content-Sha256: " + new string('a', 64));
+
+        Assert.Equal(413, response.Status);
+        Assert.Equal(0, host.AppStoreWork);
+    }
+
+    [Fact]
+    public async Task AScreenshotPutWithAWrongTokenIs401BeforeTheBodyLimit()
+    {
+        var target = $"/internal/collector/app/results/{Guid.NewGuid()}/screenshot?leaseVersion=1";
+
+        var response = await host.RawAsync("PUT", target, "wrong-token", ContentLength(CollectorRequestLimits.AppScreenshot + 1));
+
+        Assert.Equal(401, response.Status);
+        Assert.Equal(0, host.AppStoreWork);
     }
 
     [Fact]

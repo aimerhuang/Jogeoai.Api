@@ -48,18 +48,18 @@ internal static class AppDispatchSql
         => [("@price", AppChannelPricing.UnitPrice(AnswerMode.Fast)), ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep))];
 
     /// <summary>
-    /// 设备对任务的排除与未发题上限（design 6.4，12-02-app-not-sent-retry-and-coverage）：这台设备（节点 + 虚机）已发题、可能已发题或
-    /// 没有回报的尝试排除该任务；确认未发题（not_sent）的尝试不排除，但最多 @maxNotSent 次；@notSentGap 秒（大于 0 时，重试预算开启）内
-    /// 有过一次未发题尝试的也暂不派回同一设备。<paramref name="node"/> 与 <paramref name="device"/> 是 SQL 表达式（参数或列）。
+    /// 设备对同一任务的重领间隔（2026-12-15 起取代「发过题永久排除」与「未发题最多 N 次」）：这台设备（节点 + 虚机）对这条任务的任一次尝试，
+    /// 在其最晚可能发题的时刻（<see cref="LastPossibleSend"/>；确定没发题的取失败时间，其余兜底取租约截止）之后
+    /// <see cref="AppPoolRules.SameTaskRetrySeconds"/> 秒内排除该任务，过后可以再领、重新提问。尚未结束的租约（lease_until 在未来）始终排除。
+    /// @notSentGap 秒（大于 0 时，重试预算开启）内有过一次未发题尝试的也暂不派回同一设备。
+    /// <paramref name="node"/> 与 <paramref name="device"/> 是 SQL 表达式（参数或列）。
     /// </summary>
     internal static string DeviceMayTake(string node, string device, bool notSentGap)
         => $"""
             NOT EXISTS (SELECT 1 FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
                    AND prev.node_id = {node} AND prev.device_id = {device}
-                   AND (prev.sent_at IS NOT NULL OR prev.send_state IS NULL OR prev.send_state <> 'not_sent'))
-              AND (SELECT COUNT(*) FROM collector_app_device_attempts prev WHERE prev.task_id = task.id
-                   AND prev.node_id = {node} AND prev.device_id = {device}
-                   AND prev.send_state = 'not_sent' AND prev.sent_at IS NULL) < @maxNotSent
+                   AND COALESCE({LastPossibleSendOf("prev")}, prev.failed_at, prev.lease_until)
+                       > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.SameTaskRetrySeconds} SECOND)
             """
             + (notSentGap
                 ? $"""
@@ -72,7 +72,7 @@ internal static class AppDispatchSql
 
     /// <summary><see cref="DeviceMayTake"/> 的参数。</summary>
     internal static IEnumerable<object> DeviceMayTakeParameters(AppRetryPolicy policy)
-        => [("@maxNotSent", policy.NotSentCap), ("@notSentGap", policy.NotSentGap)];
+        => [("@notSentGap", policy.NotSentGap)];
 
     /// <summary>
     /// 这台设备此刻在发题冷却中（同一节点同一虚机最近一次可能的发题之后不足 100 秒）：与领取第 5 步「MAX(最晚可能发题) + 100 秒 &gt; 现在」等价。

@@ -6,7 +6,7 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 检测的计费（design 第 7 节，总 PRD KD-23；12-14-monitoring-round-1201）：常规时隙（12:01、21:11）在时隙执行时为整轮一次性预留
+/// App 检测的计费（design 第 7 节，总 PRD KD-23；12-14-monitoring-round-1201）：常规时隙（每日监控时刻，含已停用的 App 晚间计划停用前留下的时隙）在时隙执行时为整轮一次性预留
 /// （<see cref="ReserveRunAsync"/>，每条检测一个 held 计费项）；即时时隙、补采时隙和免费体检仍在领取时为这一个检测预留一次的积分
 /// （<see cref="ReserveAsync"/>，已有 held 计费项时不再预留）。结果被接受时结算，任务终态或到截止时点时释放。
 /// 结算、释放和预留汇总用的是 API 监控的同一套方法（<see cref="CloroVisibilityStore"/>）。

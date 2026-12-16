@@ -2,6 +2,29 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-16 15:56 单轮三档切换：旧版 087 回滚 → 同时重建 API / Worker → 新版 087 → 088
+
+- **授权**：用户在得知「重建会带上当前源码里全部未发布代码」后同意按切换顺序在本机部署（Trellis `12-16-monitoring-three-rounds`）。起因：3000 开发前端（新源码）保存「每日监控时刻」时，旧 5260 API 返回「三个时刻都必须是 HH:mm 格式」。
+- **备份**：15:56 用 root 全库备份到 `.backups/jogeoai-db-pre-088-20261216-155643.sql.gz`（76 MB，权限 600，dump 完整）。
+- **回滚旧版 087**：核对设置行为 12:01 / 00:05 / 21:11、主计划 5 个与 App 计划 2 个为 12:01、凌晨计划 1 个停用；应用账号、utf8mb4 执行新版 `rollback/087`（兼容三列表），表已删除。
+- **部署**：回滚镜像 `jogeoai-api:pre-088-20261216`（`c3368ae439bd`）、`jogeoai-worker:pre-088-20261216`（`028b7135b811`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `9b78ccd3e318`、Worker `0f8e2210dd4f`，两者同时启动。构建取整个工作树，同批仍带着 086 后端（086 未执行）、同设备 5 分钟重领等未发布代码。
+- **迁移**：应用账号执行新版 087（设置行 12:01）；root 执行 088 并重放一次，无报错。执行前只有 1 条已停用的 `twice_daily` 站点目标、无 `every_other_day`、团队默认全为 daily、凌晨计划 1 个已停用、无 App 晚间计划；执行后站点目标 daily 65 / weekly 1，两个 CHECK 为三值，凌晨计划仍停用（`next_slot_at` 为空），主计划与 App 计划仍为 12:01。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `/monitoring/round-times`、`/admin/system-settings/monitoring-round-times` 401；OpenAPI 319 个路径，时刻请求 / 视图只有 `mainLocalTime`；API / Worker 5 分钟内日志无错误。
+- **回滚**：先执行 `rollback/088`（root，放宽 CHECK）→ `docker tag jogeoai-api:pre-088-20261216 jogeoai-api:local`、`docker tag jogeoai-worker:pre-088-20261216 jogeoai-worker:local`，`up -d --no-build api worker` → 执行新版 `rollback/087`（时刻须为 12:01）→ 重新执行旧版三列 087（需从旧代码副本取脚本）。被改写的那 1 条目标不会恢复为 `twice_daily`（必要时从备份取）。
+- **未验证**：管理员会话下真实保存时刻与页面（交用户在 3000 上重试）、单轮代码下真实 12:01 轮次。
+
+## 2026-12-16 11:43 执行 087，同时重建 API / Worker（监控轮次时刻可配置）
+
+- **授权**：用户选择「本机真实验证」，并在得知重建会一起带上未发布改动后选择「一起带上重建」「赶在 12:01 前」。同批带上：086 App 长截图后端代码（本机未执行 086，上传与读图按设计 503）、同一设备 5 分钟后可重领（AGENTS 规定先升级采集端）、12-16 09:06 的 `ContentImageService` / `IKnowledgeStore` 改动。
+- **核对 SQL**：App 计划下非 1201 / 2111 / 0911 的 13 位键 0 条；系统计划主计划 5 个、App 计划 2 个为 12:01，凌晨计划 1 个 00:05（停用），没有 App 晚间计划。
+- **备份**：11:43 用 root 全库备份到 `.backups/jogeoai-db-pre-087-20261216-114317.sql.gz`（75 MB，权限 600，dump 完整）。
+- **迁移**：应用账号、utf8mb4 执行 [087](../db/migrations/087_monitoring_round_times.sql) 并重放一次，无报错；设置行为默认值。
+- **部署**：回滚镜像 `jogeoai-api:pre-087-20261216`（`b69716d4f39d`）、`jogeoai-worker:pre-087-20261216`（`92ed2e949b27`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `c3368ae439bd`、Worker `028b7135b811`，11:44:59 启动。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问两个新接口 401；OpenAPI 319 个路径；日志无错误。12:01 轮次在新代码上执行：2 个 App 时隙 completed 并生成运行（87 个任务，截止次日 12:01），5 个主时隙 2 个 completed（`CHANNEL_TARGETS_SKIPPED`）、3 个 skipped（渠道关闭 / 体验版套餐规则，原有口径），下一次均为 2026-12-17 04:01 UTC。
+- **往返修改**（3029 预览，Vite 源码代理 5260，使用浏览器中已有的系统管理员会话）：PUT 主轮 12:31 → 200，对齐 7 个计划、87 个任务截止移到次日 12:31，当天没有多生成时隙；用旧 `expectedUpdatedAt` 再保存 409，凌晨 00:05 + 主轮 00:30 返回 400；租户接口立即读到 12:31。随后在 `/admin/system-settings` 页面填 12:01 → 确认框（说明影响）→ 成功提示「对齐了 7 个系统监控计划，87 个……」；设置、计划、任务截止全部回到原值，两条审计 `monitoring_round_times.update` 带原因与计数。之后停掉 3029 预览。
+- **回滚**：先在后台把时刻改回默认（当前已是默认），再 `docker tag jogeoai-api:pre-087-20261216 jogeoai-api:local`、`docker tag jogeoai-worker:pre-087-20261216 jogeoai-worker:local`，`up -d --no-build api worker`；最后可执行 087 回滚脚本。
+- **未验证**：非默认时刻下真实跑一轮；凌晨轮 / 晚间轮的真实修改；租户 PATCH 锁定（只有测试）；租户侧时刻文案的真实页面。
+
 ## 2026-12-15 16:04 只重建 API（品牌智能识别：官网换 www 重读、无引用搜索摘要仍采用）
 
 - **授权**：用户选择「重建并验收」。14:23 构建之后 `src`、`db` 只有本任务（Trellis `12-15-brand-recognition-search-fallback`）的 3 个文件有改动，没有带上别的未发布代码。没有迁移，没有改动数据。

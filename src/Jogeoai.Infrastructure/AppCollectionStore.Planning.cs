@@ -255,18 +255,19 @@ public sealed partial class AppCollectionStore
     /// With <paramref name="backfill"/> (a backfill slot, task 12-07-collection-completeness-coverage) the deadline is the end of the
     /// current cycle: the platform's next due App slot strictly after the slot's moment (<see cref="AppCycleRules.NextDueUtc"/>),
     /// never the instant rule that also absorbs a due slot later the same day. The backfill's tasks therefore never cover that
-    /// regular slot (twice_daily: the 21:11 evening slot; daily before 12:01: today's 12:01 slot), which still collects its pairs.
-    /// Every other slot keeps <see cref="AppCycleRules.SlotDeadlineUtc"/>.
+    /// regular slot (daily before the main round: today's main slot), which still collects its pairs.
+    /// Every other slot keeps <see cref="AppCycleRules.SlotDeadlineUtc"/>. <paramref name="times"/> are the current round times
+    /// (<see cref="MonitoringRoundSettingsStore.ReadAsync"/>, read in the caller's transaction).
     /// </summary>
-    internal static Func<string, DateTimeOffset> DeadlineFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences,
-        bool backfill = false)
+    internal static Func<string, DateTimeOffset> DeadlineFunc(MonitoringRoundTimes times, string localSlotKey, TimeZoneInfo zone,
+        IReadOnlyDictionary<string, Cadence> cadences, bool backfill = false)
         => engine =>
         {
             var (frequency, anchor) = cadences.TryGetValue(engine, out var cadence)
                 ? (cadence.Frequency, cadence.Anchor) : (AppChannelDefinition.DefaultFrequency, (DateOnly?)null);
             return backfill
-                ? AppCycleRules.NextDueUtc(frequency, anchor, AppCycleRules.SlotLocal(localSlotKey), zone)
-                : AppCycleRules.SlotDeadlineUtc(localSlotKey, frequency, anchor, zone);
+                ? AppCycleRules.NextDueUtc(times, frequency, anchor, AppCycleRules.SlotLocal(localSlotKey), zone)
+                : AppCycleRules.SlotDeadlineUtc(times, localSlotKey, frequency, anchor, zone);
         };
 
     /// <summary>
@@ -274,9 +275,10 @@ public sealed partial class AppCollectionStore
     /// platform's deadline in this slot (<see cref="DeadlineFunc"/>) when its target is not weekly; null (unbounded, the rule
     /// before 11-30-monitoring-unified-frequency) for a weekly target or a platform without an enabled target.
     /// </summary>
-    internal static Func<string, CoverWindow?> CoverBoundFunc(string localSlotKey, TimeZoneInfo zone, IReadOnlyDictionary<string, Cadence> cadences)
+    internal static Func<string, CoverWindow?> CoverBoundFunc(MonitoringRoundTimes times, string localSlotKey, TimeZoneInfo zone,
+        IReadOnlyDictionary<string, Cadence> cadences)
         => engine => cadences.TryGetValue(engine, out var cadence) && cadence.Frequency != MonitoringFrequency.Weekly
-            ? CoverWindow.For(cadence.Frequency, AppCycleRules.SlotDeadlineUtc(localSlotKey, cadence.Frequency, cadence.Anchor, zone), zone)
+            ? CoverWindow.For(times, cadence.Frequency, AppCycleRules.SlotDeadlineUtc(times, localSlotKey, cadence.Frequency, cadence.Anchor, zone), zone)
             : null;
 }
 
@@ -289,6 +291,6 @@ public sealed partial class AppCollectionStore
 internal sealed record CoverWindow(DateTimeOffset DeadlineBound, DateTimeOffset CreatedFrom)
 {
     /// <summary>The window of a platform with <paramref name="frequency"/> whose slot deadline is <paramref name="deadlineBound"/>.</summary>
-    internal static CoverWindow For(MonitoringFrequency frequency, DateTimeOffset deadlineBound, TimeZoneInfo zone)
-        => new(deadlineBound, AppCycleRules.CoverCreatedFromUtc(frequency, deadlineBound, zone));
+    internal static CoverWindow For(MonitoringRoundTimes times, MonitoringFrequency frequency, DateTimeOffset deadlineBound, TimeZoneInfo zone)
+        => new(deadlineBound, AppCycleRules.CoverCreatedFromUtc(times, frequency, deadlineBound, zone));
 }

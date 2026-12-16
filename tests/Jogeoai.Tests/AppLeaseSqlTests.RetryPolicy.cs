@@ -28,7 +28,7 @@ public sealed partial class AppLeaseSqlTests
             ("@kind", kind), ("@id", binding.ToString()));
 
     [AppChannelMySqlFact]
-    public Task WithTheRetryPolicyANotSentTaskComesBackToTheSameDeviceAtMostTwiceAndNotWithinAMinute() => PoolAsync(async (pool, seedTenant) =>
+    public Task WithTheRetryPolicyANotSentTaskComesBackToTheSameDeviceOnlyAfterFiveMinutesWithNoCap() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var (node, _) = await pool.NodeAsync("mac");
@@ -42,21 +42,25 @@ public sealed partial class AppLeaseSqlTests
         var first = (await Lease(a)).Task!;
         Assert.Equal(cycle.Prompts[0], first.PromptId);
         Assert.Equal(CollectorTaskDisposition.Requeued, (await NotSent(a, first)).TaskDisposition);
-        // Within 60 seconds A does not get it back: it takes the next prompt, and then nothing.
+        // Within five minutes A does not get it back (the 60-second policy gap is inside it): it takes the next prompt, and then nothing.
         var second = (await Lease(a)).Task!;
         Assert.Equal(cycle.Prompts[1], second.PromptId);
         await pool.FinishAsync(second.Id);
         AssertEmpty(await Lease(a), AppLeaseEmptyReason.NoTask, 60, 60);
-        // After the gap, the second (and last) try on A.
-        await AgeNotSentAsync(pool, first.Id);
-        var again = (await Lease(a)).Task!;
-        Assert.Equal((first.Id, 2), (again.Id, again.LeaseVersion));
-        Assert.Equal(CollectorTaskDisposition.Requeued, (await NotSent(a, again)).TaskDisposition);
         await AgeNotSentAsync(pool, first.Id);
         AssertEmpty(await Lease(a), AppLeaseEmptyReason.NoTask, 60, 60);
-        // Another device takes it; the check keeps its one reservation.
+        // After five minutes A tries again, and again: the old cap of two is gone.
+        for (var version = 2; version <= 3; version++)
+        {
+            await pool.AgeTaskAttemptsAsync(first.Id);
+            var again = (await Lease(a)).Task!;
+            Assert.Equal((first.Id, version), (again.Id, again.LeaseVersion));
+            Assert.Equal(CollectorTaskDisposition.Requeued, (await NotSent(a, again)).TaskDisposition);
+        }
+        AssertEmpty(await Lease(a), AppLeaseEmptyReason.NoTask, 60, 60);
+        // Another device takes it at once; the check keeps its one reservation.
         var other = (await Lease(b)).Task!;
-        Assert.Equal((first.Id, 3), (other.Id, other.LeaseVersion));
+        Assert.Equal((first.Id, 4), (other.Id, other.LeaseVersion));
         Assert.Equal("held|10.000|0|0", await AppCreditSqlTests.ItemAsync(pool, first.CheckId));
     });
 
@@ -187,7 +191,7 @@ public sealed partial class AppLeaseSqlTests
     });
 
     // Switch off (079 applied): the rules before this task. Contract changes never pause or stop a binding, a task is never parked,
-    // and a not_sent task comes back to the same device at once, up to three times.
+    // and a not_sent task comes back to the same device five minutes later, with no cap.
     [AppChannelMySqlFact]
     public Task WithoutTheRetryPolicyContractChangesNeitherPauseTheBindingNorParkTheTask() => PoolAsync(async (pool, seedTenant) =>
     {
@@ -197,8 +201,9 @@ public sealed partial class AppLeaseSqlTests
         var a = await pool.BindAsync(node, "AVD_A", "doubao");
         var store = PolicyStore(pool, rig.Tenant, retryPolicy: false);
         Guid? taskId = null;
-        for (var version = 1; version <= AppPoolRules.MaxNotSentAttemptsPerDevice; version++)
+        for (var version = 1; version <= 3; version++)
         {
+            if (taskId is { } aged) await pool.AgeTaskAttemptsAsync(aged);
             var task = (await store.LeaseAsync(new AppLeaseCommand(node, a, 120))).Task!;
             taskId ??= task.Id;
             Assert.Equal((taskId.Value, version), (task.Id, task.LeaseVersion));

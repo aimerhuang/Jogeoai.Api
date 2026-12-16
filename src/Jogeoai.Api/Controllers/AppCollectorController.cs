@@ -140,6 +140,71 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
         }, cancellationToken);
 
     /// <summary>
+    /// 上传一条已被接受结果的长截图存证（迁移 086）。请求体是图片原始字节（PNG、JPEG 或 WebP，以文件头为准，Content-Type 不作判断），
+    /// 请求头 X-Content-Sha256 是文件的 SHA-256。先提交 results 并被接受，再上传；上传失败或不上传都不影响结果入库、积分与统计。
+    /// 同一文件重复上传返回 duplicate；已保存后上传不同文件返回 409 APP_SCREENSHOT_HASH_MISMATCH，原文件不变。
+    /// 错误码：参数不合法 400 APP_SCREENSHOT_INVALID；请求体哈希与 X-Content-Sha256 不一致 400 APP_SCREENSHOT_CORRUPTED（传输损坏，可重传）；
+    /// 超过 20 MiB 413 APP_SCREENSHOT_TOO_LARGE；不是 PNG / JPEG / WebP 415 APP_SCREENSHOT_UNSUPPORTED_TYPE；
+    /// 读不到尺寸或宽 &gt; 4096、高 &gt; 30000 400 APP_SCREENSHOT_DIMENSIONS_EXCEEDED（WebP 单边最多 16383 px，更高的长图用 JPEG 或 PNG）；
+    /// 迁移 086 未执行 503 APP_SCREENSHOT_SCHEMA_NOT_MIGRATED；任务不存在 404 TASK_NOT_FOUND；
+    /// 没有本节点在该租约版本上被接受的结果（含 stale、未提交、别的节点的结果）404 APP_SCREENSHOT_RESULT_NOT_FOUND；
+    /// 结果被接受超过上传窗口（默认 168 小时）410 APP_SCREENSHOT_UPLOAD_WINDOW_CLOSED；结果没有声明 screenshotSha256 409 APP_SCREENSHOT_NOT_DECLARED；
+    /// 文件哈希与声明值不同 409 APP_SCREENSHOT_HASH_MISMATCH；对象存储写入失败或同一结果的另一次上传正在写入 503 APP_SCREENSHOT_STORAGE_UNAVAILABLE（可重试）。
+    /// </summary>
+    /// <param name="taskId">采集任务标识（UUID）。</param>
+    /// <param name="leaseVersion">被接受的那次结果提交所持有的租约版本（正整数）。</param>
+    /// <param name="contentSha256">请求头 X-Content-Sha256：文件的 SHA-256，64 位十六进制，必须与结果声明的 screenshotSha256 相同。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    [HttpPut("results/{taskId}/screenshot"), RequestSizeLimit(CollectorRequestLimits.AppScreenshot), ProducesResponseType<AppScreenshotUploadResult>(200)]
+    public Task<ActionResult<AppScreenshotUploadResult>> UploadScreenshot(string? taskId, [FromQuery] string? leaseVersion,
+        [FromHeader(Name = ScreenshotHashHeader)] string? contentSha256, CancellationToken cancellationToken)
+        => Run(null, async nodeId =>
+        {
+            static CollectorStoreException Invalid(string message) => new(AppScreenshotRules.InvalidCode, message, 400);
+            if (!Guid.TryParse(taskId, out var task) || task == Guid.Empty) throw Invalid("taskId 必须是 UUID。");
+            if (!int.TryParse(leaseVersion, NumberStyles.None, CultureInfo.InvariantCulture, out var version) || version < 1)
+                throw Invalid("leaseVersion 必须是正整数。");
+            var declared = AppScreenshotRules.NormalizeSha256(contentSha256?.Trim())
+                ?? throw Invalid($"请求头 {ScreenshotHashHeader} 必须是 64 位十六进制的 SHA-256。");
+            var content = await ReadScreenshotAsync(cancellationToken);
+            var actual = Convert.ToHexString(SHA256.HashData(content)).ToLowerInvariant();
+            if (!string.Equals(actual, declared, StringComparison.Ordinal))
+                throw new CollectorStoreException(AppScreenshotRules.CorruptedCode, $"请求体的 SHA-256 与 {ScreenshotHashHeader} 不一致，请重新上传。", 400);
+            var (contentType, width, height) = AppScreenshotRules.RequireImage(ContentImageSniffer.Detect(content));
+            // Resolved here, after authentication and every check on the request: nothing before needs the object store.
+            var storage = HttpContext.RequestServices.GetRequiredService<IObjectStorage>();
+            return await store.StoreScreenshotAsync(new AppScreenshotUploadCommand(nodeId, task, version, actual, contentType, width, height, content),
+                storage, cancellationToken);
+        }, cancellationToken);
+
+    /// <summary>长截图上传携带文件 SHA-256 的请求头。</summary>
+    public const string ScreenshotHashHeader = "X-Content-Sha256";
+
+    // Reads at most AppScreenshotRules.MaxBytes; the server's own limit (CollectorRequestLimits.AppScreenshot) is a little higher.
+    private async Task<byte[]> ReadScreenshotAsync(CancellationToken cancellationToken)
+    {
+        static CollectorStoreException TooLarge() => new(AppScreenshotRules.TooLargeCode, "长截图不能超过 20 MiB。", 413);
+        if (Request.ContentLength > AppScreenshotRules.MaxBytes) throw TooLarge();
+        var initial = (int)Math.Min(Request.ContentLength ?? 1024 * 1024, AppScreenshotRules.MaxBytes);
+        using var buffer = new MemoryStream(Math.Max(initial, 0));
+        var chunk = new byte[81920];
+        try
+        {
+            int read;
+            while ((read = await Request.Body.ReadAsync(chunk, cancellationToken)) > 0)
+            {
+                if (buffer.Length + read > AppScreenshotRules.MaxBytes) throw TooLarge();
+                buffer.Write(chunk, 0, read);
+            }
+        }
+        catch (BadHttpRequestException exception) when (exception.StatusCode == StatusCodes.Status413PayloadTooLarge)
+        {
+            throw TooLarge();
+        }
+        return buffer.ToArray();
+    }
+
+    /// <summary>
     /// 终端轻心跳（候选等待模式，能力 terminal-heartbeat-v1）：刷新终端与其已批准绑定的最近出现时间（不改健康状态与停止原因），
     /// 返回当前运行参数；resync 为 true 时终端须立即重新做一次绑定上报（从未上报、运行标识不同或清单摘要不同）。
     /// AppChannel:CandidateWait:Enabled 为 false 时返回 404 APP_CANDIDATE_WAIT_DISABLED。

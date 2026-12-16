@@ -28,7 +28,9 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
     [
         (CollectorPrefix + "activate", "post"), (CollectorPrefix + "bindings/report", "post"), (CollectorPrefix + "leases", "post"), (CollectorPrefix + "heartbeats", "post"),
         (CollectorPrefix + "sent", "post"), (CollectorPrefix + "failures", "post"), (CollectorPrefix + "results", "post"),
-        (CollectorPrefix + "terminal/heartbeat", "post"), (CollectorPrefix + "tasks/wait", "post")
+        (CollectorPrefix + "terminal/heartbeat", "post"), (CollectorPrefix + "tasks/wait", "post"),
+        // 长截图存证（迁移 086）：上传与租户侧读取。
+        (CollectorPrefix + "results/{taskId}/screenshot", "put"), ("/api/v1/sites/{siteId}/monitoring/records/{checkId}/screenshot", "get")
     ];
 
     private static readonly (string Path, string Method)[] AdminOperations =
@@ -122,7 +124,7 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         Property("MonitoringTargetsEstimateView", "channels");   // POST /sites/{siteId}/targets/estimate
         Property("TeamMonitoringBrandEstimate", "channels");     // POST /team/monitoring-config/estimate（每个品牌行）
         foreach (var property in new[] { "captureMode", "channel", "errorCode" }) Property("MonitoringRecordView", property);
-        foreach (var property in new[] { "captureMode", "channel", "app", "sourcesWithoutUrl" }) Property("MonitoringAnswerDetailView", property);
+        foreach (var property in new[] { "captureMode", "channel", "app", "sourcesWithoutUrl", "screenshot" }) Property("MonitoringAnswerDetailView", property);
         Property("CreditUsageItem", "channel");                  // GET /credits/usage
 
         // 两个预估接口都返回带 channels 的类型。
@@ -143,6 +145,12 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
 
         // 渠道枚举的取值。
         Assert.Equal(["api", "app", "web"], EnumValues(schemas, "CollectionChannel"));
+        // 长截图存证（迁移 086）的状态与上传结果。
+        foreach (var documentSchemas in new[] { nativeSchemas, schemas })
+        {
+            Assert.Equal(["none", "pending", "stored"], EnumValues(documentSchemas, "AppScreenshotStatus"));
+            Assert.Equal(["stored", "duplicate"], EnumValues(documentSchemas, "AppScreenshotUploadDisposition"));
+        }
 
         foreach (var item in missing) output.WriteLine("Missing Chinese documentation: " + item);
         Assert.Empty(missing);

@@ -309,13 +309,10 @@ public sealed partial class AppCollectorPoolStore
 
     // design 6.4, one row at a time. A task is a candidate when its check already holds a reservation (a requeued task needs
     // no new credit) or its tenant can pay for one check; tenants that lost their credits during this call are passed over.
-    // A device gets a task back only after attempts that certainly did not send. An attempt row of this node and device
-    // excludes the task when the question was sent or may have been (sent_at, send_state 'sent' or 'unknown'), or when the
-    // attempt was never resolved (send_state NULL: still leased, or its lease ran out with no report), so a device that went
-    // silent cannot get the same task back. 'not_sent' failures say nothing about the question on this device and do not
-    // exclude it, up to AppPoolRules.MaxNotSentAttemptsPerDevice of them, which keeps a device that keeps failing before
-    // the send from spinning on one task (AppChannel:RetryPolicy, from 079: at most NotSentPerDevice of them, NotSentGapSeconds
-    // apart; see AppDispatchSql.DeviceMayTake). From 075 a task with a required answer mode is a candidate only for a binding that
+    // A device gets the same task back AppPoolRules.SameTaskRetrySeconds (5 minutes) after its last attempt on it could have
+    // sent the question (sent_at; failed_at for 'unknown' and 'not_sent'; lease_until for an unresolved attempt), however
+    // many times it tried before, so a task never stays queued just because every usable device has tried it (2026-12-15).
+    // AppChannel:RetryPolicy (from 079) may add a NotSentGapSeconds gap after a 'not_sent' failure; see AppDispatchSql.DeviceMayTake. From 075 a task with a required answer mode is a candidate only for a binding that
     // declared the mode switch on a platform whose switch is on (ModeGate), and its credit threshold is its own price.
     private static async Task<Candidate?> NextCandidateAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId, string platformCode, AppTenantScope tenants,
         List<Guid> broke, List<Guid> closed, ModeGate? mode, AppRetryPolicy policy, CancellationToken ct)

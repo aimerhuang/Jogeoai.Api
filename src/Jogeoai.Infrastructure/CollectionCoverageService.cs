@@ -61,7 +61,6 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
     }
 
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
-    private static readonly TimeOnly MainTime = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.MainLocalTime);
     private static readonly CollectionCoverageCounts NoCounts = new(0, 0, 0, 0, 0, 0);
 
     /// <inheritdoc />
@@ -100,7 +99,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
 
     /// <summary>
     /// The API channel's coverage of today together with what the backfill needs: the classified pairs and the enabled targets
-    /// they refer to. <see cref="Started"/>: today's collection has begun (today's 12:01 main slot row exists or today has an
+    /// they refer to. <see cref="Started"/>: today's collection has begun (today's main slot row exists or today has an
     /// initial run).
     /// </summary>
     internal sealed record ApiCoverage(CollectionCoverageApiView View, CollectionCoverageClassification Classification,
@@ -111,9 +110,10 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
     /// 普通读取、不加锁，所以也能在立即采集的品牌命名锁内调用（补采）。
     /// <list type="bullet">
     /// <item>当天 = 主计划时区的本地今天；没有主计划时按品牌时区，只返回「监控未开始」。</item>
-    /// <item>应采 = 启用提问 × 当天按频率到期、未被 057/060 排除、监控启用时刻不晚于当天 12:01 的启用 API 目标，套用提问平台范围
-    /// （与主时隙同一个 <c>AutomaticMonitoringSelection.Select</c>，名义时刻为当天 12:01）。</item>
-    /// <item>已生成 = 当天（本地日的 UTC 区间）建立、发起人为首轮、立即采集、主计划或凌晨计划的运行的检测，与同日去重同一组来源。</item>
+    /// <item>应采 = 启用提问 × 当天按频率到期、未被 057/060 排除、监控启用时刻不晚于当天主轮时刻的启用 API 目标，套用提问平台范围
+    /// （与主时隙同一个 <c>AutomaticMonitoringSelection.Select</c>，名义时刻为当天主计划行的时刻，即主轮时刻）。</item>
+    /// <item>当天主时隙 = 主计划当天日期的常规时隙（13 位键），不论它按哪个轮次时刻生成：轮次时刻修改当天已按旧时刻执行的仍算已生成。</item>
+    /// <item>已生成 = 当天（本地日的 UTC 区间）建立、发起人为首轮、立即采集、主计划或（已停用的）凌晨计划的运行的检测，与同日去重同一组来源。</item>
     /// </list>
     /// </summary>
     internal static async Task<ApiCoverage?> ApiAsync(MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId,
@@ -130,24 +130,24 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
             return new(new(CollectionCoverageApiState.NotStarted, today, zone.Id, new(CollectionCoverageSlotStatus.NotGenerated, null),
                 NoCounts, [], 0m), empty, [], false);
 
-        // Expected pairs: exactly what today's 12:01 slot would select under the current configuration (incl. the tenant's plan).
+        // Expected pairs: exactly what today's main slot would select under the current configuration (incl. the tenant's plan).
         var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(c, t, tenantId, ct);
         var prompts = await AutomaticMonitoringSelection.Prompts(c, t, tenantId, siteId, ct);
-        var nominal = AppCycleRules.LocalToUtc(today.ToDateTime(MainTime), zone);
+        var nominal = AppCycleRules.LocalToUtc(today.ToDateTime(plan.LocalTime), zone);
         var due = all.Where(target => !exclusion.IsExcluded(target.Value)
             && MonitoringFrequencyRules.IsDue(target.Frequency, target.Anchor, today, MonitoringSlotKind.Main)).ToArray();
         var selection = AutomaticMonitoringSelection.Select(prompts, due, plan.Selection, nominal);
         var expected = MonitoringMatrix.Expand(selection.PromptIds, selection.Targets, selection.PromptTargets)
             .Select(pair => new PromptTargetPair(pair.PromptId, pair.TargetKey)).ToArray();
 
-        // Today's main slot and initial run decide whether today's collection has started.
-        var slotKey = CollectionScheduleCalendar.LocalSlotKey(today, MainTime);
-        var (slotStatus, slotCode) = await MainSlotAsync(c, t, plan.Id, slotKey, ct);
+        // Today's main slot (by date, whatever round time made it) and initial run decide whether today's collection has started.
+        var (slotStatus, slotCode) = await MainSlotAsync(c, t, plan.Id, CollectionScheduleCalendar.LocalSlotKey(today, plan.LocalTime), ct);
         var (start, end) = (AutomaticMonitoringSelection.LocalDayStartUtc(today, zone), AutomaticMonitoringSelection.LocalDayStartUtc(today.AddDays(1), zone));
         var initial = PromptMonitoringIdentity.InitialRequestedBy(siteId);
         var started = slotStatus != CollectionCoverageSlotStatus.NotGenerated || await HasRunAsync(c, t, tenantId, siteId, initial, start, end, ct);
 
         List<string> requestedBy = [initial, PromptMonitoringIdentity.InstantRequestedBy(siteId), $"schedule:{plan.Id:N}"];
+        // The retired night plan stays a read-only source: a night run made on the release day still collects its pairs.
         if (await PlanAsync(c, t, tenantId, siteId, PromptMonitoringIdentity.NightScheduleName, ct) is { } night) requestedBy.Add($"schedule:{night.Id:N}");
         var checks = await ChecksAsync(c, t, tenantId, siteId, requestedBy, start, end, ct);
         var reason = CollectionCoverageRules.ApiNotGeneratedReason(slotStatus, slotCode);
@@ -168,29 +168,32 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
         return new(view, classification, selection.Targets, started);
     }
 
-    private sealed record Plan(Guid Id, bool Enabled, string TimeZone, CollectionScheduleSelection Selection);
+    private sealed record Plan(Guid Id, bool Enabled, string TimeZone, CollectionScheduleSelection Selection, TimeOnly LocalTime);
 
     private static async Task<Plan?> PlanAsync(MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId, string name, CancellationToken ct)
     {
         await using var query = Scoped(c, t, """
-            SELECT BIN_TO_UUID(id), enabled, time_zone, selection_snapshot FROM collection_schedules
+            SELECT BIN_TO_UUID(id), enabled, time_zone, selection_snapshot, TIME_FORMAT(local_time, '%H:%i') FROM collection_schedules
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name ORDER BY created_at, id LIMIT 1;
             """, tenantId, siteId);
         query.Parameters.AddWithValue("@name", name);
         await using var reader = await query.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return null;
         return new(Guid.Parse(reader.GetString(0)), reader.GetBoolean(1), reader.GetString(2),
-            JsonSerializer.Deserialize<CollectionScheduleSelection>(reader.GetString(3), Json) ?? new([], [], 1));
+            JsonSerializer.Deserialize<CollectionScheduleSelection>(reader.GetString(3), Json) ?? new([], [], 1),
+            CollectionScheduleCalendar.ParseLocalTime(reader.GetString(4)));
     }
 
     private static async Task<(CollectionCoverageSlotStatus Status, string? Code)> MainSlotAsync(MySqlConnection c, MySqlTransaction? t,
         Guid planId, string slotKey, CancellationToken ct)
     {
         await using var query = new MySqlCommand("""
-            SELECT status, skip_code FROM schedule_slots WHERE schedule_id = UUID_TO_BIN(@plan) AND local_slot_key = @key;
+            SELECT status, skip_code FROM schedule_slots
+            WHERE schedule_id = UUID_TO_BIN(@plan) AND local_slot_key LIKE @prefix AND CHAR_LENGTH(local_slot_key) = 13
+            ORDER BY created_at DESC, id DESC LIMIT 1;
             """, c, t);
         query.Parameters.AddWithValue("@plan", planId.ToString());
-        query.Parameters.AddWithValue("@key", slotKey);
+        query.Parameters.AddWithValue("@prefix", CollectionScheduleStore.RegularKeyPrefix(slotKey));
         await using var reader = await query.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return (CollectionCoverageSlotStatus.NotGenerated, null);
         var status = reader.GetString(0) switch
@@ -260,7 +263,6 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
             .OrderBy(target => Position(target.Value.Engine)).ToArray();
         if (targets.Length == 0) return null;
         var plan = await PlanAsync(c, t, tenantId, siteId, PromptMonitoringIdentity.AppScheduleName, ct);
-        var evening = plan is null ? null : await PlanAsync(c, t, tenantId, siteId, PromptMonitoringIdentity.AppEveningScheduleName, ct);
         var zone = Zone(plan?.TimeZone ?? await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(c, t, tenantId, siteId, ct) ?? brandZone);
 
         // Expected pairs, as the App planning would produce them for the current configuration.
@@ -293,13 +295,14 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
         var nowLocal = TimeZoneInfo.ConvertTime(nowUtc, zone).DateTime;
         var instantKey = AppCycleRules.InstantSlotKey(nowLocal);
         var cadences = await AppCollectionStore.CadencesAsync(c, t, tenantId, siteId, ct);
-        var coverBound = AppCollectionStore.CoverBoundFunc(instantKey, zone, cadences);
+        // The same round times as the planning and the Worker (read in this snapshot, not the process cache).
+        var times = await MonitoringRoundSettingsStore.ReadAsync(c, t, ct);
+        var coverBound = AppCollectionStore.CoverBoundFunc(times, instantKey, zone, cadences);
         // The current cycle ends where a backfill queued now would end (the planning and the Worker use the same function).
-        var cycleEnd = AppCollectionStore.DeadlineFunc(instantKey, zone, cadences, backfill: true);
+        var cycleEnd = AppCollectionStore.DeadlineFunc(times, instantKey, zone, cadences, backfill: true);
         var tasks = (await AppCollectionStore.CycleTasksAsync(c, t, tenantId, siteId, AppCycleRules.NominalUtc(instantKey, zone), ct, coverBound))
             .GroupBy(task => task.Platform, StringComparer.Ordinal).ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
         var appSkip = plan is null ? null : await LatestSlotAsync(c, t, plan.Id, ct);
-        var eveningSkip = evening is null ? null : await LatestSlotAsync(c, t, evening.Id, ct);
 
         var platforms = new List<CollectionCoverageAppPlatformView>(targets.Length);
         var missingTotal = 0;
@@ -311,7 +314,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
             var engine = target.Value.Engine;
             var cycleTasks = tasks.GetValueOrDefault(engine, []);
             // Without an App plan (monitoring never started) there is no cycle yet, whatever the anchor says.
-            var cycleStart = plan is null ? null : AppCycleCalendar.CurrentCycleStart(target.Frequency, target.Anchor, nowUtc, zone);
+            var cycleStart = plan is null ? null : AppCycleCalendar.CurrentCycleStart(times, target.Frequency, target.Anchor, nowUtc, zone);
             DateTimeOffset? startsAt = null, endsAt = null;
             if (cycleStart is { } local)
             {
@@ -324,10 +327,9 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
                 (startsAt, endsAt) = (cycleTasks.Min(task => task.CreatedAt), cycleTasks.Max(task => task.DeadlineAt));
             var started = startsAt is not null;
 
-            // The latest App slot of the platform's plans: the App plan, and the App evening plan for a twice_daily target.
-            var latest = target.Frequency == MonitoringFrequency.TwiceDaily && eveningSkip is { } e && (appSkip is null || e.CreatedAt > appSkip.Value.CreatedAt)
-                ? eveningSkip : appSkip;
-            var reason = CollectionCoverageRules.AppNotGeneratedReason(latest?.SkipCode);
+            // The latest App slot of the App plan (the only App plan since the App evening plan was retired; the tasks of an evening slot
+            // made on the release day are still counted through the cycle tasks above).
+            var reason = CollectionCoverageRules.AppNotGeneratedReason(appSkip?.SkipCode);
             var classification = CollectionCoverageRules.Classify(
                 expected.GetValueOrDefault(engine, []).Select(prompt => new PromptTargetPair(prompt, engine)),
                 cycleTasks.Select(task => new CollectionCoverageCheck(new(task.PromptId, engine), task.CheckStatus, task.ErrorCode, task.CreatedAt)),
@@ -339,7 +341,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
                 .OrderBy(group => group.Key, StringComparer.Ordinal).Select(group => new AppReasonCount(group.Key, group.Count())).ToArray();
             var lastNotCollected = cycleStart is { } current
                 ? await NotCollectedAsync(c, t, tenantId, siteId, engine,
-                    AppCycleRules.LocalToUtc(AppCycleRules.PreviousPatternLocal(target.Frequency, current), zone), AppCycleRules.LocalToUtc(current, zone), ct)
+                    AppCycleRules.LocalToUtc(AppCycleRules.PreviousPatternLocal(times, target.Frequency, current), zone), AppCycleRules.LocalToUtc(current, zone), ct)
                 : 0;
             platforms.Add(new(engine, startsAt, endsAt, classification.Counts, excludedPrompts, lastNotCollected, missing));
         }

@@ -270,6 +270,11 @@ public sealed partial class AnalyticsQueryStore
                 detail = detail with { App = app with { SourcesWithoutUrlTruncated = recovered.UnlinkedSources.Count < app.CitationsTotal - app.CitationsWithUrl },
                     SourcesWithoutUrl = recovered.UnlinkedSources };
         }
+        // App 长截图存证（086）：状态由 app.screenshotSha256 与存证行推导；未迁移或不是 App 回答时为空。
+        detail = detail with
+        {
+            Screenshot = await DetailScreenshotAsync(tenantId, siteId, checkId, detail.Provider, detail.App, cancellationToken)
+        };
         // 情感判定与列表使用同一状态归并；038 未执行时为空，详情其余内容不受影响。
         return detail with
         {

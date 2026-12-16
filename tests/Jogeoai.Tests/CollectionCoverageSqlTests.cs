@@ -10,7 +10,7 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// 隔离库（已执行 001–065、库名 jogeoai_answer_mode_*）上的 API 渠道采集完成度复核与一键补采
 /// （task 12-07-collection-completeness-coverage 步骤 2 与 4）：缺失清单恰好是失败与未生成的组合并带原因码；当天主时隙未生成时全部为
-/// 未到采集时间；非到期日的 every_other_day 目标不算应采；手动运行不计入；补采只为缺失组合建检测、同键重放返回同一运行、新键没有缺失；
+/// 未到采集时间；非到期日的 every_three_days 目标不算应采；手动运行不计入；补采只为缺失组合建检测、同键重放返回同一运行、新键没有缺失；
 /// 主时隙未生成没有可补、未处理的时隙为定时采集进行中；余额不足、Provider 未配置、暂停与未开始的原因码。
 /// 每个用例使用新的租户与品牌，结束时停用计划、搁置时隙与 Provider 任务；与立即采集同一个串行集合。
 /// 未配置 JOGEOAI_ANSWER_MODE_TEST_CONNECTION 时跳过，绝不使用业务库 jogeoai。
@@ -81,8 +81,8 @@ public sealed class CollectionCoverageSqlTests
             // The brand has no App target and the tenant is not open: no App part.
             Assert.Null((await coverage.GetAsync(tenant, site, At(Day, 3), default)).App);
 
-            // every_other_day Gemini anchored the day before: not due that day, so not expected at all.
-            await ExecAsync(cs, "UPDATE site_targets SET frequency='every_other_day', frequency_anchor='2001-02-04' WHERE site_id=UUID_TO_BIN(@site) AND engine='gemini';",
+            // every_three_days Gemini anchored two days before: not due that day (due again the next day), so not expected at all.
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='every_three_days', frequency_anchor='2001-02-03' WHERE site_id=UUID_TO_BIN(@site) AND engine='gemini';",
                 ("@site", site.ToString()));
             var offDay = (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!;
             Assert.Equal(new CollectionCoverageCounts(3, 1, 1, 1, 0, 0), offDay.Counts);
@@ -260,7 +260,8 @@ public sealed class CollectionCoverageSqlTests
         finally { await ParkAsync(cs, site); }
     }
 
-    // A materialized 00:05 night slot that the Worker has not processed yet blocks the backfill like a pending main slot.
+    // A materialized 00:05 night slot that the Worker has not processed yet blocks the backfill like a pending main slot (the night plan
+    // is retired, but stays a read-only source of this check: the old Worker may have left such a slot on the release day).
     [AnswerModeMySqlFact]
     public async Task APendingNightSlotIsAScheduledCollectionInProgress()
     {
@@ -358,7 +359,7 @@ public sealed class CollectionCoverageSqlTests
     internal static Task<CollectionScheduleView> CreatePlanAsync(MySqlDatabase database, Guid tenant, Guid site, Guid[] prompts,
         params CloroVisibilityTarget[] targets)
         => new CollectionScheduleStore(database).CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
-            "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone, new CollectionScheduleSelection([.. prompts], targets), Enabled: true));
+            "daily", null, "12:01", Zone, new CollectionScheduleSelection([.. prompts], targets), Enabled: true));
 
     internal static async Task<PendingCollectionSlot> InsertSlotAsync(string cs, Guid tenant, CollectionScheduleView plan, string key,
         CollectionScheduleSelection selection, string status = "pending", string? code = null)

@@ -10,12 +10,6 @@ public static class AppCycleRules
     /// <summary>1次/周 App 目标一个周期的天数：周期在到期时隙开始，截止时点是 7 天后同一时刻（即下一个到期时隙）。</summary>
     public const int CycleDays = 7;
 
-    /// <summary>App 计划时隙的本地时刻（12:01，与每日监控主计划同时）。</summary>
-    public static TimeOnly MorningSlotTime { get; } = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppLocalTime);
-
-    /// <summary>App 晚间计划时隙的本地时刻（21:11，只有 2次/天 的目标在这个时隙到期）。</summary>
-    public static TimeOnly EveningSlotTime { get; } = CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppEveningLocalTime);
-
     /// <summary>App Run 状态：还有待采集或采集中的检测。</summary>
     public const string StatusRunning = "running";
 
@@ -69,47 +63,32 @@ public static class AppCycleRules
     public static string InstantSlotKey(DateTime local) => local.ToString("yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture);
 
     /// <summary>
-    /// 是否为 App 即时时隙：键为 <c>yyyyMMddTHHmmss</c>（<see cref="InstantSlotKey"/>），或为时刻部分不是 App 计划固定时刻
-    /// （<see cref="PromptMonitoringIdentity.AppLocalTime"/> 12:01 与 <see cref="PromptMonitoringIdentity.AppEveningLocalTime"/> 21:11，
-    /// 以及迁移 080 之前的 09:11）的
-    /// <c>yyyyMMddTHHmm</c>。即时时隙在新启用 App 目标或新增提问后立即插入，只展开当前周期尚未覆盖的「提问 × 平台」。
-    /// 只对 App 渠道计划的时隙有意义；键格式不对时返回 false。
+    /// 是否为 App 即时时隙：键为 <c>yyyyMMddTHHmmss</c>（15 位，<see cref="InstantSlotKey"/>）。即时时隙与补采时隙的键都由
+    /// <see cref="InstantSlotKey"/> 生成；常规时隙的键都由计划时刻生成（<c>yyyyMMddTHHmm</c>，13 位），不论当时的轮次时刻是多少，
+    /// 所以监控轮次时刻修改后，旧时刻的常规时隙仍按常规时隙处理。即时时隙在新启用 App 目标或新增提问后立即插入，只展开当前周期尚未覆盖的
+    /// 「提问 × 平台」。只对 App 渠道计划的时隙有意义；键格式不对时返回 false。
     /// </summary>
     /// <param name="localSlotKey">时隙键。</param>
     public static bool IsInstantSlotKey(string? localSlotKey)
         => localSlotKey is { Length: 15 }
-            ? DateTime.TryParseExact(localSlotKey, "yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
-            : localSlotKey is { Length: 13 }
-              && DateTime.TryParseExact(localSlotKey, "yyyyMMdd'T'HHmm", CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
-              && !IsRegularSlotSuffix(localSlotKey[9..]);
+           && DateTime.TryParseExact(localSlotKey, "yyyyMMdd'T'HHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
 
     /// <summary>
-    /// App 常规时隙键的时刻部分（<c>HHmm</c>）：1201 与 2111，另加迁移 080 之前的早间时刻 0911。0911 不再产生，只用于识别历史时隙
-    /// （以及迁移时仍待处理的时隙），使它们继续按常规时隙处理，不被当成即时时隙。
-    /// </summary>
-    public static IReadOnlyList<string> RegularSlotSuffixes { get; } =
-        [Suffix(PromptMonitoringIdentity.AppLocalTime), Suffix(PromptMonitoringIdentity.AppEveningLocalTime),
-            Suffix(PromptMonitoringIdentity.LegacyAppLocalTime)];
-
-    private static bool IsRegularSlotSuffix(string hhmm) => RegularSlotSuffixes.Contains(hhmm, StringComparer.Ordinal);
-
-    private static string Suffix(string localTime) => localTime.Replace(":", "", StringComparison.Ordinal);
-
-    /// <summary>
-    /// 某个频率下，严格晚于 <paramref name="afterLocal"/> 的第一个到期 App 时隙（当地时刻）：沿 12:01（<see cref="MonitoringSlotKind.App"/>）
-    /// 与 21:11（<see cref="MonitoringSlotKind.AppEvening"/>）时隙向后找，按 <see cref="MonitoringFrequencyRules.IsDue"/> 判定。
+    /// 某个频率下，严格晚于 <paramref name="afterLocal"/> 的第一个到期 App 时隙（当地时刻）：沿每天的每日监控时刻（<see cref="MonitoringSlotKind.App"/>）
+    /// 时隙向后找，按 <see cref="MonitoringFrequencyRules.IsDue"/> 判定。
     /// 锚点为空时按锚点 = <paramref name="afterLocal"/> 的日期计算（只出现在历史数据或期间停用的目标上）。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻（<see cref="MonitoringRoundTimes"/>）。</param>
     /// <param name="frequency">采集频率。</param>
     /// <param name="anchor">目标的周期锚点（frequency_anchor）。</param>
     /// <param name="afterLocal">计划时区的当地时刻。</param>
-    public static DateTime NextDueLocal(MonitoringFrequency frequency, DateOnly? anchor, DateTime afterLocal)
+    public static DateTime NextDueLocal(MonitoringRoundTimes times, MonitoringFrequency frequency, DateOnly? anchor, DateTime afterLocal)
     {
         var from = DateOnly.FromDateTime(afterLocal);
         var start = anchor ?? from;
         var last = (start > from ? start : from).AddDays(CycleDays + 1);
         for (var date = from; date <= last; date = date.AddDays(1))
-            foreach (var (local, kind) in SlotsOn(date))
+            foreach (var (local, kind) in SlotsOn(times, date))
                 if (local > afterLocal && MonitoringFrequencyRules.IsDue(frequency, start, date, kind)) return local;
         throw new InvalidOperationException($"频率 {frequency} 在 {afterLocal:O} 之后没有到期的 App 时隙。");
     }
@@ -117,31 +96,30 @@ public static class AppCycleRules
     /// <summary>
     /// 某个频率下不晚于 <paramref name="atOrBeforeLocal"/> 的最后一个到期 App 时隙（当地时刻）；锚点为空，或锚点之后还没有到期时隙时返回空。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="frequency">采集频率。</param>
     /// <param name="anchor">目标的周期锚点。</param>
     /// <param name="atOrBeforeLocal">计划时区的当地时刻。</param>
-    public static DateTime? PreviousDueLocal(MonitoringFrequency frequency, DateOnly? anchor, DateTime atOrBeforeLocal)
+    public static DateTime? PreviousDueLocal(MonitoringRoundTimes times, MonitoringFrequency frequency, DateOnly? anchor, DateTime atOrBeforeLocal)
     {
         if (anchor is not { } start) return null;
         var from = DateOnly.FromDateTime(atOrBeforeLocal);
         for (var date = from; date >= start && date >= from.AddDays(-(CycleDays + 1)); date = date.AddDays(-1))
-            foreach (var (local, kind) in Enumerable.Reverse(SlotsOn(date)))
+            foreach (var (local, kind) in Enumerable.Reverse(SlotsOn(times, date)))
                 if (local <= atOrBeforeLocal && MonitoringFrequencyRules.IsDue(frequency, start, date, kind)) return local;
         return null;
     }
 
     /// <summary>
-    /// 一个到期时隙按频率的节奏往前推一个周期的时隙（当地时刻），不看锚点：2次/天 为前一个 12:01 / 21:11，
-    /// 其他频率为 1 / 2 / 3 / 7 天前的同一时刻。用于由截止时点反推它所结束的周期从哪里开始。
+    /// 一个到期时隙按频率的节奏往前推一个周期的时隙（当地时刻），不看锚点：1 / 3 / 7 天前的同一时刻。
+    /// 用于由截止时点反推它所结束的周期从哪里开始。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="frequency">采集频率。</param>
     /// <param name="dueLocal">到期时隙的当地时刻。</param>
-    public static DateTime PreviousPatternLocal(MonitoringFrequency frequency, DateTime dueLocal) => frequency switch
+    public static DateTime PreviousPatternLocal(MonitoringRoundTimes times, MonitoringFrequency frequency, DateTime dueLocal) => frequency switch
     {
-        MonitoringFrequency.TwiceDaily => SlotsOn(DateOnly.FromDateTime(dueLocal)).Concat(SlotsOn(DateOnly.FromDateTime(dueLocal).AddDays(-1)))
-            .Select(slot => slot.Local).Where(local => local < dueLocal).Max(),
         MonitoringFrequency.Daily => dueLocal.AddDays(-1),
-        MonitoringFrequency.EveryOtherDay => dueLocal.AddDays(-2),
         MonitoringFrequency.EveryThreeDays => dueLocal.AddDays(-3),
         MonitoringFrequency.Weekly => dueLocal.AddDays(-CycleDays),
         _ => throw new ArgumentOutOfRangeException(nameof(frequency), frequency, null),
@@ -152,74 +130,80 @@ public static class AppCycleRules
     /// 属于本周期的任务都不早于它：常规时隙的任务创建于上限前一个周期，即时时隙的截止最多比它的下一个到期时隙再晚一个周期。
     /// 频率变化时，旧周期留下的任务即使截止时点恰好等于本周期上限，也早于这个下限，不再被算作覆盖。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="frequency">该平台目标的采集频率。</param>
     /// <param name="deadlineBoundUtc">本时隙给该平台的截止时点（覆盖上限）。</param>
     /// <param name="zone">计划的时区。</param>
-    public static DateTimeOffset CoverCreatedFromUtc(MonitoringFrequency frequency, DateTimeOffset deadlineBoundUtc, TimeZoneInfo zone)
+    public static DateTimeOffset CoverCreatedFromUtc(MonitoringRoundTimes times, MonitoringFrequency frequency, DateTimeOffset deadlineBoundUtc, TimeZoneInfo zone)
     {
         var boundLocal = TimeZoneInfo.ConvertTime(deadlineBoundUtc, zone).DateTime;
-        return ResolveUtc(PreviousPatternLocal(frequency, PreviousPatternLocal(frequency, boundLocal)), zone);
+        return ResolveUtc(PreviousPatternLocal(times, frequency, PreviousPatternLocal(times, frequency, boundLocal)), zone);
     }
 
     /// <summary>
     /// <see cref="NextDueLocal"/> 换算成 UTC：App 周期的截止时点，即该频率下一个到期的 App 时隙。1次/周 的常规时隙结果与
     /// <see cref="DeadlineUtc"/> 相同（时隙 + 7 天）。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="frequency">采集频率。</param>
     /// <param name="anchor">目标的周期锚点。</param>
     /// <param name="afterLocal">计划时区的当地时刻（时隙的当地时刻）。</param>
     /// <param name="zone">计划的时区。</param>
-    public static DateTimeOffset NextDueUtc(MonitoringFrequency frequency, DateOnly? anchor, DateTime afterLocal, TimeZoneInfo zone)
-        => ResolveUtc(NextDueLocal(frequency, anchor, afterLocal), zone);
+    public static DateTimeOffset NextDueUtc(MonitoringRoundTimes times, MonitoringFrequency frequency, DateOnly? anchor, DateTime afterLocal, TimeZoneInfo zone)
+        => ResolveUtc(NextDueLocal(times, frequency, anchor, afterLocal), zone);
 
     /// <summary>
-    /// 即时时隙里某个平台的截止时点（UTC）。先取该平台按其频率与锚点、严格晚于即时时刻的下一个到期常规时隙（12:01 / 21:11）：
+    /// 即时时隙里某个平台的截止时点（UTC）。先取该平台按其频率与锚点、严格晚于即时时刻的下一个到期常规时隙（每日监控时刻）：
     /// <list type="bullet">
     /// <item>它与即时时隙在同一个当地日期 → 截止为该常规时隙自己的截止（它之后按频率的下一个到期时隙）：这个当天的常规时隙由即时周期覆盖，
     /// 不再重复采集；</item>
     /// <item>否则 → 截止就是这个常规时隙。</item>
     /// </list>
-    /// 除 2次/天 外的频率只有 12:01 到期，结果都是「日期晚于即时时隙日期」的第一个到期时隙（与按日期计算的历史规则逐字节相同；1次/周即
-    /// 「晚于时隙日期、不早于锚点、与锚点同一星期几」的最早日期的 12:01）。2次/天：12:01 之前的即时时隙截止为当天 21:11（覆盖当天 12:01，
-    /// 21:11 照常采集）；12:01 与 21:11 之间的截止为次日 12:01（覆盖当天 21:11）；21:11 之后的截止为次日 12:01。
+    /// 每天只有一个常规时隙，所以结果都是「日期晚于即时时隙日期」的第一个到期时隙（与按日期计算的历史规则逐字节相同；1次/周即
+    /// 「晚于时隙日期、不早于锚点、与锚点同一星期几」的最早日期的每日监控时刻）。
     /// 锚点为空时按锚点 = 即时时隙的日期计算（1次/周即时隙日期 + <see cref="CycleDays"/> 天）。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="instantLocal">即时时隙的当地时刻（<see cref="SlotLocal"/>）。</param>
     /// <param name="anchor">该平台目标的周期锚点（frequency_anchor）。</param>
     /// <param name="zone">计划的时区。</param>
     /// <param name="frequency">该平台目标的采集频率；省略时为 1次/周。</param>
-    public static DateTimeOffset InstantDeadlineUtc(DateTime instantLocal, DateOnly? anchor, TimeZoneInfo zone,
+    public static DateTimeOffset InstantDeadlineUtc(MonitoringRoundTimes times, DateTime instantLocal, DateOnly? anchor, TimeZoneInfo zone,
         MonitoringFrequency frequency = MonitoringFrequency.Weekly)
-        => ResolveUtc(InstantDeadlineLocal(frequency, anchor, instantLocal), zone);
+        => ResolveUtc(InstantDeadlineLocal(times, frequency, anchor, instantLocal), zone);
 
     /// <summary><see cref="InstantDeadlineUtc"/> 的当地时刻版本：即时时隙所在周期的截止时隙（当地时刻）。</summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="frequency">该平台目标的采集频率。</param>
     /// <param name="anchor">该平台目标的周期锚点；为空时按即时时隙的日期。</param>
     /// <param name="instantLocal">即时时隙的当地时刻。</param>
-    public static DateTime InstantDeadlineLocal(MonitoringFrequency frequency, DateOnly? anchor, DateTime instantLocal)
+    public static DateTime InstantDeadlineLocal(MonitoringRoundTimes times, MonitoringFrequency frequency, DateOnly? anchor, DateTime instantLocal)
     {
         var start = anchor ?? DateOnly.FromDateTime(instantLocal);
-        var next = NextDueLocal(frequency, start, instantLocal);
-        return next.Date == instantLocal.Date ? NextDueLocal(frequency, start, next) : next;
+        var next = NextDueLocal(times, frequency, start, instantLocal);
+        return next.Date == instantLocal.Date ? NextDueLocal(times, frequency, start, next) : next;
     }
 
     /// <summary>
-    /// 一个 App 时隙里某个平台的截止时点（UTC）：即时时隙用 <see cref="InstantDeadlineUtc"/>；常规时隙（12:01 / 21:11）为该平台按其频率
-    /// 在时隙之后的下一个到期时隙（<see cref="NextDueUtc"/>）。
+    /// 一个 App 时隙里某个平台的截止时点（UTC）：即时时隙用 <see cref="InstantDeadlineUtc"/>；常规时隙为该平台按其频率
+    /// 在时隙之后的下一个到期时隙（<see cref="NextDueUtc"/>，按当前的轮次时刻）。
     /// </summary>
+    /// <param name="times">当前的监控轮次时刻。</param>
     /// <param name="localSlotKey">时隙键。</param>
     /// <param name="frequency">该平台目标的采集频率。</param>
     /// <param name="anchor">该平台目标的周期锚点。</param>
     /// <param name="zone">计划的时区。</param>
     /// <exception cref="FormatException">时隙键格式不对。</exception>
-    public static DateTimeOffset SlotDeadlineUtc(string localSlotKey, MonitoringFrequency frequency, DateOnly? anchor, TimeZoneInfo zone)
+    public static DateTimeOffset SlotDeadlineUtc(MonitoringRoundTimes times, string localSlotKey, MonitoringFrequency frequency, DateOnly? anchor,
+        TimeZoneInfo zone)
         => IsInstantSlotKey(localSlotKey)
-            ? InstantDeadlineUtc(ParseKey(localSlotKey), anchor, zone, frequency)
-            : NextDueUtc(frequency, anchor, ParseKey(localSlotKey), zone);
+            ? InstantDeadlineUtc(times, ParseKey(localSlotKey), anchor, zone, frequency)
+            : NextDueUtc(times, frequency, anchor, ParseKey(localSlotKey), zone);
 
-    // The App slots of one local date in time order: 12:01 (App plan) and 21:11 (App evening plan).
-    private static (DateTime Local, MonitoringSlotKind Kind)[] SlotsOn(DateOnly date)
-        => [(date.ToDateTime(MorningSlotTime), MonitoringSlotKind.App), (date.ToDateTime(EveningSlotTime), MonitoringSlotKind.AppEvening)];
+    // The App slots of one local date: one monitoring round a day (the App plan at the main round time). The retired App evening
+    // plan has no slot here; its slots made before it was disabled end on their own deadlines.
+    private static (DateTime Local, MonitoringSlotKind Kind)[] SlotsOn(MonitoringRoundTimes times, DateOnly date)
+        => [(date.ToDateTime(times.Main), MonitoringSlotKind.App)];
 
     private static DateTime ParseKey(string localSlotKey)
         => DateTime.ParseExact(localSlotKey, ["yyyyMMdd'T'HHmm", "yyyyMMdd'T'HHmmss"], CultureInfo.InvariantCulture, DateTimeStyles.None);

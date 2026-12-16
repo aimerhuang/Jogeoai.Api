@@ -17,7 +17,7 @@ public sealed class PublicRankingOptions
     /// <summary>每周在星期几采集，默认 Monday。</summary>
     public DayOfWeek CollectDayOfWeek { get; set; } = DayOfWeek.Monday;
 
-    /// <summary>采集时刻（当地时间 <c>HH:mm</c>），默认 02:00，避开客户采集的 00:05 和 12:01。</summary>
+    /// <summary>采集时刻（当地时间 <c>HH:mm</c>），默认 02:00，避开客户采集的每日监控时刻（默认 12:01，可在后台系统设置修改，修改后注意不要与本时刻相撞）。</summary>
     public string CollectTime { get; set; } = "02:00";
 
     /// <summary>采集开始后最多等待多少小时；超过后用已有的回答计算。1–168，默认 24。</summary>

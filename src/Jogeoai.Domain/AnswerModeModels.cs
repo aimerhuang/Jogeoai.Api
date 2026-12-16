@@ -15,50 +15,36 @@ public enum AnswerMode
 }
 
 /// <summary>
-/// 监控单元格（品牌 × 模型 × 回答模式）的采集频率；时刻按品牌（团队）时区计算。下列时刻是 API 渠道的时隙；手机 App 目标同样支持这五种频率，
-/// 时隙为 12:01（1天2次 另有 21:11），周期即相邻两个到期时隙之间。
+/// 监控单元格（品牌 × 模型 × 回答模式）的采集频率；时刻按品牌（团队）时区计算。每天只有一轮监控（每日监控时刻，默认 12:01，可在后台系统设置修改），
+/// 官方接口与手机 App 目标都支持这三种频率，都在这一轮采集；App 周期即相邻两个到期时隙之间（1 / 3 / 7 天）。
+/// 旧取值 twice_daily（1天2次）与 every_other_day（2天1次）已取消，写入时与其他未知取值一样返回 400。
+/// 成员的数值保持取消前的编号（1、2 不再定义），按数字提交的旧值不会被解释成别的频率。
 /// </summary>
 public enum MonitoringFrequency
 {
-    /// <summary>1次/天（默认）：每天中午 12:01 一轮。</summary>
+    /// <summary>1天1次（默认）：每天每日监控时刻（默认 12:01，可在后台系统设置修改）一轮。</summary>
     [JsonStringEnumMemberName("daily")]
-    Daily,
+    Daily = 0,
 
-    /// <summary>2次/天：每天凌晨 00:05 和中午 12:01 各一轮。</summary>
-    [JsonStringEnumMemberName("twice_daily")]
-    TwiceDaily,
-
-    /// <summary>每2天1次：从锚点日期起每隔一天的 12:01 一轮。</summary>
-    [JsonStringEnumMemberName("every_other_day")]
-    EveryOtherDay,
-
-    /// <summary>每3天1次：从锚点日期起每隔两天的 12:01 一轮（需要迁移 055）。</summary>
+    /// <summary>3天1次：从锚点日期起每隔两天的每日监控时刻一轮（需要迁移 055）。</summary>
     [JsonStringEnumMemberName("every_three_days")]
-    EveryThreeDays,
+    EveryThreeDays = 3,
 
-    /// <summary>1次/周：每周与锚点日期同一星期几的 12:01 一轮。</summary>
+    /// <summary>1周1次：每周与锚点日期同一星期几的每日监控时刻一轮。</summary>
     [JsonStringEnumMemberName("weekly")]
-    Weekly,
+    Weekly = 4,
 }
 
-/// <summary>每日监控时隙的种类。</summary>
+/// <summary>每日监控时隙的种类（每天只有一轮，两个渠道各一个时隙）。成员的数值保持凌晨 / App 晚间时隙取消前的编号。</summary>
 public enum MonitoringSlotKind
 {
-    /// <summary>主计划时隙：本地 12:01，包含所有到期的单元格。</summary>
+    /// <summary>主计划时隙：本地每日监控时刻（默认 12:01，可在后台系统设置修改），包含所有到期的官方接口单元格。</summary>
     [JsonStringEnumMemberName("main")]
-    Main,
+    Main = 0,
 
-    /// <summary>凌晨计划时隙：本地 00:05，只包含 2次/天 的单元格。</summary>
-    [JsonStringEnumMemberName("night")]
-    Night,
-
-    /// <summary>App 计划时隙：本地 12:01，只包含按各自频率到期的 App 目标（自锚点日起）。</summary>
+    /// <summary>App 计划时隙：本地每日监控时刻（默认 12:01，可在后台系统设置修改），只包含按各自频率到期的 App 目标（自锚点日起）。</summary>
     [JsonStringEnumMemberName("app")]
-    App,
-
-    /// <summary>App 晚间计划时隙：本地 21:11，只包含 2次/天 的 App 目标（自锚点日起）。</summary>
-    [JsonStringEnumMemberName("app_evening")]
-    AppEvening,
+    App = 2,
 }
 
 /// <summary>回答模式的存储字符串、解析与目标规范化规则；失败抛出 400 级 <see cref="CollectorStoreException"/>。</summary>
@@ -164,69 +150,66 @@ public static class MonitoringFrequencyRules
     /// <summary>采集频率取值无效。</summary>
     public const string FrequencyInvalid = "FREQUENCY_INVALID";
 
+    /// <summary>已取消的旧存储值「1天2次」：读取时按 1天1次 解释（迁移 088 把它改写为 daily）。</summary>
+    public const string LegacyTwiceDaily = "twice_daily";
+
+    /// <summary>已取消的旧存储值「2天1次」：读取时按 3天1次 解释，沿用原锚点（迁移 088 把它改写为 every_three_days）。</summary>
+    public const string LegacyEveryOtherDay = "every_other_day";
+
     /// <summary>全部频率，按界面展示顺序排列。</summary>
     public static IReadOnlyList<MonitoringFrequency> All { get; } =
-        [MonitoringFrequency.Daily, MonitoringFrequency.TwiceDaily, MonitoringFrequency.EveryOtherDay, MonitoringFrequency.EveryThreeDays,
-            MonitoringFrequency.Weekly];
+        [MonitoringFrequency.Daily, MonitoringFrequency.EveryThreeDays, MonitoringFrequency.Weekly];
 
-    /// <summary>把频率转换为稳定的小写存储字符串（twice_daily / daily / every_other_day / every_three_days / weekly）。</summary>
+    /// <summary>把频率转换为稳定的小写存储字符串（daily / every_three_days / weekly）。</summary>
     /// <param name="frequency">采集频率。</param>
     public static string ToStorage(MonitoringFrequency frequency) => frequency switch
     {
-        MonitoringFrequency.TwiceDaily => "twice_daily",
         MonitoringFrequency.Daily => "daily",
-        MonitoringFrequency.EveryOtherDay => "every_other_day",
         MonitoringFrequency.EveryThreeDays => "every_three_days",
         MonitoringFrequency.Weekly => "weekly",
         _ => throw new ArgumentOutOfRangeException(nameof(frequency), frequency, null),
     };
 
-    /// <summary>解析存储字符串（忽略首尾空白与大小写）；空值或未知取值返回 false。</summary>
+    /// <summary>
+    /// 解析存储字符串（忽略首尾空白与大小写）；空值或未知取值返回 false。已取消的旧值按迁移 088 的映射解释：
+    /// twice_daily → 1天1次，every_other_day → 3天1次（迁移前的库与回滚窗口里读到旧行时不报错，也不落到调用方的兜底频率）。
+    /// 只用于存储层读取；接口请求里的频率走 JSON 枚举绑定，旧值在绑定阶段返回 400。
+    /// </summary>
     /// <param name="value">存储字符串。</param>
     /// <param name="frequency">解析结果。</param>
     public static bool TryParse(string? value, out MonitoringFrequency frequency)
     {
         switch (value?.Trim().ToLowerInvariant())
         {
-            case "twice_daily": frequency = MonitoringFrequency.TwiceDaily; return true;
-            case "daily": frequency = MonitoringFrequency.Daily; return true;
-            case "every_other_day": frequency = MonitoringFrequency.EveryOtherDay; return true;
-            case "every_three_days": frequency = MonitoringFrequency.EveryThreeDays; return true;
+            case "daily" or LegacyTwiceDaily: frequency = MonitoringFrequency.Daily; return true;
+            case "every_three_days" or LegacyEveryOtherDay: frequency = MonitoringFrequency.EveryThreeDays; return true;
             case "weekly": frequency = MonitoringFrequency.Weekly; return true;
             default: frequency = default; return false;
         }
     }
 
-    /// <summary>每周采集次数（用于预估）：2次/天 14、1次/天 7、每2天1次 3.5、每3天1次 7/3、1次/周 1。</summary>
+    /// <summary>每周采集次数（用于预估）：1天1次 7、3天1次 7/3、1周1次 1。</summary>
     /// <param name="frequency">采集频率。</param>
     public static decimal WeeklyRuns(MonitoringFrequency frequency) => frequency switch
     {
-        MonitoringFrequency.TwiceDaily => 14m,
         MonitoringFrequency.Daily => 7m,
-        MonitoringFrequency.EveryOtherDay => 3.5m,
         MonitoringFrequency.EveryThreeDays => 7m / 3m,
         MonitoringFrequency.Weekly => 1m,
         _ => throw new ArgumentOutOfRangeException(nameof(frequency), frequency, null),
     };
 
     /// <summary>
-    /// 有锚点的频率（每2天1次、每3天1次、1次/周）：到期按锚点日期计算，目标新启用或频率改为其中之一时锚点移到当天。
-    /// 1次/天与2次/天不看锚点。
+    /// 有锚点的频率（3天1次、1周1次）：到期按锚点日期计算，目标新启用或频率改为其中之一时锚点移到当天。1天1次不看锚点。
     /// </summary>
     /// <param name="frequency">采集频率。</param>
     public static bool IsAnchored(MonitoringFrequency frequency)
-        => frequency is MonitoringFrequency.EveryOtherDay or MonitoringFrequency.EveryThreeDays or MonitoringFrequency.Weekly;
+        => frequency is MonitoringFrequency.EveryThreeDays or MonitoringFrequency.Weekly;
 
     /// <summary>
-    /// 判断单元格是否在某个时隙到期。凌晨时隙（00:05）只包含 2次/天；主时隙（12:01）包含 2次/天与 1次/天，
-    /// 每2天1次在 (时隙日期 − 锚点).Days 为偶数时到期，每3天1次在 (时隙日期 − 锚点).Days 能被 3 整除时到期，
-    /// 1次/周在与锚点同一星期几时到期；三者在锚点之前的日期都不到期。
-    /// 锚点为空时这三种频率按每天处理（存储层启用或改为这些频率时总会写入锚点，空值只出现在历史数据或预估草稿中）。
-    /// 1次/天与2次/天不看锚点。
-    /// App 时隙（12:01）与 App 晚间时隙（21:11）只在时隙日期不早于锚点时到期，锚点为空时<b>不到期</b>
-    /// （App 目标启用时总会写入锚点，这里不像主时隙那样把空锚点当作每天）。App 时隙：2次/天与1次/天每天到期，
-    /// 每2天1次、每3天1次按 (时隙日期 − 锚点).Days 能被 2、3 整除时到期，1次/周与锚点同一星期几时到期；
-    /// App 晚间时隙只包含 2次/天。
+    /// 判断单元格是否在某个时隙到期。1天1次每天到期；3天1次在 (时隙日期 − 锚点).Days 能被 3 整除时到期，
+    /// 1周1次在与锚点同一星期几时到期；两者在锚点之前的日期都不到期。
+    /// 主时隙：锚点为空时这两种频率按每天处理（存储层启用或改为这些频率时总会写入锚点，空值只出现在历史数据或预估草稿中）。
+    /// App 时隙：只在时隙日期不早于锚点时到期，锚点为空时<b>不到期</b>（App 目标启用时总会写入锚点）。
     /// </summary>
     /// <param name="frequency">采集频率。</param>
     /// <param name="anchor">锚点日期（品牌时区的本地日期）。</param>
@@ -235,26 +218,22 @@ public static class MonitoringFrequencyRules
     public static bool IsDue(MonitoringFrequency frequency, DateOnly? anchor, DateOnly slotLocalDate, MonitoringSlotKind kind)
     {
         _ = WeeklyRuns(frequency); // rejects undefined values
-        if (kind == MonitoringSlotKind.Night) return frequency == MonitoringFrequency.TwiceDaily;
-        if (kind is MonitoringSlotKind.App or MonitoringSlotKind.AppEvening)
+        DateOnly start;
+        if (kind == MonitoringSlotKind.App)
         {
             if (anchor is not { } appStart || slotLocalDate < appStart) return false;
-            if (kind == MonitoringSlotKind.AppEvening) return frequency == MonitoringFrequency.TwiceDaily;
-            return frequency switch
-            {
-                MonitoringFrequency.TwiceDaily or MonitoringFrequency.Daily => true,
-                MonitoringFrequency.EveryOtherDay => (slotLocalDate.DayNumber - appStart.DayNumber) % 2 == 0,
-                MonitoringFrequency.EveryThreeDays => (slotLocalDate.DayNumber - appStart.DayNumber) % 3 == 0,
-                _ => slotLocalDate.DayOfWeek == appStart.DayOfWeek,
-            };
+            start = appStart;
         }
-        if (kind != MonitoringSlotKind.Main) throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
-        if (frequency is MonitoringFrequency.TwiceDaily or MonitoringFrequency.Daily) return true;
-        if (anchor is not { } start) return true;
-        if (slotLocalDate < start) return false;
+        else
+        {
+            if (kind != MonitoringSlotKind.Main) throw new ArgumentOutOfRangeException(nameof(kind), kind, null);
+            if (frequency == MonitoringFrequency.Daily || anchor is not { } mainStart) return true;
+            if (slotLocalDate < mainStart) return false;
+            start = mainStart;
+        }
         return frequency switch
         {
-            MonitoringFrequency.EveryOtherDay => (slotLocalDate.DayNumber - start.DayNumber) % 2 == 0,
+            MonitoringFrequency.Daily => true,
             MonitoringFrequency.EveryThreeDays => (slotLocalDate.DayNumber - start.DayNumber) % 3 == 0,
             _ => slotLocalDate.DayOfWeek == start.DayOfWeek,
         };

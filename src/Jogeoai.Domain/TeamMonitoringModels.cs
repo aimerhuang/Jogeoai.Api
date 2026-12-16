@@ -4,9 +4,9 @@ namespace Jogeoai.Domain;
 /// <param name="Provider">API 回答 Provider（如 cloro、deepseek_api）；只能是可参与每日监控的 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="Engine">模型（引擎）标识，必须属于该 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="AnswerMode">回答模式；省略为该 Provider 的默认模式（见目录 defaultAnswerMode）。不受支持返回 400 ANSWER_MODE_UNSUPPORTED。</param>
-/// <param name="Frequency">采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。取值无效返回 400 FREQUENCY_INVALID；
+/// <param name="Frequency">采集频率（daily / every_three_days / weekly）；省略为 daily（1天1次）。取值无效（含已取消的 twice_daily、every_other_day）返回 400；
 /// 迁移 055 未部署时，every_three_days（3天1次），以及 App 单元格 weekly 以外的频率（含省略时的 daily），保存返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
-/// App 单元格（provider=app_collector，engine 为平台代码）同样接受这五种频率，省略为 daily；同步到品牌时固定为 CN / zh-CN，不取品牌的地区。
+/// App 单元格（provider=app_collector，engine 为平台代码）同样接受这三种频率，省略为 daily；同步到品牌时固定为 CN / zh-CN，不取品牌的地区。
 /// App 单元格的 answerMode 省略或为 fast 表示快速回答，deep 表示开启深度思考：每个平台仍只有一个 App 单元格，只有目录中该平台的
 /// supportedAnswerModes 含 deep 时才能新开启，否则返回 400 ANSWER_MODE_UNSUPPORTED（已保存为 deep 的单元格仍被接受，可以取消）；
 /// 迁移 075 未部署时提交 deep 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。同步到跟随品牌时带上回答模式；平台不再开放深度思考期间，
@@ -31,7 +31,7 @@ public sealed record TeamMonitoringCellView(string Provider, string Engine, stri
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="FollowsTeamDefault">是否跟随团队默认监控配置：true = 跟随，false = 单独配置。</param>
-/// <param name="MonitoringStarted">品牌监控是否已开启：12:01 主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
+/// <param name="MonitoringStarted">品牌监控是否已开启：每日监控主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
 /// <param name="TargetConfigVersion">品牌目标配置版本；恢复跟随（follow-default）与保存品牌目标时作为 expectedVersion。</param>
 /// <param name="Cells">品牌当前启用的可监控单元格（同一模型多个地区时去重），按目录顺序排列。</param>
 public sealed record TeamMonitoringBrandView(Guid SiteId, string DisplayName, bool FollowsTeamDefault, bool MonitoringStarted,
@@ -82,7 +82,7 @@ public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<TeamMonitoringC
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
-/// <param name="WeeklyChecks">每周检测次数（每2天1次按 3.5 轮、每3天1次按 7/3 轮计，可能带小数）。</param>
+/// <param name="WeeklyChecks">每周检测次数（3天1次按 7/3 轮计，可能带小数）。</param>
 /// <param name="WeeklyCredits">每周积分。</param>
 /// <param name="NextSlotChecks">下一轮时隙按采集频率过滤后的检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>

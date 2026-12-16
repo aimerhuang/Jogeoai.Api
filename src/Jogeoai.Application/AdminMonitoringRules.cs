@@ -203,7 +203,7 @@ public static class AdminMonitoringRules
 
     // ---- 计划类型 ----
 
-    /// <summary>计划类型：主计划、凌晨计划为 daily，App 计划、App 晚间计划为 app，其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划类型：主计划、（已停用的）凌晨计划为 daily，App 计划、（已停用的）App 晚间计划为 app，其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleKind(string? scheduleName) => scheduleName switch
     {
@@ -212,7 +212,7 @@ public static class AdminMonitoringRules
         _ => AdminMonitoringScheduleKinds.Custom,
     };
 
-    /// <summary>计划变体：main、night、app、app_evening，其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划变体：main、night（已停用，历史时隙）、app、app_evening（已停用，历史时隙），其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleVariant(string? scheduleName) => scheduleName switch
     {

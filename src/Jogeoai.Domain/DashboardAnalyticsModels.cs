@@ -121,6 +121,10 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
 /// <param name="WebCitationsTotal">国内网页明确公布的来源总数；和返回的链接条数可用于区分部分来源，未公布时为空。</param>
 /// <param name="RequiredWebExecutor">网页回答的执行方式；未记录时为空。</param>
 /// <param name="WebSourceStatus">安卓浏览器本轮回答的来源读取状态；未记录时为空。</param>
+/// <param name="Screenshot">
+/// App 回答的长截图存证：状态（none / pending / stored）、格式、字节数、宽高、保存时间与读取地址。
+/// 不是 App 回答、记录尚未到达快照或迁移 086 未执行时为空。
+/// </param>
 public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid RunId,
     Guid PromptId, string PromptSnapshot, string Provider, string Engine, string? ModelVersion,
     string? Country, string? Locale, string Status, bool AnswerPresent, VisibilityAnswer? Answer,
@@ -134,7 +138,8 @@ public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid 
     IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl = null, string? Device = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? WebCitationsTotal = null,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? WebSourceStatus = null)
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? WebSourceStatus = null,
+    AppScreenshotView? Screenshot = null)
 {
     /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);

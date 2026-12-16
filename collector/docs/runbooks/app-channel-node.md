@@ -480,10 +480,6 @@ Repeated pre-send contract errors pause the affected binding locally for 15 minu
 (`app_contract_paused`). Check `GET /api/v1/admin/collector-app/alerts` and the failed UI
 evidence before re-enabling a stopped binding. Do not reset send history to force a retry.
 
-The updated Jogeoai Worker also checks for exhausted retries. A failure report can still
-say `requeued`; finalization runs separately after a 15-minute grace period. See the
-[App channel guide](../../../docx/app-channel.md) for eligibility and deployment.
-
 To trace one task, `GET /api/v1/admin/collector-app/tasks/{taskId}/attempts` returns its status
 and outcome and, for every attempt, the device, account label, lease version, send state, send
 time, failure code and whether its answer was the accepted one.
@@ -496,8 +492,8 @@ Keep the node's private task states, answer records and send ledger together. Re
 | Local evidence                                               | Recovery                                                                                                                                                                                                          |
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Full answer, upload not acknowledged                         | Replay the saved result with the original answer ID, lease and source. Do not ask again or put it under another device's lease. If the task has been leased again in the meantime the replay comes back `stale`.  |
-| Confirmed failure before send                                | Report `not_sent`. A newer lease may return an ordinary failure to the same device only when the prior state is `reported`, no `sentAt` exists, the failure was acknowledged and there are no delivery conflicts. |
-| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease from the API can authorize another device to ask.                                                                                                      |
+| Confirmed failure before send                                | Report `not_sent`. A newer lease is asked on any device, the same one included: since Jogeoai.Api 2026-12-15 the API grants it to the same device five minutes after that device's last attempt.       |
+| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease from the API can authorize asking again (another device at once, the same device after five minutes).                                                |
 | Click may have happened, no confirmation                     | Report `unknown`. Do not click again in this attempt and do not report it as `not_sent`. The API may lease the task to another device.                                                                            |
 
 A lease that runs out with no report counts as a failed attempt: the API may lease the task to

@@ -97,6 +97,9 @@ public sealed class AppChannelOptions
     /// <summary>失败重试预算（配置节 AppChannel:RetryPolicy），默认关闭。</summary>
     public AppRetryPolicyOptions RetryPolicy { get; set; } = new();
 
+    /// <summary>长截图存证（配置节 AppChannel:Screenshot，迁移 086）；只有 API 进程读取。</summary>
+    public AppScreenshotOptions Screenshot { get; set; } = new();
+
     /// <summary>
     /// 从配置读取 <see cref="CandidateWait"/> 与 <see cref="RetryPolicy"/> 两节并校验；取值无效时抛出异常让进程启动失败（异常信息只含配置键名）。
     /// API 与 Worker 共用（Worker 只用候选等待开关决定截止前是否补齐阻塞原因）。
@@ -127,7 +130,6 @@ public sealed class AppChannelOptions
         }, new AppRetryPolicyOptions
         {
             Enabled = Bool(retryPolicy, nameof(AppRetryPolicyOptions.Enabled), retry),
-            NotSentPerDevice = Int(retryPolicy, nameof(AppRetryPolicyOptions.NotSentPerDevice), retry, defaults.NotSentPerDevice, 1, 10),
             NotSentGapSeconds = Int(retryPolicy, nameof(AppRetryPolicyOptions.NotSentGapSeconds), retry, defaults.NotSentGapSeconds, 0, 3600),
             BindingContractStreak = Int(retryPolicy, nameof(AppRetryPolicyOptions.BindingContractStreak), retry, defaults.BindingContractStreak, 1, 20),
             BindingContractWindowMinutes = Int(retryPolicy, nameof(AppRetryPolicyOptions.BindingContractWindowMinutes), retry,
@@ -224,9 +226,6 @@ public sealed class AppRetryPolicyOptions
     /// <summary>总开关，默认 false。</summary>
     public bool Enabled { get; set; }
 
-    /// <summary>同任务同设备确认未发题的最多次数（含首次），1–10，默认 2。</summary>
-    public int NotSentPerDevice { get; set; } = 2;
-
     /// <summary>同任务同设备两次未发题尝试之间的最小间隔秒数，0–3600，默认 60。</summary>
     public int NotSentGapSeconds { get; set; } = 60;
 
@@ -243,6 +242,29 @@ public sealed class AppRetryPolicyOptions
     public int TaskContractBudget { get; set; } = 4;
 
     /// <summary>转换为纯规则使用的取值。</summary>
-    public AppRetryPolicy ToPolicy() => new(Enabled, NotSentPerDevice, NotSentGapSeconds, BindingContractStreak, BindingContractWindowMinutes,
+    public AppRetryPolicy ToPolicy() => new(Enabled, NotSentGapSeconds, BindingContractStreak, BindingContractWindowMinutes,
         BindingContractPauseMinutes, TaskContractBudget);
+}
+
+/// <summary>App 回答长截图存证（配置节 AppChannel:Screenshot，迁移 086）。只有 API 进程读取，Worker 不需要配置。</summary>
+public sealed class AppScreenshotOptions
+{
+    /// <summary>配置键：结果被接受后多少小时内可以上传长截图（1–8760，默认 168）。</summary>
+    public const string UploadWindowHoursKey = "AppChannel:Screenshot:UploadWindowHours";
+
+    /// <summary>结果被接受后多少小时内可以上传长截图，1–8760，默认 168（7 天）；超过后上传返回 410。</summary>
+    public int UploadWindowHours { get; set; } = AppScreenshotRules.DefaultUploadWindowHours;
+
+    /// <summary>实际生效的上传窗口：<see cref="UploadWindowHours"/> 在 1–8760 之内时取它，否则取默认值 168。</summary>
+    public int EffectiveUploadWindowHours() => UploadWindowHours is >= 1 and <= 8760 ? UploadWindowHours : AppScreenshotRules.DefaultUploadWindowHours;
+
+    /// <summary>解析 <see cref="UploadWindowHoursKey"/>：缺失或为空取 168；必须是 1–8760 之间的整数，否则抛出异常让进程启动失败（异常信息只含配置键名）。</summary>
+    /// <param name="raw">配置里的原始值。</param>
+    public static int ParseUploadWindowHours(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return AppScreenshotRules.DefaultUploadWindowHours;
+        if (int.TryParse(raw.Trim(), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var hours)
+            && hours is >= 1 and <= 8760) return hours;
+        throw new InvalidOperationException($"{UploadWindowHoursKey} 必须是 1–8760 之间的整数。");
+    }
 }

@@ -29,7 +29,7 @@ public sealed partial class ManagementStore
     /// 团队单元格的纯函数校验（与品牌目标保存同一套 Provider / 引擎 / 回答模式 / 频率规则）：为空 400 MONITORING_TARGETS_REQUIRED；
     /// 超过 20 个 400 MONITORING_TOO_LARGE（<paramref name="enforceMonitoringLimit"/> 为 false 时不检查，用于影响预估）；
     /// 非可监控 Provider 或引擎不属于 Provider 400 TARGET_NOT_ALLOWED；同一 provider + engine + 模式重复 400 DUPLICATE_TARGET。
-    /// App 单元格（app_collector，五种频率任一）不计入 20 个与 30 个的上限，另有上限：App 平台数。App 单元格的回答模式是它的属性
+    /// App 单元格（app_collector，三种频率任一）不计入 20 个与 30 个的上限，另有上限：App 平台数。App 单元格的回答模式是它的属性
     /// （fast 或 deep，deep 表示开启深度思考），每个平台仍然只能有一个 App 单元格：同一平台的 fast 与 deep 同时提交是 DUPLICATE_TARGET。
     /// 平台是否开放深度思考需要目录，见 <see cref="EnsureAppDeepAllowed"/>。
     /// </summary>
@@ -50,7 +50,7 @@ public sealed partial class ManagementStore
             if (cell is null) throw Error("INVALID_TARGETS", "单元格不能为空。", 400);
             if (MonitoringProviders.IsApp(cell.Provider))
             {
-                // An App cell is the App target on its fixed surface (CN / zh-CN / app): any of the five frequencies, fast
+                // An App cell is the App target on its fixed surface (CN / zh-CN / app): any of the three frequencies, fast
                 // (stored as the empty default) or deep thinking (stored as "deep").
                 var app = NormalizeTarget(new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode,
                     AppChannelDefinition.Country, AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency, cell.Device));

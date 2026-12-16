@@ -234,11 +234,11 @@ public sealed record TagView(Guid TagId, string Name, string Status, uint Versio
 /// （目标键不变，同一平台重复提交返回 400 DUPLICATE_TARGET）。只有目录中该平台的 supportedAnswerModes 含 deep 时才能新开启深度思考，
 /// 否则返回 400 ANSWER_MODE_UNSUPPORTED；保存前已经开启深度思考的目标仍被接受，可以随时取消。迁移 075 未部署时，App 目标提交 deep
 /// 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。</param>
-/// <param name="Frequency">每日监控采集频率（twice_daily / daily / every_other_day / every_three_days / weekly）；省略为 daily（1次/天）。
+/// <param name="Frequency">每日监控采集频率（daily / every_three_days / weekly）；省略为 daily（1天1次）。已取消的 twice_daily、every_other_day 与其他未知取值一样返回 400。
 /// 取值无效返回 400 FREQUENCY_INVALID；迁移 055 未部署时，every_three_days（3天1次），以及 App 目标 weekly 以外的频率（含省略时的 daily）
 /// 返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
-/// App 目标（provider=app_collector）同样接受这五种频率，省略同样为 daily；App 周期随频率变化：twice_daily 为半天（本地 12:01 与 21:11），
-/// daily / every_other_day / every_three_days / weekly 分别为 1 / 2 / 3 / 7 天（本地 12:01）。
+/// App 目标（provider=app_collector）同样接受这三种频率，省略同样为 daily；App 周期随频率变化：daily / every_three_days / weekly 分别为 1 / 3 / 7 天
+/// （本地每日监控时刻，默认 12:01，可在后台系统设置修改）。
 /// App 目标的 captureMode 必须为 app，国家 / 语言必须为 CN / zh-CN。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record SiteTargetWrite(string Provider, string Engine, string CaptureMode = "scraped",
@@ -295,11 +295,11 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="AnswerMode">站点目标的实际回答模式（已按默认模式解析，不为空）；目录项为空。App 目标开启了深度思考时为 deep，
 /// 即使该平台之后不再开放深度思考也如实返回（此时 supportedAnswerModes 不含 deep，该目标在取消深度思考之前不会被采集）。</param>
 /// <param name="Frequency">站点目标的采集频率；目录项为空。</param>
-/// <param name="FrequencyAnchor">只读：每2天1次 / 每3天1次 / 1次/周 的锚点日期（监控计划时区的本地日期，没有监控计划时为品牌时区），
-/// 目标新启用或频率改为这三种之一时写为当天；目录项及未设置时为空。
+/// <param name="FrequencyAnchor">只读：3天1次 / 1周1次 的锚点日期（监控计划时区的本地日期，没有监控计划时为品牌时区），
+/// 目标新启用或频率改为这两种之一时写为当天；目录项及未设置时为空。
 /// App 目标新启用时同样写为当天（启用后立即开始第一个周期），无论哪种频率，App 时隙都只在锚点当天及之后到期。</param>
 /// <param name="Channel">采集渠道，由 Provider 推导：Cloro 与各 API Provider 为 api，App 目标（app_collector）为 app，自研国内网页采集（domestic_collector）为 web。</param>
-/// <param name="FixedFrequency">固定的采集频率，非空时表示该目标的频率不可修改。目前所有目标都为空（App 目标也支持全部五种频率）；保留字段以兼容旧客户端。</param>
+/// <param name="FixedFrequency">固定的采集频率，非空时表示该目标的频率不可修改。目前所有目标都为空（App 目标也支持全部三种频率）；保留字段以兼容旧客户端。</param>
 /// <param name="UnavailableReason">不可用且原因已知时的原因：App 目标为平台的 App 入口被停用；国外模型（Cloro）目录项为停用、未配置、额度已用完或凭证失效（CLORO_*）。可用或原因未知时为空。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 /// <param name="DeepThinkingExtraCredits">App 目标开启深度思考时，每条回答在基础价格之外加收的积分（目前为 5）。只有该平台已开放深度思考

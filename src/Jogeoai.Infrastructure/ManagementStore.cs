@@ -14,7 +14,7 @@ namespace Jogeoai.Infrastructure;
 /// <summary>管理平面的租户范围 MySQL 实现。</summary>
 /// <param name="database">业务数据库。</param>
 /// <param name="providerSettings">可选的 API 回答 Provider 设置店；提供时目录中的豆包与 DeepSeek API 可用性由各自设置行决定，否则为不可用。</param>
-/// <param name="logger">可选日志；站点目标保存后凌晨监控计划同步失败时记录警告。</param>
+/// <param name="logger">可选日志；站点目标保存后停用凌晨监控计划失败时记录警告。</param>
 /// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时 App 渠道不对任何租户开放。</param>
 /// <param name="cloroKeyPool">可选的 Cloro key 池配置（Cloro:KeyPool），目录按其余额阈值判定 key 是否可选；不提供时阈值为 0。</param>
 public sealed partial class ManagementStore(MySqlDatabase database, IAnswerProviderSettingsStore? providerSettings = null,

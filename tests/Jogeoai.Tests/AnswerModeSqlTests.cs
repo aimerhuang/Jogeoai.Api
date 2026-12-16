@@ -54,15 +54,15 @@ public sealed class AnswerModeSqlTests
         var domesticView = Assert.Single(view.Items, i => i.Provider == "domestic_collector");
         Assert.Equal((AnswerMode.Fast, MonitoringFrequency.Daily, false), (domesticView.AnswerMode, domesticView.Frequency, domesticView.MonitoringEligible));
 
-        // Anchors move only when a target is newly enabled or switches to every_other_day / weekly; otherwise they are kept.
+        // Anchors move only when a target is newly enabled or switches to every_three_days / weekly; otherwise they are kept.
         await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
         view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-            [DeepSeekFast with { Frequency = MonitoringFrequency.Weekly }, DeepSeekDeep with { Frequency = MonitoringFrequency.EveryOtherDay }, ChatGpt with { Frequency = MonitoringFrequency.TwiceDaily }],
+            [DeepSeekFast with { Frequency = MonitoringFrequency.Weekly }, DeepSeekDeep with { Frequency = MonitoringFrequency.EveryThreeDays }, ChatGpt with { Frequency = MonitoringFrequency.Daily }],
             SiteTargetsScope.Monitoring));
         rows = await TargetRowsAsync(cs, site);
         Assert.Equal((null, "weekly", new DateOnly(2026, 1, 1), true), rows[DeepSeekLegacyKey]);
-        Assert.Equal(("deep", "every_other_day", today, true), rows[DeepSeekDeepKey]);
-        Assert.Equal((null, "twice_daily", new DateOnly(2026, 1, 1), true), rows[CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US"))]);
+        Assert.Equal(("deep", "every_three_days", today, true), rows[DeepSeekDeepKey]);
+        Assert.Equal((null, "daily", new DateOnly(2026, 1, 1), true), rows[CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US"))]);
 
         // Dropping deep disables only that cell; re-enabling it later restarts its anchor.
         view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [DeepSeekFast, ChatGpt], SiteTargetsScope.Monitoring));
@@ -110,7 +110,7 @@ public sealed class AnswerModeSqlTests
             targetKeys: [DeepSeekLegacyKey])).PromptIds);
         var schedules = new CollectionScheduleStore(database);
         var main = await schedules.CreateAutomaticPlanAsync(new(tenant, site, PromptMonitoringIdentity.ScheduleName, "daily", null,
-            PromptMonitoringIdentity.MainLocalTime, Zone, new([seedPrompt], [ChatGptTarget]), Enabled: true));
+            "12:01", Zone, new([seedPrompt], [ChatGptTarget]), Enabled: true));
         try
         {
             await SetTargets(ChatGpt, DeepSeekDeep, Doubao);
@@ -276,61 +276,103 @@ public sealed class AnswerModeSqlTests
 
     private static readonly CloroVisibilityTarget ChatGptTarget = new("cloro", "chatgpt", "en-US", "US", "{}");
 
+    // 12-16-monitoring-three-rounds: a database before 088 (simulated by the 088 rollback, which widens the CHECKs again) with
+    // twice_daily / every_other_day rows and an enabled night plan. The new code reads the legacy values as daily /
+    // every_three_days, retires the night plan on the save path, the lazy reconcile and the Worker claim, and the next day only
+    // the main slot collects, reserving one day's credits. 088 is executed again at the end (it rewrites the legacy rows).
     [AnswerModeMySqlFact]
-    public async Task NightScheduleFollowsTwiceDailyCellsOnPutAndOnTheLazyReconcile()
+    public async Task LegacyTwiceDailyStockAndAnEnabledNightPlanAreRetiredAndTheNextDayOnlyTheMainSlotRuns()
     {
         var cs = ConnectionString();
         var (tenant, site, prompt) = await SeedAsync(cs);
         var database = new MySqlDatabase(cs);
         var store = new ManagementStore(database);
         var schedules = new CollectionScheduleStore(database);
+        var runs = new CloroVisibilityStore(database);
+        var chatGptKey = CollectionIdentity.TargetKey(ChatGptTarget);
         var view = await store.GetSiteTargetsAsync(tenant, site);
+        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+            [ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.Weekly }], SiteTargetsScope.Monitoring));
+        var main = await schedules.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
+            "daily", null, "12:01", Zone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
+        await MonitoringFrequencyMigrationSqlTests.RunFileAsync(cs, MonitoringFrequencyMigrationTests.Rollback088);
         try
         {
-            // Without daily monitoring (no main plan) a twice_daily cell does not create the night plan.
-            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-                [ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.TwiceDaily }], SiteTargetsScope.Monitoring));
-            Assert.Null(await NightAsync(cs, site));
-
-            var main = await schedules.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
-                "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
-            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-                [ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.TwiceDaily }], SiteTargetsScope.Monitoring));
-            var night = Assert.IsType<NightRow>(await NightAsync(cs, site));
-            Assert.Equal((true, "00:05", Zone, "daily"), (night.Enabled, night.LocalTime, night.TimeZone, night.Cadence));
-            // Starts at the next 00:05 local time, never a catch-up slot.
-            var zone = TimeZoneInfo.FindSystemTimeZoneById(Zone);
-            Assert.InRange(night.NextSlotAt!.Value, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1));
-            Assert.Equal(new TimeSpan(0, 5, 0), TimeZoneInfo.ConvertTime(night.NextSlotAt.Value, zone).TimeOfDay);
-            Assert.Equal([DeepSeekDeepKey], night.Selection.Targets.Select(CollectionIdentity.TargetKey));
-            Assert.Equal([prompt], night.Selection.PromptIds);
-            Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{night.Id:N}"));
-            Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{main.Id:N}"));
-
-            // No twice_daily cell left: disabled (kept for history).
-            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-                [ChatGpt, DeepSeekDeep], SiteTargetsScope.Monitoring));
-            var disabled = Assert.IsType<NightRow>(await NightAsync(cs, site));
-            Assert.Equal((night.Id, false, (DateTimeOffset?)null), (disabled.Id, disabled.Enabled, disabled.NextSlotAt));
-
-            // Re-enabled through the lazy reconcile (prompt-monitoring GET/POST and before each slot) when the PUT path missed it.
+            // Legacy stock: ChatGPT twice_daily, deep every_other_day (anchor kept), and an enabled night plan due in 2000.
             await ExecAsync(cs, "UPDATE site_targets SET frequency='twice_daily' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
-                ("@site", site.ToString()), ("@key", CollectionIdentity.TargetKey(ChatGptTarget)));
-            Assert.False((await NightAsync(cs, site))!.Enabled);
+                ("@site", site.ToString()), ("@key", chatGptKey));
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='every_other_day', frequency_anchor='2026-01-01' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
+                ("@site", site.ToString()), ("@key", DeepSeekDeepKey));
+            var night = await InsertNightPlanAsync(cs, tenant, site, new CollectionScheduleSelection([prompt], [ChatGptTarget]), "2000-01-04 16:05:00");
+
+            // Reads map the legacy values (never the daily / weekly fallback); the anchor stays.
+            view = await store.GetSiteTargetsAsync(tenant, site);
+            Assert.Equal(MonitoringFrequency.Daily, view.Items.Single(i => i.TargetKey == chatGptKey).Frequency);
+            var deep = view.Items.Single(i => i.TargetKey == DeepSeekDeepKey);
+            Assert.Equal((MonitoringFrequency.EveryThreeDays, (DateOnly?)new DateOnly(2026, 1, 1)), (deep.Frequency, deep.FrequencyAnchor));
+
+            // The lazy reconcile (prompt-monitoring GET / POST, before each main slot) disables the night plan and never re-enables it.
             await AutomaticMonitoringSelection.ReconcileAsync(database, tenant, site, default);
-            var lazy = Assert.IsType<NightRow>(await NightAsync(cs, site));
-            Assert.Equal((night.Id, true), (lazy.Id, lazy.Enabled));
-            Assert.Equal([CollectionIdentity.TargetKey(ChatGptTarget)], lazy.Selection.Targets.Select(CollectionIdentity.TargetKey));
-            Assert.InRange(lazy.NextSlotAt!.Value, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow.AddDays(1));
-            Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM collection_schedules WHERE site_id=UUID_TO_BIN(@site) AND name=@name;",
-                ("@site", site.ToString()), ("@name", PromptMonitoringIdentity.NightScheduleName)));
-            Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{night.Id:N}"));
+            var retired = Assert.IsType<NightRow>(await NightAsync(cs, site));
+            Assert.Equal((night, false, (DateTimeOffset?)null), (retired.Id, retired.Enabled, retired.NextSlotAt));
+
+            // Re-saving the mapped values writes the new storage strings and keeps the every_other_day anchor (same frequency now).
+            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+                [ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.EveryThreeDays }], SiteTargetsScope.Monitoring));
+            var rows = await TargetRowsAsync(cs, site);
+            Assert.Equal(("daily", "every_three_days", (DateOnly?)new DateOnly(2026, 1, 1)),
+                (rows[chatGptKey].Frequency, rows[DeepSeekDeepKey].Frequency, rows[DeepSeekDeepKey].Anchor));
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='twice_daily' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
+                ("@site", site.ToString()), ("@key", chatGptKey));
+
+            // The site-target save path retires it too.
+            await ExecAsync(cs, "UPDATE collection_schedules SET enabled=TRUE, next_slot_at='2000-01-04 16:05:00' WHERE id=UUID_TO_BIN(@id);", ("@id", night.ToString()));
+            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
+                [ChatGpt, DeepSeekDeep with { Frequency = MonitoringFrequency.EveryThreeDays }], SiteTargetsScope.Monitoring));
+            Assert.False((await NightAsync(cs, site))!.Enabled);
+
+            // A night plan still enabled and due when the Worker claims it: disabled, no slot, never the custom-plan path.
+            await ExecAsync(cs, "UPDATE collection_schedules SET enabled=TRUE, next_slot_at='2000-01-04 16:05:00' WHERE id=UUID_TO_BIN(@id);", ("@id", night.ToString()));
+            await ExecAsync(cs, "UPDATE site_targets SET frequency='twice_daily' WHERE site_id=UUID_TO_BIN(@site) AND target_key=@key;",
+                ("@site", site.ToString()), ("@key", chatGptKey));
+            Assert.Equal(0, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 16, 6, 0, TimeSpan.Zero), 1));
+            retired = Assert.IsType<NightRow>(await NightAsync(cs, site));
+            Assert.Equal((false, (DateTimeOffset?)null), (retired.Enabled, retired.NextSlotAt));
+            Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM schedule_slots WHERE schedule_id=UUID_TO_BIN(@id);", ("@id", night.ToString())));
+            Assert.Equal(0, await CountRunsAsync(cs, site, $"schedule:{night:N}"));
+            // Re-enabling or editing the retired plan through the schedule API is refused.
+            var nightVersion = await PlanVersionAsync(cs, night);
+            var refused = await Assert.ThrowsAsync<CollectorStoreException>(() => schedules.UpdateAsync(new UpdateCollectionScheduleCommand(
+                tenant, site, night, nightVersion, Enabled: true)));
+            Assert.Equal(("INVALID_SCHEDULE", 400), (refused.Code, refused.StatusCode));
+            Assert.False((await NightAsync(cs, site))!.Enabled);
+
+            // The next day: only the main slot, with the twice_daily cell once (read as daily), one day's reservation.
+            await BackdateAsync(cs, site);
+            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-05 04:01:00' WHERE id=UUID_TO_BIN(@id);", ("@id", main.Id.ToString()));
+            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 5, 4, 2, 0, TimeSpan.Zero), 1));
+            var slot = await SlotAsync(cs, main.Id, "20000105T1201");
+            Assert.Equal(("pending", null), (slot.Status, slot.SkipCode));
+            Assert.Equal([chatGptKey], slot.Selection.Targets.Select(CollectionIdentity.TargetKey));
+            var pending = Assert.Single(await schedules.GetPendingSlotsAsync(100), s => s.ScheduleId == main.Id && s.LocalSlotKey == "20000105T1201");
+            Assert.True(await schedules.ProcessSlotAsync(pending, runs));
+            var run = (await SlotAsync(cs, main.Id, "20000105T1201")).RunId!;
+            Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE run_id=UUID_TO_BIN(@run) AND held_credits=@held;",
+                ("@run", run), ("@held", PromptMonitoringPricing.UnitPrice)));
+            Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM schedule_slots WHERE schedule_id=UUID_TO_BIN(@id);", ("@id", night.ToString())));
+            Assert.False((await NightAsync(cs, site))!.Enabled);
         }
-        finally { await ParkAsync(cs, site); }
+        finally
+        {
+            await ParkAsync(cs, site);
+            await MonitoringFrequencyMigrationSqlTests.RunFileAsync(cs, MonitoringFrequencyMigrationTests.Migration088);
+        }
+        // 088 rewrote the legacy row.
+        Assert.Equal("daily", (await TargetRowsAsync(cs, site))[chatGptKey].Frequency);
     }
 
     [AnswerModeMySqlFact]
-    public async Task SlotsFilterCellsByFrequencyAndNightRunsDoNotSkipTheMainSlot()
+    public async Task SlotsFilterCellsByFrequencyAndALeftoverNightRunDoesNotSkipTheMainSlot()
     {
         var cs = ConnectionString();
         var (tenant, site, prompt) = await SeedAsync(cs);
@@ -342,7 +384,7 @@ public sealed class AnswerModeSqlTests
         var view = await store.GetSiteTargetsAsync(tenant, site);
         view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [ChatGpt, weeklyFast], SiteTargetsScope.Monitoring));
         var main = await schedules.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
-            "daily", null, PromptMonitoringIdentity.MainLocalTime, Zone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
+            "daily", null, "12:01", Zone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
         try
         {
             // Year-2000 slots keep this test's plans ahead of every other due plan of the shared isolated database.
@@ -369,24 +411,20 @@ public sealed class AnswerModeSqlTests
             Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE site_id=UUID_TO_BIN(@site);",
                 ("@site", site.ToString())));
 
-            // A twice_daily cell creates the night plan; its 00:05 slot (Wednesday 2000-01-05 = 16:05 UTC the day before)
-            // only takes twice_daily cells.
+            // A night slot materialized by the old Worker before the night plan was retired, processed while the plan row is still
+            // enabled (no reconcile yet), ends on its old path: an automatic monitoring run of its own plan.
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-                [ChatGpt, weeklyFast, DeepSeekDeep with { Frequency = MonitoringFrequency.TwiceDaily }], SiteTargetsScope.Monitoring));
-            var night = Assert.IsType<NightRow>(await NightAsync(cs, site));
+                [ChatGpt, weeklyFast, DeepSeekDeep], SiteTargetsScope.Monitoring));
             await BackdateAsync(cs, site);
             await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2099-01-01' WHERE id=UUID_TO_BIN(@id);", ("@id", main.Id.ToString()));
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 16:05:00' WHERE id=UUID_TO_BIN(@id);", ("@id", night.Id.ToString()));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 16, 6, 0, TimeSpan.Zero), 1));
-            var nightSlot = await SlotAsync(cs, night.Id, "20000105T0005");
-            Assert.Equal(("pending", null), (nightSlot.Status, nightSlot.SkipCode));
-            Assert.Equal([DeepSeekDeepKey], nightSlot.Selection.Targets.Select(CollectionIdentity.TargetKey));
-            Assert.Equal([DeepSeekDeepKey], (await PlanAsync(cs, night.Id)).Targets.Select(CollectionIdentity.TargetKey));
+            var nightSelection = new CollectionScheduleSelection([prompt], [DeepSeekTarget with { AnswerMode = "deep" }], 1,
+                [new(prompt, [DeepSeekDeepKey])]);
+            var night = await InsertNightPlanAsync(cs, tenant, site, nightSelection, "2099-01-01 00:00:00");
+            var pendingNight = await InsertPendingSlotAsync(cs, schedules, night, nightSelection, "20000105T0005");
 
             // The night run is an automatic monitoring run: one deep check, charged 10 credits.
-            var pendingNight = Assert.Single(await schedules.GetPendingSlotsAsync(100), s => s.ScheduleId == night.Id && s.LocalSlotKey == "20000105T0005");
             Assert.True(await schedules.ProcessSlotAsync(pendingNight, runs));
-            var nightRun = (await SlotAsync(cs, night.Id, "20000105T0005")).RunId!;
+            var nightRun = (await SlotAsync(cs, night, "20000105T0005")).RunId!;
             Assert.Equal(1, await CountAsync(cs, """
                 SELECT COUNT(*) FROM visibility_runs r JOIN visibility_checks c ON c.run_id=r.id
                 WHERE r.id=UUID_TO_BIN(@run) AND r.total_checks=1 AND c.answer_mode='deep';
@@ -402,6 +440,16 @@ public sealed class AnswerModeSqlTests
             Assert.Equal(("completed", null), (processed.Status, processed.SkipCode));
             Assert.NotNull(processed.RunId);
             Assert.Equal(1, await CountRunsAsync(cs, site, $"schedule:{main.Id:N}"));
+
+            // Once the plan is retired (disabled), a leftover pending night slot is skipped as SCHEDULE_DISABLED (a normal skip):
+            // no run, no reservation. Runs already created keep running.
+            await AutomaticMonitoringSelection.ReconcileAsync(database, tenant, site, default);
+            Assert.False((await NightAsync(cs, site))!.Enabled);
+            var leftover = await InsertPendingSlotAsync(cs, schedules, night, nightSelection, "20000106T0005");
+            Assert.False(await schedules.ProcessSlotAsync(leftover, runs));
+            var skipped = await SlotAsync(cs, night, "20000106T0005");
+            Assert.Equal(("skipped", "SCHEDULE_DISABLED", (string?)null), (skipped.Status, skipped.SkipCode, skipped.RunId));
+            Assert.Equal(1, await CountRunsAsync(cs, site, $"schedule:{night:N}"));
         }
         finally { await ParkAsync(cs, site); }
     }
@@ -422,7 +470,7 @@ public sealed class AnswerModeSqlTests
             var view = await store.GetSiteTargetsAsync(tenant, site);
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [ChatGpt], SiteTargetsScope.Monitoring));
             await new CollectionScheduleStore(database).CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
-                "daily", null, PromptMonitoringIdentity.MainLocalTime, planZone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
+                "daily", null, "12:01", planZone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
             await ExecAsync(cs, "UPDATE site_brand_settings SET time_zone=@zone WHERE site_id=UUID_TO_BIN(@site);",
                 ("@zone", brandZone), ("@site", site.ToString()));
 
@@ -439,6 +487,23 @@ public sealed class AnswerModeSqlTests
 
     private sealed record NightRow(Guid Id, bool Enabled, string LocalTime, string TimeZone, string Cadence, DateTimeOffset? NextSlotAt,
         CollectionScheduleSelection Selection);
+
+    // A night plan row as the old code created it (daily at 00:05 in the brand zone); enabled when nextSlotAt is given.
+    private static async Task<Guid> InsertNightPlanAsync(string cs, Guid tenant, Guid site, CollectionScheduleSelection selection, string? nextSlotAt)
+    {
+        var id = Guid.NewGuid();
+        await ExecAsync(cs, """
+            INSERT INTO collection_schedules (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone,
+                selection_snapshot, enabled, next_slot_at, missed_slots, created_at, updated_at)
+            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @name, 'daily', NULL, '00:05', @zone,
+                @selection, @enabled, @next, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+            """, ("@id", id.ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@name", PromptMonitoringIdentity.NightScheduleName),
+            ("@zone", Zone), ("@selection", System.Text.Json.JsonSerializer.Serialize(selection, Web)), ("@enabled", nextSlotAt is not null), ("@next", nextSlotAt));
+        return id;
+    }
+
+    private static async Task<int> PlanVersionAsync(string cs, Guid schedule)
+        => await CountAsync(cs, "SELECT version FROM collection_schedules WHERE id=UUID_TO_BIN(@id);", ("@id", schedule.ToString()));
     private sealed record SlotRow(string Status, string? SkipCode, string? SkipMessage, string? RunId, CollectionScheduleSelection Selection);
     private static readonly System.Text.Json.JsonSerializerOptions Web = new(System.Text.Json.JsonSerializerDefaults.Web);
 

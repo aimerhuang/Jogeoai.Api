@@ -1,8 +1,8 @@
 namespace Jogeoai.Domain;
 
 /// <summary>
-/// 哪些 Provider 可以参与定时监控。已注册的 API 回答 Provider（<see cref="AnswerProviderDefinition.All"/>）走主计划与凌晨计划；
-/// App 渠道（<see cref="AppChannelDefinition.Provider"/>）走 App 计划（12:01，1天2次 另有 21:11 的 App 晚间计划）。自研国内网页采集（domestic_collector）不参与。
+/// 哪些 Provider 可以参与定时监控。已注册的 API 回答 Provider（<see cref="AnswerProviderDefinition.All"/>）走每日监控主计划；
+/// App 渠道（<see cref="AppChannelDefinition.Provider"/>）走 App 计划（每日监控时刻，默认 12:01，可在后台系统设置修改）。自研国内网页采集（domestic_collector）不参与。
 /// </summary>
 public static class MonitoringProviders
 {

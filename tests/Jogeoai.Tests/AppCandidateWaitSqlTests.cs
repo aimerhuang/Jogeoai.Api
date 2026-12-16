@@ -31,6 +31,7 @@ public sealed class AppCandidateWaitSqlTests
     {
         var options = AppSiteTargetsSqlTests.OpenFor(tenant);
         options.Value.RetryPolicy.Enabled = policy?.Enabled == true;
+        if (policy is not null) options.Value.RetryPolicy.NotSentGapSeconds = policy.NotSentGapSeconds;
         return new AppCandidateQuery(pool.Database, options);
     }
 
@@ -94,9 +95,10 @@ public sealed class AppCandidateWaitSqlTests
         await pool.ExecAsync("UPDATE collector_app_nodes SET status = 'active' WHERE node_id = @n;", ("@n", other));
     });
 
-    // The probe uses the lease's not_sent rules: with the retry policy, a device does not get back within 60 s a task it just failed to send.
+    // The probe uses the lease's rules for the same task on the same device: five minutes after the last try (2026-12-15), with or
+    // without the retry policy; a NotSentGapSeconds longer than that still applies with the policy on.
     [AppChannelMySqlFact]
-    public Task TheProbeAppliesTheNotSentGapOfTheRetryPolicy() => PoolAsync(async (pool, seedTenant) =>
+    public Task TheProbeAppliesTheSameTaskRetryGapAndTheNotSentGapOfTheRetryPolicy() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var (node, _) = await pool.NodeAsync("mac");
@@ -105,8 +107,15 @@ public sealed class AppCandidateWaitSqlTests
         var store = PolicyStore(pool, rig.Tenant);
         var task = (await store.LeaseAsync(new AppLeaseCommand(node, a, 120))).Task!;
         await store.ReportFailureAsync(new AppFailureCommand(node, a, AppFailureCode.AppCrashed, CollectorPhase.PreSend, new(task.Id, task.LeaseVersion), "not_sent"));
+        var longGap = new AppRetryPolicy(true, NotSentGapSeconds: 600);
         Assert.Empty((await Query(pool, rig.Tenant, new AppRetryPolicy(true)).ProbeAsync([node]))!.Candidates);
+        Assert.Empty((await Query(pool, rig.Tenant).ProbeAsync([node]))!.Candidates);
+        // AppCrashed is a counted failure: move its backoff out of the way so that only the device rules are left.
+        await pool.ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id);", ("@id", task.Id.ToString()));
+        await pool.AgeTaskAttemptsAsync(task.Id);
+        Assert.Single((await Query(pool, rig.Tenant, new AppRetryPolicy(true)).ProbeAsync([node]))!.Candidates);
         Assert.Single((await Query(pool, rig.Tenant).ProbeAsync([node]))!.Candidates);
+        Assert.Empty((await Query(pool, rig.Tenant, longGap).ProbeAsync([node]))!.Candidates);
     });
 
     // A2 / A3 end to end without HTTP: the real background probe on a 500 ms interval. While the queue is empty a wait stays open and

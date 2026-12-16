@@ -144,20 +144,16 @@ public static class AppInventoryRevision
 
 /// <summary>失败重试预算的取值（AppChannel:RetryPolicy:*）。<see cref="Enabled"/> 为 false 时全部规则与引入本功能之前相同。</summary>
 /// <param name="Enabled">总开关，默认 false。</param>
-/// <param name="NotSentPerDevice">同任务同设备确认未发题（not_sent）的最多次数（含首次），默认 2。</param>
 /// <param name="NotSentGapSeconds">同任务同设备两次未发题尝试之间至少间隔的秒数，默认 60。</param>
 /// <param name="BindingContractStreak">同一绑定连续发题前 contract_changed 达到多少次暂停绑定，默认 3。</param>
 /// <param name="BindingContractWindowMinutes">连续次数的时间窗口（分钟），默认 10。</param>
 /// <param name="BindingContractPauseMinutes">绑定暂停（冷却）分钟数，默认 15。</param>
 /// <param name="TaskContractBudget">同一任务累计发题前 contract_changed 的上限，达到后停到截止；0 = 不限，默认 4。</param>
-public sealed record AppRetryPolicy(bool Enabled, int NotSentPerDevice = 2, int NotSentGapSeconds = 60, int BindingContractStreak = 3,
+public sealed record AppRetryPolicy(bool Enabled, int NotSentGapSeconds = 60, int BindingContractStreak = 3,
     int BindingContractWindowMinutes = 10, int BindingContractPauseMinutes = 15, int TaskContractBudget = 4)
 {
     /// <summary>关闭状态（全部旧规则）。</summary>
     public static AppRetryPolicy Disabled { get; } = new(false);
-
-    /// <summary>领取时同任务同设备 not_sent 次数的上限：开启时取 <see cref="NotSentPerDevice"/>，关闭时为 <see cref="AppPoolRules.MaxNotSentAttemptsPerDevice"/>。</summary>
-    public int NotSentCap => Enabled ? NotSentPerDevice : AppPoolRules.MaxNotSentAttemptsPerDevice;
 
     /// <summary>领取时两次 not_sent 尝试之间的最小间隔秒数：关闭时为 0（不限制）。</summary>
     public int NotSentGap => Enabled ? NotSentGapSeconds : 0;

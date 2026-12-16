@@ -222,7 +222,9 @@ public sealed class AdminMonitoringSlotsSqlTests
         Assert.Equal(("daily", "night", false), (rows[nightSlot].Schedule.Kind, rows[nightSlot].Schedule.Variant, rows[nightSlot].Instant));
         Assert.Equal(("app", "app", false), (rows[appSlot].Schedule.Kind, rows[appSlot].Schedule.Variant, rows[appSlot].Instant));
         Assert.Equal(("app", "app", true), (rows[instant].Schedule.Kind, rows[instant].Schedule.Variant, rows[instant].Instant));
-        Assert.Equal(("app", "app_evening", true), (rows[catchUp].Schedule.Kind, rows[catchUp].Schedule.Variant, rows[catchUp].Instant));
+        // A 13-character key is a regular slot whatever its minute (12-16-monitoring-round-time-api: round times are configurable);
+        // only the 15-character keys of instant and backfill slots are marked.
+        Assert.Equal(("app", "app_evening", false), (rows[catchUp].Schedule.Kind, rows[catchUp].Schedule.Variant, rows[catchUp].Instant));
         Assert.Equal(("custom", "custom", false, Main.ToUpperInvariant()),
             (rows[custom].Schedule.Kind, rows[custom].Schedule.Variant, rows[custom].Instant, rows[custom].Schedule.Name));
         // 其余字段。

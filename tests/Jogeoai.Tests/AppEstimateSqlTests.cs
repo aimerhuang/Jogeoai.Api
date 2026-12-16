@@ -282,15 +282,15 @@ public sealed class AppEstimateSqlTests
         // doubao: 2 prompts × 7; kimi: 2 prompts × 7/3 = 4.67 → 5. Neither has a binding.
         Assert.Equal((14L, 5L), (capacities.Single(c => c.Platform == "doubao").WeeklyDemand, capacities.Single(c => c.Platform == "kimi").WeeklyDemand));
 
-        // A draft that raises doubao to twice_daily and keeps kimi: the draft's demand replaces the stored one.
+        // A draft that keeps doubao and raises kimi to daily: the draft's demand replaces the stored one.
         var estimate = await service.EstimateTargetsAsync(a, brand, new MonitoringTargetsEstimateRequest(
-            [App("doubao") with { Frequency = MonitoringFrequency.TwiceDaily }, App("kimi") with { Frequency = MonitoringFrequency.EveryThreeDays }]));
-        Assert.Equal([("doubao", MonitoringFrequency.TwiceDaily, 14m, 2), ("kimi", MonitoringFrequency.EveryThreeDays, 7m / 3m, 2)],
+            [App("doubao") with { Frequency = MonitoringFrequency.Daily }, App("kimi") with { Frequency = MonitoringFrequency.Daily }]));
+        Assert.Equal([("doubao", MonitoringFrequency.Daily, 7m, 2), ("kimi", MonitoringFrequency.Daily, 7m, 2)],
             estimate.Cells.Select(cell => (cell.Engine, cell.Frequency, cell.WeeklyRuns, cell.PromptCount)));
-        Assert.Equal([new AppPlatformEstimate("doubao", 0, 28, 28), new AppPlatformEstimate("kimi", 0, 5, 5)], estimate.Channels!.App.Platforms);
+        Assert.Equal([new AppPlatformEstimate("doubao", 0, 14, 14), new AppPlatformEstimate("kimi", 0, 14, 14)], estimate.Channels!.App.Platforms);
         // No capacity anywhere: nothing is expected to be collected (no first result), but the whole demand is costed:
-        // 2 × 14 + 2 × 7/3 = 32.67 a week.
-        Assert.Equal((32.67m, 326.70m, (DateTimeOffset?)null),
+        // 2 × 7 + 2 × 7 = 28 a week.
+        Assert.Equal((28m, 280m, (DateTimeOffset?)null),
             (estimate.Channels.App.WeeklyChecks, estimate.Channels.App.WeeklyCredits, estimate.Channels.App.FirstResultAt));
     });
 }

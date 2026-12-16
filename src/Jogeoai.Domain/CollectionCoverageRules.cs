@@ -43,7 +43,7 @@ public static class CollectionCoverageRules
     /// <summary>
     /// 把应采组合按检测状态分类。每个组合取一个状态，优先级从高到低：
     /// <list type="number">
-    /// <item>任一检测 succeeded → 已采（2次/天 一天按 1 次计，凌晨或 12:01 任一次成功即算）；</item>
+    /// <item>任一检测 succeeded → 已采（当天任一次成功即算，含已停用的凌晨计划在停用前当天跑过的那次）；</item>
     /// <item>任一检测 pending / running → 进行中；</item>
     /// <item>有检测且全部 failed / cancelled → 失败（缺失），原因码取最后创建的那条检测的错误码；</item>
     /// <item>没有检测：本周期的采集还没开始（<paramref name="started"/> 为 false）→ 未到采集时间（不算缺失）；否则 → 未生成（缺失），
@@ -91,7 +91,7 @@ public static class CollectionCoverageRules
             states.Count(s => s.Status == CollectionCoverageStatus.NotYetScheduled));
 
     /// <summary>
-    /// API 渠道「未生成」的原因码，取自当天 12:01 主时隙：skipped → 它的跳过原因码；completed 且带说明码 → 说明码；
+    /// API 渠道「未生成」的原因码，取自当天主时隙（主轮时刻默认 12:01，可在后台系统设置修改）：skipped → 它的跳过原因码；completed 且带说明码 → 说明码；
     /// pending → <see cref="CollectionCoverageCodes.SlotPending"/>；其余（含时隙未生成、已完成但不带说明码）→ <see cref="CollectionCoverageCodes.NotInSlot"/>。
     /// </summary>
     /// <param name="slotStatus">主时隙状态。</param>

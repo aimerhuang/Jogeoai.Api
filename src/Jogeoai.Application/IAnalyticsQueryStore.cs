@@ -82,6 +82,16 @@ public partial interface IAnalyticsQueryStore
         Guid checkId, string? snapshotToken, string? search, string? mention,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 读取当前租户和品牌下一条 App 回答的长截图存证（迁移 086）。检测不属于该租户与品牌、不是 App 回答或没有存证时返回 null；
+    /// 未迁移时返回 503 APP_SCREENSHOT_SCHEMA_NOT_MIGRATED。只读，不需要列表快照。
+    /// </summary>
+    /// <param name="tenantId">当前租户标识。</param>
+    /// <param name="siteId">当前品牌工作区标识。</param>
+    /// <param name="checkId">检测标识。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<AppScreenshotRecord?> AppScreenshotAsync(Guid tenantId, Guid siteId, Guid checkId, CancellationToken cancellationToken = default);
+
     /// <summary>读取品牌概览聚合。</summary>
     Task<BrandDashboardView> BrandDashboardAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? snapshotToken, CancellationToken cancellationToken = default);

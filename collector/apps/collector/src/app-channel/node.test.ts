@@ -1692,7 +1692,10 @@ describe("App collector node (serve)", () => {
     },
   );
 
-  it("never asks again after a restart when the question may have been sent without a record", async () => {
+  // Jogeoai.Api 2026-12-15: the control plane grants the same device the task again five minutes
+  // after an attempt that may have sent, so the recovered attempt is reported and the new lease
+  // is asked instead of being refused as app_crashed.
+  it("asks again under a new lease after a restart when the question may have been sent without a record", async () => {
     const bindings = resolved();
     const store = await EvidenceStore.open(await evidenceDirectory(created));
     try {
@@ -1703,7 +1706,6 @@ describe("App collector node (serve)", () => {
         batchId: "node-2026-11-17",
         deviceId: DEVICE_A,
         platformCode: "doubao",
-        // Even after the local send interval has expired, a new lease must not repeat this tap.
         sentAt: new Date(Date.now() - 10 * 60_000).toISOString(),
       });
       await store.writeTaskState({
@@ -1718,24 +1720,22 @@ describe("App collector node (serve)", () => {
         updatedAt: new Date().toISOString(),
       });
       const cp = new FakeControlPlane(bindings);
-      cp.queue.push({ ...task, leaseVersion: 2 }, { ...task, leaseVersion: 3 });
+      cp.queue.push({ ...task, leaseVersion: 2 });
       const requests: AttemptRequest[] = [];
       await node(
         { controlPlane: cp, store, attempt: recordingAttempt(store, () => ({}), requests) },
-        () => cp.routes("failures").length >= 3 || requests.length > 0,
+        () => cp.results.length > 0,
       );
-      expect(requests).toHaveLength(0);
-      expect(cp.routes("failures")[0]).toMatchObject({
-        failureCode: "app_crashed",
-        phase: "post_send",
-        sendState: "unknown",
-        task: { taskId: task.id, leaseVersion: 1 },
-      });
-      expect(cp.routes("failures")[1]).toMatchObject({
-        phase: "pre_send",
-        sendState: "not_sent",
-        task: { taskId: task.id, leaseVersion: 2 },
-      });
+      expect(requests).toHaveLength(1);
+      expect(cp.routes("failures")).toEqual([
+        expect.objectContaining({
+          failureCode: "app_crashed",
+          phase: "post_send",
+          sendState: "unknown",
+          task: { taskId: task.id, leaseVersion: 1 },
+        }),
+      ]);
+      expect(cp.results[0]).toMatchObject({ taskId: task.id, leaseVersion: 2 });
     } finally {
       await store.close();
     }
@@ -1819,9 +1819,9 @@ describe("App collector node (serve)", () => {
     }
   });
 
-  // Jogeoai.Api 12-02-app-not-sent-retry-and-coverage: a failure that certainly did not send
-  // does not use up the device's chance at the task, so the control plane may lease it to the
-  // same device again; the node runs it instead of refusing it as app_crashed.
+  // Jogeoai.Api 12-02-app-not-sent-retry-and-coverage, widened on 2026-12-15: the control plane
+  // may lease a task to the same device again (five minutes after its last attempt); the node
+  // runs it instead of refusing it as app_crashed.
   it("takes a task back on the same device after a delivered failure that did not send", async () => {
     const binding = resolved()[0]!;
     const store = await EvidenceStore.open(await evidenceDirectory(created));
@@ -1857,7 +1857,7 @@ describe("App collector node (serve)", () => {
     }
   });
 
-  it("still refuses the same device when that not-sent failure report ended in a conflict", async () => {
+  it("asks again on the same device even when that not-sent failure report ended in a conflict", async () => {
     const binding = resolved()[0]!;
     const store = await EvidenceStore.open(await evidenceDirectory(created));
     try {
@@ -1876,19 +1876,19 @@ describe("App collector node (serve)", () => {
         store,
         controlPlane: cp,
         bindings: [binding],
-        attempt: recordingAttempt(store, () => "precheck_failed", attempted),
+        attempt: recordingAttempt(
+          store,
+          () => (attempted.length === 1 ? "precheck_failed" : {}),
+          attempted,
+        ),
       };
       cp.queue.push(task);
       await node(options, () => cp.routes("failures").length === 1);
       cp.queue.push({ ...task, leaseVersion: 2 });
-      await node(options, () => cp.routes("failures").length >= 2);
-      expect(attempted).toHaveLength(1);
-      expect(cp.routes("failures")[1]).toMatchObject({
-        failureCode: "app_crashed",
-        phase: "pre_send",
-        sendState: "not_sent",
-        task: { taskId: task.id, leaseVersion: 2 },
-      });
+      await node(options, () => cp.routes("failures").length >= 2 || cp.results.length > 0);
+      expect(attempted).toHaveLength(2);
+      expect(cp.routes("failures")).toHaveLength(1);
+      expect(cp.results[0]).toMatchObject({ taskId: task.id, leaseVersion: 2 });
     } finally {
       await store.close();
     }
@@ -1933,15 +1933,18 @@ describe("App collector node (serve)", () => {
             if (entry.event === "app_task_leased") finish.resolve();
           },
         },
-        () => cp.routes("failures").length >= 1,
+        () => cp.results.some((r) => r.leaseVersion === 2) || cp.routes("failures").length >= 1,
       );
-      expect(run.submitted).toBe(0);
+      // The earlier answer was kept as stale; the same device asks again under the new lease
+      // (Jogeoai.Api 2026-12-15), only after the old submission was finished.
+      expect(cp.routes("failures")).toHaveLength(0);
+      expect(run.submitted).toBe(1);
       expect(await store.readTaskState(task.id)).toMatchObject({
         leaseVersion: 2,
-        state: "reported",
+        state: "submitted",
         pendingSubmit: false,
       });
-      expect(attempted).toHaveLength(1);
+      expect(attempted).toHaveLength(2);
     } finally {
       await store.close();
     }

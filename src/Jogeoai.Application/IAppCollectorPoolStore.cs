@@ -111,6 +111,20 @@ public interface IAppCollectorPoolStore
     Task<CollectorResultResponse> SubmitResultAsync(AppResultCommand command, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 保存一条被接受结果的长截图存证（迁移 086）。只接受该节点在该租约版本上被接受（accepted）的结果，且结果声明的
+    /// screenshotSha256 与文件哈希一致；已保存过时返回 duplicate，不再写对象。先写对象 app-screenshots/{tenantId:N}/{checkId:N}，
+    /// 再写存证行。错误：未迁移 503 APP_SCREENSHOT_SCHEMA_NOT_MIGRATED；任务不存在或不是 App 任务 404 TASK_NOT_FOUND；
+    /// 没有被接受的结果 404 APP_SCREENSHOT_RESULT_NOT_FOUND；超过上传窗口 410 APP_SCREENSHOT_UPLOAD_WINDOW_CLOSED；
+    /// 没有声明哈希 409 APP_SCREENSHOT_NOT_DECLARED；哈希不一致 409 APP_SCREENSHOT_HASH_MISMATCH；
+    /// 对象存储写入失败或同一结果的另一次上传正在写入（等锁超时）503 APP_SCREENSHOT_STORAGE_UNAVAILABLE。任何情况下都不修改任务、检测、结果或积分。
+    /// </summary>
+    /// <param name="command">上传内容（哈希、格式与尺寸已在接口层核对）。</param>
+    /// <param name="storage">对象存储。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<AppScreenshotUploadResult> StoreScreenshotAsync(AppScreenshotUploadCommand command, IObjectStorage storage,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 终端轻心跳（候选等待模式）：刷新节点的最近出现时间、来源地址与自报心跳间隔，并把该节点已批准绑定的最近出现时间刷新为现在
     /// （健康状态与停止原因不变）。不改变进程运行标识：它只由绑定上报写入，所以需要重新上报时 resync 会一直为 true，直到上报成功。
     /// resync：节点从未上报过运行标识、运行标识与请求不同，或（迁移 079 之后）节点记录的清单摘要与请求不同。返回当前运行参数。

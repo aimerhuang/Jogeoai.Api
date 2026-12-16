@@ -86,6 +86,8 @@ builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
 // 采集端运行参数（迁移 068）：Worker 建单与预估读安卓网页新鲜度阈值（进程内缓存 30 秒）；未迁移时按默认值运行；与 API 必须同批发布。
 builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
+// 监控轮次时刻（迁移 087）：Worker 的 App 周期截止、覆盖判断与系统计划新建在事务内直接读表；未迁移时按默认值运行；与 API 必须同批发布。
+builder.Services.AddSingleton<IMonitoringRoundSettingsStore, MonitoringRoundSettingsStore>();
 builder.Services.AddSingleton<IResearchProvider, OpenAiCompatibleResearchProvider>();
 builder.Services.AddKnowledgeServices(builder.Configuration);
 builder.Services.AddSingleton<ICreditStore, CreditStore>();

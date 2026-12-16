@@ -42,10 +42,10 @@ public enum CollectionCoverageApiState
     Paused,
 }
 
-/// <summary>当天 12:01 主时隙的状态。</summary>
+/// <summary>当天主时隙（主轮时刻默认 12:01，可在后台系统设置修改）的状态。</summary>
 public enum CollectionCoverageSlotStatus
 {
-    /// <summary>当天的主时隙还没有生成（还没到 12:01，或计划在 12:01 之后才建立）。</summary>
+    /// <summary>当天的主时隙还没有生成（还没到主轮时刻，或计划在当天主轮时刻之后才建立）。</summary>
     [JsonStringEnumMemberName("not_generated")]
     NotGenerated,
 
@@ -116,7 +116,7 @@ public sealed record CollectionCoverageCounts(int Expected, int Succeeded, int I
 public sealed record CollectionCoverageMissingItem(Guid PromptId, string TargetKey, string Provider, string Engine, string? Device,
     CollectionCoverageStatus Status, string? ReasonCode);
 
-/// <summary>当天 12:01 主时隙的状态与原因码。</summary>
+/// <summary>当天主时隙的状态与原因码。</summary>
 /// <param name="Status">时隙状态。</param>
 /// <param name="Code">跳过原因码，或已建立运行时的说明码；没有时为空。</param>
 public sealed record CollectionCoverageSlotView(CollectionCoverageSlotStatus Status, string? Code);
@@ -125,8 +125,8 @@ public sealed record CollectionCoverageSlotView(CollectionCoverageSlotStatus Sta
 /// <param name="State">每日监控状态；not_started 时计数全为 0、缺失清单为空。</param>
 /// <param name="LocalDate">品牌本地日期（主计划时区；没有主计划时为品牌时区）。</param>
 /// <param name="TimeZone">计算所用的 IANA 时区。</param>
-/// <param name="Slot">当天 12:01 主时隙。</param>
-/// <param name="Counts">计数。只统计首轮、立即采集（含补采）、12:01 主计划与 00:05 凌晨计划的检测；手动运行与自定义计划不计入。</param>
+/// <param name="Slot">当天主时隙（主轮时刻）。</param>
+/// <param name="Counts">计数。只统计首轮、立即采集（含补采）、主计划与（已停用的）凌晨计划的检测；手动运行与自定义计划不计入。</param>
 /// <param name="Missing">缺失的组合（failed 与 not_generated），不截断，按提问标识、目标键排序。</param>
 /// <param name="EstimatedBackfillCredits">补采全部缺失组合的预计积分（缺失组合数 × 采样数 × 单价）；查看者角色为空。</param>
 public sealed record CollectionCoverageApiView(CollectionCoverageApiState State, DateOnly LocalDate, string TimeZone,
@@ -211,7 +211,7 @@ public static class CollectionCoverageCodes
     /// <summary>没有可补的组合：没有缺失，或今天的定时采集还没开始。</summary>
     public const string NothingToBackfill = "NOTHING_TO_BACKFILL";
 
-    /// <summary>定时采集进行中：主计划或凌晨计划（App 渠道为 App 计划）有已生成但还没处理的时隙，稍后再试。</summary>
+    /// <summary>定时采集进行中：主计划或已停用的凌晨计划（App 渠道为 App 计划或已停用的 App 晚间计划）有已生成但还没处理的时隙，稍后再试。</summary>
     public const string ScheduledSlotPending = "SCHEDULED_SLOT_PENDING";
 
     /// <summary>App 平台已被运营暂停，补采不为它排队。</summary>

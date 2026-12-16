@@ -34,7 +34,7 @@ public interface IAppCollectionStore
 
     /// <summary>
     /// 截止处理：已过截止时点且未成功的 App 任务置为终态，对应的检测置为 cancelled 并写未采集原因码，同时进入分析队列并更新所属 Run 的状态。
-    /// 租约尚未过期的任务留给下一次。设备尝试耗尽且重排已满 15 分钟的任务也按未采集收尾。只处理 App 渠道的任务。
+    /// 租约尚未过期的任务留给下一次。只处理 App 渠道的任务。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <returns>本次置为未采集的检测数。</returns>

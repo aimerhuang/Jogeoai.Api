@@ -170,9 +170,10 @@ public sealed partial class AppLeaseSqlTests
     });
 
     // design 2.5 / AC5: answer_mode_unconfirmed only before the send; the binding stays as it is, the task is requeued, nothing is
-    // captured, and it counts as a not-sent attempt of that device (up to the cap, then another device takes it).
+    // captured, and it counts as a not-sent attempt of that device (the same device takes it again five minutes later; another
+    // device may take it at once).
     [AppChannelMySqlFact]
-    public Task AnUnconfirmedAnswerModeRequeuesWithoutChargingAndCountsTowardTheDevicesNotSentCap() => PoolAsync(async (pool, seedTenant) =>
+    public Task AnUnconfirmedAnswerModeRequeuesWithoutChargingAndCountsAsANotSentAttempt() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var store = pool.Store(rig.Tenant);
@@ -202,8 +203,9 @@ public sealed partial class AppLeaseSqlTests
             }
             Assert.Equal($"leased|1|{node}|1|0|-|-", await TaskAsync(pool.Cs, first.Id));
 
-            for (var version = 1; version <= AppPoolRules.MaxNotSentAttemptsPerDevice; version++)
+            for (var version = 1; version <= 3; version++)
             {
+                if (version > 1) await pool.AgeTaskAttemptsAsync(first.Id);
                 var again = version == 1 ? first : (await Lease(c)).Task!;
                 Assert.Equal((first.Id, version, (AnswerMode?)AnswerMode.Deep), (again.Id, again.LeaseVersion, again.AnswerMode));
                 // The collector sends not_sent; an absent send state of this code is recorded as not sent as well.
@@ -232,10 +234,10 @@ public sealed partial class AppLeaseSqlTests
             Assert.Equal("held|15.000|0|0", await AppCreditSqlTests.ItemAsync(pool, first.CheckId));
             Assert.Equal("985.000|15.000|0.000", await AppCreditSqlTests.AccountAsync(pool, rig.Tenant));
 
-            // The cap is reached on C; D (which never tried) takes the task.
+            // Within five minutes of its last try C does not get it back; D (which never tried) takes the task.
             Assert.Equal(AppLeaseEmptyReason.NoTask, (await Lease(c)).Reason);
             var other = (await Lease(d)).Task!;
-            Assert.Equal((first.Id, AppPoolRules.MaxNotSentAttemptsPerDevice + 1, (AnswerMode?)AnswerMode.Deep), (other.Id, other.LeaseVersion, other.AnswerMode));
+            Assert.Equal((first.Id, 4, (AnswerMode?)AnswerMode.Deep), (other.Id, other.LeaseVersion, other.AnswerMode));
             Assert.Equal("985.000|15.000|0.000", await AppCreditSqlTests.AccountAsync(pool, rig.Tenant));
         }
         finally { await AppSiteTargetsSqlTests.ResetAnswerModeControlAsync(pool.Cs); }

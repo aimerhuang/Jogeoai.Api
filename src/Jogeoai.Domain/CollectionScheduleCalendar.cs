@@ -67,6 +67,16 @@ public static class CollectionScheduleCalendar
     public static string LocalSlotKey(DateOnly date, TimeOnly localTime) =>
         string.Create(CultureInfo.InvariantCulture, $"{date:yyyyMMdd}T{localTime:HHmm}");
 
+    /// <summary>
+    /// 某个当地日期的计划时刻对应的 UTC 时刻，夏令时处理与计划时隙相同：落在不存在的当地时刻时顺延到当天第一个有效分钟；
+    /// 落在重复的当地时刻时取较早的 UTC 时刻。
+    /// </summary>
+    /// <param name="date">当地日期。</param>
+    /// <param name="localTime">计划时刻。</param>
+    /// <param name="zone">计划时区。</param>
+    /// <exception cref="InvalidOperationException">计划时刻之后的当日没有有效当地时间。</exception>
+    public static DateTimeOffset Resolve(DateOnly date, TimeOnly localTime, TimeZoneInfo zone) => ResolveSlot(date, localTime, zone);
+
     private static DateTimeOffset ResolveSlot(DateOnly date, TimeOnly localTime, TimeZoneInfo zone)
     {
         var local = date.ToDateTime(localTime, DateTimeKind.Unspecified);

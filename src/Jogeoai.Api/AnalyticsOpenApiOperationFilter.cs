@@ -79,7 +79,8 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
             Add("Idempotency-Key", "重算请求的必填幂等键；同键同请求复用原任务。", location: ParameterLocation.Header, required: true);
             return;
         }
-        if (action == nameof(Analytics.GetJob)) return;
+        // 长截图原图（086）只有路径参数，没有筛选或快照参数。
+        if (action is nameof(Analytics.GetJob) or nameof(Analytics.MonitoringAnswerScreenshot)) return;
         if (action == nameof(Analytics.MonitoringTaskStatus))
         {
             // 任务透视只接受来源维度与时间窗口，不接受快照及其他分析维度。

@@ -19,9 +19,8 @@ public sealed partial class AppSiteTargetsSqlTests
         => (await RowsAsync(cs, "SELECT target_scope FROM prompts WHERE id = UUID_TO_BIN(@prompt);", ("@prompt", prompt.ToString())))[0][0]!;
 
     // The lines of ApiStateAsync that describe the daily plans themselves (not the prompt counts shown next to them).
-    // night= is a planned 00:05 slot; it only means something for a brand that has a twice_daily cell.
-    private static string PlanLines(string state, bool night = true)
-        => string.Join("\n", state.Split('\n').Where(line => new[] { "plans=", "hash=", "targets=", "main=", night ? "night=" : "main=" }.Any(line.StartsWith)));
+    private static string PlanLines(string state)
+        => string.Join("\n", state.Split('\n').Where(line => new[] { "plans=", "hash=", "targets=", "main=" }.Any(line.StartsWith)));
 
     private static string[] Sorted(params string[] keys) => keys.Order(StringComparer.Ordinal).ToArray();
 
@@ -35,7 +34,7 @@ public sealed partial class AppSiteTargetsSqlTests
         var brand = await SeedBrandAsync(cs, tenant, "范围含 App", follows: false, locale: "zh-CN", created: "2026-05-15");
         var (doubao, kimi, qwen, deepseek) = (CollectionIdentity.AppTargetKey("doubao"), CollectionIdentity.AppTargetKey("kimi"),
             CollectionIdentity.AppTargetKey("qwen"), CollectionIdentity.AppTargetKey("deepseek"));
-        SiteTargetWrite[] apiDrafts = [ChatGpt, Gemini, DeepSeekTwice];
+        SiteTargetWrite[] apiDrafts = [ChatGpt, Gemini, DeepSeekDaily];
         await store.PutSiteTargetsAsync(tenant, brand, new SiteTargetsWrite((await store.GetSiteTargetsAsync(tenant, brand)).ConfigVersion,
             [.. apiDrafts, App("doubao"), App("kimi"), App("qwen", enabled: false)]), markIndividual: true);
 
@@ -157,9 +156,9 @@ public sealed partial class AppSiteTargetsSqlTests
         var appOnly = await store.CreatePromptAsync(tenant, brand, new PromptWrite("只在 Kimi App 监测的提问：哪个日历好用？", "zh-CN", TargetKeys: [kimi]));
         Assert.Equal([kimi], await ScopeRowsAsync(cs, appOnly.PromptId));
         var after = await ApiStateAsync(cs, database, service, tenant, brand, apiDrafts);
-        // No twice_daily cell here, so the brand has no night plan: its plans are the main plan only.
+        // The night plan is retired: the brand's plans are the main plan only.
         Assert.DoesNotContain(PromptMonitoringIdentity.NightScheduleName, after, StringComparison.Ordinal);
-        Assert.Equal(PlanLines(before, night: false), PlanLines(after, night: false));
+        Assert.Equal(PlanLines(before), PlanLines(after));
         Assert.DoesNotContain("promptTargets", after, StringComparison.Ordinal);
         var monitoring = await service.GetAsync(tenant, brand);
         Assert.Equal([all.PromptId], monitoring.Schedule!.Selection.PromptIds);

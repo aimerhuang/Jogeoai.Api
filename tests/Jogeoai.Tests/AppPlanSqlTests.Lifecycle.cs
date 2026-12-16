@@ -40,7 +40,7 @@ public sealed partial class AppPlanSqlTests
     [AppChannelMySqlFact]
     public Task AnApiOnlyBrandIsUnaffectedAndNeverGetsAnAppPlan() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
-        SiteTargetWrite[] drafts = [ChatGpt, GeminiTwice];
+        SiteTargetWrite[] drafts = [ChatGpt, GeminiDaily];
         var states = new List<string>();
         foreach (var open in new[] { false, true })
         {
@@ -51,9 +51,9 @@ public sealed partial class AppPlanSqlTests
             await ScopeAsync(cs, rig.Tenant, site, prompts[2], ChatGptKey);
 
             var started = await rig.Service.EnsureAsync(rig.Tenant, site);
-            // Pinned: the main plan row, its snapshot and selection hash, the night plan, the initial run and its reservation.
+            // Pinned: the main plan row (the only plan: no night plan any more), its snapshot and selection hash, the initial run and its reservation.
             var plans = await PlansAsync(cs, site);
-            Assert.Equal(new[] { NightName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
+            Assert.Equal(new[] { MainName }, plans.Keys.ToArray());
             var main = plans[MainName];
             Assert.Equal((1, true, "daily", "12:01", PlanZone), (main.Version, main.Enabled, main.Cadence, main.LocalTime, main.TimeZone));
             var expectedJson = Snapshot(prompts, [ChatGptTarget, GeminiTarget], new CollectionPromptTargets(prompts[2], [ChatGptKey]));
@@ -61,8 +61,6 @@ public sealed partial class AppPlanSqlTests
             AssertSameJson(expectedJson, main.Snapshot);
             Assert.Equal(CollectionIdentity.SelectionHash(expected), CollectionIdentity.SelectionHash(main.Selection));
             Assert.Equal(CollectionIdentity.SelectionHash(expected), CollectionIdentity.SelectionHash(started.Schedule!.Selection));
-            AssertSameJson(Snapshot(prompts[..2], [GeminiTarget]), plans[NightName].Snapshot);
-            Assert.Equal((true, 1, "00:05"), (plans[NightName].Enabled, plans[NightName].Version, plans[NightName].LocalTime));
             // 2 'all' prompts × 2 cells + the custom prompt × ChatGPT = 5 checks, 50 credits reserved.
             Assert.Equal((5, prompts.Length), (started.Run!.TotalChecks, started.PromptIds.Count));
             Assert.Equal("runs=1|checks=5|providerTasks=5|collectorTasks=0|reservations=1|ledger=1|balance=950.000", await CollectionFootprintAsync(cs, rig.Tenant));

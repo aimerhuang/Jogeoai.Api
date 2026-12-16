@@ -38,11 +38,12 @@ public static class AppPoolRules
     public const int MaxLeaseCandidates = 8;
 
     /// <summary>
-    /// 同一节点、同一虚机对同一任务最多可以有几次「确定没发题」（send_state = not_sent）的失败；达到后这台虚机不再领取这条任务，
-    /// 其他虚机不受影响。没发题的失败不说明这个问题在这台虚机上问不了，所以不像已发题、可能已发题或没有回报的尝试那样一次就排除；
-    /// 这个上限只防止一台反复在发题前失败的虚机在同一条任务上空转。
+    /// 同一节点、同一虚机再次领取同一条任务前至少等待的秒数（2026-12-15 起）：从这台虚机对这条任务上一次尝试最晚可能发题的时刻
+    /// （已发题取发题时间，发送状态未知取失败时间，没有回报取租约截止）算起；确定没发题（not_sent）的从失败时间算起。
+    /// 过了这段时间这台虚机可以重新提问同一道题，不再按「发过题就永久排除」或「未发题最多 N 次」处理，
+    /// 避免全部可用设备都试过之后任务一直排队却没有设备能领。其他虚机不受影响。
     /// </summary>
-    public const int MaxNotSentAttemptsPerDevice = 3;
+    public const int SameTaskRetrySeconds = 300;
 
     /// <summary>租约过期、既没有结果也没有失败上报的任务再次被领取时（视同上一次尝试失败）写入 collector_tasks.last_error_code 的取值。</summary>
     public const string LeaseExpiredErrorCode = "lease_expired";

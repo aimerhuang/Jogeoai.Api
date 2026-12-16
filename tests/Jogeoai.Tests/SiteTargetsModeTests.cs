@@ -119,20 +119,23 @@ public sealed class SiteTargetsModeTests
         Assert.Equal((null, MonitoringFrequency.Daily), (legacy.Targets[0].AnswerMode, legacy.Targets[0].Frequency));
 
         var modern = JsonSerializer.Deserialize<SiteTargetsWrite>(
-            """{"expectedVersion":3,"scope":"monitoring","targets":[{"provider":"deepseek_api","engine":"deepseek","captureMode":"api","country":"CN","locale":"zh-CN","answerMode":"deep","frequency":"every_other_day"}]}""", Api)!;
+            """{"expectedVersion":3,"scope":"monitoring","targets":[{"provider":"deepseek_api","engine":"deepseek","captureMode":"api","country":"CN","locale":"zh-CN","answerMode":"deep","frequency":"every_three_days"}]}""", Api)!;
         Assert.Equal(SiteTargetsScope.Monitoring, modern.Scope);
-        Assert.Equal((AnswerMode.Deep, MonitoringFrequency.EveryOtherDay), (modern.Targets[0].AnswerMode, modern.Targets[0].Frequency));
+        Assert.Equal((AnswerMode.Deep, MonitoringFrequency.EveryThreeDays), (modern.Targets[0].AnswerMode, modern.Targets[0].Frequency));
 
-        // Unknown strings fail model binding (generic 400) before the store; numeric out-of-range values reach the store checks.
-        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<SiteTargetWrite>("""{"provider":"cloro","engine":"chatgpt","frequency":"hourly"}""", Api));
+        // Unknown strings fail model binding (generic 400) before the store, the retired twice_daily / every_other_day included;
+        // numeric out-of-range values (1 and 2, the numbers of the retired members, too) reach the store checks.
+        foreach (var frequency in new[] { "hourly", "twice_daily", "every_other_day" })
+            Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<SiteTargetWrite>(
+                $$"""{"provider":"cloro","engine":"chatgpt","frequency":"{{frequency}}"}""", Api));
 
         var view = ManagementStore.ApiProviderCatalogRow(AnswerProviderDefinition.DoubaoApi, "doubao", "available")
-            with { AnswerMode = AnswerMode.Fast, Frequency = MonitoringFrequency.TwiceDaily, FrequencyAnchor = new DateOnly(2026, 11, 9) };
+            with { AnswerMode = AnswerMode.Fast, Frequency = MonitoringFrequency.EveryThreeDays, FrequencyAnchor = new DateOnly(2026, 11, 9) };
         var json = JsonSerializer.Serialize(view, Api);
         Assert.Contains("\"supportedAnswerModes\":[\"fast\",\"deep\"]", json);
         Assert.Contains("\"defaultAnswerMode\":\"deep\"", json);
         Assert.Contains("\"answerMode\":\"fast\"", json);
-        Assert.Contains("\"frequency\":\"twice_daily\"", json);
+        Assert.Contains("\"frequency\":\"every_three_days\"", json);
         Assert.Contains("\"frequencyAnchor\":\"2026-11-09\"", json);
     }
 

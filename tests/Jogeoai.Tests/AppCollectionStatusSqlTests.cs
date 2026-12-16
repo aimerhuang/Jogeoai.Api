@@ -146,43 +146,39 @@ public sealed class AppCollectionStatusSqlTests
         Assert.Equal(404, (await Assert.ThrowsAsync<CollectorStoreException>(() => status.GetAsync(rig.Tenant, site, At(5), default))).StatusCode);
     });
 
-    // 11-30-monitoring-unified-frequency: a cycle is bounded by the target's due slots under its frequency. twice_daily has a
-    // morning (App plan) and an evening (App evening plan) cycle of 12 hours each; daily one cycle a day.
+    // 11-30-monitoring-unified-frequency: a cycle is bounded by the target's due slots under its frequency (one App slot a day
+    // since 12-16-monitoring-three-rounds): every_three_days spans three days, daily one day.
     [AppChannelMySqlFact]
-    public Task TheCyclesFollowEachTargetsFrequencyIncludingTheEveningSlot()
+    public Task TheCyclesFollowEachTargetsFrequency()
         => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
         var status = new AppCollectionStatusQuery(rig.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
-        var site = await SeedAppBrandAsync(rig, "按频率的周期", App("doubao", MonitoringFrequency.TwiceDaily), App("kimi", MonitoringFrequency.Daily));
+        var site = await SeedAppBrandAsync(rig, "按频率的周期", App("doubao", MonitoringFrequency.EveryThreeDays), App("kimi", MonitoringFrequency.Daily));
         await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var plan = await StartAsync(rig, site);
-        var evening = (await EveningPlanAsync(cs, site))!.Value.Id;
-        var morningRun = (await RunSlotAsync(rig, plan, 3)).RunId!.Value;
-        var eveningRun = (await RunEveningSlotAsync(rig, evening, 3)).RunId!.Value;
+        var mondayRun = (await RunSlotAsync(rig, plan, 3)).RunId!.Value;
 
-        // Monday 22:00 local: doubao is in its evening cycle (until Tuesday 12:01), after its morning one; kimi in its daily one.
+        // Monday 22:00 local: doubao in its three-day cycle (until Thursday 12:01), kimi in its daily one.
         var night = await status.GetAsync(rig.Tenant, site, At(3, 14), default);
         var (doubao, kimi) = (night.Targets[0], night.Targets[1]);
-        Assert.Equal((At(3, 13, 11), At(4, 4, 1), true, "1|0|1|0|"),
-            (doubao.CurrentCycle!.StartsAt, doubao.CurrentCycle.EndsAt, doubao.CurrentCycle.RunCreated, Counts(doubao.CurrentCycle)));
-        Assert.Equal(await CountsInDatabaseAsync(cs, eveningRun, "doubao"), Counts(doubao.CurrentCycle));
-        Assert.Equal((At(3, 4, 1), At(3, 13, 11), true), (doubao.LastCompletedCycle!.StartsAt, doubao.LastCompletedCycle.EndsAt, doubao.LastCompletedCycle.RunCreated));
-        Assert.Equal(await CountsInDatabaseAsync(cs, morningRun, "doubao"), Counts(doubao.LastCompletedCycle));
+        Assert.Equal((At(3, 4, 1), At(6, 4, 1), true), (doubao.CurrentCycle!.StartsAt, doubao.CurrentCycle.EndsAt, doubao.CurrentCycle.RunCreated));
+        Assert.Equal(await CountsInDatabaseAsync(cs, mondayRun, "doubao"), Counts(doubao.CurrentCycle));
+        Assert.Null(doubao.LastCompletedCycle);
         Assert.Equal((At(3, 4, 1), At(4, 4, 1), true), (kimi.CurrentCycle!.StartsAt, kimi.CurrentCycle.EndsAt, kimi.CurrentCycle.RunCreated));
         Assert.Null(kimi.LastCompletedCycle);
         // Nothing collected yet, work in progress: the first result is expected in the current cycle.
-        Assert.Equal((At(3, 13, 11), At(3, 4, 1)), (doubao.ExpectedFirstResultAt, kimi.ExpectedFirstResultAt));
+        Assert.Equal((At(3, 4, 1), At(3, 4, 1)), (doubao.ExpectedFirstResultAt, kimi.ExpectedFirstResultAt));
 
-        // Tuesday 13:00 local: the Tuesday morning slot has not been materialized; both current cycles have no run yet.
+        // Tuesday 13:00 local: doubao is still in Monday's cycle; kimi's Tuesday slot has not been materialized (no run yet).
         var tuesday = await status.GetAsync(rig.Tenant, site, At(4, 5), default);
         (doubao, kimi) = (tuesday.Targets[0], tuesday.Targets[1]);
-        Assert.Equal((At(4, 4, 1), At(4, 13, 11), false), (doubao.CurrentCycle!.StartsAt, doubao.CurrentCycle.EndsAt, doubao.CurrentCycle.RunCreated));
-        Assert.Equal((At(3, 13, 11), true), (doubao.LastCompletedCycle!.StartsAt, doubao.LastCompletedCycle.RunCreated));
+        Assert.Equal((At(3, 4, 1), At(6, 4, 1), true), (doubao.CurrentCycle!.StartsAt, doubao.CurrentCycle.EndsAt, doubao.CurrentCycle.RunCreated));
+        Assert.Null(doubao.LastCompletedCycle);
         Assert.Equal((At(4, 4, 1), At(5, 4, 1), false), (kimi.CurrentCycle!.StartsAt, kimi.CurrentCycle.EndsAt, kimi.CurrentCycle.RunCreated));
         Assert.Equal((At(3, 4, 1), true), (kimi.LastCompletedCycle!.StartsAt, kimi.LastCompletedCycle.RunCreated));
-        // Nothing in progress in the current cycle: the next cycle start of each frequency.
-        Assert.Equal((At(4, 13, 11), At(5, 4, 1)), (doubao.ExpectedFirstResultAt, kimi.ExpectedFirstResultAt));
+        // doubao still has work in progress in its current cycle; kimi's next result is expected at its next cycle start.
+        Assert.Equal((At(3, 4, 1), At(5, 4, 1)), (doubao.ExpectedFirstResultAt, kimi.ExpectedFirstResultAt));
     });
 
     [AppChannelMySqlFact]

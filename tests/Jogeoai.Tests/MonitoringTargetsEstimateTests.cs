@@ -16,9 +16,9 @@ public sealed class MonitoringTargetsEstimateTests
 {
     private static readonly TimeZoneInfo Shanghai = CollectionScheduleCalendar.ParseTimeZone("Asia/Shanghai");
     private static readonly DateOnly Monday = new(2026, 11, 9);
-    // 2026-11-09 13:00 Asia/Shanghai: the next 00:05 (11-10) comes before the next 12:01 (11-10).
+    // 2026-11-09 13:00 Asia/Shanghai: after today's 12:01, the next round is 11-10 12:01.
     private static readonly DateTimeOffset AfterMain = new(2026, 11, 9, 5, 0, 0, TimeSpan.Zero);
-    // 2026-11-09 08:00 Asia/Shanghai: today's 12:01 comes before the next 00:05.
+    // 2026-11-09 08:00 Asia/Shanghai: today's 12:01 is the next round.
     private static readonly DateTimeOffset BeforeMain = new(2026, 11, 9, 0, 0, 0, TimeSpan.Zero);
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
     private static readonly SiteTargetWrite DeepSeek = new("deepseek_api", "deepseek", "api", "CN", "zh-CN");
@@ -36,18 +36,18 @@ public sealed class MonitoringTargetsEstimateTests
     private static MonitoringPromptScope All() => new(Guid.NewGuid());
 
     [Fact]
-    public void WeeklyMathUsesFourteenSevenThreeAndAHalfAndOne()
+    public void WeeklyMathUsesSevenSevenThirdsAndOne()
     {
         var cells = Cells(Monday,
-            ChatGpt with { Frequency = MonitoringFrequency.TwiceDaily }, Doubao,
-            DeepSeek with { Frequency = MonitoringFrequency.EveryOtherDay },
+            ChatGpt with { Frequency = MonitoringFrequency.Daily }, Doubao,
+            DeepSeek with { Frequency = MonitoringFrequency.EveryThreeDays },
             DeepSeek with { AnswerMode = AnswerMode.Deep, Frequency = MonitoringFrequency.Weekly });
         var estimate = PromptMonitoringScale.EstimateTargets(Snapshot(1, All(), All()), cells, new HashSet<string>(), AfterMain, Shanghai, 10_000m);
-        // 2 prompts × (14 + 7 + 3.5 + 1) = 51 checks a week, 510 credits.
-        Assert.Equal((2, 51m, 510m), (estimate.PromptCount, estimate.WeeklyChecks, estimate.WeeklyCredits));
+        // 2 prompts × (7 + 7 + 7/3 + 1) = 34.67 checks a week (two decimals), 346.70 credits.
+        Assert.Equal((2, 34.67m, 346.7m), (estimate.PromptCount, estimate.WeeklyChecks, estimate.WeeklyCredits));
         Assert.Equal((PromptMonitoringPricing.UnitPrice, 1), (estimate.UnitPrice, estimate.SampleCount));
         Assert.Equal(4, estimate.Cells.Count);
-        Assert.Equal(new[] { 14m, 7m, 3.5m, 1m }.Order(), estimate.Cells.Select(c => c.WeeklyRuns).Order());
+        Assert.Equal(new[] { 7m, 7m, 7m / 3m, 1m }.Order(), estimate.Cells.Select(c => c.WeeklyRuns).Order());
         Assert.All(estimate.Cells, c => Assert.Equal(2, c.PromptCount));
         var deep = Assert.Single(estimate.Cells, c => c.TargetKey == DeepKey);
         Assert.Equal(("deepseek", AnswerMode.Deep, MonitoringFrequency.Weekly), (deep.Engine, deep.AnswerMode, deep.Frequency));
@@ -57,7 +57,7 @@ public sealed class MonitoringTargetsEstimateTests
 
         // Samples multiply every count.
         var sampled = PromptMonitoringScale.EstimateTargets(Snapshot(2, All(), All()), cells, new HashSet<string>(), AfterMain, Shanghai, 10_000m);
-        Assert.Equal(102m, sampled.WeeklyChecks);
+        Assert.Equal(69.33m, sampled.WeeklyChecks);
     }
 
     [Fact]
@@ -82,29 +82,24 @@ public sealed class MonitoringTargetsEstimateTests
     }
 
     [Fact]
-    public void NextSlotIsTheNearerOfNightAndMainAndFiltersByFrequency()
+    public void NextSlotIsAlwaysTheNextMainRoundAndFiltersByFrequency()
     {
         var prompts = Snapshot(1, All(), All());
-        var withNight = Cells(Monday, ChatGpt with { Frequency = MonitoringFrequency.TwiceDaily }, Doubao,
-            DeepSeek with { Frequency = MonitoringFrequency.Weekly });
-        // 13:00 local: next 00:05 (11-10) beats next 12:01 (11-10); only the twice_daily cell runs at night.
-        var night = PromptMonitoringScale.EstimateTargets(prompts, withNight, new HashSet<string>(), AfterMain, Shanghai, 15m);
-        Assert.Equal(MonitoringSlotKind.Night, night.NextSlotKind);
-        Assert.Equal(new DateTimeOffset(2026, 11, 9, 16, 5, 0, TimeSpan.Zero), night.NextSlotAt);
-        Assert.Equal((2L, 20m, 5m), (night.NextSlotChecks, night.NextSlotCredits, night.Shortfall));
-
-        // Without a twice_daily cell there is no night round: next 12:01 on Tuesday, where the Monday-anchored weekly cell is off.
-        var noNight = Cells(Monday, ChatGpt, DeepSeek with { Frequency = MonitoringFrequency.Weekly });
-        var main = PromptMonitoringScale.EstimateTargets(prompts, noNight, new HashSet<string>(), AfterMain, Shanghai, 100m);
+        var cells = Cells(Monday, ChatGpt, Doubao, DeepSeek with { Frequency = MonitoringFrequency.Weekly });
+        // 13:00 local: one round a day, so the next slot is Tuesday's 12:01, where the Monday-anchored weekly cell is off.
+        var main = PromptMonitoringScale.EstimateTargets(prompts, cells, new HashSet<string>(), AfterMain, Shanghai, 15m);
         Assert.Equal(MonitoringSlotKind.Main, main.NextSlotKind);
         Assert.Equal(new DateTimeOffset(2026, 11, 10, 4, 1, 0, TimeSpan.Zero), main.NextSlotAt);
-        Assert.Equal((2L, 20m, 0m), (main.NextSlotChecks, main.NextSlotCredits, main.Shortfall));
+        Assert.Equal((4L, 40m, 25m), (main.NextSlotChecks, main.NextSlotCredits, main.Shortfall));
 
-        // 08:00 local: today's 12:01 comes first, and the weekly cell anchored today is due.
-        var today = PromptMonitoringScale.EstimateTargets(prompts, withNight, new HashSet<string>(), BeforeMain, Shanghai, 100m);
+        // 08:00 local: today's 12:01, and the weekly cell anchored today is due.
+        var today = PromptMonitoringScale.EstimateTargets(prompts, cells, new HashSet<string>(), BeforeMain, Shanghai, 100m);
         Assert.Equal(MonitoringSlotKind.Main, today.NextSlotKind);
         Assert.Equal(new DateTimeOffset(2026, 11, 9, 4, 1, 0, TimeSpan.Zero), today.NextSlotAt);
         Assert.Equal(6L, today.NextSlotChecks);
+        // The wire value of the next-slot kind is only ever "main".
+        var json = new System.Text.Json.JsonSerializerOptions { Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() } };
+        Assert.Equal("\"main\"", System.Text.Json.JsonSerializer.Serialize(today.NextSlotKind, json));
     }
 
     [Fact]
@@ -114,7 +109,7 @@ public sealed class MonitoringTargetsEstimateTests
         var drafts = ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0,
         [
             DeepSeek with { Frequency = MonitoringFrequency.Weekly },                                   // weekly → weekly: keep
-            DeepSeek with { AnswerMode = AnswerMode.Deep, Frequency = MonitoringFrequency.EveryOtherDay }, // daily → every_other_day: today
+            DeepSeek with { AnswerMode = AnswerMode.Deep, Frequency = MonitoringFrequency.EveryThreeDays }, // daily → every_three_days: today
             ChatGpt with { Frequency = MonitoringFrequency.Weekly },                                    // newly enabled: today
             Doubao with { Enabled = false }, Domestic,                                                  // ignored
         ]), false);
@@ -174,7 +169,7 @@ public sealed class MonitoringTargetsEstimateTests
         var cells = PromptMonitoringScale.ProjectCells(drafts, existing, Monday);
         Assert.Equal(Monday, Assert.Single(cells, c => c.Mode == AnswerMode.Fast).Anchor);
         Assert.Equal(anchor, Assert.Single(cells, c => c.Key == DeepKey).Anchor);
-        // every_three_days → daily keeps the old anchor (daily ignores it), like every_other_day → daily.
+        // every_three_days → daily keeps the old anchor (daily ignores it).
         var toDaily = PromptMonitoringScale.ProjectCells(ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0,
             [DeepSeek with { AnswerMode = AnswerMode.Deep }]), false), existing, Monday);
         Assert.Equal(anchor, Assert.Single(toDaily).Anchor);

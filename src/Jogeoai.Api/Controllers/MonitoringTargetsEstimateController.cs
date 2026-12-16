@@ -11,7 +11,7 @@ public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService
     /// App 目标开启深度思考（answerMode=deep）的校验也与保存相同：平台未开放时新开启返回 400 ANSWER_MODE_UNSUPPORTED，
     /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
     /// 只有已启用且可参与每日监控的目标计入预估，国内网页采集目标与停用目标被忽略。
-    /// 下一轮取品牌时区凌晨 00:05（仅存在 2次/天 单元格时）与中午 12:01 中较近的时隙，并按采集频率过滤；余额不足只体现在 shortfall。viewer 返回 403。
+    /// 下一轮取品牌时区下一个每日监控时刻（每天只有一轮，默认 12:01，可在后台系统设置修改；nextSlotKind 固定为 main），并按采集频率过滤；余额不足只体现在 shortfall。viewer 返回 403。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="request">监控目标草稿。</param>

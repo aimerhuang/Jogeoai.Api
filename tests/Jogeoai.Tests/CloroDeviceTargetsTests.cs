@@ -43,7 +43,6 @@ public sealed class CloroDeviceTargetsTests
 
     [Theory]
     [InlineData(MonitoringSlotKind.Main)]
-    [InlineData(MonitoringSlotKind.Night)]
     public void ClosedAndroidDoesNotDisplaceOneThousandDesktopChecks(MonitoringSlotKind kind)
     {
         var date = new DateOnly(2026, 12, 2);
@@ -53,7 +52,7 @@ public sealed class CloroDeviceTargetsTests
             .Select(engine => new CloroVisibilityTarget("cloro", engine, "en-US", "US")).ToList();
         targets.Add(targets[0] with { Device = "android" });
         var cells = targets.Select(t => new AutomaticMonitoringSelection.Target(Guid.NewGuid(), t, now.AddDays(-1),
-            MonitoringFrequency.TwiceDaily)).ToArray();
+            MonitoringFrequency.Daily)).ToArray();
         var previous = new CollectionScheduleSelection([], targets);
         var closed = CollectionExclusion.Create(null, [CollectionChannelSwitch.CloroAndroid]);
         var plan = AutomaticMonitoringSelection.PlanSlot(kind, previous, prompts, cells, date, now, closed);
@@ -85,7 +84,7 @@ public sealed class CloroDeviceTargetsTests
     private static AutomaticMonitoringSelection.Target[] Cells(IEnumerable<CloroVisibilityTarget> targets, DateTimeOffset now,
         Func<CloroVisibilityTarget, MonitoringFrequency>? frequency = null)
         => targets.Select(t => new AutomaticMonitoringSelection.Target(Guid.NewGuid(), t, now.AddDays(-1),
-            frequency?.Invoke(t) ?? MonitoringFrequency.TwiceDaily, new DateOnly(2026, 12, 1))).ToArray();
+            frequency?.Invoke(t) ?? MonitoringFrequency.Daily, new DateOnly(2026, 12, 1))).ToArray();
 
     private static MonitoringPromptScope[] AllScope(int count)
         => Enumerable.Range(0, count).Select(_ => new MonitoringPromptScope(Guid.NewGuid())).ToArray();
@@ -93,7 +92,6 @@ public sealed class CloroDeviceTargetsTests
     [Theory]
     [InlineData(MonitoringSlotKind.Main, false)]
     [InlineData(MonitoringSlotKind.Main, true)]
-    [InlineData(MonitoringSlotKind.Night, false)]
     public void AndroidPushingTargetCountOverTwentyIsDroppedFromTheSlot(MonitoringSlotKind kind, bool noExclusionRead)
     {
         var now = DateTimeOffset.UtcNow;

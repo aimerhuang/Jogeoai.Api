@@ -19,6 +19,8 @@ var appTerminalStaleSeconds = AppChannelOptions.ParseTerminalStaleSeconds(builde
 // AppChannel:CandidateWait（候选等待与终端轻心跳）与 AppChannel:RetryPolicy（失败重试预算）：默认全部关闭；取值无效时在这里启动失败。
 var (appCandidateWait, appRetryPolicy) = AppChannelOptions.ParseDispatchSections(
     key => builder.Configuration[$"{AppCandidateWaitOptions.SectionName}:{key}"], key => builder.Configuration[$"{AppRetryPolicyOptions.SectionName}:{key}"]);
+// AppChannel:Screenshot:UploadWindowHours（长截图上传窗口，迁移 086）：结果被接受后多少小时内可上传，1–8760，默认 168；取值无效时在这里启动失败。
+var appScreenshotUploadWindowHours = AppScreenshotOptions.ParseUploadWindowHours(builder.Configuration[AppScreenshotOptions.UploadWindowHoursKey]);
 builder.Services.Configure<AppChannelOptions>(options =>
 {
     options.AppTenantIds = builder.Configuration.GetSection(AppChannelOptions.TenantIdsKey).Get<string[]>() ?? [];
@@ -28,6 +30,7 @@ builder.Services.Configure<AppChannelOptions>(options =>
     options.TerminalStaleSeconds = appTerminalStaleSeconds;
     options.CandidateWait = appCandidateWait;
     options.RetryPolicy = appRetryPolicy;
+    options.Screenshot = new AppScreenshotOptions { UploadWindowHours = appScreenshotUploadWindowHours };
 });
 // 候选等待（POST internal/collector/app/tasks/wait，迁移 079 之后的等待模式）：进程内登记表同时是派单信号，结果、失败、绑定上报、
 // 运营恢复与免费体检建单提交后通知探测提前一轮。探测是只在 API 注册的后台服务：没有等待者时不查库，有等待者时每实例按固定节奏一次聚合查询。
@@ -53,6 +56,9 @@ builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
 // 采集端运行参数（迁移 068）：心跳间隔推算终端失联阈值；网页探测间隔只为兼容保留、不再参与任何逻辑。未迁移时按默认值 60 / 120 运行、管理接口返回 503。
 builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
+// 监控轮次时刻（迁移 087）：后台 /api/v1/admin/system-settings/monitoring-round-times 读写，租户只读 /api/v1/monitoring/round-times；
+// 未迁移时按默认值 12:01（每天只有一轮监控）运行、后台接口返回 503。与 Worker 必须同批发布。
+builder.Services.AddSingleton<IMonitoringRoundSettingsStore, MonitoringRoundSettingsStore>();
 // 官网文章（迁移 061、065）：后台 /api/v1/admin/blog-articles、/api/v1/admin/blog-categories，首页 /api/v1/public/blog-articles，
 // 以及服务端输出的 /blog、/blog/category/{slug}、/blog/{slug}.md、/blog/rss.xml、/blog/videos/、/sitemap.xml、/robots.txt、/llms.txt。
 // 缺 061 时对外页面视同没有文章；缺 061 或 065 时管理接口返回 503。Blog 配置无效时应用不启动。

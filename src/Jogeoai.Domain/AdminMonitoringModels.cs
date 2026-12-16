@@ -111,10 +111,10 @@ public static class AdminMonitoringSlotOutcomes
 /// <summary>计划类型（按计划名称判定）。</summary>
 public static class AdminMonitoringScheduleKinds
 {
-    /// <summary>每日监控：主计划（12:01）与凌晨计划（00:05）。</summary>
+    /// <summary>每日监控：主计划（每日监控时刻），以及已停用的凌晨计划（只出现在历史时隙）。</summary>
     public const string Daily = "daily";
 
-    /// <summary>App 采集：App 计划（12:01）与 App 晚间计划（21:11）。</summary>
+    /// <summary>App 采集：App 计划（每日监控时刻），以及已停用的 App 晚间计划（只出现在历史时隙）。</summary>
     public const string App = "app";
 
     /// <summary>客户自建的计划。</summary>
@@ -127,16 +127,16 @@ public static class AdminMonitoringScheduleKinds
 /// <summary>计划变体（按计划名称判定）。</summary>
 public static class AdminMonitoringScheduleVariants
 {
-    /// <summary>每日监控主计划（12:01）。</summary>
+    /// <summary>每日监控主计划（每日监控时刻，默认 12:01，可在后台系统设置修改）。</summary>
     public const string Main = "main";
 
-    /// <summary>每日监控凌晨计划（00:05）。</summary>
+    /// <summary>凌晨计划（已停用）：原「1天2次」的官方接口第二轮，只出现在停用前的历史时隙；时刻以时隙键为准。</summary>
     public const string Night = "night";
 
-    /// <summary>App 计划（12:01）。</summary>
+    /// <summary>App 计划（每日监控时刻，默认 12:01，可在后台系统设置修改）。</summary>
     public const string App = "app";
 
-    /// <summary>App 晚间计划（21:11）。</summary>
+    /// <summary>App 晚间计划（已停用）：原「1天2次」的 App 第二轮，只出现在停用前的历史时隙；时刻以时隙键为准。</summary>
     public const string AppEvening = "app_evening";
 
     /// <summary>自建计划。</summary>
@@ -415,7 +415,7 @@ public sealed record AdminMonitoringSlotItem(Guid SlotId, AdminMonitoringTenantR
 /// <param name="ScheduleId">计划标识。</param>
 /// <param name="Name">计划名称。</param>
 /// <param name="Kind">计划类型：daily、app、custom。</param>
-/// <param name="Variant">计划变体：main、night、app、app_evening、custom。</param>
+/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、custom。</param>
 public sealed record AdminMonitoringScheduleRef(Guid ScheduleId, string Name, string Kind, string Variant);
 
 /// <summary>时隙关联的轮次。</summary>
@@ -439,7 +439,7 @@ public sealed record AdminMonitoringOverduePage(IReadOnlyList<AdminMonitoringOve
 /// <param name="ScheduleId">计划标识。</param>
 /// <param name="Name">计划名称。</param>
 /// <param name="Kind">计划类型：daily、app、custom。</param>
-/// <param name="Variant">计划变体：main、night、app、app_evening、custom。</param>
+/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、custom。</param>
 /// <param name="Tenant">所属租户。</param>
 /// <param name="Site">所属品牌。</param>
 /// <param name="NextSlotAt">应执行时间（UTC）。</param>

@@ -427,7 +427,7 @@ public sealed class CollectionScheduleTests
         var store = new CollectionScheduleStore(Offline);
         // Past validation and the name check: the first failure is the unreachable database, not a store refusal.
         var reached = await Record.ExceptionAsync(() => store.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(
-            Guid.NewGuid(), Guid.NewGuid(), PromptMonitoringIdentity.ScheduleName, "daily", null, PromptMonitoringIdentity.MainLocalTime, "UTC", selection, true)));
+            Guid.NewGuid(), Guid.NewGuid(), PromptMonitoringIdentity.ScheduleName, "daily", null, "12:01", "UTC", selection, true)));
         Assert.NotNull(reached);
         Assert.IsNotType<CollectorStoreException>(reached);
         Assert.IsNotType<ArgumentException>(reached);
@@ -482,7 +482,9 @@ public sealed class CollectionScheduleTests
         var helper = source[source.IndexOf("private static async Task<bool> HasReservedNameAsync(", StringComparison.Ordinal)..];
         helper = helper[..helper.IndexOf("private static async Task<int> CountCustomSchedulesAsync(", StringComparison.Ordinal)];
         Assert.Contains("FROM collection_schedules", helper, StringComparison.Ordinal);
-        Assert.Contains("AND name IN (@main, @night, @app, @appEvening);", helper, StringComparison.Ordinal);
+        // The reserved names are bound from PromptMonitoringIdentity.ReservedScheduleNames (the retired night and App evening names included).
+        Assert.Contains("AND name IN ({ReservedNameParameters});", helper, StringComparison.Ordinal);
+        Assert.Contains("AddReservedNameParameters(sql);", helper, StringComparison.Ordinal);
         Assert.DoesNotContain("COLLATE", helper, StringComparison.Ordinal);
     }
 

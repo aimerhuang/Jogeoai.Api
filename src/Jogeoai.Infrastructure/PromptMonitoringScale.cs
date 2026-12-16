@@ -240,7 +240,7 @@ internal static class PromptMonitoringScale
 
     /// <summary>
     /// 把草稿中已启用、可监控的目标投影为单元格，并按 PUT 的锚点规则推算锚点：目标原本未启用（或不存在）时为今天；
-    /// 已启用且频率改为有锚点的频率（每2天1次 / 每3天1次 / 1次/周，<see cref="MonitoringFrequencyRules.IsAnchored"/>）时为今天；否则保留现有锚点。
+    /// 已启用且频率改为有锚点的频率（3天1次 / 1周1次，<see cref="MonitoringFrequencyRules.IsAnchored"/>）时为今天；否则保留现有锚点。
     /// </summary>
     internal static IReadOnlyList<EstimateCell> ProjectCells(IReadOnlyList<ManagementStore.NormalizedSiteTarget> drafts,
         IReadOnlyList<AutomaticMonitoringSelection.Target> enabledTargets, DateOnly today)
@@ -264,16 +264,18 @@ internal static class PromptMonitoringScale
     }
 
     /// <summary>
-    /// 目标预估的纯计算：每周检测 = Σ 提问 × 有效单元格（提问平台范围取交集）× 采样数 × 每周轮数；下一轮取品牌时区下一个 12:01
-    /// 与（存在 2次/天 单元格时）下一个 00:05 中较近者，只计到期单元格。Shortfall 按下一轮积分计算，只提示，不阻断。
+    /// 目标预估的纯计算：每周检测 = Σ 提问 × 有效单元格（提问平台范围取交集）× 采样数 × 每周轮数；下一轮取品牌时区下一个每日监控时刻
+    /// （<paramref name="times"/>，每天只有一轮），只计到期单元格。Shortfall 按下一轮积分计算，只提示，不阻断。
     /// <paramref name="appTargets"/> 为草稿中已启用的 App 目标（租户未开放 App 渠道时没有）：它们不进入任何数字，只影响
     /// MONITORING_TARGETS_REQUIRED——草稿里有 App 单元格、且没有提问或至少一条提问的平台范围与它们有交集（即 App 渠道会采集）时
     /// 不报告（总 PRD KD-24）。没有 App 目标时该阻断项的判定与原来完全相同。
     /// </summary>
     internal static MonitoringTargetsEstimateView EstimateTargets(Snapshot snapshot, IReadOnlyList<EstimateCell> cells,
         IReadOnlySet<string> unsupportedKeys, DateTimeOffset nowUtc, TimeZoneInfo zone, decimal availableCredits,
-        IReadOnlyList<CloroVisibilityTarget>? appTargets = null)
+        IReadOnlyList<CloroVisibilityTarget>? appTargets = null, MonitoringRoundTimes? times = null)
     {
+        // The service always passes the current round times; pure tests may leave them at the defaults.
+        times ??= MonitoringRoundTimes.Default;
         var sample = snapshot.SampleCount;
         var targets = cells.Select(c => c.Target).ToArray();
         var pairs = MonitoringMatrix.Expand(snapshot.Prompts, targets);
@@ -282,18 +284,11 @@ internal static class PromptMonitoringScale
             MonitoringFrequencyRules.WeeklyRuns(c.Frequency), perKey.GetValueOrDefault(c.Key),
             Device: CloroDeviceRules.ViewDevice(c.Target.Provider, c.Target.Device))).ToArray();
         // every_three_days runs 7/3 times a week: keep two decimals so 3 × 7/3 reads 7 and not 6.999…; every other frequency
-        // yields multiples of 0.5 and is unchanged by the rounding.
+        // yields whole numbers and is unchanged by the rounding.
         var weeklyChecks = Math.Round(cellViews.Sum(c => c.PromptCount * (decimal)Math.Max(0, sample) * c.WeeklyRuns), 2,
             MidpointRounding.AwayFromZero);
-        var main = CollectionScheduleCalendar.NextAfter("daily", null,
-            CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.MainLocalTime), zone, nowUtc);
-        var (kind, slotAt) = (MonitoringSlotKind.Main, main);
-        if (cells.Any(c => c.Frequency == MonitoringFrequency.TwiceDaily))
-        {
-            var night = CollectionScheduleCalendar.NextAfter("daily", null,
-                CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.NightLocalTime), zone, nowUtc);
-            if (night < main) (kind, slotAt) = (MonitoringSlotKind.Night, night);
-        }
+        // One monitoring round a day: the next slot is always the next main round.
+        var (kind, slotAt) = (MonitoringSlotKind.Main, CollectionScheduleCalendar.NextAfter("daily", null, times.Main, zone, nowUtc));
         var slotDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(slotAt, zone).DateTime);
         var due = cells.Where(c => MonitoringFrequencyRules.IsDue(c.Frequency, c.Anchor, slotDate, kind)).Select(c => c.Target).ToArray();
         var nextChecks = MonitoringMatrix.CountChecks(snapshot.Prompts, due, sample);

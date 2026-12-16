@@ -93,6 +93,18 @@ public sealed partial class AppLeaseSqlTests
                 """, ("@s", seconds), ("@id", binding.ToString()));
         }
 
+        /// <summary>
+        /// Moves every device attempt of a task back by <paramref name="seconds"/> (default: just past
+        /// <see cref="AppPoolRules.SameTaskRetrySeconds"/>), so the device that tried it may take it again.
+        /// </summary>
+        public Task AgeTaskAttemptsAsync(Guid task, int seconds = AppPoolRules.SameTaskRetrySeconds + 1)
+            => ExecAsync("""
+                UPDATE collector_app_device_attempts
+                SET leased_at = leased_at - INTERVAL @s SECOND, lease_until = lease_until - INTERVAL @s SECOND,
+                    sent_at = sent_at - INTERVAL @s SECOND, failed_at = failed_at - INTERVAL @s SECOND
+                WHERE task_id = UUID_TO_BIN(@id);
+                """, ("@s", seconds), ("@id", task.ToString()));
+
         public Task AgePlatformAsync(string platform, int seconds = 31)
             => ExecAsync("UPDATE collector_app_platform_states SET last_dispatched_at = last_dispatched_at - INTERVAL @s SECOND WHERE platform_code = @p;",
                 ("@s", seconds), ("@p", platform));

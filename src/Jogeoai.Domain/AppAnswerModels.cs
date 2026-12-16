@@ -25,7 +25,7 @@ public sealed record AppSourceWithoutUrlView(string? Title, string? Site, string
 /// 没有 URL 的引用来源是否被截断：回答元数据有 16 KB 的上限，放不下时只保留前面若干条，此时为 true，
 /// 详情里的 sourcesWithoutUrl 少于 citationsTotal − citationsWithUrl。
 /// </param>
-/// <param name="ScreenshotSha256">完成截图文件的 SHA-256；截图本身不上传。没有截图时为空。</param>
+/// <param name="ScreenshotSha256">长截图存证的 SHA-256（采集端在结果里声明），文件与状态见回答详情的 screenshot；没有截图时为空。</param>
 /// <param name="PromptRuleVersion">生成该任务时使用的提问检查规则版本。</param>
 /// <param name="CitationsPartial">采集节点仅取得或提交部分来源时为 true。</param>
 public sealed record AppAnswerView(string? DeviceId, string? AndroidVersion, string? AppPackage, string? AppVersion,

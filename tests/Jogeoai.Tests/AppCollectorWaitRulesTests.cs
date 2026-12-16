@@ -89,12 +89,12 @@ public sealed class AppCollectorWaitRulesTests
     public void RetryPolicyOffKeepsTheOldRulesAndOnAppliesTheBudgets()
     {
         var off = AppRetryPolicy.Disabled;
-        Assert.Equal((3, 0), (off.NotSentCap, off.NotSentGap));
+        Assert.Equal(0, off.NotSentGap);
         Assert.False(off.TaskBudgetExhausted(100));
         Assert.Equal(AppBindingContractAction.None, off.BindingAction(true, true, true, [(true, true), (true, true), (true, true)]));
 
         var on = new AppRetryPolicy(true);
-        Assert.Equal((2, 60, 3, 10, 15, 4), (on.NotSentCap, on.NotSentGap, on.BindingContractStreak, on.BindingContractWindowMinutes,
+        Assert.Equal((60, 3, 10, 15, 4), (on.NotSentGap, on.BindingContractStreak, on.BindingContractWindowMinutes,
             on.BindingContractPauseMinutes, on.TaskContractBudget));
         Assert.False(on.TaskBudgetExhausted(3));
         Assert.True(on.TaskBudgetExhausted(4));
@@ -144,7 +144,7 @@ public sealed class AppCollectorWaitRulesTests
             var exception = Assert.Throws<InvalidOperationException>(() => AppChannelOptions.ParseDispatchSections(k => k == key ? value : null, _ => null));
             Assert.Contains("AppChannel:CandidateWait:" + key, exception.Message);
         }
-        foreach (var (key, value) in new[] { ("NotSentPerDevice", "0"), ("NotSentGapSeconds", "-1"), ("BindingContractStreak", "21"), ("TaskContractBudget", "101") })
+        foreach (var (key, value) in new[] { ("NotSentGapSeconds", "-1"), ("BindingContractStreak", "21"), ("TaskContractBudget", "101") })
             Assert.Throws<InvalidOperationException>(() => AppChannelOptions.ParseDispatchSections(_ => null, k => k == key ? value : null));
     }
 

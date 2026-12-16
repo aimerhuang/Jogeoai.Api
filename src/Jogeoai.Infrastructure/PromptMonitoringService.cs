@@ -138,8 +138,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // initial run. Without an App plan (every API-only brand) the plan is created enabled, as always.
             var paused = appPlan is { Enabled: false };
             // Internal entry point: the public CreateAsync refuses the reserved monitoring names.
+            // The store re-reads the main round time in its insert transaction; the cached value only fills the command.
+            var roundTimes = await MonitoringRoundSettingsStore.CurrentAsync(database, cancellationToken);
             schedule = await schedules.CreateAutomaticPlanAsync(new(tenantId, siteId, PromptMonitoringIdentity.ScheduleName,
-                "daily", null, PromptMonitoringIdentity.MainLocalTime, brand.TimeZone, selection, !paused), cancellationToken);
+                "daily", null, MonitoringRoundTimes.Format(roundTimes.Main), brand.TimeZone, selection, !paused), cancellationToken);
 
             // The first run is created only when this monitoring plan is first
             // created. Once the plan exists, a refresh or a re-login must not
@@ -167,12 +169,12 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                         tenantId, siteId, schedule.Name, exception.Code);
                 }
             }
-            // twice_daily cells also get the 00:05 night plan; it never gets an initial or catch-up run. Runs after the
-            // initial run and is best effort: once the main plan exists a later Ensure never creates the initial run, so a
+            // The retired night plan (old twice_daily second round) is disabled if it is still enabled; it is never created. Runs
+            // after the initial run and is best effort: once the main plan exists a later Ensure never creates the initial run, so a
             // failure here must not abort Ensure. The lazy ReconcileAsync (before each slot, on GET/POST) repeats it.
-            try { await AutomaticMonitoringSelection.ReconcileNightScheduleAsync(database, tenantId, siteId, cancellationToken); }
+            try { await AutomaticMonitoringSelection.RetireNightScheduleAsync(database, tenantId, siteId, cancellationToken); }
             catch (Exception exception) when (exception is CollectorStoreException or System.Data.Common.DbException) { }
-            // The App plan now follows the new main plan (pause flag, zone). Best effort like the night plan; the lazy
+            // The App plan now follows the new main plan (pause flag, zone). Best effort like the night-plan retirement; the lazy
             // reconcile repeats it.
             await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
             return await View(tenantId, siteId, schedule, cancellationToken);
@@ -295,6 +297,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         // with the per-channel breakdown). They only keep MONITORING_TARGETS_REQUIRED from being reported (see below).
         var drafts = normalized.Where(t => t.Eligible && t.Write.Enabled).ToArray();
         var unsupported = await RuntimeUnsupportedKeysAsync(drafts, cancellationToken);
+        // Display figures (next round, first App result): the cached round times are enough.
+        var times = await MonitoringRoundSettingsStore.CurrentAsync(database, cancellationToken);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         if (validated.Any(t => t.Write.Device is not null)) await DeviceSchema.RequireAsync(connection, null, cancellationToken);
@@ -341,7 +345,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 .ToDictionary(group => group.Key, group => group.First().Frequency, StringComparer.Ordinal);
             appCovered = (await AppCollectionStore.CoveredPairsAsync(connection, transaction, tenantId, siteId, now, cancellationToken,
                     engine => draftFrequency.TryGetValue(engine, out var frequency) && frequency != MonitoringFrequency.Weekly
-                        ? CoverWindow.For(frequency, AppCycleRules.InstantDeadlineUtc(nowLocal,
+                        ? CoverWindow.For(times, frequency, AppCycleRules.InstantDeadlineUtc(times, nowLocal,
                             appAnchors.TryGetValue(engine, out var anchor) ? anchor : today, zone, frequency), zone)
                         : null))
                 .Select(pair => pair.Platform).ToHashSet(StringComparer.Ordinal);
@@ -352,7 +356,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         // KD-24: enabled App drafts decide whether MONITORING_TARGETS_REQUIRED is reported; every API figure stays API-only.
         var appDrafts = normalized.Where(t => t.App && t.Write.Enabled)
             .Select(t => AutomaticMonitoringSelection.StoredTarget(t.Write.Provider, t.Write.Engine, t.Write.Locale, t.Write.Country, null)).ToArray();
-        var estimate = PromptMonitoringScale.EstimateTargets(snapshot, cells, unsupported, now, zone, available, appDrafts);
+        var estimate = PromptMonitoringScale.EstimateTargets(snapshot, cells, unsupported, now, zone, available, appDrafts, times);
         if (appPrompts is null || appCapacity is null) return estimate;
         // A newly enabled cell, or a stored one that no current cycle covers yet, starts at once through an instant slot of the
         // App plan (11-27-app-first-cycle-now).
@@ -360,7 +364,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             !appStored.Any(target => target.Value.Engine == cell.Engine && target.Anchor is not null) || !appCovered.Contains(cell.Engine),
             cell.Frequency, cell.Mode)).ToArray();
         return AppMonitoringEstimate.Combine(estimate, appPrompts, appCells,
-            (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone);
+            (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone, times);
     }
 
     /// <inheritdoc />
@@ -621,6 +625,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         return (Guid.Parse(reader.GetString(0)), Convert.ToInt32(reader.GetValue(1), CultureInfo.InvariantCulture));
     }
 
+    // The retired night plan stays in the list: a night slot materialized before it was disabled may still be pending.
     private static async Task<bool> HasPendingMonitoringSlotAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
     {
         await using var query = new MySqlCommand("""
@@ -684,7 +689,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (wanted.Count == 0)
                 return InstantSkipped("MONITORING_TARGETS_REQUIRED", "提问没有可采集的 AI 平台（品牌已启用的可监控模型与提问的平台范围没有交集），未立即采集。");
 
-            // Same-day dedup on the main plan's local day: initial, instant, main and night plan runs with a live or succeeded check.
+            // Same-day dedup on the main plan's local day: initial, instant, main and (retired, read-only source: a night slot run on
+            // the release day still counts) night plan runs with a live or succeeded check.
             var zone = BrandZone(schedule.TimeZone);
             var localDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, zone).DateTime);
             var requestedBy = new List<string>
@@ -973,7 +979,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         CollectionScheduleView schedule, PromptSummaryView summary, string? runId, DateTimeOffset? runCreatedAt,
         CollectionExclusion exclusion, CancellationToken ct)
     {
-        // The next 12:01 slot only takes cells due that day (weekly / every_other_day off-days are skipped).
+        // The next main slot only takes cells due that day (every_three_days / weekly off-days are skipped).
         var planned = schedule.Selection;
         if (schedule.NextSlotAt is { } nextSlot)
         {

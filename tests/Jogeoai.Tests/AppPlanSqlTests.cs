@@ -20,12 +20,11 @@ public sealed partial class AppPlanSqlTests
 {
     private const string PlanZone = "Asia/Shanghai";
     private const string MainName = PromptMonitoringIdentity.ScheduleName;
-    private const string NightName = PromptMonitoringIdentity.NightScheduleName;
     private const string AppName = PromptMonitoringIdentity.AppScheduleName;
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static readonly JsonSerializerOptions Api = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
-    private static readonly SiteTargetWrite GeminiTwice = new("cloro", "gemini", "scraped", "US", "en-US", true, null, MonitoringFrequency.TwiceDaily);
+    private static readonly SiteTargetWrite GeminiDaily = new("cloro", "gemini", "scraped", "US", "en-US", true, null, MonitoringFrequency.Daily);
     private static readonly CloroVisibilityTarget ChatGptTarget = new("cloro", "chatgpt", "en-US", "US", "{}");
     private static readonly CloroVisibilityTarget GeminiTarget = new("cloro", "gemini", "en-US", "US", "{}");
     private static readonly string ChatGptKey = CollectionIdentity.TargetKey(ChatGptTarget);
@@ -133,7 +132,7 @@ public sealed partial class AppPlanSqlTests
             $"expected {expected}\nactual   {actual}");
 
     private static string NextAppSlot(string zone = PlanZone)
-        => CollectionScheduleCalendar.NextAfter("daily", null, CollectionScheduleCalendar.ParseLocalTime(PromptMonitoringIdentity.AppLocalTime),
+        => CollectionScheduleCalendar.NextAfter("daily", null, MonitoringRoundTimes.Default.Main,
             CollectionScheduleCalendar.ParseTimeZone(zone), DateTimeOffset.UtcNow).UtcDateTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
 
     // The single slot of the brand's plans: key | status | frozen selection.
@@ -219,25 +218,24 @@ public sealed partial class AppPlanSqlTests
         Assert.Equal(after, Assert.Single(await PlansAsync(cs, site)).Value);
     });
 
-    // Both channels: the main plan, the initial run and the night plan as before, plus the App plan without a run.
+    // Both channels: the main plan and the initial run as before (no night plan any more), plus the App plan without a run.
     [AppChannelMySqlFact]
     public Task ABrandWithBothChannelsGetsBothPlansAndOnlyTheApiInitialRun() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
         var site = await SeedBrandAsync(cs, rig.Tenant, "两个渠道", follows: false, locale: "zh-CN", created: "2026-06-02");
-        await rig.PutAsync(site, ChatGpt, GeminiTwice, App("doubao"), App("qwen"));
+        await rig.PutAsync(site, ChatGpt, GeminiDaily, App("doubao"), App("qwen"));
         var prompts = await SeedPromptsAsync(cs, site, 2);
 
         var started = await rig.Service.EnsureAsync(rig.Tenant, site);
         var plans = await PlansAsync(cs, site);
-        Assert.Equal(new[] { AppName, NightName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
-        var (main, night, app) = (plans[MainName], plans[NightName], plans[AppName]);
+        Assert.Equal(new[] { AppName, MainName }.Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
+        var (main, app) = (plans[MainName], plans[AppName]);
         Assert.Equal((1, true, "12:01", PlanZone), (main.Version, main.Enabled, main.LocalTime, main.TimeZone));
         AssertSameJson(Snapshot(prompts, [ChatGptTarget, GeminiTarget]), main.Snapshot);
-        AssertSameJson(Snapshot(prompts, [GeminiTarget]), night.Snapshot);
         Assert.Equal((1, true, "12:01", PlanZone, NextAppSlot()), (app.Version, app.Enabled, app.LocalTime, app.TimeZone, app.NextSlotAt));
         AssertSameJson(Snapshot(prompts, [AppTarget("doubao"), AppTarget("qwen")]), app.Snapshot);
-        Assert.DoesNotContain("app_collector", main.Snapshot + night.Snapshot, StringComparison.Ordinal);
+        Assert.DoesNotContain("app_collector", main.Snapshot, StringComparison.Ordinal);
         Assert.DoesNotContain("cloro", app.Snapshot, StringComparison.Ordinal);
 
         Assert.Equal((main.Id, app.Id), (started.Schedule!.Id, started.AppSchedule!.Id));
@@ -251,7 +249,7 @@ public sealed partial class AppPlanSqlTests
             ("@tenant", rig.Tenant.ToString())));
         Assert.Equal((4L, 40m, 2), (started.Billing!.CheckCount, started.Billing.EstimatedCredits, started.Billing.TargetCount));
 
-        // POST and GET again: the same three rows, no second run.
+        // POST and GET again: the same two rows, no second run.
         await rig.Service.EnsureAsync(rig.Tenant, site);
         await rig.Service.GetAsync(rig.Tenant, site);
         Assert.Equal(plans, await PlansAsync(cs, site));

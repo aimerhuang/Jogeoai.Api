@@ -25,7 +25,7 @@ namespace Jogeoai.Tests;
 public sealed class TeamMonitoringApiTests
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
-    private static readonly TeamMonitoringConfigWrite Write = new(3, [new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.TwiceDaily)]);
+    private static readonly TeamMonitoringConfigWrite Write = new(3, [new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays)]);
     private static readonly TeamMonitoringEstimateRequest EstimateRequest = new([new("cloro", "chatgpt")]);
 
     [Theory]
