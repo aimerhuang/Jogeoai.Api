@@ -338,6 +338,12 @@ only synthetic fixtures.
   bypass text comparison. Declare only the rating dialog's own close control in `popups`;
   live verification and its agreement screen belong in `blockers.challenge_required`.
   Roll out the updated reader before installing a private contract with new keys.
+  On 2026-12-15, the local LDPlayer node moved from Doubao 15.9.0 to 16.2.0 (16020040).
+  The existing selectors still worked: a draft was read back and cleared without sending,
+  and an earlier answer and all 30 source titles matched in order. Only the first source
+  was opened to check link copying. This did not verify all URLs or a new submission.
+  Only the private contract version, review time and six binding versions changed.
+  One previously challenged binding remained stopped; a version check is not a login check.
 - A notice the App writes in place of an answer goes into `completion.notices`, not into
   `blockers`: `as: "rate_limited"` for an account that gets no more answers today,
   `as: "declined"` for a question the platform did not answer this time (a queue). Notices are

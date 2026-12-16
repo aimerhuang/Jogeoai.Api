@@ -31,6 +31,17 @@ public sealed partial class AppCollectionStore
             expired += handled;
             if (handled < DeadlineBatchSize) break;
         }
+        // Do not let a large retry queue delay the normal deadline pass. Without the
+        // device history (051) or approvals (052), exhaustion cannot be proved.
+        if (await AppChannelSchema.HasDeviceDispatchAsync(connection, null, cancellationToken)
+            && await AppChannelSchema.HasBindingApprovalAsync(connection, null, cancellationToken))
+        {
+            var modes = await AppChannelSchema.HasAnswerModeControlAsync(connection, null, cancellationToken);
+            var policy = appChannel?.Value.RetryPolicy is { Enabled: true } retry
+                && await AppChannelSchema.HasCollectorWaitAsync(connection, null, cancellationToken)
+                ? retry.ToPolicy() : AppRetryPolicy.Disabled;
+            expired += await ExpireBatchAsync(connection, cancellationToken, ExhaustedSql(modes), policy.NotSentCap);
+        }
         return expired;
     }
 
@@ -99,9 +110,40 @@ public sealed partial class AppCollectionStore
 
     private static bool Flag(string value) => value is "1" or "True" or "true";
 
+    // A requeue is not a new send authorization. Allow one full UI recovery window
+    // for a new binding before releasing the check. Offline, busy and cooling devices
+    // still count as potential candidates. A binding waiting for human intervention
+    // cannot retry by itself. Never infer exhaustion just from an empty/paused pool.
+    private static string ExhaustedSql(bool modes)
+    {
+        // A temporary not_sent gap delays a retry; it never exhausts the device.
+        var capable = modes ? " AND (task.required_answer_mode IS NULL OR b.answer_mode_control = 1)" : "";
+        return $"""
+            task.status = 'retryable_failed' AND task.deadline_at > UTC_TIMESTAMP(6)
+            AND task.lease_owner IS NULL AND task.lease_until IS NULL AND task.failure_count > 0
+            AND task.next_attempt_at <= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE
+            AND EXISTS (SELECT 1 FROM collector_app_device_attempts last_try
+                WHERE last_try.task_id = task.id AND last_try.lease_version = task.lease_version
+                  AND last_try.failed_at <= UTC_TIMESTAMP(6) - INTERVAL 15 MINUTE)
+            AND EXISTS (SELECT 1 FROM collector_app_bindings b
+                WHERE b.platform_code = task.platform_code AND b.approved_at IS NOT NULL AND b.status = 'active'{capable})
+            AND NOT EXISTS (SELECT 1 FROM collector_app_bindings b
+                WHERE b.platform_code = task.platform_code AND b.approved_at IS NOT NULL{capable}
+                  AND (b.status = 'active' OR b.stop_reason NOT IN ('login_required', 'challenge_required', 'disabled_by_operator', 'emulator_rejected'))
+                  AND {AppDispatchSql.DeviceMayTake("b.node_id", "b.device_id", notSentGap: false)})
+            """;
+    }
+
+    private const string OverdueSql = """
+        task.deadline_at <= UTC_TIMESTAMP(6)
+        AND (task.status IN ('pending', 'retryable_failed', 'terminal_failed')
+             OR (task.status IN ('leased', 'collecting') AND task.lease_until <= UTC_TIMESTAMP(6)))
+        """;
+
     // One batch in one READ COMMITTED transaction. Lock order: task → the tenant's credit account (the reservation is
     // released) → check (and the brand's analysis state, inside AnalysisEnqueue) → run, runs in id order.
-    private static async Task<int> ExpireBatchAsync(MySqlConnection c, CancellationToken ct)
+    private static async Task<int> ExpireBatchAsync(MySqlConnection c, CancellationToken ct,
+        string predicate = OverdueSql, int maxNotSent = AppPoolRules.MaxNotSentAttemptsPerDevice)
     {
         await using var t = await c.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         // The App claim index starts with the channel, so only App tasks are read and locked; a web task is never touched.
@@ -112,14 +154,12 @@ public sealed partial class AppCollectionStore
                    task.failure_count, task.last_block_reason, task.last_error_code
             FROM collector_tasks task FORCE INDEX (ix_collector_tasks_app_claim)
             WHERE task.channel = '{AppChannelDefinition.CollectorChannel}'
-              AND task.deadline_at <= UTC_TIMESTAMP(6)
-              AND (task.status IN ('pending', 'retryable_failed', 'terminal_failed')
-                   OR (task.status IN ('leased', 'collecting') AND task.lease_until <= UTC_TIMESTAMP(6)))
+              AND {predicate}
               AND EXISTS (SELECT 1 FROM visibility_checks c WHERE c.id = task.check_id AND c.status IN ('pending', 'running'))
             ORDER BY task.deadline_at, task.id
             LIMIT @limit
             FOR UPDATE OF task SKIP LOCKED;
-            """, ct, ("@limit", DeadlineBatchSize));
+            """, ct, ("@limit", DeadlineBatchSize), ("@maxNotSent", maxNotSent));
         var cancelled = 0;
         var runs = new SortedSet<string>(StringComparer.Ordinal);
         // Tenant by tenant: each task locks its tenant's credit account, so two passes take the accounts in the same order.

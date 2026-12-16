@@ -480,6 +480,10 @@ Repeated pre-send contract errors pause the affected binding locally for 15 minu
 (`app_contract_paused`). Check `GET /api/v1/admin/collector-app/alerts` and the failed UI
 evidence before re-enabling a stopped binding. Do not reset send history to force a retry.
 
+The updated Jogeoai Worker also checks for exhausted retries. A failure report can still
+say `requeued`; finalization runs separately after a 15-minute grace period. See the
+[App channel guide](../../../docx/app-channel.md) for eligibility and deployment.
+
 To trace one task, `GET /api/v1/admin/collector-app/tasks/{taskId}/attempts` returns its status
 and outcome and, for every attempt, the device, account label, lease version, send state, send
 time, failure code and whether its answer was the accepted one.
