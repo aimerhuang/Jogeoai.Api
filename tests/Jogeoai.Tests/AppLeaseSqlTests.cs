@@ -105,6 +105,17 @@ public sealed partial class AppLeaseSqlTests
                 WHERE task_id = UUID_TO_BIN(@id);
                 """, ("@s", seconds), ("@id", task.ToString()));
 
+        // Retry and settlement fixtures exercise one check at a time. A due fresh prompt would
+        // otherwise (correctly) take priority over the check under test.
+        public Task SetPromptDueAsync(Guid run, int rank, bool due)
+            => ExecAsync("""
+                UPDATE collector_tasks SET next_attempt_at = IF(@due, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6) + INTERVAL 1 HOUR)
+                WHERE run_id = UUID_TO_BIN(@run) AND fair_rank = @rank AND status = 'pending';
+                """, ("@run", run.ToString()), ("@rank", rank), ("@due", due));
+
+        public Task EndTaskBackoffAsync(Guid task)
+            => ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id);", ("@id", task.ToString()));
+
         public Task AgePlatformAsync(string platform, int seconds = 31)
             => ExecAsync("UPDATE collector_app_platform_states SET last_dispatched_at = last_dispatched_at - INTERVAL @s SECOND WHERE platform_code = @p;",
                 ("@s", seconds), ("@p", platform));

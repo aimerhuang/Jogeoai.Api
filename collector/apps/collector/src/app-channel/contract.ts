@@ -1,3 +1,4 @@
+import { longScreenshotSchema } from "./long-screenshot.ts";
 import { wenxinSchema } from "./wenxin.ts";
 import { cardsSchema } from "./cards.ts";
 import { constants } from "node:fs";
@@ -521,6 +522,12 @@ export const appContractSchema = z
         "fast and deep need different confirm markers",
       )
       .optional(),
+    longScreenshot: longScreenshotSchema.optional(),
+    // A single platform file can serve several physical layouts. Never scale
+    // privacy masks or fall back from an unreviewed device to a different one.
+    longScreenshotByDevice: z
+      .record(z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u), longScreenshotSchema)
+      .optional(),
     completion: z
       .object({
         // Run on every poll before looking for `marker`: brings the end of the answer on screen
@@ -590,6 +597,22 @@ export const appContractSchema = z
         !contract.searchState.queriesNotExposed),
     "processPanel requires a Yuanbao copy contract with disclosed queries",
   )
+  .refine(({ answer, longScreenshot, longScreenshotByDevice }) => {
+    if (longScreenshot && longScreenshotByDevice) return false;
+    const layouts = longScreenshot ? [longScreenshot] : Object.values(longScreenshotByDevice ?? {});
+    return layouts.every((shot) => {
+      if (answer.method !== "wenxin") return !("wenxinBubble" in shot.question);
+      return (
+        "wenxinBubble" in shot.question &&
+        !shot.sources &&
+        shot.width === answer.width &&
+        shot.height === answer.height &&
+        shot.conversation.viewport.left <= answer.copy.x &&
+        shot.conversation.viewport.right >= answer.search.right &&
+        shot.conversation.marker.className === "com.baidu.webkit.sdk.WebView"
+      );
+    });
+  }, "Choose one screenshot layout or per-device layouts; Wenxin requires matching WebView rules and no citation sheets")
   .refine(
     (c) =>
       c.answer.method !== "wenxin"
@@ -775,7 +798,13 @@ export class ContractSource {
           facts.installedAppVersion !== binding.reviewedAppVersion
         )
           throw new AppChannelError("app_contract_unverified", "pre_send", "version_mismatch");
-        return contract;
+        const layouts = contract.longScreenshotByDevice;
+        if (!layouts) return contract;
+        const base = { ...contract };
+        delete base.longScreenshotByDevice;
+        return Object.hasOwn(layouts, binding.device.id)
+          ? { ...base, longScreenshot: layouts[binding.device.id] }
+          : base;
       }
       rejection = new ContractRejection(reason);
     } catch (error) {

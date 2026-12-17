@@ -131,22 +131,26 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
                 if (runKeys.TryGetValue(row[0], out var item)) runs[item] = RunRecord.Parse(Guid.Parse(row[1]), row[2]);
         }
 
-        // Check counts of the runs: run | engine | status | error code.
-        var counts = new Dictionary<(Guid Run, string Engine), List<(string Status, string ErrorCode, int Count)>>();
+        // Only a backfill can replace an earlier cancelled check. Keep the small grouped result
+        // for normal cycles; with backfills retain prompt identity until we know each platform's cycle.
+        var counts = new Dictionary<(Guid Run, string Engine), List<CycleCheck>>();
         if (runs.Count > 0)
         {
+            var backfills = runs.Values.Where(run => run.Backfill).Select(run => run.Id).ToHashSet();
             var ids = runs.Values.Select(run => run.Id).Distinct().ToArray();
             object[] countArgs = [tenant, ("@provider", AppChannelDefinition.Provider), .. ids.Select((id, i) => (object)($"@id{i}", id.ToString()))];
             foreach (var row in await QueryRowsAsync(c, t, $"""
-                SELECT BIN_TO_UUID(run_id), engine, status, COALESCE(error_code, ''), COUNT(*) FROM visibility_checks
+                SELECT BIN_TO_UUID(run_id), engine, status, COALESCE(error_code, ''), COUNT(*),
+                       {(backfills.Count == 0 ? "NULL" : "BIN_TO_UUID(prompt_id)")}
+                FROM visibility_checks
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND provider = @provider
                   AND run_id IN ({string.Join(",", ids.Select((_, i) => $"UUID_TO_BIN(@id{i})"))})
-                GROUP BY run_id, engine, status, error_code;
+                GROUP BY run_id, engine, status, error_code{(backfills.Count == 0 ? "" : ", prompt_id")};
                 """, ct, countArgs))
             {
-                var key = (Guid.Parse(row[0]), row[1]);
+                var key = (Run: Guid.Parse(row[0]), Engine: row[1]);
                 if (!counts.TryGetValue(key, out var list)) counts[key] = list = [];
-                list.Add((row[2], row[3], int.Parse(row[4], CultureInfo.InvariantCulture)));
+                list.Add(new(row[5], row[2], row[3], int.Parse(row[4], CultureInfo.InvariantCulture), backfills.Contains(key.Run)));
             }
         }
 
@@ -174,8 +178,7 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
         DateTime? InstantStart(string key, AutomaticMonitoringSelection.Target target)
         {
             if (appPlan is not { } app || !runs.TryGetValue((app, key), out var run) || !counts.ContainsKey((run.Id, target.Value.Engine))) return null;
-            var deadline = AppCycleRules.InstantDeadlineLocal(times, target.Frequency, target.Anchor, AppCycleRules.SlotLocal(key));
-            return AppCycleRules.PreviousPatternLocal(times, target.Frequency, deadline);
+            return InstantCycleStart(times, target.Frequency, target.Anchor, AppCycleRules.SlotLocal(key), run.Backfill);
         }
         // An instant run that has started makes its cycle the current one (it may start before that cycle's regular slot).
         cycles = cycles.Select(cycle =>
@@ -211,8 +214,9 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
             // The regular run's skip code does not describe a cycle that an instant run collected.
             if (!hasRegular) skip = null;
             var run = cycleRuns[0];
-            var rows = cycleRuns.SelectMany(item => counts.GetValueOrDefault((item.Id, engine), [])).ToList();
-            int Sum(Func<(string Status, string ErrorCode, int Count), bool> predicate) => rows.Where(predicate).Sum(row => row.Count);
+            // The regular run comes first, followed by instant runs in slot-key order.
+            var rows = EffectiveChecks(cycleRuns.SelectMany(item => counts.GetValueOrDefault((item.Id, engine), []))).ToList();
+            int Sum(Func<CycleCheck, bool> predicate) => rows.Where(predicate).Sum(row => row.Count);
             var notCollected = rows.Where(row => row.Status == "cancelled")
                 .GroupBy(row => row.ErrorCode, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
                 .Select(group => new AppReasonCount(group.Key, group.Sum(row => row.Count))).ToArray();
@@ -242,12 +246,36 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
         return new AppCollectionStatusView(planActive, result);
     }
 
+    internal static DateTime InstantCycleStart(MonitoringRoundTimes times, MonitoringFrequency frequency, DateOnly? anchor,
+        DateTime local, bool backfill)
+    {
+        // Match AppCollectionStore.DeadlineFunc: a morning backfill ends at today's round, not tomorrow's.
+        var deadline = backfill ? AppCycleRules.NextDueLocal(times, frequency, anchor, local)
+            : AppCycleRules.InstantDeadlineLocal(times, frequency, anchor, local);
+        return AppCycleRules.PreviousPatternLocal(times, frequency, deadline);
+    }
+
+    internal sealed record CycleCheck(string PromptId, string Status, string ErrorCode, int Count, bool Backfill);
+
+    // One platform in one cycle, in slot order. A subsequent backfill supersedes only a written-off
+    // check for the same prompt. A failed backfill can itself be replaced; keep the latest reason.
+    internal static IEnumerable<CycleCheck> EffectiveChecks(IEnumerable<CycleCheck> checks)
+    {
+        var replaced = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var check in checks.Reverse())
+        {
+            if (check.Status == "cancelled" && replaced.Contains(check.PromptId)) continue;
+            if (check.Backfill && check.PromptId.Length > 0) replaced.Add(check.PromptId);
+            yield return check;
+        }
+    }
+
     /// <summary>
     /// What the status needs from a cycle run's <c>selection_snapshot</c>: the App targets it was expanded for, the custom
     /// scopes it froze and the prompts it excluded (<c>$.app.excludedPrompts</c>, written by AppCollectionStore.CreateCycleRunAsync).
     /// </summary>
     private sealed record RunRecord(Guid Id, IReadOnlySet<string> Engines, IReadOnlyDictionary<Guid, IReadOnlyList<string>> Scopes,
-        IReadOnlyList<(Guid PromptId, string ReasonCode)> ExcludedPrompts)
+        IReadOnlyList<(Guid PromptId, string ReasonCode)> ExcludedPrompts, bool Backfill)
     {
         public IReadOnlyList<AppReasonCount> Excluded(string engine)
             => AppMonitoringEstimate.Excluded(ExcludedPrompts.Select(item => new AppMonitoringEstimate.BrandPrompt(
@@ -274,7 +302,9 @@ public sealed class AppCollectionStatusQuery(MySqlDatabase database, IOptions<Ap
                 foreach (var item in items.EnumerateArray())
                     if (Text(item, "promptId") is { } prompt && Guid.TryParse(prompt, out var promptId))
                         excluded.Add((promptId, Text(item, "reasonCode") ?? ""));
-            return new RunRecord(id, engines, scopes, excluded);
+            var backfill = app.ValueKind == JsonValueKind.Object && app.TryGetProperty("backfill", out var marker)
+                && marker.ValueKind == JsonValueKind.True;
+            return new RunRecord(id, engines, scopes, excluded, backfill);
         }
 
         private static string? Text(JsonElement element, string name)

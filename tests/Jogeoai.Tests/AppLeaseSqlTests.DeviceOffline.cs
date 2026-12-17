@@ -30,6 +30,7 @@ public sealed partial class AppLeaseSqlTests
             SELECT send_state, sent_at IS NULL, failed_at IS NOT NULL FROM collector_app_device_attempts
             WHERE task_id = UUID_TO_BIN(@id) AND lease_version = 1;
             """, ("@id", task.Id.ToString())));
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: false);
         // An actual offline observation is distinct from a failed attempt. B needs neither a global wait nor A to come back.
         Assert.Equal(AppBindingStopReason.DeviceOffline, (await Health("device_offline")).StopReason);
         Assert.Equal(AppLeaseEmptyReason.BindingStopped, (await Lease(a)).Reason);
@@ -38,6 +39,7 @@ public sealed partial class AppLeaseSqlTests
         Assert.Equal(CollectorTaskDisposition.Stale, (await store.ReportFailureAsync(report)).TaskDisposition);
         Assert.Equal("held|10.000|0|0", await ItemAsync(pool, task.CheckId));
 
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: true);
         // After reconnection, A may work on another question even while B still owns the failed question.
         Assert.Equal(AppBindingStatus.Active, (await Health("ok")).Status);
         var other = (await Lease(a)).Task!;

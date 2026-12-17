@@ -226,6 +226,7 @@ function driversFor(options: AppCollectOptions, env: AppChannelEnv): DriverProvi
   return (
     options.drivers ??
     new AppiumDrivers({
+      adbPath: env.APP_COLLECTOR_ADB_PATH,
       // Fixed QEMU host bridge used by the LDPlayer installation, never a URL from a task.
       externalServer: env.JOGEO_LDPLAYER_HOLDS ? { hostname: "10.0.2.2", port: 24723 } : undefined,
       runner: options.runner ?? systemCommandRunner,
@@ -535,6 +536,7 @@ async function serve(options: AppCollectOptions, log: Log): Promise<number> {
     });
     if (terminal.activationIgnored) log(environmentOverride);
     await runNode({
+      uploadScreenshots: env.APP_COLLECTOR_LONG_SCREENSHOT === "on",
       nodeId: env.APP_COLLECTOR_NODE_ID,
       credentialSource: terminal.credentialSource,
       controlPlane: new AppControlPlaneClient(

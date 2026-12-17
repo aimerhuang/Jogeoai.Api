@@ -1,4 +1,5 @@
 import { writeFile } from "node:fs/promises";
+import { deepSeekResolverAddress } from "./deepseek-resolver.ts";
 import { lockDevice } from "../device-foreground.ts";
 import { AppiumServer, readDriverTools, type AppiumServerOptions } from "./appium-server.ts";
 import {
@@ -218,6 +219,7 @@ export class AppiumDriver implements DeviceDriver {
     private readonly sleep: Sleep = realSleep,
     private readonly targetedReads = false,
     holdsForegroundLock = false,
+    readonly deepSeekResolverAddress?: DeviceDriver["deepSeekResolverAddress"],
   ) {
     if (holdsForegroundLock) this.beginExternalTab = (pkg) => this.observeSourceTab(pkg);
   }
@@ -537,7 +539,12 @@ export class AppiumDriver implements DeviceDriver {
     );
   }
 
-  async swipe(direction: SwipeDirection, count: number, within?: Bounds): Promise<void> {
+  async swipe(
+    direction: SwipeDirection,
+    count: number,
+    within?: Bounds,
+    profile?: "screenshot",
+  ): Promise<void> {
     if (!Number.isInteger(count) || count < 1 || count > MAX_SWIPES_PER_CALL)
       throw new RangeError("swipe count out of bounds");
     this.screen ??= await this.call("getWindowRect", () => this.client.getWindowRect());
@@ -553,8 +560,14 @@ export class AppiumDriver implements DeviceDriver {
     };
     if (area.width <= 0 || area.height <= 0) throw new DriverError("command_failed");
     const x = Math.round(area.left + area.width / 2);
-    const low = Math.round(area.top + area.height * (0.5 + SWIPE_PERCENT / 2));
-    const high = Math.round(area.top + area.height * (0.5 - SWIPE_PERCENT / 2));
+    // Short, cropped chat viewports otherwise take too many frames to fit the capture budget.
+    // Keep both endpoints inside the usual inset and reserve at least 37% nominal overlap.
+    const travel =
+      profile === "screenshot"
+        ? Math.max(SWIPE_PERCENT, Math.min(0.9, 480 / area.height))
+        : SWIPE_PERCENT;
+    const low = Math.round(area.top + area.height * (0.5 + travel / 2));
+    const high = Math.round(area.top + area.height * (0.5 - travel / 2));
     // "up": the finger moves up, so later content comes on screen.
     const [from, to] = direction === "up" ? [low, high] : [high, low];
     for (let index = 0; index < count; index += 1) {
@@ -691,6 +704,7 @@ async function connectWebdriverIO(
 }
 
 export interface AppiumDriversOptions extends AppiumServerOptions {
+  adbPath?: string;
   externalServer?: { hostname: string; port: number };
   reuseSession?: boolean;
   targetedReads?: boolean;
@@ -828,7 +842,14 @@ export class AppiumDrivers implements DriverProvider {
     const unlock = target.lockedSerial === undefined ? await lockDevice(target.serial) : undefined;
     if (target.lockedSerial === undefined && !unlock) throw new DriverError("unreachable");
     const driver = (client: AppiumClient) =>
-      new AppiumDriver(client, this.options.sleep, this.options.targetedReads, true);
+      new AppiumDriver(client, this.options.sleep, this.options.targetedReads, true, async () => {
+        const result = await this.options.runner.run(
+          this.options.adbPath ?? "adb",
+          ["-s", target.serial, "shell", "dumpsys", "activity", "activities"],
+          { timeoutMs: 2000 },
+        );
+        return result.code === 0 ? deepSeekResolverAddress(result.stdout) : undefined;
+      });
     try {
       if (!reuseSession) {
         const client = await connect();

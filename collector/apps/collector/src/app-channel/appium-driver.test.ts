@@ -368,6 +368,22 @@ describe("Appium driver", () => {
     ).rejects.toThrow();
     expect(calls).toHaveLength(1);
   });
+  it("keeps a long screenshot drag inside a short crop without changing normal swipes", async () => {
+    const { driver, calls } = fakeClient();
+    const crop = { left: 10, top: 100, right: 710, bottom: 900 };
+    await driver.swipe("down", 1, crop, "screenshot");
+    await driver.swipe("down", 1, crop);
+    const drags = calls
+      .filter(([op]) => op === "performActions")
+      .map(([, gesture]) => {
+        const { actions } = gesture as { actions: { y: number }[] };
+        return [actions[0]!.y, actions[3]!.y];
+      });
+    expect(drags).toEqual([
+      [260, 740],
+      [332, 668],
+    ]);
+  });
   it("scrolls with a bounded number of plain swipe gestures inside the given area", async () => {
     const { driver, calls } = fakeClient();
     await driver.swipe("down", 2, { left: 0, top: 400, right: 1080, bottom: 2000 });

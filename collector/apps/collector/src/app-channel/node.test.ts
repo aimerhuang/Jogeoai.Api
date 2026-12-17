@@ -170,12 +170,13 @@ function memoryStore(): NodeOptions["store"] {
     writeTaskState: async (state) => {
       states.set(`${state.taskId}.${state.leaseVersion}`, state);
     },
-    pendingTaskStates: async () =>
+    pendingTaskStates: async (includeScreenshots = false) =>
       [...states.values()].filter(
         (state) =>
           state.state === "started" ||
           state.pendingSubmit ||
           state.pendingSent ||
+          (includeScreenshots && state.screenshotUpload?.status === "pending") ||
           state.failure?.pending,
       ),
     taskAttempts: async (taskId) => [...states.values()].filter((state) => state.taskId === taskId),
@@ -247,6 +248,43 @@ async function node(
 }
 
 describe("App collector node (serve)", () => {
+  it("counts a same-question backfill as new once, not as the old failure or a new task on retry", async () => {
+    const binding = resolved()[0]!;
+    const cp = new FakeControlPlane([binding]);
+    const prior = taskFor(binding, { leaseVersion: 8 }); // older API, first seen here on retry
+    const backfill = taskFor(binding, {
+      runId: randomUUID(),
+      checkId: randomUUID(),
+      backfill: true,
+    });
+    cp.queue.push(prior, backfill, backfill, { ...backfill, leaseVersion: 2 });
+    const admitted: Record<string, unknown>[] = [];
+    const result = await node(
+      {
+        bindings: [binding],
+        store: memoryStore(),
+        controlPlane: cp,
+        log: (entry) => {
+          if (entry.event === "app_task_admitted") admitted.push(entry);
+        },
+        attempt: async () => ({
+          answerId: null,
+          status: "failed",
+          failureCode: "app_crashed",
+          phase: "pre_send",
+        }),
+      },
+      () => cp.routes("failures").length === 3,
+    );
+    expect(result).toMatchObject({ leases: 4, newTasks: 1, newBackfillTasks: 1, retryAttempts: 2 });
+    expect(admitted).toMatchObject([
+      { task: prior.id, kind: "retry", backfill: null },
+      { task: backfill.id, runId: backfill.runId, kind: "new", backfill: true },
+      { task: backfill.id, kind: "retry", backfill: true },
+    ]);
+    expect(cp.routes("failures")).toHaveLength(3);
+  });
+
   it.each([-67000, 67000])(
     "uses a live monotonic lease even with a %i ms machine clock offset",
     async (offset) => {
@@ -933,6 +971,147 @@ describe("App collector node (serve)", () => {
       expect(world.events("app_device_online_changed")).toHaveLength(4);
     });
   });
+  it.each(["recover", "lost receipt", "stale", "rate limit"] as const)(
+    "renews through result delivery, preserving the same attempt: %s",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const binding = resolved()[0]!;
+      const cp = new FakeControlPlane([binding]);
+      const task = taskFor(binding);
+      cp.queue.push(task);
+      const store = memoryStore();
+      const stop = new AbortController();
+      const first = Promise.withResolvers<void>();
+      const bodies: AppResultSubmission[] = [];
+      const renew = cp.heartbeat;
+      cp.heartbeat = async (...args) => {
+        const receipt = await renew(...args);
+        if (cp.routes("heartbeats").length === 1) throw new AppControlPlaneError("unavailable");
+        return receipt;
+      };
+      cp.submitResult = async (body) => {
+        bodies.push(body);
+        if (bodies.length === 1) {
+          await first.promise;
+          if (scenario === "stale") throw new AppControlPlaneError("stale", 409, "STALE_LEASE");
+          if (scenario === "rate limit")
+            throw new AppControlPlaneError("rejected", 429, null, 7000);
+          throw new AppControlPlaneError("unavailable");
+        }
+        return {
+          disposition: scenario === "lost receipt" ? "duplicate" : "accepted",
+          sampleId: randomUUID(),
+        };
+      };
+      const attempt = vi.fn(async (request: AttemptRequest): Promise<AttemptOutcome> => {
+        const record = recordFixture({
+          answerId: request.answerId!,
+          batchId: request.batchId,
+          task: request.task!,
+          sampleClass: "control_plane",
+          citations: Array.from({ length: 30 }, (_, i) => ({
+            title: null,
+            site: null,
+            url: `https://source.example/${i}`,
+          })),
+        });
+        store.readRecord = async () => record;
+        await request.onSendIntent?.();
+        await request.onConfirmedSend?.(record.sentAt!.utc);
+        return { answerId: record.answerId, status: "valid", failureCode: null, phase: null };
+      });
+      const running = runNode({
+        nodeId: NODE,
+        bindings: [binding],
+        inspector: onlineInspector([binding]),
+        revision: "test",
+        controlPlane: cp,
+        store,
+        attempt,
+        stop: stop.signal,
+        leaseSeconds: 900,
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(bodies).toHaveLength(1);
+        expect((await store.readTaskState(task.id))?.pendingSubmit).toBe(true);
+        expect(cp.routes("heartbeats")).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(cp.routes("heartbeats")).toHaveLength(2);
+        first.resolve();
+        await vi.advanceTimersByTimeAsync(scenario === "rate limit" ? 6999 : 999);
+        expect(bodies).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1);
+        if (scenario !== "stale") {
+          expect(bodies).toHaveLength(2);
+          expect(bodies[1]).toEqual(bodies[0]);
+          expect(bodies[1]!.citations).toHaveLength(30);
+          expect((await store.readTaskState(task.id))?.state).toBe("submitted");
+        } else expect(bodies).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(65_000);
+        expect(cp.routes("heartbeats")).toHaveLength(2);
+        expect(attempt).toHaveBeenCalledOnce();
+        expect(await store.pendingTaskStates()).toHaveLength(0);
+      } finally {
+        first.resolve();
+        stop.abort();
+        await vi.advanceTimersByTimeAsync(0);
+        await running;
+        vi.useRealTimers();
+      }
+    },
+  );
+  it("pauses new leases during a sustained outage but keeps renewing existing work", async () => {
+    vi.useFakeTimers();
+    const bindings = [resolved()[0]!, resolved()[3]!];
+    const cp = new FakeControlPlane(bindings);
+    cp.queue.push(taskFor(bindings[0]!));
+    let down = false;
+    const report = cp.reportBindings;
+    cp.reportBindings = async (...args) => {
+      if (down) throw new AppControlPlaneError("unavailable");
+      return report(...args);
+    };
+    const finish = Promise.withResolvers<void>();
+    const stop = new AbortController();
+    const running = runNode({
+      nodeId: NODE,
+      bindings,
+      inspector: onlineInspector(bindings),
+      revision: "r",
+      controlPlane: cp,
+      store: memoryStore(),
+      stop: stop.signal,
+      reportIntervalMs: 20000,
+      attempt: async () => {
+        await finish.promise;
+        return {
+          answerId: null,
+          status: "failed",
+          phase: "pre_send",
+          failureCode: "collection_timeout",
+        };
+      },
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      down = true;
+      await vi.advanceTimersByTimeAsync(45000);
+      const count = cp.routes("leases").length;
+      await vi.advanceTimersByTimeAsync(30000);
+      expect(cp.routes("leases")).toHaveLength(count);
+      expect(cp.routes("heartbeats")).toHaveLength(1);
+      down = false;
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(cp.routes("leases").length).toBeGreaterThan(count);
+    } finally {
+      finish.resolve();
+      stop.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      await running;
+      vi.useRealTimers();
+    }
+  });
   it.each(["heartbeat", "report"] as const)(
     "aborts the attempt in flight when the %s route learns that the node is disabled and reports its failure once the node is enabled again",
     async (route) => {
@@ -1588,8 +1767,8 @@ describe("App collector node (serve)", () => {
         platformCode: binding.platformCode,
         deviceId: binding.device.id,
         accountLabel: binding.accountLabel,
-        citations: [],
-        citationsStatus: "absent",
+        citations: [{ title: "合成来源", site: null, url: "https://example.org/source" }],
+        citationsStatus: "read",
         leasedAt,
         finishedAt,
       });
@@ -1627,6 +1806,7 @@ describe("App collector node (serve)", () => {
 
   it.each([
     ["doubao", "missing link"],
+    ["doubao", "zero citations"],
     ["kimi", "missing link"],
     ["doubao", "unrequested pricing"],
   ] as const)(
@@ -1648,7 +1828,9 @@ describe("App collector node (serve)", () => {
               citations: [],
               citationsStatus: "absent" as const,
             }
-          : { citations: [{ title: "缺少地址", site: null, url: null }] }),
+          : defect === "zero citations"
+            ? { citations: [], citationsStatus: "absent" as const }
+            : { citations: [{ title: "缺少地址", site: null, url: null }] }),
         video: null,
       });
       store.readRecord = async () => record;
@@ -2213,6 +2395,133 @@ describe("App collector node (serve)", () => {
   });
 });
 
+describe("Qwen busy follow-up send clock", () => {
+  it.each(["accepted", "stale", "expired", "stop"] as const)(
+    "checks pacing and the original lease (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      const stop = new AbortController();
+      try {
+        const original = resolved()[0]!;
+        const binding = {
+          ...original,
+          platformCode: "qwen" as const,
+          key: `${original.device.id}/qwen`,
+        };
+        const cp = new FakeControlPlane([binding]);
+        const start = Date.now();
+        const task = taskFor(binding, { deadlineAt: new Date(start + 1200000).toISOString() });
+        cp.queue.push(task);
+        if (scenario === "stale") cp.reportSent = async () => ({ disposition: "stale" });
+        if (scenario === "expired")
+          cp.heartbeat = async () => ({
+            leaseExpiresAt: task.leaseExpiresAt,
+            deadlineMs: performance.now() - 1,
+          });
+        const store = memoryStore();
+        const followUps: number[] = [];
+        const running = runNode({
+          nodeId: NODE,
+          bindings: [binding],
+          inspector: onlineInspector([binding]),
+          revision: "test",
+          store,
+          controlPlane: cp,
+          stop: stop.signal,
+          pacing: { deviceSeconds: 300, platformSeconds: 120, jitterSeconds: 0 },
+          attempt: async (request) => {
+            await request.onSendIntent!();
+            await request.onConfirmedSend!(new Date().toISOString());
+            const follow = request.qwenFollowUp!;
+            try {
+              for (let i = 0; i < 2; i++) {
+                await follow.wait();
+                follow.guard();
+                follow.noteSent(new Date().toISOString());
+                followUps.push(Date.now() - start);
+              }
+            } catch (error) {
+              expect(error).toBeInstanceOf(AppChannelError);
+            }
+            return {
+              answerId: null,
+              status: "failed",
+              failureCode: "collection_timeout",
+              phase: "post_send",
+            };
+          },
+        });
+        await vi.advanceTimersByTimeAsync(299999);
+        expect(followUps).toEqual([]);
+        if (scenario === "stop") stop.abort();
+        await vi.advanceTimersByTimeAsync(301000);
+        stop.abort();
+        await vi.advanceTimersByTimeAsync(1000);
+        await running;
+        expect(followUps).toEqual(scenario === "accepted" ? [300000, 600000] : []);
+        expect(await store.readTaskState(task.id)).toMatchObject({
+          sendState: "sent",
+          sentAt: new Date(start).toISOString(),
+        });
+        if (scenario === "accepted") expect(cp.routes("sent")).toHaveLength(1);
+      } finally {
+        stop.abort();
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("submits a real answer with no sources through the normal result route", async () => {
+    const original = resolved()[0]!;
+    const binding = {
+      ...original,
+      platformCode: "qwen" as const,
+      key: `${original.device.id}/qwen`,
+    };
+    const cp = new FakeControlPlane([binding]);
+    const task = taskFor(binding);
+    cp.queue.push(task);
+    const store = memoryStore();
+    await node(
+      {
+        bindings: [binding],
+        inspector: onlineInspector([binding]),
+        controlPlane: cp,
+        store,
+        attempt: async (request) => {
+          const record = recordFixture({
+            answerId: request.answerId!,
+            task: request.task!,
+            batchId: request.batchId,
+            platformCode: "qwen",
+            deviceId: binding.device.id,
+            questionText: task.questionText,
+            sentText: task.questionText,
+            citations: [],
+            citationsStatus: "absent",
+            searchState: null,
+            sampleClass: "control_plane",
+          });
+          store.readRecord = async () => record;
+          await request.onSendIntent!();
+          await request.onConfirmedSend!(record.sentAt!.utc);
+          return { answerId: record.answerId, status: "valid", phase: null, failureCode: null };
+        },
+      },
+      () => cp.results.length > 0,
+    );
+    expect(cp.results).toHaveLength(1);
+    expect(appResultSubmissionSchema.parse(cp.results[0])).toMatchObject({
+      taskId: task.id,
+      answerText: "合成回答",
+      citations: [],
+      citationsStatus: "absent",
+      citationsIssue: null,
+    });
+    expect((await store.readTaskState(task.id))?.state).toBe("submitted");
+  });
+});
+
 describe("mapping to the control plane", () => {
   it.each(appPlatformCodeSchema.options)(
     "requires a source URL throughout %s result submission",
@@ -2241,11 +2550,10 @@ describe("mapping to the control plane", () => {
       expect(() => resultSubmission({ ...record, citations: rows.slice(1) }, context)).toThrow(
         "citation_incomplete",
       );
-      const empty = resultSubmission(
-        { ...record, citations: [], citationsStatus: "absent" },
-        context,
-      );
-      expect(empty).toMatchObject({ citations: [], citationsStatus: "absent" });
+      const empty = () =>
+        resultSubmission({ ...record, citations: [], citationsStatus: "absent" }, context);
+      if (platformCode === "doubao") expect(empty).toThrow("citation_incomplete");
+      else expect(empty()).toMatchObject({ citations: [], citationsStatus: "absent" });
     },
   );
   it("maps local failure codes (design §7)", () => {
@@ -2264,7 +2572,11 @@ describe("mapping to the control plane", () => {
       revision: "r",
       now: new Date(),
     };
-    const record = recordFixture({ citations: [], citationsStatus: "absent" });
+    const record = recordFixture({
+      platformCode: "kimi",
+      citations: [],
+      citationsStatus: "absent",
+    });
     expect(resultSubmission(record, context)).not.toHaveProperty("confirmedAnswerMode");
     for (const requested of ["fast", "deep"] as const) {
       const body = resultSubmission(
@@ -2286,6 +2598,7 @@ describe("mapping to the control plane", () => {
     { queries: ["合成关键词"], availability: "available" },
   ] as const)("preserves the keyword evidence for $availability", ({ queries, availability }) => {
     const record = recordFixture({
+      platformCode: "kimi",
       citations: [],
       searchState: {
         webSearch: "unknown",
@@ -2497,4 +2810,165 @@ describe("mapping to the control plane", () => {
     expect(kept).toEqual(without);
     expect(JSON.stringify(kept)).not.toContain("links-stop");
   });
+});
+
+describe("App long screenshot delivery", () => {
+  function prepared() {
+    const binding = resolved()[0]!;
+    const store = memoryStore();
+    const cp = new FakeControlPlane([binding]);
+    const task = taskFor(binding);
+    const sha256 = "d".repeat(64);
+    const content = Buffer.from("redacted");
+    const record = recordFixture({
+      sampleClass: "control_plane",
+      task: { taskId: task.id, leaseVersion: 1 },
+      platformCode: binding.platformCode,
+      deviceId: binding.device.id,
+      accountLabel: binding.accountLabel,
+      video: null,
+      citations: [{ title: "合成来源", site: null, url: "https://example.org/source" }],
+      citationsStatus: "read",
+      longScreenshot: { file: "answer.png", sha256, bytes: content.length },
+    });
+    store.readRecord = async () => record;
+    store.readLongScreenshot = vi.fn(async () => content);
+    const state: TaskState = {
+      version: 1,
+      nodeId: NODE,
+      bindingKey: binding.key,
+      taskId: task.id,
+      leaseVersion: 1,
+      batchId: record.batchId,
+      answerId: record.answerId,
+      state: "collected",
+      pendingSubmit: true,
+      updatedAt: new Date().toISOString(),
+    };
+    const attempt = vi.fn<NodeOptions["attempt"]>();
+    const upload = vi.fn<NonNullable<AppControlPlane["uploadScreenshot"]>>().mockResolvedValue({
+      disposition: "stored",
+      checkId: task.checkId,
+      sha256,
+      byteSize: content.length,
+      contentType: "image/png",
+      width: 720,
+      height: 1600,
+    });
+    const options = {
+      bindings: [binding],
+      controlPlane: Object.assign(cp, { uploadScreenshot: upload }),
+      store,
+      attempt,
+      uploadScreenshots: true,
+    };
+    return { cp, store, task, record, state, upload, attempt, options, content, sha256 };
+  }
+  it.each(["accepted", "duplicate", "stale", "duplicate stale", "no image", "legacy"])(
+    "only queues a declared, accepted long screenshot: %s",
+    async (kind) => {
+      const { cp, store, task, record, state, upload, attempt, options, content, sha256 } =
+        prepared();
+      if (kind === "no image") record.longScreenshot = null;
+      if (kind === "legacy") delete record.longScreenshot;
+      cp.submitResult = async (body) => {
+        cp.results.push(body);
+        expect(upload).not.toHaveBeenCalled();
+        return {
+          disposition: kind === "accepted" ? "accepted" : kind === "stale" ? "stale" : "duplicate",
+          sampleId: kind.includes("stale") ? null : randomUUID(),
+        };
+      };
+      await store.writeTaskState(state);
+      const expected = kind === "accepted" || kind === "duplicate";
+      await node(options, () => (expected ? upload.mock.calls.length > 0 : cp.results.length > 0));
+      expect(cp.results[0]!.screenshotSha256).toBe(
+        kind === "legacy" ? record.screenshot!.sha256 : kind === "no image" ? null : sha256,
+      );
+      expect(upload).toHaveBeenCalledTimes(expected ? 1 : 0);
+      expect(attempt).not.toHaveBeenCalled();
+      if (expected) {
+        expect(upload.mock.calls[0]![0]).toEqual({
+          taskId: task.id,
+          leaseVersion: 1,
+          sha256,
+          content,
+        });
+        expect(await store.readTaskState(task.id)).toMatchObject({
+          state: "submitted",
+          pendingSubmit: false,
+          screenshotUpload: { status: "stored", attempts: 1 },
+        });
+      }
+    },
+  );
+  it.each(["changed file", "disabled", "other node"])(
+    "does not transfer evidence: %s",
+    async (kind) => {
+      const { store, state, upload, attempt, options, sha256, cp } = prepared();
+      if (kind === "changed file")
+        store.readLongScreenshot = vi.fn(async () => {
+          throw new Error("evidence_corrupt");
+        });
+      if (kind === "disabled") options.uploadScreenshots = false;
+      await store.writeTaskState({
+        ...state,
+        state: "submitted",
+        pendingSubmit: false,
+        nodeId: kind === "other node" ? "another" : NODE,
+        screenshotUpload: {
+          status: "pending",
+          sha256,
+          attempts: 0,
+          nextAt: new Date().toISOString(),
+        },
+      });
+      const logs: Record<string, unknown>[] = [];
+      await node({ ...options, log: (line) => logs.push(line) }, () =>
+        kind === "changed file"
+          ? logs.some((l) => l.event === "app_screenshot_upload")
+          : cp.routes("leases").length > 0,
+      );
+      expect(upload).not.toHaveBeenCalled();
+      expect(attempt).not.toHaveBeenCalled();
+      expect((await store.readTaskState(state.taskId))?.screenshotUpload?.status).toBe(
+        kind === "changed file" ? "abandoned" : "pending",
+      );
+    },
+  );
+  it("recovers a 503 after restart without replaying the answer or re-asking", async () => {
+    const { store, task, state, upload, attempt, options, cp } = prepared();
+    upload.mockRejectedValueOnce(new AppControlPlaneError("unavailable", 503));
+    await store.writeTaskState(state);
+    await node(options, () => upload.mock.calls.length === 1);
+    const accepted = await store.readTaskState(task.id);
+    expect(accepted).toMatchObject({
+      state: "submitted",
+      pendingSubmit: false,
+      screenshotUpload: { status: "pending", attempts: 1 },
+    });
+    const later = new Date(Date.parse(accepted!.screenshotUpload!.nextAt) + 1);
+    await node({ ...options, now: () => later }, () => upload.mock.calls.length === 2);
+    expect(await store.readTaskState(task.id)).toMatchObject({
+      state: "submitted",
+      screenshotUpload: { status: "stored", attempts: 2 },
+    });
+    expect(cp.results).toHaveLength(1);
+    expect(upload.mock.calls[0]![0]).toEqual(upload.mock.calls[1]![0]);
+    expect(attempt).not.toHaveBeenCalled();
+  });
+  it.each([404, 409, 410, 413, 415])(
+    "abandons a permanent %i without changing the accepted task",
+    async (status) => {
+      const { store, task, state, upload, attempt, options } = prepared();
+      upload.mockRejectedValue(new AppControlPlaneError("rejected", status));
+      await store.writeTaskState(state);
+      await node(options, () => upload.mock.calls.length > 0);
+      expect(await store.readTaskState(task.id)).toMatchObject({
+        state: "submitted",
+        screenshotUpload: { status: "abandoned", attempts: 1 },
+      });
+      expect(attempt).not.toHaveBeenCalled();
+    },
+  );
 });

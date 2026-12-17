@@ -12,6 +12,10 @@ import {
   appLeaseResponseSchema,
   appResultResponseSchema,
   appResultSubmissionSchema,
+  appScreenshotResponseSchema,
+  appScreenshotUploadSchema,
+  type AppScreenshotUpload,
+  type AppScreenshotResponse,
   appSentRequestSchema,
   appSentResponseSchema,
   appTaskWaitRequestSchema,
@@ -54,6 +58,7 @@ export interface AppControlPlane {
   reportSent(body: SentRequest, signal: AbortSignal): Promise<SentResponse>;
   reportFailure(body: AppFailureRequest, signal: AbortSignal): Promise<AppFailureResponse>;
   submitResult(body: AppResultSubmission, signal: AbortSignal): Promise<AppResultResponse>;
+  uploadScreenshot?(body: AppScreenshotUpload, signal: AbortSignal): Promise<AppScreenshotResponse>;
   // Wait mode v1. Optional so that a control plane without them is simply never asked; a 404
   // from either means the server has the switch off.
   terminalHeartbeat?(
@@ -125,6 +130,7 @@ export class AppControlPlaneClient implements AppControlPlane {
       body,
       appHeartbeatResponseSchema,
       signal,
+      Math.min(10_000, this.config.timeoutMs),
     );
     return { ...data, deadlineMs: deadline(data.leaseExpiresAt) };
   }
@@ -134,8 +140,40 @@ export class AppControlPlaneClient implements AppControlPlane {
   reportSent(body: SentRequest, signal: AbortSignal) {
     return this.post("sent", appSentRequestSchema, body, appSentResponseSchema, signal);
   }
+  async uploadScreenshot(body: AppScreenshotUpload, signal: AbortSignal) {
+    const checked = appScreenshotUploadSchema.safeParse(body);
+    if (!checked.success) throw new AppControlPlaneError("invalid_request");
+    const { taskId, leaseVersion, content, sha256 } = checked.data;
+    const { data } = await exchangeAppRoute(
+      { ...this.config, timeoutMs: Math.max(60_000, this.config.timeoutMs) },
+      this.request,
+      `results/${taskId}/screenshot?leaseVersion=${leaseVersion}`,
+      appScreenshotResponseSchema,
+      signal,
+      {
+        method: "PUT",
+        headers: { "content-type": "image/png", "X-Content-Sha256": sha256 },
+        body: Buffer.from(content),
+      },
+    );
+    if (
+      data.sha256 !== sha256 ||
+      data.byteSize !== content.length ||
+      data.contentType !== "image/png"
+    )
+      throw new AppControlPlaneError("unavailable", 200);
+    return data;
+  }
   submitResult(body: AppResultSubmission, signal: AbortSignal) {
-    return this.post("results", appResultSubmissionSchema, body, appResultResponseSchema, signal);
+    // Committing the answer and its sources can take much longer than a lease probe.
+    return this.post(
+      "results",
+      appResultSubmissionSchema,
+      body,
+      appResultResponseSchema,
+      signal,
+      Math.max(60_000, this.config.timeoutMs),
+    );
   }
   terminalHeartbeat(body: TerminalHeartbeatRequest, signal: AbortSignal) {
     return this.post(
@@ -220,24 +258,64 @@ async function postAppRoute<I, O>(
   responseSchema: z.ZodType<O>,
   parent: AbortSignal,
 ) {
-  const start = performance.now();
   const checked = requestSchema.safeParse(body);
   if (!checked.success) throw new AppControlPlaneError("invalid_request");
+  return exchangeAppRoute(config, request, route, responseSchema, parent, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(checked.data),
+  });
+}
+
+async function exchangeAppRoute<O>(
+  config: Omit<AppControlPlaneConfig, "nodeToken"> & { nodeToken?: string },
+  request: typeof fetch,
+  route: string,
+  responseSchema: z.ZodType<O>,
+  parent: AbortSignal,
+  payload: {
+    method: "POST" | "PUT";
+    headers: Record<string, string>;
+    body: string | Buffer<ArrayBuffer>;
+  },
+) {
+  const start = performance.now();
   const signal = AbortSignal.any([parent, AbortSignal.timeout(config.timeoutMs)]);
   let response: Response;
   try {
     response = await request(new URL(`/internal/collector/app/${route}`, config.apiUrl), {
-      method: "POST",
+      method: payload.method,
       redirect: "error",
       signal,
       headers: {
         ...(config.nodeToken ? { authorization: `Bearer ${config.nodeToken}` } : {}),
-        "content-type": "application/json",
+        ...payload.headers,
       },
-      body: JSON.stringify(checked.data),
+      body: payload.body,
     });
-  } catch {
-    throw new AppControlPlaneError("unavailable");
+  } catch (error) {
+    // Never log a fetch error, URL or raw cause. Only known transport codes are safe.
+    const cause = error instanceof Error ? error.cause : undefined;
+    const code = cause instanceof Error && "code" in cause ? cause.code : undefined;
+    const reason = parent.aborted
+      ? "CANCELLED"
+      : signal.aborted
+        ? "HTTP_TIMEOUT"
+        : typeof code === "string" &&
+            [
+              "EAI_AGAIN",
+              "ENOTFOUND",
+              "ECONNRESET",
+              "ECONNREFUSED",
+              "ETIMEDOUT",
+              "UND_ERR_CONNECT_TIMEOUT",
+              "UND_ERR_SOCKET",
+              "CERT_HAS_EXPIRED",
+              "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+            ].includes(code)
+          ? code
+          : "NETWORK_ERROR";
+    throw new AppControlPlaneError("unavailable", null, reason);
   }
   let json: unknown;
   try {
@@ -247,7 +325,12 @@ async function postAppRoute<I, O>(
   }
   if (response.ok) {
     const decoded = responseSchema.safeParse(json);
-    if (!decoded.success) throw new AppControlPlaneError("unavailable", response.status);
+    if (!decoded.success)
+      throw new AppControlPlaneError(
+        "unavailable",
+        response.status,
+        signal.aborted ? "HTTP_INTERRUPTED" : "INVALID_RESPONSE",
+      );
     // Date is rounded down to seconds. Use the start of this request as the anchor so
     // time spent in transit and decoding can never extend the send window.
     const serverTime = Date.parse(response.headers.get("date") ?? "");

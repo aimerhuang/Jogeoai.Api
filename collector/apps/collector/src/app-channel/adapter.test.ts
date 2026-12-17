@@ -183,7 +183,13 @@ function adapterHarness(options: HarnessOptions, store: AppAdapterOptions["store
     signal: AbortSignal = new AbortController().signal,
     leased?: Pick<
       AttemptRequest,
-      "task" | "lockedSerial" | "onSendIntent" | "onConfirmedSend" | "stopping" | "answerMode"
+      | "task"
+      | "lockedSerial"
+      | "onSendIntent"
+      | "onConfirmedSend"
+      | "qwenFollowUp"
+      | "stopping"
+      | "answerMode"
     >,
   ) =>
     adapter.collect({
@@ -228,17 +234,18 @@ async function syntheticHarness(options: HarnessOptions) {
   const directory = await mkdtemp(join(tmpdir(), "aivc-test-attempt-"));
   created.push(directory);
   const records: AppRecord[] = [];
+  const ledger: { sentAt: string }[] = [];
   const h = adapterHarness(options, {
     recordDirectory: async () => directory,
     writeRecord: async (record) => {
       records.push(appRecordSchema.parse(record));
       return join(directory, "record.json");
     },
-    appendLedger: async () => {},
+    appendLedger: async (entry) => void ledger.push(entry),
     markBindingRateLimited: async () => {},
     markPlatformUnavailable: async () => {},
   });
-  return { ...h, records };
+  return { ...h, records, directory, ledger };
 }
 
 describe("stale source recovery and delayed copy", () => {
@@ -456,6 +463,68 @@ describe("stale source recovery and delayed copy", () => {
       expect(h.driverCalls().filter((method) => method === "back")).toHaveLength(1);
     },
   );
+
+  it.each(["drawer", "webview", "challenge", "stuck"])(
+    "Kimi restores only a confirmed drawer, once: %s",
+    async (scenario) => {
+      let open = true;
+      const h = await syntheticHarness({
+        platformCode: "kimi",
+        recording: "off",
+        app: { citations: [] },
+        screen: (s) =>
+          open
+            ? {
+                ...s,
+                nodes: [
+                  { className: "android.widget.Button", desc: "消息中心", clickable: true },
+                  { className: "android.widget.TextView", text: "搜索" },
+                  ...(scenario === "challenge"
+                    ? [{ id: "com.larus.nova:id/mock_verification" }]
+                    : []),
+                  ...(scenario === "webview" ? [{ className: "android.webkit.WebView" }] : []),
+                ],
+              }
+            : s,
+      });
+      const back = h.app.back.bind(h.app);
+      let dismissed = 0;
+      vi.spyOn(h.app, "back").mockImplementation(() => {
+        if (!open) return back();
+        dismissed++;
+        open = scenario === "stuck";
+      });
+      const outcome = await h.collect();
+      expect(dismissed).toBe(scenario === "drawer" || scenario === "stuck" ? 1 : 0);
+      expect(h.app.sent).toHaveLength(scenario === "drawer" ? 1 : 0);
+      if (scenario === "challenge") expect(outcome.failureCode).toBe("challenge_required");
+      if (scenario === "stuck") expect(outcome.failureCause).toBe("required_view_missing");
+    },
+  );
+
+  it("classifies Kimi's quota notice after the current question without waiting for Copy", async () => {
+    const h = await syntheticHarness({
+      platformCode: "kimi",
+      recording: "off",
+      app: { citations: [] },
+      screen: (s, app) =>
+        !app.sent.length
+          ? s
+          : {
+              ...s,
+              nodes: [
+                { className: "android.widget.TextView", text: QUESTION },
+                { className: "android.widget.TextView", text: "额度已用尽 去升级" },
+              ],
+            },
+    });
+    expect(await h.collect()).toMatchObject({
+      failureCode: "rate_limited",
+      phase: "post_send",
+      failureCause: "notice_rate_limited",
+    });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
 
   const article = "Synthetic reviewed source";
   const web = "android.webkit.WebView";
@@ -949,7 +1018,12 @@ describe("one collection attempt", () => {
   it("reads a long Doubao answer up to the sent bubble and returns to its completion marker", async () => {
     const h = await harness({
       platformCode: "doubao",
-      app: { tallAnswerRows: 55, viewport: 4 },
+      panelUrls: true,
+      app: {
+        tallAnswerRows: 55,
+        viewport: 4,
+        citations: [{ title: "合成来源", url: "https://example.org/long" }],
+      },
       screen: (screen) => ({
         ...screen,
         nodes: screen.nodes.map((node) =>
@@ -1038,6 +1112,8 @@ describe("one collection attempt", () => {
     async (declared) => {
       const h = await harness({
         platformCode: "doubao",
+        panelUrls: true,
+        app: { citations: [{ title: "合成来源", url: "https://example.org/alternate" }] },
         contract: (contract) => {
           const newConversation = contract.newConversation as Record<string, unknown>;
           const welcome = newConversation.emptyMarker;
@@ -7162,6 +7238,201 @@ describe("notices the App writes in place of an answer", () => {
   });
 });
 
+describe("Qwen busy continuation", () => {
+  const busy = "当前访问人数过多（合成提示），请稍后再试。";
+  const quota = "合成额度用尽";
+  const answer = "这是回答正文，没有引用。";
+  const id = (name: string) => `${MOCK_PACKAGE}:id/${name}`;
+  const setup = async (
+    busyRounds: number,
+    options: {
+      quota?: boolean;
+      hidden?: boolean;
+      text?: string;
+      footnotes?: "none" | "broken";
+      loseContext?: boolean;
+    } = {},
+  ) => {
+    const oldCopy = vi.fn();
+    let changed = false;
+    const h = await syntheticHarness({
+      recording: "off",
+      platformCode: "qwen",
+      app: { generationMs: 0, citations: [], answer: [answer] },
+      contract: (c) => {
+        c.answer = { method: "copy", copy: { id: id("msg_action_copy") } };
+        if (options.footnotes) {
+          c.citations.inlineFootnotes = {
+            textView: { className: "android.widget.TextView" },
+            header: { id: id("back_icon") },
+            composer: { id: id("input_text") },
+            diameterPx: 27,
+            fill: 219,
+            maxWindows: 2,
+            searchSummary: {},
+          };
+        }
+        c.completion.notices = [
+          { marker: { text: busy }, as: "declined" },
+          { marker: { text: quota }, as: "rate_limited" },
+        ];
+      },
+      screen: (screen, app) => ({
+        ...screen,
+        nodes: screen.nodes.map((node) => {
+          if (node.id !== id("message_list") || !app.sent.length) return node;
+          const prior = app.sent
+            .slice(0, -1)
+            .flatMap((text) => [
+              { text },
+              { text: busy, className: "android.widget.TextView", hasClickableSpan: true },
+              { id: id("msg_action_copy"), onTap: oldCopy },
+              { id: id("msg_action_regenerate") },
+            ]);
+          const current = node.children!.map((row) => {
+            if (changed && row.text === QUESTION) return { ...row, text: "另一会话" };
+            if (row.text !== answer) return row;
+            if (app.sent.length <= busyRounds) return { ...row, text: options.text ?? busy };
+            return { ...row, hasClickableSpan: options.footnotes === "broken" };
+          });
+          return {
+            ...node,
+            children: [
+              ...prior,
+              ...(options.hidden && prior.length ? [] : current),
+              ...(options.quota ? [{ text: quota }] : []),
+            ],
+          };
+        }),
+      }),
+    });
+    if (options.footnotes) {
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        driver.screenshotBytes = async () => PNG.sync.write(new PNG({ width: 120, height: 2400 }));
+        driver.tapPoint = async () => {
+          throw Error("unexpected source");
+        };
+        return driver;
+      };
+    }
+    const confirmed = vi.fn(async () => {});
+    const wait = vi.fn(async () => {
+      changed = !!options.loseContext;
+    });
+    const noteSent = vi.fn();
+    const stop = new AbortController();
+    const ask = () =>
+      h.collect(undefined, {
+        task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+        onSendIntent: async () => {},
+        onConfirmedSend: confirmed,
+        stopping: stop.signal,
+        qwenFollowUp: { wait, guard: () => {}, noteSent },
+      });
+    return { ...h, ask, confirmed, wait, noteSent, stop, oldCopy };
+  };
+
+  it.each([1, 2])(
+    "keeps the original question and only copies the last of %i retries",
+    async (rounds) => {
+      const h = await setup(rounds);
+      expect(await h.ask()).toMatchObject({ status: "valid" });
+      expect(h.app.sent).toEqual([QUESTION, "？？", "？？？"].slice(0, rounds + 1));
+      expect(h.confirmed).toHaveBeenCalledTimes(1);
+      expect(h.noteSent).toHaveBeenCalledTimes(rounds);
+      expect(h.oldCopy).not.toHaveBeenCalled();
+      const ledger = h.ledger;
+      expect(ledger).toHaveLength(rounds + 1);
+      expect(h.records).toMatchObject([
+        {
+          questionText: QUESTION,
+          sentText: QUESTION,
+          answerText: answer,
+          citations: [],
+          citationsStatus: "absent",
+          sentAt: { utc: ledger[0]!.sentAt },
+        },
+      ]);
+    },
+  );
+  it.each(["none", "broken"] as const)(
+    "checks only the newest turn's footnotes (%s)",
+    async (footnotes) => {
+      const h = await setup(1, { footnotes });
+      const outcome = await h.ask();
+      expect(h.app.sent).toEqual([QUESTION, "？？"]);
+      if (footnotes === "none")
+        expect(h.records[0]).toMatchObject({
+          status: "valid",
+          citations: [],
+          citationsStatus: "absent",
+        });
+      else expect(outcome.failureCode).toBe("citation_incomplete");
+    },
+  );
+  it.each([true, false])(
+    "distinguishes a Qwen placeholder from the exact same draft: %s",
+    async (showing) => {
+      const h = await setup(1);
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        const read = driver.readText.bind(driver);
+        const xml = driver.hierarchy.bind(driver);
+        driver.readText = async (element) => (await read(element)) || "发消息...";
+        driver.hierarchy = async () =>
+          (await xml()).replace(
+            'class="android.widget.EditText" text=""',
+            `class="android.widget.EditText" text="发消息..." hint="发消息..." showing-hint="${showing}"`,
+          );
+        return driver;
+      };
+      const outcome = await h.ask();
+      if (showing) expect(outcome.status).toBe("valid");
+      else expect(outcome.failureCause).toBe("qwen_draft");
+      expect(h.app.sent).toEqual(showing ? [QUESTION, "？？"] : [QUESTION]);
+    },
+  );
+  it("does not continue after a conversation change during cooldown", async () => {
+    const h = await setup(1, { loseContext: true });
+    expect(await h.ask()).toMatchObject({ failureCause: "platform_declined" });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+  it("ends after two continuations, without submitting a busy notice", async () => {
+    const h = await setup(3);
+    expect(await h.ask()).toMatchObject({ failureCause: "platform_declined", phase: "post_send" });
+    expect(h.app.sent).toEqual([QUESTION, "？？", "？？？"]);
+    expect(h.confirmed).toHaveBeenCalledTimes(1);
+  });
+  it("does not treat an old action row as the new answer", async () => {
+    const h = await setup(1, { hidden: true });
+    expect(await h.ask()).toMatchObject({ failureCause: "completion_deadline" });
+    expect(h.oldCopy).not.toHaveBeenCalled();
+    expect(h.app.sent).toHaveLength(2);
+  });
+  it("never continues a stopped attempt", async () => {
+    const h = await setup(1);
+    h.wait.mockImplementationOnce(async () => h.stop.abort());
+    expect(await h.ask()).toMatchObject({ status: "failed", phase: "post_send" });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+  it("respects an account quota even with a busy bubble", async () => {
+    const h = await setup(1, { quota: true });
+    expect(await h.ask()).toMatchObject({ failureCode: "rate_limited" });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+  it("does not continue on a quoted phrase or in a local trial", async () => {
+    const h = await setup(1, { text: `引用：${busy}` });
+    expect(await h.ask()).toMatchObject({ status: "valid" });
+    expect(h.app.sent).toEqual([QUESTION]);
+    const trial = await setup(1);
+    expect(await trial.collect()).toMatchObject({ failureCause: "platform_declined" });
+    expect(trial.app.sent).toEqual([QUESTION]);
+  });
+});
+
 describe("Doubao answer quality", () => {
   const pricing = "✅ 豆 包\u200b订阅选项\n月卡自动续费 ￥12";
   const question = "有哪些轻便的户外照明灯？";
@@ -7198,16 +7469,27 @@ describe("Doubao answer quality", () => {
     ["doubao", question, `以下为引用的反例：${pricing}`],
     ["doubao", question, "豆包会员推荐的灯具价格为￥12"],
     ["kimi", question, pricing],
-  ] as const)("keeps legitimate absent results: %s %s %s", async (platformCode, prompt, answer) => {
-    const h = await syntheticHarness({
-      recording: "off",
-      platformCode,
-      question: prompt,
-      app: { answer: [answer], citations: [] },
-    });
-    expect(await h.collect()).toMatchObject({ status: "valid" });
-    expect(h.records[0]).toMatchObject({ citationsStatus: "absent", answerText: answer });
-  });
+  ] as const)(
+    "does not classify legitimate answers as pricing refusals: %s %s %s",
+    async (platformCode, prompt, answer) => {
+      const h = await syntheticHarness({
+        recording: "off",
+        platformCode,
+        question: prompt,
+        app: { answer: [answer], citations: [] },
+      });
+      expect(await h.collect()).toMatchObject(
+        platformCode === "doubao"
+          ? {
+              status: "failed",
+              failureCode: "citation_incomplete",
+              failureCause: "doubao_no_citations",
+            }
+          : { status: "valid" },
+      );
+      expect(h.records[0]).toMatchObject({ citationsStatus: "absent", answerText: answer });
+    },
+  );
 
   it.each([true, false])("rechecks a previously seen source entry; returns=%s", async (returns) => {
     let entryLookups = () => 0;
@@ -7251,6 +7533,55 @@ describe("Doubao answer quality", () => {
   });
 });
 
+describe("Doubao second look", () => {
+  it("reads a late reference without resending or replacing the answer", async () => {
+    let visible = () => false;
+    const h = await syntheticHarness({
+      platformCode: "doubao",
+      recording: "off",
+      panelUrls: true,
+      app: { citations: [{ title: "延迟来源", url: "https://example.org/late" }] },
+      screen: (screen) =>
+        visible()
+          ? screen
+          : {
+              ...screen,
+              nodes: screen.nodes.map((node) => ({
+                ...node,
+                children: node.children?.filter(
+                  (child) => child.id !== "com.larus.nova:id/ll_reference_title",
+                ),
+              })),
+            },
+    });
+    visible = () => h.logs.some((line) => line.event === "app_doubao_citation_recheck");
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(h.records[0]).toMatchObject({
+      answerText: "合成回答第一段\n合成回答第二段",
+      citations: [{ url: "https://example.org/late" }],
+      citationsStatus: "read",
+    });
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+  it("retains the observed search marker but does not mistake it for a citation", async () => {
+    const h = await syntheticHarness({
+      platformCode: "doubao",
+      recording: "off",
+      contract: (contract) => {
+        contract.searchState = { webSearchOn: { id: "com.larus.nova:id/msg_action_regenerate" } };
+      },
+    });
+    expect(await h.collect()).toMatchObject({
+      status: "failed",
+      failureCode: "citation_incomplete",
+    });
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({ event: "app_doubao_citation_recheck", webSearch: "on" }),
+    );
+    expect(h.records[0]).toMatchObject({ searchState: { webSearch: "on" }, citations: [] });
+  });
+});
+
 describe("Doubao citation completeness", () => {
   it("keeps the answer and source diagnostics locally when a cited page provides no address", async () => {
     const h = await harness({
@@ -7290,7 +7621,15 @@ describe("Doubao citation completeness", () => {
       phase: "post_send",
     });
     const absent = await harness({ platformCode: "doubao", app: { citations: [] } });
-    expect(await absent.collect()).toMatchObject({ status: "valid" });
+    expect(await absent.collect()).toMatchObject({
+      status: "failed",
+      failureCode: "citation_incomplete",
+      failureCause: "doubao_no_citations",
+    });
+    expect(absent.logs.filter((line) => line.event === "app_doubao_citation_recheck")).toHaveLength(
+      1,
+    );
+    expect(absent.app.sent).toEqual([QUESTION]);
     expect((await absent.records())[0]).toMatchObject({ citationsStatus: "absent", citations: [] });
   });
 });
@@ -7520,5 +7859,95 @@ describe("answer mode of a leased task", () => {
       phase: "pre_send",
     });
     await expectNothingSent(h);
+  });
+});
+
+describe("Doubao long screenshot", () => {
+  it.each([
+    "enabled",
+    "sliding panel",
+    "disabled",
+    "missing contract",
+    "bad png",
+    "different version",
+    "missing panel rule",
+    "clipped source",
+  ])("isolates diagnostic captures and keeps a single valid answer: %s", async (kind) => {
+    const surface = (name: string) => ({
+      marker: { id: `${MOCK_PACKAGE}:id/${name}` },
+      viewport: {
+        left: 0,
+        top: kind === "clipped source" && name === "bottom_sheet_title" ? 1300 : 100,
+        right: 1080,
+        bottom: 1500,
+      },
+      masks: [],
+      hide: [],
+    });
+    const h = await syntheticHarness({
+      recording: "off",
+      platformCode: "doubao",
+      panelUrls: true,
+      features: { longScreenshot: kind !== "disabled" },
+      app: { answer: ["合成回答"], citations: [{ title: "来源", url: "https://example.org/a" }] },
+      contract: (c) => {
+        if (kind === "different version") c.appVersions = ["1.0.0"];
+        if (kind !== "missing contract")
+          c.longScreenshot = {
+            width: 1080,
+            height: 1600,
+            question: { id: `${MOCK_PACKAGE}:id/mock_sent_text` },
+            maxSwipes: 2,
+            conversation: surface("message_list"),
+            ...(kind === "missing panel rule" ? {} : { sources: surface("bottom_sheet_title") }),
+          };
+      },
+    });
+    const open = h.drivers.open.bind(h.drivers);
+    let frames = 0;
+    let sliding = kind === "sliding panel";
+    h.drivers.open = async (target) => {
+      const driver = await open(target);
+      const hierarchy = driver.hierarchy.bind(driver);
+      driver.hierarchy = async () => {
+        const xml = await hierarchy();
+        if (!sliding || !xml.includes("bottom_sheet_title")) return xml;
+        sliding = false;
+        // First export: titles are already available but the sheet is still moving.
+        return xml.replace(/bounds="[^" ]+"/g, 'bounds="[0,1501][1080,1599]"');
+      };
+      driver.screenshotBytes = async () => {
+        frames++;
+        if (kind === "bad png") return Buffer.from("not a screenshot");
+        const png = new PNG({ width: 1080, height: 1600 });
+        for (let y = 0; y < 1600; y++)
+          png.data.fill(Buffer.from([frames, y % 256, 32, 255]), y * 1080 * 4, (y + 1) * 1080 * 4);
+        return PNG.sync.write(png);
+      };
+      return driver;
+    };
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(h.app.sent).toEqual([QUESTION]);
+    const record = h.records[0]!;
+    expect(record.screenshot?.file).toBe("final.png");
+    expect(record.answerText).toBe("合成回答");
+    if (kind === "enabled" || kind === "sliding panel") {
+      expect(sliding).toBe(false);
+      expect(frames).toBe(2);
+      const bytes = await readFile(join(h.directory, "answer.png"));
+      expect(record.longScreenshot).toEqual({
+        file: "answer.png",
+        bytes: bytes.length,
+        sha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+      const png = PNG.sync.read(bytes);
+      expect(png.data[0]).toBe(2);
+      expect(png.data.at(-4)).toBe(1);
+    } else {
+      expect(record.longScreenshot).toBeNull();
+      expect(await readdir(h.directory)).not.toContain("answer.png");
+      if (kind === "clipped source") expect(frames).toBe(1);
+      else if (kind !== "bad png") expect(frames).toBe(0);
+    }
   });
 });

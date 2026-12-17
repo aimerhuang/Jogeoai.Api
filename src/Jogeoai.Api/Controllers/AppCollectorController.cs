@@ -371,7 +371,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 
     private static AppTaskResponse ToResponse(AppLeasedTask task) => new(task.Id, task.TenantId, task.RunId, task.CheckId, task.SiteId,
         task.PlatformCode, task.PlatformEntryCode, task.PromptId, task.QuestionText, task.Region, task.Language, task.Channel,
-        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId, task.AnswerMode);
+        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId, task.AnswerMode, task.Backfill);
 
     /// <summary>ISO 8601 UTC，毫秒精度并以 Z 结尾。</summary>
     private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
@@ -515,9 +515,11 @@ public sealed record AppLeaseResponse(AppTaskResponse? Task, AppLeaseEmptyReason
 /// 要求的回答模式：fast 或 deep 时必须在发题前把 App 切到该模式并在界面上确认，确认不了就不发题，上报 answer_mode_unconfirmed（pre_send）；
 /// 结果提交时带上 confirmedAnswerMode。为 null 时不控制模式，按原来的流程提问。只有最近一次绑定上报声明了 answerModeControl 的绑定才会领到非 null 的任务。
 /// </param>
+/// <param name="Backfill">是否来自补采运行。补采首领（leaseVersion 为 1）计为新任务，后续重领仍属于同一任务。</param>
 public sealed record AppTaskResponse(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid BrandProjectId, string PlatformCode,
     string PlatformEntryCode, Guid QuestionVersionId, string QuestionText, string Region, string Language, string Channel,
-    int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId, AnswerMode? AnswerMode = null);
+    int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId, AnswerMode? AnswerMode = null,
+    bool Backfill = false);
 
 /// <summary>App 任务的续租请求。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>

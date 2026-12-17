@@ -212,6 +212,8 @@ export interface DeviceDriver {
   foregroundPackage(): Promise<string | null>;
   // Distinguish an embedded browser from the chat in the same package.
   foregroundActivity?(): Promise<string | null>;
+  // The exact VIEW request on the frontmost Android resolver, never a history URL.
+  deepSeekResolverAddress?(): Promise<string | undefined>;
   beginExternalTab?(browserPackage: string): Promise<ExternalTabObservation | undefined>;
   // Visible views matching every condition, in screen order.
   find(selector: Selector, byPlace?: boolean): Promise<UiElement[]>;
@@ -230,7 +232,12 @@ export interface DeviceDriver {
   readText(element: UiElement): Promise<string>;
   // `count` plain swipe gestures (1..MAX_SWIPES_PER_CALL) inside `within`, or the middle of the
   // screen. This is the only way to scroll: no scroll-until-found helper exists.
-  swipe(direction: SwipeDirection, count: number, within?: Bounds): Promise<void>;
+  swipe(
+    direction: SwipeDirection,
+    count: number,
+    within?: Bounds,
+    profile?: "screenshot",
+  ): Promise<void>;
   // Native one-shot swipe for embedded chat and popup surfaces that ignore W3C drags.
   swipeRegionUp?(region: Bounds): Promise<void>;
   back(): Promise<void>;

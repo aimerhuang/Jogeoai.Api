@@ -33,11 +33,12 @@ public sealed partial class AppLeaseSqlTests
         await pool.AgeTaskAttemptsAsync(first.Id, AppPoolRules.SameTaskRetrySeconds - 10);
         Assert.Equal(AppLeaseEmptyReason.NoTask, (await Lease(a)).Reason);
 
-        // After five minutes A takes it again, as often as it keeps failing before the send (more than the old cap of three);
+        // Once the device and task delays have both elapsed, A takes it again (more than the old cap of three);
         // the check keeps its one reservation.
         for (var version = 2; version <= 5; version++)
         {
             await pool.AgeTaskAttemptsAsync(first.Id);
+            if (version >= 5) await pool.EndTaskBackoffAsync(first.Id);
             var again = (await Lease(a)).Task!;
             Assert.Equal((first.Id, first.CheckId, version), (again.Id, again.CheckId, again.LeaseVersion));
             Assert.Equal(CollectorTaskDisposition.Requeued, (await NotSent(a, again)).TaskDisposition);

@@ -74,6 +74,18 @@ describe("App-channel control-plane contract (contract.md §9)", () => {
     ])
       expect(appBindingReportRequestSchema.safeParse({ ...base, ...extra }).success).toBe(false);
   });
+  it("keeps the backfill origin separate from the lease version and accepts older APIs", () => {
+    const parse = (extra: object) =>
+      appLeaseResponseSchema.safeParse({
+        task: { ...leasedTask, ...extra },
+        reason: null,
+        retryAfterSeconds: null,
+      });
+    expect(parse({}).data?.task?.backfill).toBeUndefined();
+    expect(parse({ backfill: false }).data?.task?.backfill).toBe(false);
+    expect(parse({ backfill: true, leaseVersion: 2 }).data?.task?.backfill).toBe(true);
+    expect(parse({ backfill: "true" }).success).toBe(false);
+  });
   it("decodes a lease with a task and an empty lease, but not both or neither", () => {
     expect(
       appLeaseResponseSchema.parse({ task: leasedTask, reason: null, retryAfterSeconds: null }).task

@@ -223,6 +223,7 @@ describe("app-collect check", () => {
 
 describe("App-channel environment", () => {
   it.each([
+    ["APP_COLLECTOR_LONG_SCREENSHOT", "longScreenshot"],
     ["APP_COLLECTOR_TARGETED_READS", "targetedReads"],
     ["APP_COLLECTOR_REUSE_SESSION", "reuseSession"],
     ["APP_COLLECTOR_EARLY_BACK_RETURN", "earlyBackReturn"],
@@ -241,6 +242,7 @@ describe("App-channel environment", () => {
       APP_COLLECTOR_MIN_FREE_GB: 10,
       // AC-A17: recording is off unless it is switched on.
       APP_COLLECTOR_RECORD_SCREEN: "off",
+      APP_COLLECTOR_LONG_SCREENSHOT: "off",
       APP_COLLECTOR_TARGETED_READS: "off",
       APP_COLLECTOR_REUSE_SESSION: "off",
       APP_COLLECTOR_EARLY_BACK_RETURN: "off",

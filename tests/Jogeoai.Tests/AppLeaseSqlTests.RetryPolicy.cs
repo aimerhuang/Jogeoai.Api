@@ -191,7 +191,7 @@ public sealed partial class AppLeaseSqlTests
     });
 
     // Switch off (079 applied): the rules before this task. Contract changes never pause or stop a binding, a task is never parked,
-    // and a not_sent task comes back to the same device five minutes later, with no cap.
+    // and a not_sent task comes back after the device and cross-device delays, with no cap.
     [AppChannelMySqlFact]
     public Task WithoutTheRetryPolicyContractChangesNeitherPauseTheBindingNorParkTheTask() => PoolAsync(async (pool, seedTenant) =>
     {
@@ -213,6 +213,7 @@ public sealed partial class AppLeaseSqlTests
         Assert.Equal("active|-|0|0", await pool.BindingAsync(a));
         for (var i = 2; i <= 3; i++)
         {
+            if (i == 3) await pool.EndTaskBackoffAsync(taskId!.Value);
             var binding = await pool.BindAsync(node, $"AVD_{i}", "doubao");
             var task = (await store.LeaseAsync(new AppLeaseCommand(node, binding, 120))).Task!;
             await store.ReportFailureAsync(new AppFailureCommand(node, binding, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
@@ -224,6 +225,7 @@ public sealed partial class AppLeaseSqlTests
               AND node_id = @node;
             """, ("@node", node)));
         var sixth = await pool.BindAsync(node, "AVD_6", "doubao");
+        await pool.EndTaskBackoffAsync(taskId.Value);
         var sixthTask = (await store.LeaseAsync(new AppLeaseCommand(node, sixth, 120))).Task!;
         Assert.Equal((taskId.Value, 6), (sixthTask.Id, sixthTask.LeaseVersion));
     });

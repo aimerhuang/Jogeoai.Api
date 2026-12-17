@@ -101,6 +101,7 @@ public sealed partial class AppCreditSqlTests
         Assert.Equal(AppCreditReservations.CaptureReason, await ReasonAsync(pool, first.CheckId, "capture"));
         Assert.Equal("30.000|0.000|10.000|0.000|captured|10.000|1|1", await ReservationAsync(pool, cycle.Run));
 
+        await pool.SetPromptDueAsync(cycle.Run, 3, due: false);
         // Ordinary failures on two distinct devices keep a single reservation until the task's deadline.
         var second = await NextAsync(nodeB, b);
         Assert.Equal(cycle.Prompts[1], second.PromptId);
@@ -123,6 +124,7 @@ public sealed partial class AppCreditSqlTests
         Assert.Equal($"cancelled|{AppNotCollectedCodes.Failed}", await pool.RowAsync(
             "SELECT status, error_code FROM visibility_checks WHERE id = UUID_TO_BIN(@id);", ("@id", second.CheckId.ToString())));
 
+        await pool.SetPromptDueAsync(cycle.Run, 3, due: true);
         // The deadline pass releases what a leased, never finished check still holds.
         var third = await NextAsync(nodeA, a);
         Assert.Equal(cycle.Prompts[2], third.PromptId);

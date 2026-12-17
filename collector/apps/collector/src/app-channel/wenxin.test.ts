@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PNG } from "pngjs";
@@ -52,6 +52,42 @@ function picture(ys: number[], search = true) {
   }
   return im;
 }
+const screenshot = {
+  width: rule.width,
+  height: rule.height,
+  maxSwipes: 3,
+  question: { wenxinBubble: { right: 900, rgb: "caeeff", minHeight: 50, maxHeight: 100 } },
+  conversation: {
+    viewport: { ...area, top: 1 },
+    marker: { className: "com.baidu.webkit.sdk.WebView" },
+    masks: [],
+    hide: [],
+  },
+};
+// A tail on the right, dark question ink, and unique textured answer rows.
+function screenshotFrame(top: boolean, scenario: Case, first: boolean) {
+  const im = picture(top && scenario !== "shot_short" ? [] : [220]);
+  const paint = (x: number, y: number, colour: number) =>
+    im.data.writeUInt32BE(colour, 4 * (y * im.width + x));
+  if (top && scenario !== "shot_missing") {
+    const bubble = (start: number) => {
+      for (let y = start; y < start + 60; y++)
+        for (let x = 600; x < (y < start + 50 ? 880 : 900); x++)
+          paint(x, y, x > 670 && x < 770 && y > start + 20 && y < start + 35 ? 0xff : 0xcaeeffff);
+    };
+    bubble(30);
+    if (scenario === "shot_duplicate") bubble(140);
+    if (!first) paint(700, 57, scenario === "shot_drift" ? 0xffffffff : 0x020202ff);
+  }
+  for (let y = 1; y < 420; y++) {
+    const row = y + (top ? 0 : 280);
+    if (row < 100 || row > 455) continue;
+    paint(500, y, (row % 256) * 0x1000000 + 0x2244ff);
+    if (top && row > 280 && row % 2 === 0)
+      paint(501, y, scenario === "shot_gap" ? 0x777777ff : 0xfdfdfdff);
+  }
+  return PNG.sync.write(im);
+}
 const pkg = "com.baidu.newapp";
 const fixture = () => ({
   version: 1,
@@ -82,6 +118,21 @@ const binding = {
 };
 
 describe("Wenxin visual contract", () => {
+  it("requires an explicit WebView question rule with the reviewed dimensions and no citation panel", () => {
+    const base = { ...fixture(), longScreenshot: screenshot };
+    expect(appContractSchema.safeParse(base).success).toBe(true);
+    for (const patch of [
+      { width: 1100 },
+      { question: { id: "title" } },
+      { sources: screenshot.conversation },
+      { conversation: { ...screenshot.conversation, marker: { id: "title" } } },
+      { question: { wenxinBubble: { ...screenshot.question.wenxinBubble, right: 1200 } } },
+    ])
+      expect(
+        appContractSchema.safeParse({ ...base, longScreenshot: { ...screenshot, ...patch } })
+          .success,
+      ).toBe(false);
+  });
   it("requires the dedicated package, a new chat, a positive greeting, login guard and disjoint glyphs", () => {
     const f = fixture();
     expect(appContractSchema.safeParse(f).success).toBe(true);
@@ -227,6 +278,15 @@ type Case =
   | "seam"
   | "duplicate"
   | "favicon"
+  | "shot_delayed"
+  | "shot_short"
+  | "shot_gate"
+  | "shot_ok"
+  | "shot_missing"
+  | "shot_duplicate"
+  | "shot_drift"
+  | "shot_gap"
+  | "shot_end_changed"
   | "normal"
   | "no_search"
   | "challenge"
@@ -247,6 +307,8 @@ type Case =
 const taskId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 async function collect(scenario: Case) {
   const useLinks = scenario.startsWith("link");
+  const capture = scenario.startsWith("shot_");
+  let scrolled = false;
   let index = 0;
   const site = () => (index === 0 ? baike : sohu);
   const folder = await mkdtemp(join(tmpdir(), "wx-test-"));
@@ -318,7 +380,8 @@ async function collect(scenario: Case) {
           children: [{ className: "android.widget.TextView", text }],
         })),
       ];
-    if (stage === "sent" && scenario === "challenge") return [{ id: "verify" }];
+    if (stage === "sent" && (scenario === "challenge" || scenario === "shot_gate"))
+      return [{ id: "verify" }];
     const action =
       stage === "empty" && draft
         ? {
@@ -350,7 +413,12 @@ async function collect(scenario: Case) {
     activate: () => {},
     terminate: () => {},
     home: () => {},
-    swipe: () => {},
+    swipe: (direction) => {
+      if (capture && direction === "down") {
+        scrolled = true;
+        events.push("screenshot_drag");
+      }
+    },
     back: () => {
       if (stage === "browser" || stage === "menu") {
         events.push("back_to_list");
@@ -370,6 +438,13 @@ async function collect(scenario: Case) {
       if (stage === "menu") return scenario === "link_wrong_menu" ? empty : site().sheet;
       if (stage !== "sent" || scenario === "missing") return empty;
       frames++;
+      if (capture) {
+        if (scenario === "shot_end_changed" && events.includes("copy"))
+          return PNG.sync.write(picture([270]));
+        if (scenario === "shot_delayed" && frames === 1) return empty;
+        const first = frames === (scenario === "shot_delayed" ? 2 : 1);
+        return screenshotFrame(first || scrolled || scenario === "shot_short", scenario, first);
+      }
       if (scenario === "favicon") {
         const changing = picture([220]);
         changing.data[4 * (220 * 1080 + 930)] = frames;
@@ -428,6 +503,7 @@ async function collect(scenario: Case) {
   const clock = steppingClock();
   const records: AppRecord[] = [];
   const adapter = new AppAdapter({
+    features: { longScreenshot: capture },
     store: {
       recordDirectory: async () => folder,
       writeRecord: async (row) => {
@@ -450,6 +526,7 @@ async function collect(scenario: Case) {
       load: async () =>
         appContractSchema.parse({
           ...fixture(),
+          ...(capture ? { longScreenshot: screenshot } : {}),
           answer: useLinks
             ? {
                 ...rule,
@@ -482,13 +559,61 @@ async function collect(scenario: Case) {
         events.push("confirmed");
       },
     });
-    return { events, frames, scroll, outcome, record: records[0]! };
+    const png = records[0]?.longScreenshot
+      ? PNG.sync.read(await readFile(join(folder, "answer.png")))
+      : undefined;
+    return { events, frames, scroll, outcome, record: records[0]!, png };
   } finally {
     await rm(folder, { recursive: true, force: true });
   }
 }
 
 describe("Wenxin leased collection", () => {
+  it("rechecks a late question without a second send and crops a short reply without scrolling", async () => {
+    for (const scenario of ["shot_delayed", "shot_short"] as const) {
+      const { events, png } = await collect(scenario);
+      expect(events.filter((e) => e === "send")).toHaveLength(1);
+      expect(png?.height).toBe(scenario === "shot_short" ? 210 : 490);
+      if (scenario === "shot_short") expect(events).not.toContain("screenshot_drag");
+    }
+  });
+  it("does not treat a verification gate at the sent-bubble check as an optional capture error", async () => {
+    const { events, outcome } = await collect("shot_gate");
+    expect(outcome.failureCode).toBe("challenge_required");
+    expect(events).toEqual(["new", "intent", "send", "confirmed", "ledger"]);
+  });
+  it("stitches the verified question to the settled toolbar, excluding search sheets and the composer", async () => {
+    const { record, events, png } = await collect("shot_ok");
+    expect(events).toEqual([
+      "new",
+      "intent",
+      "send",
+      "confirmed",
+      "ledger",
+      "pages",
+      "copy",
+      "screenshot_drag",
+    ]);
+    expect(record.longScreenshot?.file).toBe("answer.png");
+    expect(record.citations).toEqual([]);
+    expect(record.searchPages).toHaveLength(3);
+    expect(png?.height).toBe(280 + 240 - 30);
+    for (let y = 100; y <= 455; y++) expect(png?.data[((y - 30) * 1080 + 500) * 4]).toBe(y % 256);
+  });
+  it.each([
+    "shot_missing",
+    "shot_duplicate",
+    "shot_drift",
+    "shot_gap",
+    "shot_end_changed",
+  ] as const)("preserves the answer but refuses a screenshot: %s", async (scenario) => {
+    const { record, events } = await collect(scenario);
+    expect(record.status).toBe("valid");
+    expect(record.longScreenshot).toBeNull();
+    expect(events.filter((e) => e === "send")).toHaveLength(1);
+    if (!["shot_drift", "shot_gap"].includes(scenario))
+      expect(events).not.toContain("screenshot_drag");
+  });
   it("preserves all overlapping titles locally without passing them off as citations or query terms", async () => {
     const { events, record, outcome, scroll } = await collect("normal");
     expect(outcome.status).toBe("valid");

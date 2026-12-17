@@ -18,6 +18,13 @@ internal static class AppDispatchSql
     internal const string LeasableStatus =
         "(status IN ('pending', 'retryable_failed') OR (status IN ('leased', 'collecting') AND lease_until <= UTC_TIMESTAMP(6)))";
 
+    // The fourth failed lease waits 15 min, the fifth 30 min and subsequent ones 60 min.
+    // failure_count still excludes the current attempt on both paths. Expiry is recorded lazily,
+    // so gate it from the lease end, not from the time another device happens to ask.
+    internal const string RetryMinutes = "CASE WHEN failure_count >= 5 THEN 60 WHEN failure_count = 4 THEN 30 WHEN failure_count = 3 THEN 15 ELSE 0 END";
+    internal const string ReadyForDispatch = "task.next_attempt_at <= UTC_TIMESTAMP(6) AND (task.status NOT IN ('leased', 'collecting') "
+        + "OR task.lease_until + INTERVAL (" + RetryMinutes + ") MINUTE <= UTC_TIMESTAMP(6))";
+
     // An unresolved device could have sent until its lease ended; this is a fence, not a fabricated sent_at. The row of an
     // expired lease stays unresolved after the task moved on, so that device's cooldown keeps running from the old lease_until.
     /// <summary>一条设备尝试最晚可能发题的时刻（设备冷却的起点）；确认未发题时为 NULL。</summary>

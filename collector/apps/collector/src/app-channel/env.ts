@@ -13,6 +13,7 @@ const absolutePath = z
 const optIn = z.enum(["on", "off"]).default("off");
 
 export interface AppReadOptions {
+  longScreenshot?: boolean;
   targetedReads?: boolean;
   reuseSession?: boolean;
   earlyBackReturn?: boolean;
@@ -58,6 +59,7 @@ export const appChannelEnvSchema = z.object({
   // Screen recording of every attempt (PRD FR-A8). Off by default: no recorder is started, the
   // record has no video and a valid sample needs none. The size and bit rate below apply to `on`.
   APP_COLLECTOR_RECORD_SCREEN: z.enum(["on", "off"]).default("off"),
+  APP_COLLECTOR_LONG_SCREENSHOT: optIn,
   APP_COLLECTOR_TARGETED_READS: optIn,
   APP_COLLECTOR_REUSE_SESSION: optIn,
   APP_COLLECTOR_EARLY_BACK_RETURN: optIn,
@@ -128,6 +130,7 @@ export function appSendPacing(env: AppChannelEnv): SendPacingOptions {
 
 export function appReadOptions(env: AppChannelEnv): AppReadOptions {
   return {
+    longScreenshot: env.APP_COLLECTOR_LONG_SCREENSHOT === "on",
     targetedReads: env.APP_COLLECTOR_TARGETED_READS === "on",
     reuseSession: env.APP_COLLECTOR_REUSE_SESSION === "on",
     earlyBackReturn: env.APP_COLLECTOR_EARLY_BACK_RETURN === "on",

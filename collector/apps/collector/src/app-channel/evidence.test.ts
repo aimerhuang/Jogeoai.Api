@@ -17,6 +17,7 @@ import {
   fileEvidence,
   sha256File,
   sha256Text,
+  taskStateSchema,
   videoCoversSpan,
   type AppRecord,
   type LedgerEntry,
@@ -199,6 +200,7 @@ describe("record schema", () => {
         "searchPageDetails",
         "task",
         "linkStop",
+        "longScreenshot",
         "leasedAt",
         "scheduledAt",
         "finishedAt",
@@ -852,5 +854,62 @@ describe("hash helpers", () => {
     expect(sha256Text("synthetic image bytes")).toBe(expected);
     expect(await sha256File(path)).toBe(expected);
     expect(await fileEvidence(path)).toEqual({ file: "final.png", sha256: expected, bytes: 21 });
+  });
+});
+
+describe("long screenshot evidence", () => {
+  it.skipIf(process.platform === "win32")(
+    "reads the private immutable image, refusing changed bytes and symlinks",
+    async () => {
+      const store = await openStore();
+      const dir = await store.recordDirectory("batch-1", ANSWER_ID);
+      const path = join(dir, "answer.png");
+      const bytes = Buffer.from("synthetic-redacted-bytes");
+      const hash = createHash("sha256").update(bytes).digest("hex");
+      const read = () => store.readLongScreenshot("batch-1", ANSWER_ID, hash);
+      await writeFile(path, bytes, { mode: 0o600 });
+      await expect(read()).resolves.toEqual(bytes);
+      await writeFile(path, "different");
+      await expect(read()).rejects.toThrow();
+      const other = await store.recordDirectory("batch-2", ANSWER_ID);
+      await writeFile(path, bytes);
+      await symlink(path, join(other, "answer.png"));
+      await expect(store.readLongScreenshot("batch-2", ANSWER_ID, hash)).rejects.toThrow();
+    },
+  );
+  it("cannot substitute diagnostic evidence or an arbitrary filename for the upload", () => {
+    const record = recordFixture();
+    const image = { file: "answer.png", sha256: SHA, bytes: 123 };
+    for (const longScreenshot of [null, image])
+      expect(appRecordSchema.safeParse({ ...record, longScreenshot }).success).toBe(true);
+    for (const patch of [
+      { file: "final.png" },
+      { file: "../answer.png" },
+      { bytes: 0 },
+      { bytes: 20 * 1024 * 1024 + 1 },
+      { sha256: "bad" },
+    ])
+      expect(
+        appRecordSchema.safeParse({ ...record, longScreenshot: { ...image, ...patch } }).success,
+      ).toBe(false);
+  });
+  it("only persists an upload for a submitted, node-bound result", () => {
+    const now = new Date().toISOString();
+    const accepted = {
+      version: 1,
+      nodeId: "node",
+      taskId: ANSWER_ID,
+      answerId: ANSWER_ID,
+      batchId: "batch",
+      bindingKey: "binding",
+      leaseVersion: 1,
+      state: "submitted",
+      pendingSubmit: false,
+      updatedAt: now,
+      screenshotUpload: { status: "pending", sha256: SHA, attempts: 0, nextAt: now },
+    };
+    expect(taskStateSchema.safeParse(accepted).success).toBe(true);
+    for (const patch of [{ nodeId: undefined }, { state: "collected" }, { pendingSubmit: true }])
+      expect(taskStateSchema.safeParse({ ...accepted, ...patch }).success).toBe(false);
   });
 });

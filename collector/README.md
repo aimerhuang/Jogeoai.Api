@@ -8,10 +8,18 @@ This repository runs a control plane and regional collectors for monitoring ques
 | Real Web    | An operator uses a dedicated browser profile and a reviewed page contract. The task guard admits eight platforms. Gemini supports login and readiness probes only. Claude has no native Web adapter. The optional account pool manages several authorized profiles per platform. |
 | Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                |
 
+The App node [counts first leases separately from retries](docs/runbooks/app-channel-node.md#logs).
+A new backfill task counts once as new work, even if an earlier task for that question failed.
+
 All App platforms [check citation links per answer](docs/runbooks/app-channel-local.md#links-read-by-opening-sources).
 At least 80% of cited rows must have storable URLs. The collector retains all local rows,
 submits only usable links and flags a reduced submission as partial. Missing lists still fail.
-DeepSeek resumes the same source list after reading a browser address. Yuanbao closes a
+Doubao rechecks the search state and source entry on the same answer. Zero cited rows fail
+both live collection and outbox replay. The [App node](docs/runbooks/app-channel-node.md#stopping)
+keeps renewing through result delivery and retries the original payload, not the question.
+DeepSeek reads the current Android handoff or browser address, then resumes the same source list.
+A missing Kimi control [pauses only that binding](docs/runbooks/app-channel-node.md#stopping).
+The API, not this node, chooses first leases before retries on the same platform. Yuanbao closes a
 leftover source reader or list before starting the next conversation.
 
 The [Wenxin App reader](docs/runbooks/app-channel-local.md#wenxin-visual-reader) (`ernie`)
@@ -19,6 +27,13 @@ copies plain-text answers and keeps ordered search titles, including repeated ti
 An optional second pass reads article addresses from the in-app browser. Missing addresses
 stay null. These search results are local evidence, not citations. The reader requires
 a private visual contract and remains disabled by default.
+
+[App answer long screenshots](docs/runbooks/app-answer-screenshot.md) are opt-in per reviewed
+layout (`APP_COLLECTOR_LONG_SCREENSHOT=on`). Trials keep the redacted PNG local; `serve`
+queues it separately after the API accepts the answer (migration 086). Diagnostic screenshots
+are never uploaded. On 2026-12-16 one live node enabled eight reviewed device/App layouts
+after local checks on existing conversations. Registration and leasing succeeded; screenshot
+storage still needs a receipt from a new accepted task.
 
 The Android browser mode (`collector:android-web:*`) was removed on 2026-12-11; the LDPlayer emulators now serve the Android App channel only.
 
@@ -36,6 +51,8 @@ Playwright is pinned to 1.62.1; no browser is launched by the Mock Collector. Se
 ## Browser question prefix
 
 The Web and App collectors send the approved question verbatim, including whitespace.
+Only the resident Qwen App node may [continue a busy conversation](docs/runbooks/app-channel-node.md#qwen-busy-replies)
+on the original lease. A complete answer without citations is submitted with an empty list.
 A platform can answer without searching. For recovery of older Web results, questions
 sent between the introduction of the prefix on 2026-10-23 and its removal on 2026-11-16
 included a fixed instruction to clear context, treat the question independently and search

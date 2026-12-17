@@ -1,5 +1,21 @@
 # App 渠道采集（安卓模拟器上的消费级 App）
 
+## 首领优先与跨设备退避
+
+2026-12-17：服务端源码与隔离库定向测试通过，未部署到远程 API。无迁移，仅需发布 API。以下规则覆盖旧说明中的「其他设备不受影响」与「5 分钟即可重领」；5 分钟仍是同设备最低间隔。
+
+- 只在同一平台、当前绑定可领、积分满足的 App 任务中排序。先按 `attempt_count` 升序，再按 `fair_rank, created_at, id`。新建补采与普通新任务均为 0，补采失败后不保留首领优先权；曾领过而未上报的过期租约也是重试。持续有新任务时，重试可能一直等到截止。
+- 每次有效可重试失败仍记一次；前 3 次不另加任务延迟，第 4 / 5 / ≥6 次分别延迟 15 / 30 / 60 分钟。以数据库时间写入 `next_attempt_at`；已存在的排队行不批量回写，下次失败时按累计次数生效。未上报的过期租约从 `lease_until` 起算同样的延迟，仍在重领时记一次失败。候选探测和正式领取共用 `AppDispatchSql.ReadyForDispatch`。不因退避延长截止或重复预留，原有安全停止和 079 契约预算继续有效。
+- 回滚 API 不改写已经设置的下次可领时间。生产量级的排序成本和实际队列顺序仍需发布时核对。
+
+## 终端引用与页面恢复（2026-12-17）
+
+本机常驻节点于 08:50 UTC 更新为 `app-recovery-44c5ff08cbb3`，09:05 UTC 再更新为 `app-hint-35d4bdc8b6c9`。仅更新采集端，远程派单仍需单独发布 API。以下为截至 09:18 UTC 的实跑观察，不代表长期成功率或积分结算。
+
+- DeepSeek 在 Android 选择器出现时核对两次当前外跳链接，保留原 80% 校验，未点击证书警告。两次发布后累计 4 笔真实回答均得到 `accepted`，分别提取 13/13、13/13、15/15、10/12 条链接。
+- Kimi 一台退出历史侧栏后显示「额度已用尽 去升级」，第二版已核对其在当前问题之后且无完成标记，真实上报 `rate_limited`，服务端对本任务回 `failed`，不再反复排队。另两台未识别的 WebView 分别触发 15 分钟退避，需人工核对；验证停用不自动解除。
+- 千问真实繁忙通知触发追问等待。第一版将输入框占位提示误判为草稿，第二版新增原生 `showing-hint` 与提示内容双重检查，在同一会话分别等待 340 秒、341 秒后，两次追问均已真实发出，第 2 次追问取得有效答复并收到服务端 `accepted`。设备与平台的真实发题间隔不变。
+
 ## 终端发题降频（2026-12-14，本机雷电采集节点已更新）
 
 本机 Linux 虚拟机已切换到 `596cc41-ld-pacing-75b97a58656b`。发布目录 189 项定向测试、采集端类型检查通过。切换前无在途或待补交任务；重启后核对单实例、发送参数、连续两次绑定上报（36 个绑定，33 个活动，3 个待人工验证，0 个拒收）。服务端未提供 wait 所需能力，实际使用 legacy。未主动发题，未验证真实提问间隔；其他环境未更新。
@@ -8,7 +24,7 @@
 
 ## 设备重试耗尽与页面恢复
 
-- **采集端**：本机常驻节点已更新。千问整句排队提示不作为回答，本终端所有设备对该平台暂停新领取 120 秒；手机号登录页交给人工。DeepSeek 对已审阅的外跳确认框只点取消。DeepSeek、Kimi 仅按私有配置识别残留来源页并返回。元宝复制时读取剪贴板基线，旧值不会当新回答。先更新采集程序，再启用 `newConversation.restoreSources`；回滚顺序相反。见[本机采集说明](../collector/docs/runbooks/app-channel-local.md)。
+- **采集端**：本机常驻节点已更新。千问整句排队提示不作为回答，常驻节点的受限追问见[千问说明](../collector/docs/runbooks/app-channel-node.md#qwen-busy-replies)；手机号登录页交给人工。DeepSeek 对已审阅的外跳确认框只点取消。DeepSeek、Kimi 仅按私有配置识别残留来源页并返回。元宝复制时读取剪贴板基线，旧值不会当新回答。先更新采集程序，再启用 `newConversation.restoreSources`；回滚顺序相反。见[本机采集说明](../collector/docs/runbooks/app-channel-local.md)。
 - **服务端「设备重试耗尽后提前收尾」已撤回（2026-12-16，用户决定）**：公开仓库提交 `81b3a7f` 曾在截止处理后按「同设备未发题最多 3 次 / `NotSentPerDevice`」判定设备耗尽，提前把任务置为未采集并释放积分。它依赖的上限已被下文 2026-12-15「同一设备 5 分钟后可以重新领取同一任务，不限次数」取代，在该规则下永远不会触发，因此合并时撤掉了这部分代码与测试。App 任务仍只在截止时点按未采集收尾；领取规则见下文。
 
 ## 设备详细状态上报（054）
@@ -24,7 +40,7 @@
 
 ## 长截图存证（086，2026-12-16；只有构建与隔离库定向测试；本机 `jogeoai` 未执行 086，5260 未重建，未在真实终端验证，未发布）
 
-Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot`，需求见父任务 `prd.md`，技术方案见子任务 `design.md`）。采集端采完一条回答后，把整条回答（提问、正文、引用来源）的长截图上传到 API 永久保存，租户在回答详情里查看。本节只覆盖 API；采集端拼接与遮挡、前端展示是另外两个子任务。
+Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot`，需求见父任务 `prd.md`，技术方案见子任务 `design.md`）。采集端采完一条回答后，把整条回答（提问、正文、引用来源）的长截图上传到 API 永久保存，租户在回答详情里查看。[采集端说明](../collector/docs/runbooks/app-answer-screenshot.md)：默认关闭，开启 `APP_COLLECTOR_LONG_SCREENSHOT=on` 且平台私有契约通过布局、版本和语言检查才生成。同平台多设备可按 `longScreenshotByDevice` 分开审核。2026-12-16 本机正式采集端已开启，已核对绑定上报和任务领取；尚无真实截图保存回执，未验证前端读图。
 
 - **存储**：迁移 [086](../db/migrations/086_app_answer_screenshots.sql) 新建 `app_answer_screenshots`（主键 `check_id`，一条回答最多一张），记录租户、被接受的任务 / 租约版本 / 上传节点、SHA-256、格式、字节数、宽高、对象键与保存时间。文件写入现有对象存储（`Knowledge:Storage`，本地目录或 S3 桶，不新增存储配置），对象键 `app-screenshots/{tenantId:N}/{checkId:N}`，由检测决定，采集端不能指定路径。永久保留，没有清理任务；容量按「每条 App 回答约 1–5 MiB × 每日回答量」评估。
 - **状态不落库**：回答元数据 `result_metadata.app.screenshotSha256` 为空是 `none`（历史回答、不报截图的旧采集端），有哈希但没有存证行是 `pending`，有行是 `stored`。历史回答不回填。
@@ -40,9 +56,9 @@ Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot
 | --- | --- | --- |
 | taskId 不是 UUID、leaseVersion 不是正整数、缺 `X-Content-Sha256` 或格式不对 | 400 `APP_SCREENSHOT_INVALID` | 修正请求，不重试 |
 | 请求体哈希与 `X-Content-Sha256` 不一致 | 400 `APP_SCREENSHOT_CORRUPTED` | 传输损坏，可重传 |
-| 请求体超过 20 MiB | 413 `APP_SCREENSHOT_TOO_LARGE` | 压缩后重传 |
+| 请求体超过 20 MiB | 413 `APP_SCREENSHOT_TOO_LARGE` | 不换图；检查网关，压缩必须在提交结果前完成 |
 | 文件头不是 PNG / JPEG / WebP（含 GIF） | 415 `APP_SCREENSHOT_UNSUPPORTED_TYPE` | 不重试 |
-| 读不到尺寸、宽 > 4096 或高 > 30000 | 400 `APP_SCREENSHOT_DIMENSIONS_EXCEEDED` | 截断或缩放后重传 |
+| 读不到尺寸、宽 > 4096 或高 > 30000 | 400 `APP_SCREENSHOT_DIMENSIONS_EXCEEDED` | 不换图；整图缩放必须在提交结果前完成 |
 | 086 未执行 | 503 `APP_SCREENSHOT_SCHEMA_NOT_MIGRATED` | 有限次重试，不阻塞领取 |
 | 任务不存在或不是 App 任务 | 404 `TASK_NOT_FOUND` | 不重试 |
 | 没有本节点在该租约版本上被接受的结果（stale、未提交、别的节点） | 404 `APP_SCREENSHOT_RESULT_NOT_FOUND` | 不重试 |
@@ -56,7 +72,7 @@ Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot
 - **租户查看**：回答详情 `GET /api/v1/sites/{siteId}/monitoring/records/{checkId}` 新增 `screenshot`：`{ status, contentType, byteSize, width, height, storedAt, url }`；不是 App 回答、记录尚未到达快照或 086 未执行时为 `null`，其余字段不变；回答记录列表不带它。`stored` 时 `url` 指向 `GET /api/v1/sites/{siteId}/monitoring/records/{checkId}/screenshot`：需要登录，按租户与品牌工作区隔离（其他租户的截图 404），响应是图片字节，带 `ETag`（文件 SHA-256，`If-None-Match` 相同返回 304）、`Cache-Control: private, max-age=86400`、`X-Content-Type-Options: nosniff`；086 未执行返回 503 `APP_SCREENSHOT_SCHEMA_NOT_MIGRATED`。浏览器 `<img>` 带不了租户请求头，前端需要用带请求头的请求取回后再显示。系统管理员跨租户只读视角可读（`[AdminViewReadable(Monitoring)]`）。
 - **发布顺序**：执行 086（应用账号，`--default-character-set=utf8mb4`，依赖 002 / 003 / 049，只做加法、可重放）→ 发布 API（Worker 不读写新表，不需要发布）→ 核对网关对上传路径的请求体上限 ≥ 21 MiB → 升级采集端 → 重新生成前端类型并发布前端。旧采集端不调用上传接口，结果照常；新采集端在未迁移的环境收到 503，按可重试失败处理。
 - **回滚**：前端、采集端可单独回退；回退 API 后上传接口消失（采集端收到 404 不应无限重试）；最后才执行 [086 回滚](../db/migrations/rollback/086_app_answer_screenshots_rollback.sql)（先只读统计并备份）。对象存储里 `app-screenshots/` 下的文件不自动删除，清理方法见回滚脚本说明，须另行确认。
-- **已验证（2026-12-16）**：`dotnet build Jogeoai.slnx`；不连库的规则与接口测试（哈希、格式伪装、大小、尺寸、错误码、ETag / 304、未登录 401、非成员 403、其他租户 404、OpenAPI 中文说明）；进程内 Kestrel 上声明长度超限的 413；隔离库 `jogeoai_app_channel_test_shot`（001–086）上 086 用应用账号执行、重放、回滚、回滚重放、再执行，以及上传与详情的 SQL 测试（stored、重复、并发重复、已存后换文件、哈希不一致、未声明、stale / 别的节点 / 别的租约版本 / 未提交、任务不存在、上传窗口、存储失败、残留对象、表不存在时 503；上传前后任务、检测、结果提交与积分不变）。**未验证**：本机 `jogeoai` 未执行 086，5260 未重建；没有真实采集端或真实设备上传过；网关请求体上限、S3 存储、生产量级未核对；前端未实现；未发布。
+- **已验证（2026-12-16）**：`dotnet build Jogeoai.slnx`；不连库的规则与接口测试（哈希、格式伪装、大小、尺寸、错误码、ETag / 304、未登录 401、非成员 403、其他租户 404、OpenAPI 中文说明）；进程内 Kestrel 上声明长度超限的 413；隔离库 `jogeoai_app_channel_test_shot`（001–086）上 086 用应用账号执行、重放、回滚、回滚重放、再执行，以及上传与详情的 SQL 测试（stored、重复、并发重复、已存后换文件、哈希不一致、未声明、stale / 别的节点 / 别的租约版本 / 未提交、任务不存在、上传窗口、存储失败、残留对象、表不存在时 503；上传前后任务、检测、结果提交与积分不变）。**未验证**：本机 `jogeoai` 未执行 086，5260 未重建；没有真实采集端或真实设备上传过；网关请求体上限、S3 存储、生产量级未核对；未与前端、采集端真实联调；未发布。
 
 ## 等待模式、终端轻心跳与重试预算（079，2026-12-12；全部默认关闭；未在真实终端验证）
 
@@ -74,7 +90,7 @@ Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dis
 | `AppChannel:CandidateWait:Enabled` | `false` | 关闭时两个新路由 404 `APP_CANDIDATE_WAIT_DISABLED` |
 | `AppChannel:CandidateWait:ProbeIntervalMs` | `2000` | 500–10000 |
 | `AppChannel:CandidateWait:HintTtlSeconds` | `20` | 5–120 |
-| `AppChannel:RetryPolicy:Enabled` | `false` | 关闭时全部旧规则（契约异常不停绑定） |
+| `AppChannel:RetryPolicy:Enabled` | `false` | 关闭时不启用 079 专项预算，通用跨设备退避仍生效 |
 | `AppChannel:RetryPolicy:NotSentGapSeconds` | `60` | 0–3600（`NotSentPerDevice` 已于 2026-12-15 删除，配置了也不再读取） |
 | `AppChannel:RetryPolicy:BindingContractStreak` / `BindingContractWindowMinutes` / `BindingContractPauseMinutes` | `3` / `10` / `15` | 1–20 / 1–1440 / 1–1440 |
 | `AppChannel:RetryPolicy:TaskContractBudget` | `4` | 0–100（0 = 不限） |
@@ -83,6 +99,13 @@ Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dis
 
 - **079 发布顺序**：先执行 [079](../db/migrations/079_app_collector_wait.sql)（应用账号，`--default-character-set=utf8mb4`，依赖 049 / 051 / 075，只做加法、可重放；`collector_attempts` 的 CHECK 替换会重建该表一次）→ **同时**发布 API 与 Worker（两个开关保持默认关闭）→ 最后升级采集端。之后先在一个终端灰度：打开 `CandidateWait:Enabled`（API 与 Worker 同值），采集端设 `APP_COLLECTOR_DISPATCH_MODE=wait`；重试预算单独打开。回退只需把开关关回；需要移除结构时先回退采集端，再回退 API / Worker，最后执行 [079 回滚](../db/migrations/rollback/079_app_collector_wait_rollback.sql)（`collector_attempts` 已有新失败码的记录时拒绝执行）。
 - **已验证（2026-12-12）**：`dotnet build Jogeoai.slnx`；隔离库 `jogeoai_app_channel_test_wait` 上 079 执行、重放、回滚、回滚重放、再执行；不连库的规则、登记表与接口形状测试；隔离库上的候选探测（过滤与零写入、500 ms 节奏的后台探测在一个周期内发现新任务）、轻心跳与 resync、截止补齐、重试预算开 / 关两套与失败细因，以及受影响的既有 App 领取、派单、截止与积分 SQL 测试（开关关闭）。**未验证**：本机 `jogeoai` 未执行 079，5260 API / Worker 未重建；没有真实终端或采集端调用过两个新接口；网关长轮询超时、多实例与生产量级下的探测执行计划未核对；未发布。
+
+## 补采按新任务统计
+
+- 品牌一键补采和后台「补采今日」沿用新建的任务 ID、检测和运行。内部 `POST /internal/collector/app/leases` 的 `task.backfill` 取自运行快照 `$.app.backfill`，只认 JSON 布尔值 `true`，同一任务重领不改变来源。
+- 采集端用 `app_task_admitted` 统计通过绑定和历史租约检查的实际接收次数。`kind=new` 为首次领取，`backfill=true` 表示其中的补采；新任务不会继承同题旧任务的失败次数。`kind=retry` 为同一任务的后续租约，重放同一租约不重复计入。旧 API 缺少来源标记时记 `null`，不按问题内容推断。该事件不代表发题成功、结果接收或积分结算。
+- `GET /api/v1/sites/{siteId}/app-collection/status` 按平台、周期和提问排除已被补采替代的旧 `cancelled` 检测。补采进行中、成功或再次未采集只算当前这次；历史记录不删除。主轮前的补采以紧接的到期轮次为截止，普通即时时隙规则不变。
+- 不重置仍在排队的失败重试，不变更积分、设备与平台限速、验证停用或幂等规则。无迁移，先发布 API，再升级采集端，Worker 不变；旧采集端忽略新增字段。
 
 ## 0. 当前部署与历史记录
 

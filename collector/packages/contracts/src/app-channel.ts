@@ -262,6 +262,8 @@ export const appLeasedTaskSchema = z.object({
   leaseVersion: z.number().int().positive(),
   leaseExpiresAt: instant,
   bindingId: id,
+  // Origin of this run, not a request to reset an existing lease. Older APIs omit it.
+  backfill: z.boolean().optional(),
   // The mode the App must be confirmed in before the question is sent. Absent or null: the mode
   // is not controlled and the question is asked in whatever mode the App is in.
   answerMode: appAnswerModeSchema.nullable().optional(),
@@ -554,6 +556,34 @@ export const appResultSubmissionSchema = z
       context.addIssue({ code: "custom", path: ["citations"], message: "too large" });
   });
 export type AppResultSubmission = z.infer<typeof appResultSubmissionSchema>;
+// Jogeoai.Api migration 086. Only the final, redacted bytes may be declared and uploaded.
+export const APP_SCREENSHOT_LIMITS = {
+  bytes: 20 * 1024 * 1024,
+  width: 4096,
+  height: 30000,
+} as const;
+export const appScreenshotUploadSchema = z
+  .object({
+    taskId: id,
+    leaseVersion: z.number().int().positive(),
+    sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+    content: z
+      .instanceof(Uint8Array)
+      .refine((bytes) => bytes.length > 0 && bytes.length <= APP_SCREENSHOT_LIMITS.bytes),
+  })
+  .strict();
+export type AppScreenshotUpload = z.infer<typeof appScreenshotUploadSchema>;
+export const appScreenshotResponseSchema = z.object({
+  disposition: z.enum(["stored", "duplicate"]),
+  checkId: id,
+  sha256: z.string().regex(/^[0-9a-f]{64}$/u),
+  contentType: z.enum(["image/png", "image/jpeg", "image/webp"]),
+  byteSize: z.number().int().positive().max(APP_SCREENSHOT_LIMITS.bytes),
+  width: z.number().int().positive().max(APP_SCREENSHOT_LIMITS.width),
+  height: z.number().int().positive().max(APP_SCREENSHOT_LIMITS.height),
+});
+export type AppScreenshotResponse = z.infer<typeof appScreenshotResponseSchema>;
+
 export const appResultResponseSchema = z.object({
   disposition: z.enum(["accepted", "duplicate", "stale"]),
   sampleId: id.nullable(),

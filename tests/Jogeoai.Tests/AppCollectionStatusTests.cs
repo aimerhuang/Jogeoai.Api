@@ -2,6 +2,7 @@ using Jogeoai.Api;
 using Jogeoai.Api.Controllers;
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using Jogeoai.Infrastructure;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.FileProviders;
@@ -12,6 +13,34 @@ namespace Jogeoai.Tests;
 /// <summary>GET /sites/{siteId}/app-collection/status 的接口层（无库）：所有角色可读（含 viewer），租户来自会话，错误保留状态码。</summary>
 public sealed class AppCollectionStatusTests
 {
+    [Theory]
+    [InlineData("pending", "")]
+    [InlineData("running", "")]
+    [InlineData("succeeded", "")]
+    [InlineData("cancelled", "APP_NOT_COLLECTED_CAPACITY")]
+    public void BackfillReplacesOnlyEarlierFailuresForItsOwnPrompt(string status, string reason)
+    {
+        var original = new AppCollectionStatusQuery.CycleCheck("a", "cancelled", "APP_NOT_COLLECTED_FAILED", 1, false);
+        var other = original with { PromptId = "b" };
+        var replacement = original with { Status = status, ErrorCode = reason, Backfill = true };
+        var checks = AppCollectionStatusQuery.EffectiveChecks([original, other, original with { Backfill = true }, replacement]).ToList();
+        Assert.Equal(2, checks.Count);
+        Assert.Contains(other, checks);
+        Assert.Contains(replacement, checks);
+        Assert.DoesNotContain(original, checks);
+        Assert.Equal(2, AppCollectionStatusQuery.EffectiveChecks([original, original with { Status = "pending" }]).Count());
+    }
+
+    [Fact]
+    public void MorningBackfillBelongsToTheCycleEndingAtTheNextRound()
+    {
+        var local = new DateTime(2026, 12, 16, 10, 0, 0);
+        DateTime Start(bool backfill) => AppCollectionStatusQuery.InstantCycleStart(MonitoringRoundTimes.Default,
+            MonitoringFrequency.Daily, null, local, backfill);
+        Assert.Equal(new DateTime(2026, 12, 15, 12, 1, 0), Start(true));
+        Assert.Equal(new DateTime(2026, 12, 16, 12, 1, 0), Start(false));
+    }
+
     [Theory]
     [InlineData("viewer")]
     [InlineData("member")]

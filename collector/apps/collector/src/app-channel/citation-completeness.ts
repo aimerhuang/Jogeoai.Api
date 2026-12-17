@@ -70,6 +70,7 @@ export function prepareAppCitations(
   lists?: AppRecord["citationLists"],
   status?: AppRecord["citationsStatus"],
   partial = false,
+  platform?: AppRecord["platformCode"],
 ): AppResultSubmission["citations"] {
   const searchOnly = new Set(
     lists?.filter((list) => list.searchResultsOnly).map((list) => list.label),
@@ -83,6 +84,9 @@ export function prepareAppCitations(
     incomplete("citation_list_unreadable");
   if (partial || lists?.some((list) => !list.searchResultsOnly && list.partial))
     incomplete("citation_list_partial");
+  // Search-only rows and an absent/undeclared list are not evidence for a Doubao answer.
+  // Enforce this on durable replay as well as immediately after the live second look.
+  if (platform === "doubao" && required.length === 0) incomplete("doubao_no_citations");
   if (required.length > APP_RESULT_LIMITS.citations) incomplete("citation_limit");
   const citations: AppResultSubmission["citations"] = [];
   let firstIssue: string | undefined;

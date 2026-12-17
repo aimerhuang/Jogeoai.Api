@@ -19,6 +19,7 @@ interface BrowserRead {
   healthy: (allowed: string) => Promise<boolean>;
   expired: () => boolean;
   onBrowserTimeout?: () => void;
+  resolverAddress?: () => Promise<string | undefined>;
   pause: () => Promise<void>;
 }
 
@@ -106,10 +107,30 @@ export async function browserAddress(read: BrowserRead): Promise<string | undefi
       if (!(await on(pkg))) return undefined;
       if (!chose) {
         // Check the one-time button before choosing anything on this system screen.
-        if (await read.find(once))
+        if (await read.find(once)) {
+          // Read the actual handoff before choosing a browser. A certificate dialog
+          // can obscure its address field; never accept or dismiss that warning.
+          if (
+            read.resolverAddress &&
+            ((await read.find(rule.chooserOption)) ||
+              (rule.chooserSelected && (await read.find(rule.chooserSelected))))
+          ) {
+            const first = await read.resolverAddress();
+            if (
+              first &&
+              !read.expired() &&
+              (await on(pkg)) &&
+              first === (await read.resolverAddress()) &&
+              !read.expired() &&
+              (await read.find(once)) &&
+              (await on(pkg))
+            )
+              return first;
+          }
           chose =
             Boolean(rule.chooserSelected && (await read.find(rule.chooserSelected))) ||
             (await tap(pkg, rule.chooserOption));
+        }
       } else confirmed = await tap(pkg, once);
     } else if (pkg === rule.package) {
       if (!(await on(pkg))) return undefined;

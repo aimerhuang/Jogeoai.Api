@@ -300,13 +300,15 @@ public sealed partial class AppCollectorPoolStore
         var blocked = await QuerySingleAsync(c, t, $"""
             SELECT 1 FROM collector_tasks task
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
-              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
+              AND deadline_at > UTC_TIMESTAMP(6) AND {AppDispatchSql.ReadyForDispatch} AND {LeasableStatus}{ModeFilter(mode)}
               AND NOT {HeldItemExists} AND {TenantLacksCredit(mode is not null)}
             LIMIT 1;
             """, ct, [("@platform", platformCode), .. PriceParameters(), .. TenantParameters(tenants)]);
         return (null, blocked is not null || broke.Count > 0);
     }
 
+    // All first leases (including backfills) precede retries. An expired lease already counts as
+    // an attempt even before RecordExpiredLeaseAsync; within each tier keep brand fairness.
     // design 6.4, one row at a time. A task is a candidate when its check already holds a reservation (a requeued task needs
     // no new credit) or its tenant can pay for one check; tenants that lost their credits during this call are passed over.
     // A device gets the same task back AppPoolRules.SameTaskRetrySeconds (5 minutes) after its last attempt on it could have
@@ -323,11 +325,11 @@ public sealed partial class AppCollectorPoolStore
                    BIN_TO_UUID(task.lease_app_binding_id), task.lease_version
             FROM collector_tasks task
             WHERE channel = '{AppChannel}' AND platform_code = @platform AND {TenantFilter(tenants)}
-              AND deadline_at > UTC_TIMESTAMP(6) AND next_attempt_at <= UTC_TIMESTAMP(6) AND {LeasableStatus}{ModeFilter(mode)}
+              AND deadline_at > UTC_TIMESTAMP(6) AND {AppDispatchSql.ReadyForDispatch} AND {LeasableStatus}{ModeFilter(mode)}
               AND {AppDispatchSql.DeviceMayTake("@node", "@device", policy.NotSentGap > 0)}
               {(closed.Count == 0 ? "" : $"AND task.id NOT IN ({IdList("closed", closed)})")}
               AND ({HeldItemExists} OR (NOT {TenantLacksCredit(mode is not null)}{(broke.Count == 0 ? "" : $" AND task.tenant_id NOT IN ({IdList("broke", broke)})")}))
-            ORDER BY fair_rank, created_at, id
+            ORDER BY task.attempt_count, task.fair_rank, task.created_at, task.id
             LIMIT 1
             FOR UPDATE OF task SKIP LOCKED;
             """, ct, [("@node", nodeId), ("@device", deviceId), ("@platform", platformCode), .. PriceParameters(),
@@ -379,7 +381,8 @@ public sealed partial class AppCollectorPoolStore
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
                    BIN_TO_UUID(r.site_id), task.platform_code, e.entry_code, BIN_TO_UUID(chk.prompt_id), task.question_snapshot,
                    task.region, task.language, task.channel, COALESCE(task.prompt_rule_version, 0), {Iso("task.deadline_at")},
-                   task.lease_version, {Iso("task.lease_until")}, {(answerModes ? "task.required_answer_mode" : "NULL")}
+                   task.lease_version, {Iso("task.lease_until")}, {(answerModes ? "task.required_answer_mode" : "NULL")},
+                   JSON_EXTRACT(r.selection_snapshot, '$.app.backfill')
             FROM collector_tasks task
             JOIN collector_platform_entries e ON e.id = task.platform_entry_id
             JOIN visibility_runs r ON r.id = task.run_id
@@ -388,7 +391,7 @@ public sealed partial class AppCollectorPoolStore
             """, ct, ("@task", taskId.ToString())) ?? throw new InvalidOperationException("领取的任务不存在。");
         return new AppLeasedTask(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Guid.Parse(row[4]),
             row[5], row[6], Guid.Parse(row[7]), row[8], row[9], row[10], row[11], Int(row[12]), ParseIso(row[13]), Int(row[14]),
-            ParseIso(row[15]), bindingId, AnswerModeRules.TryParse(row[16], out var required) ? required : null);
+            ParseIso(row[15]), bindingId, AnswerModeRules.TryParse(row[16], out var required) ? required : null, row[17] == "true");
     }
 
     /// <inheritdoc />

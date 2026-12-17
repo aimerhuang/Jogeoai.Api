@@ -9,6 +9,76 @@ namespace Jogeoai.Tests;
 /// <summary>排队顺序、开放范围与并发（implement 5.5，design 6.4；总 PRD AC-C9、AC-C11d）。</summary>
 public sealed partial class AppLeaseSqlTests
 {
+    [AppChannelMySqlFact]
+    public Task FirstLeasesIncludingBackfillBeatFailedAndExpiredLeases() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = pool.Store(rig.Tenant);
+        var (node, _) = await pool.NodeAsync("priority");
+        var a = await pool.BindAsync(node, "A", "doubao");
+        var b = await pool.BindAsync(node, "B", "doubao");
+        var cycle = await CycleAsync(rig, "普通", 3, "doubao");
+        async Task<AppLeasedTask> Take(Guid binding) => (await store.LeaseAsync(new(node, binding, 120))).Task!;
+        var failed = await Take(a);
+        await store.ReportFailureAsync(new(node, a, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
+            new(failed.Id, failed.LeaseVersion), "not_sent"));
+        var expired = await Take(a);
+        await AppCreditSqlTests.ExpireLeaseAsync(pool, expired.Id);
+        var fill = await CycleAsync(rig, "补采", 1, "doubao");
+        await pool.ExecAsync("UPDATE visibility_runs SET selection_snapshot = JSON_SET(selection_snapshot, '$.app.backfill', CAST('true' AS JSON)) WHERE id = UUID_TO_BIN(@run);",
+            ("@run", fill.Run.ToString()));
+        var backfill = await Take(b);
+        Assert.Equal((fill.Run, true, 1), (backfill.RunId, backfill.Backfill, backfill.LeaseVersion));
+        await pool.FinishAsync(backfill.Id);
+        var fresh = await Take(b);
+        Assert.Equal(cycle.Prompts[2], fresh.PromptId);
+        await pool.FinishAsync(fresh.Id);
+        var retry = await Take(b);
+        Assert.Equal(failed.Id, retry.Id);
+        await store.ReportFailureAsync(new(node, b, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
+            new(retry.Id, retry.LeaseVersion), "not_sent"));
+        // Both are now retries: the expired first attempt precedes the twice-failed rank-one task.
+        var c = await pool.BindAsync(node, "C", "doubao");
+        var recovered = await Take(c);
+        Assert.Equal((expired.Id, 2), (recovered.Id, recovered.LeaseVersion));
+        await pool.FinishAsync(recovered.Id);
+        var last = await Take(c);
+        Assert.Equal((retry.Id, 3), (last.Id, last.LeaseVersion));
+    });
+
+    [AppChannelMySqlFact]
+    public Task RepeatedFailuresBackOffAcrossDevicesForBothProbeAndLease() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = pool.Store(rig.Tenant);
+        var query = new AppCandidateQuery(pool.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
+        var (node, _) = await pool.NodeAsync("backoff");
+        var a = await pool.BindAsync(node, "A", "deepseek");
+        var b = await pool.BindAsync(node, "B", "deepseek");
+        await CycleAsync(rig, "失败退避", 1, "deepseek");
+        foreach (var minutes in new[] { 0, 0, 0, 15, 30, 60, 60 })
+        {
+            var task = (await store.LeaseAsync(new(node, a, 120))).Task!;
+            await store.ReportFailureAsync(new(node, a, AppFailureCode.CitationIncomplete, CollectorPhase.PostSend,
+                new(task.Id, task.LeaseVersion), "unknown"));
+            await pool.AgeTaskAttemptsAsync(task.Id);
+            if (minutes == 0) continue;
+            Assert.InRange(await pool.CountAsync("SELECT TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(6), next_attempt_at) FROM collector_tasks WHERE id = UUID_TO_BIN(@id);",
+                ("@id", task.Id.ToString())), minutes * 60 - 5, minutes * 60);
+            Assert.Null(await query.ProbeAsync([node]));
+            Assert.Null((await store.LeaseAsync(new(node, b, 120))).Task);
+            await pool.EndTaskBackoffAsync(task.Id);
+            Assert.NotNull(await query.ProbeAsync([node]));
+        }
+        var last = (await store.LeaseAsync(new(node, a, 120))).Task!;
+        await AppCreditSqlTests.ExpireLeaseAsync(pool, last.Id);
+        Assert.Null(await query.ProbeAsync([node]));
+        Assert.Null((await store.LeaseAsync(new(node, b, 120))).Task);
+        await pool.ExecAsync("UPDATE collector_tasks SET lease_until = UTC_TIMESTAMP(6) - INTERVAL 61 MINUTE WHERE id = UUID_TO_BIN(@id);", ("@id", last.Id.ToString()));
+        Assert.Equal(last.Id, (await store.LeaseAsync(new(node, b, 120))).Task!.Id);
+        Assert.Equal("held|10.000|0|0", await AppCreditSqlTests.ItemAsync(pool, last.CheckId));
+    });
+
     // No sends are recorded in this queue-order fixture: completing the task immediately frees the device.
     private static async Task<List<Guid>> DrainAsync(Pool pool, AppCollectorPoolStore store, string node, Guid binding)
     {

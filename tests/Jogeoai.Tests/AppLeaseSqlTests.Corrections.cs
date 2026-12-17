@@ -90,6 +90,7 @@ public sealed partial class AppLeaseSqlTests
             """, ("@id", task.Id.ToString()));
         Task<AppLeaseResult> LeaseAsync(string node, Guid binding) => store.LeaseAsync(new AppLeaseCommand(node, binding, 60));
 
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: false);
         // First expiry: another device takes the task. One failure is counted; the check keeps its one reservation.
         await ExpireAsync();
         var second = (await LeaseAsync(nodeB, b)).Task!;
@@ -97,6 +98,7 @@ public sealed partial class AppLeaseSqlTests
         Assert.Equal($"leased|2|{nodeB}|2|1|lease_expired|-", await TaskAsync(pool.Cs, task.Id));
         Assert.Equal("990.000|10.000|0.000", await AppCreditSqlTests.AccountAsync(pool, rig.Tenant));
 
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: true);
         // Second expiry. The first device asks: it has attempted this task, so it gets the next prompt, and the expired
         // lease is left as it is for a device that has not.
         await ExpireAsync();

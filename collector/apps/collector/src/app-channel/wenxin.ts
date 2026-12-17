@@ -292,6 +292,22 @@ export class WenxinReader {
     const root = await this.screen.snapshot();
     const bounds = wenxinViewport(root, this.rule);
     const image = wenxinImage(await driver.screenshotBytes(), this.rule);
+    return this.inspect(root, bounds, image);
+  }
+  // Recheck the exact settled answer on the very PNG being cropped, not an
+  // earlier screenshot or the native idle button below the WebView.
+  screenshotEnd(root: UiNode, image: PNG) {
+    const { row, welcome, ready, fingerprint } = this.inspect(
+      root,
+      wenxinViewport(root, this.rule),
+      image,
+    );
+    if (!ready || welcome || !row || fingerprint !== this.fingerprint)
+      throw changed("wenxin_row_moved");
+    const size = Math.max(this.rule.search.height, this.rule.size);
+    return { top: row.y - Math.floor(size / 2), bottom: row.y + Math.ceil(size / 2) };
+  }
+  private inspect(root: UiNode, bounds: Bounds, image: PNG) {
     const controls = findNodes(root, this.idle);
     const ready = controls.length === 1 && this.rightControl(controls[0]?.bounds);
     const row = ready ? wenxinToolbar(image, bounds, this.rule) : undefined;

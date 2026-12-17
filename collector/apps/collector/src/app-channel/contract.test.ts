@@ -49,6 +49,44 @@ const parsed = (mutate: (contract: ReturnType<typeof referenceContract>) => void
   return appContractSchema.parse(contract);
 };
 
+it("selects only the reviewed per-device long screenshot and never falls back or mutates the contract", async () => {
+  const layout = {
+    width: 720,
+    height: 1280,
+    question: { id: "question" },
+    maxSwipes: 8,
+    conversation: {
+      marker: { id: "chat" },
+      viewport: { left: 10, top: 80, right: 710, bottom: 1000 },
+      hide: [],
+      masks: [],
+    },
+  };
+  const c = appContractSchema.parse({
+    ...referenceContract(),
+    longScreenshotByDevice: { [binding.device.id]: layout },
+  });
+  const source = new ContractSource({ load: async () => c });
+  expect((await source.verified(binding, facts)).longScreenshot).toEqual(layout);
+  expect(
+    (await source.verified({ ...binding, device: { ...binding.device, id: "other" } }, facts))
+      .longScreenshot,
+  ).toBeUndefined();
+  expect(c.longScreenshot).toBeUndefined();
+  expect(appContractSchema.safeParse({ ...c, longScreenshot: layout }).success).toBe(false);
+  expect(
+    appContractSchema.safeParse({
+      ...c,
+      longScreenshotByDevice: {
+        other: {
+          ...layout,
+          question: { wenxinBubble: { right: 680, rgb: "abcdee", minHeight: 60, maxHeight: 150 } },
+        },
+      },
+    }).success,
+  ).toBe(false);
+});
+
 describe("App screen contract schema", () => {
   it("does not allow an alternate welcome marker to replace the primary one", () => {
     expect(() =>

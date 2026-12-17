@@ -38,8 +38,9 @@ public sealed class AppCollectorContractTests
         Assert.Null(body["reason"]);
         Assert.Null(body["retryAfterSeconds"]);
         Assert.Equal(["id", "tenantId", "runId", "checkId", "brandProjectId", "platformCode", "platformEntryCode", "questionVersionId", "questionText",
-            "region", "language", "channel", "promptRuleVersion", "deadlineAt", "leaseVersion", "leaseExpiresAt", "bindingId", "answerMode"],
+            "region", "language", "channel", "promptRuleVersion", "deadlineAt", "leaseVersion", "leaseExpiresAt", "bindingId", "answerMode", "backfill"],
             body["task"]!.AsObject().Select(member => member.Key));
+        Assert.False((bool)body["task"]!["backfill"]!);
         // 12-12-app-answer-mode-deep: answerMode is always written, null when the task does not control the mode, else fast / deep.
         Assert.True(body["task"]!.AsObject().ContainsKey("answerMode"));
         Assert.Null(body["task"]!["answerMode"]);
@@ -198,9 +199,10 @@ public sealed class AppCollectorContractTests
         Assert.Equal(60, new AppLeaseRequest(f.Node, Id.ToString()).LeaseSeconds);
 
         f.Leased = new AppLeasedTask(Id, Id, Id, Id, Id, "doubao", "doubao.consumer_app", Id, "问题", "cn", "zh-CN", "consumer_app", 1,
-            At.AddDays(7), 2, At, Id);
+            At.AddDays(7), 2, At, Id, Backfill: true);
         var leased = JsonSerializer.SerializeToNode(Assert.IsType<OkObjectResult>((await f.Controller.Lease(
             request, default)).Result).Value, Json)!;
+        Assert.True((bool)leased["task"]!["backfill"]!);
         // Times are ISO 8601 UTC with a trailing Z; the question id is the prompt id.
         Assert.Equal(("2026-11-24T01:11:00.123Z", "2026-11-17T01:11:00.123Z", Id.ToString(), 2),
             ((string)leased["task"]!["deadlineAt"]!, (string)leased["task"]!["leaseExpiresAt"]!, (string)leased["task"]!["questionVersionId"]!,

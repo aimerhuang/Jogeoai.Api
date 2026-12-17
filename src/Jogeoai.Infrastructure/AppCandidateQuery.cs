@@ -31,7 +31,7 @@ public sealed class AppCandidateQuery(MySqlDatabase database, IOptions<AppChanne
         object[] tenantParameters = [.. tenants.Parameters("tenant").Select(parameter => (object)parameter)];
         var waiting = $"""
             task.channel = '{Channel}' AND {tenants.Filter("task.tenant_id", "tenant")}
-              AND task.deadline_at > UTC_TIMESTAMP(6) AND task.next_attempt_at <= UTC_TIMESTAMP(6) AND {AppDispatchSql.LeasableStatus.Replace("status", "task.status").Replace("lease_until", "task.lease_until")}
+              AND task.deadline_at > UTC_TIMESTAMP(6) AND {AppDispatchSql.ReadyForDispatch} AND {AppDispatchSql.LeasableStatus.Replace("status", "task.status").Replace("lease_until", "task.lease_until")}
             """;
 
         // 1. Cheap pre-check: is anything leasable at all?

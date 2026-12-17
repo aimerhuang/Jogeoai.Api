@@ -1,4 +1,6 @@
 import type { AppAnswerMode, AppQueryAvailability } from "@aivc/contracts";
+import { LongScreenshot, screenshotIssue } from "./long-screenshot.ts";
+import { QWEN_FOLLOW_UPS, QwenTurn, isQwenBusyNotice, type QwenFollowUp } from "./qwen-busy.ts";
 import { WenxinReader } from "./wenxin.ts";
 import { rejectUnrequestedDoubaoPricing } from "./answer-quality.ts";
 import { cardNodes, cardTexts, fitCard, wholeCards } from "./cards.ts";
@@ -108,6 +110,8 @@ export interface AttemptRequest {
   task?: { taskId: string; leaseVersion: number };
   onSendIntent?: () => Promise<void>;
   onConfirmedSend?: (sentAt: string) => Promise<void>;
+  // Leased Qwen only: a continuation belongs to the original task and sentAt.
+  qwenFollowUp?: QwenFollowUp;
   // The answer mode the leased task names. The App is put in it and the mode is confirmed on
   // screen before the question is sent; an attempt that cannot confirm it fails
   // `answer_mode_unconfirmed` with nothing sent. Absent: the mode is not looked at or touched.
@@ -479,6 +483,7 @@ function unionBounds(nodes: readonly UiNode[]): Bounds | undefined {
 
 // The contract applied to one driver session.
 class Screen {
+  longScreenshot?: LongScreenshot;
   readonly wenxin?: WenxinReader;
   searchPages?: string[];
   searchPageDetails?: AppRecord["searchPageDetails"];
@@ -856,6 +861,47 @@ class Screen {
     await this.assertHealthy();
   }
 
+  // A Kimi history drawer survives HOME. Match both navigation controls on
+  // the same screen; never press Back on an arbitrary web page or conversation.
+  async restoreKimiDrawer(): Promise<void> {
+    if (this.contract.platformCode !== "kimi") return;
+    const drawer = async () => {
+      const nodes = [...descendants(await this.snapshot())];
+      return (
+        !nodes.some(
+          (n) =>
+            n.className === "android.webkit.WebView" || n.className === "android.widget.EditText",
+        ) &&
+        nodes.filter(
+          (n) =>
+            n.packageName === this.contract.package &&
+            n.className === "android.widget.Button" &&
+            n.desc === "消息中心" &&
+            n.clickable,
+        ).length === 1 &&
+        nodes.filter(
+          (n) =>
+            n.packageName === this.contract.package &&
+            n.className === "android.widget.TextView" &&
+            n.text === "搜索",
+        ).length === 1
+      );
+    };
+    if (!(await drawer())) return;
+    await this.assertHealthy();
+    if (!(await drawer()) || (await this.driver.foregroundPackage()) !== this.contract.package)
+      throw changed("required_view_missing");
+    await this.driver.back();
+    if (
+      !(await this.waitGone(
+        { className: "android.widget.Button", desc: "消息中心" },
+        this.timings.stepTimeoutMs,
+      ))
+    )
+      throw changed("required_view_missing");
+    await this.assertHealthy();
+  }
+
   // HOME can leave the previous citation reader open. Restore only before a fresh ask.
   async restoreSources(): Promise<void> {
     const rule = this.contract.newConversation.restoreSources;
@@ -934,11 +980,13 @@ class Screen {
     }
   }
 
+  qwenTurn?: QwenTurn;
+
   // Polls with targeted lookups until the completion marker shows. From then on every poll also
   // exports the hierarchy once, to see whether the screen still changes. For most Apps that is
   // two exports at the very end; an App that shows its marker mid-answer is exported once per
   // poll interval for the rest of the answer.
-  async waitForCompletion(): Promise<void> {
+  async waitForCompletion(allowBusy: boolean, sentText: string): Promise<"busy" | "complete"> {
     const { reveal, generating, notices = [] } = this.contract.completion;
     const deadline = this.now().getTime() + this.timings.completionTimeoutMs;
     // The marker alone is not proof: some Apps show their answer controls while the answer is
@@ -951,18 +999,52 @@ class Screen {
       // here, after the question was sent: the same words in an older conversation say nothing
       // about this one. A declined question is an ordinary timeout for the control plane, so
       // another device may ask it; the cause tells it apart in the log.
-      for (const notice of notices)
-        if (await this.visible(notice.marker))
-          throw notice.as === "rate_limited"
-            ? new AppChannelError("rate_limited", undefined, "notice_rate_limited")
-            : new AppChannelError("collection_timeout", undefined, "platform_declined");
+      // Kimi 3.2 shows this account limit instead of an answer, with no action
+      // row. Do not wait five minutes or retry a quota as a generic timeout.
+      const quota = "额度已用尽 去升级";
+      if (
+        this.contract.platformCode === "kimi" &&
+        sentText.trim() !== quota &&
+        (await this.visible({ className: "android.widget.TextView", text: quota })) &&
+        !(await this.visible(this.contract.completion.marker))
+      ) {
+        const nodes = [...descendants(await this.snapshot())];
+        const question = nodes.findIndex(
+          (n) => n.packageName === this.contract.package && squash(n.text) === squash(sentText),
+        );
+        if (
+          question >= 0 &&
+          !nodes.some((n) => n.className === "android.webkit.WebView") &&
+          nodes
+            .slice(question + 1)
+            .find((n) => n.packageName === this.contract.package && n.text.trim())?.text === quota
+        )
+          throw new AppChannelError("rate_limited", "post_send", "notice_rate_limited");
+      }
+      let busy = false;
+      for (const notice of notices) {
+        // A previous turn's decline stays visible. Account limits are always global.
+        if (this.qwenTurn && notice.as === "declined") continue;
+        if (!(await this.visible(notice.marker))) continue;
+        if (notice.as === "rate_limited")
+          throw new AppChannelError("rate_limited", undefined, "notice_rate_limited");
+        if (!allowBusy || !isQwenBusyNotice(notice.marker.text))
+          throw new AppChannelError("collection_timeout", undefined, "platform_declined");
+        busy = true;
+      }
+      if (busy) return "busy";
       await this.runSteps(reveal);
       const stillGenerating = generating !== undefined && (await this.visible(generating));
-      if (!stillGenerating && (await this.endVisible())) {
+      const root = this.qwenTurn ? await this.snapshot() : undefined;
+      const turn = root && this.qwenTurn?.inspect(root, this.contract);
+      if (turn === "declined")
+        throw new AppChannelError("collection_timeout", undefined, "platform_declined");
+      if (turn === "busy" && !stillGenerating) return "busy";
+      if (!stillGenerating && turn !== "waiting" && (await this.endVisible(undefined, root))) {
         const layout = this.wenxin
           ? await this.wenxin.observe()
-          : layoutSignature(await this.snapshot());
-        if (layout !== undefined && layout === settled) return;
+          : layoutSignature(root ?? (await this.snapshot()));
+        if (layout !== undefined && layout === settled) return "complete";
         settled = layout;
       } else settled = undefined;
       await this.dismissPopups();
@@ -972,11 +1054,17 @@ class Screen {
     }
   }
   // Qwen can export the action row while it is still behind the composer.
-  async endVisible(timeoutMs?: number): Promise<boolean> {
+  async endVisible(timeoutMs?: number, root?: UiNode): Promise<boolean> {
     const { marker, awayFromEnd } = this.contract.completion;
     const found =
-      timeoutMs === undefined ? await this.visible(marker) : await this.waitFor(marker, timeoutMs);
-    return !!found && (!awayFromEnd || !(await this.visible(awayFromEnd)));
+      timeoutMs === undefined
+        ? await this.visible(marker)
+        : await this.waitFor(this.qwenTurn ? { ...marker, pick: "last" } : marker, timeoutMs);
+    if (!found || (awayFromEnd && (await this.visible(awayFromEnd)))) return false;
+    return (
+      !this.qwenTurn ||
+      this.qwenTurn.inspect(root ?? (await this.snapshot()), this.contract) === "complete"
+    );
   }
   // Brings the end of the answer back on screen after reading scrolled away from it.
   async revealEnd(): Promise<boolean> {
@@ -995,7 +1083,11 @@ class Screen {
   // until the control is visible again; if it stays hidden the caller's own checks decide.
   async settleAfterCopy(): Promise<void> {
     const answer = this.contract.answer;
-    if (answer.method === "copy") await this.waitFor(answer.copy, COPY_SETTLE_MS);
+    if (answer.method === "copy")
+      await this.waitFor(
+        this.qwenTurn ? { ...answer.copy, pick: "last" } : answer.copy,
+        COPY_SETTLE_MS,
+      );
   }
 
   async readAnswer(
@@ -1026,7 +1118,12 @@ class Screen {
           ? (await this.driver.readClipboard()).trim()
           : undefined;
       if (answer.method === "wenxin") await this.wenxin!.copy();
-      else await this.driver.tap(await this.require(answer.copy));
+      else {
+        if (this.qwenTurn && !(await this.endVisible())) throw changed("answer_end_not_visible");
+        await this.driver.tap(
+          await this.require(this.qwenTurn ? { ...answer.copy, pick: "last" } : answer.copy),
+        );
+      }
       for (let read = 1; ; read += 1) {
         const text = (await this.driver.readClipboard()).trim();
         const stale = text === baseline || text === lastCopy || text === this.lastLink;
@@ -1146,6 +1243,16 @@ class Screen {
     let layout: string | undefined;
     let unmoved = 0;
     for (let swipe = 0; !entry && swipe < (entrySwipe?.max ?? 0); swipe += 1) {
+      // Without a summary, stop at the current turn. Going farther can bring an
+      // older question's footnotes into view or lose the start of a source-free answer.
+      if (
+        this.qwenTurn &&
+        contract.inlineFootnotes?.searchSummary &&
+        findNodes(await this.snapshot(), contract.inlineFootnotes.textView).some(
+          (node) => node.packageName === this.contract.package && node.text === sentText,
+        )
+      )
+        break;
       if (entrySwipe!.stopWhenUnmoved !== undefined)
         layout ??= layoutSignature(await this.snapshot());
       await this.driver.swipe(entrySwipe!.swipe, 1);
@@ -1282,7 +1389,11 @@ class Screen {
       const composer = findNodes(root, rule.composer)[0]?.bounds;
       if (!header || !composer) return undefined;
       const image = decodeFootnoteScreen(await this.driver.screenshotBytes!());
+      const reply = this.qwenTurn?.replyNodes(root, this.contract);
+      if (this.qwenTurn && !reply) throw changed("footnote_start_missing");
+      const current = reply && new Set(reply);
       return findNodes(root, rule.textView).flatMap((node) => {
+        if (current && !current.has(node)) return [];
         if (node.packageName !== this.contract.package || !node.bounds) return [];
         const { left, top, right, bottom } = node.bounds;
         const region = {
@@ -1847,6 +1958,13 @@ class Screen {
     let timeout = false;
     const address = await browserAddress({
       ...this.browserRead(rule),
+      resolverAddress:
+        this.contract.platformCode === "deepseek" &&
+        this.contract.package === "com.deepseek.chat" &&
+        rule.package === "com.android.browser" &&
+        this.driver.deepSeekResolverAddress
+          ? () => this.driver.deepSeekResolverAddress!()
+          : undefined,
       expired: () => this.now().getTime() >= expires || this.stopping?.aborted === true,
       onBrowserTimeout: () => {
         timeout = true;
@@ -2411,7 +2529,11 @@ class Screen {
     contract: SourcePath,
     entryText: string,
   ): Promise<{ items: Citation[] }> {
-    let root = await this.snapshot();
+    // A newly opened sheet may expose all titles before its slide-in animation ends.
+    let root =
+      this.longScreenshot && !contract.searchResultsOnly
+        ? await this.snapshotAtRest(1_000)
+        : await this.snapshot();
     const stateIndex = this.queryStates.length;
     this.queryStates.push(contract.searchQueries ? "unreadable" : "unknown");
     const observeQueries = (panel: UiNode) => {
@@ -2445,6 +2567,34 @@ class Screen {
     };
     const statedAtTop =
       contract.count?.from === "panel" ? statedIn(root, contract.count.selector) : "";
+    // The normal list reader owns all movement. Screenshot errors never change citation
+    // completeness or trigger another visit to the list. A real blocker still stops input.
+    let covered: Citation[] = [];
+    const capturePanel = async (tree: UiNode, first: boolean) => {
+      if (!this.longScreenshot || contract.searchResultsOnly || !items.length) return;
+      try {
+        await this.longScreenshot.source(tree, first);
+        const crop = this.contract.longScreenshot?.sources?.viewport;
+        if (!crop) return;
+        const visible = titleItems(tree, contract)
+          .filter(
+            ({ node: { bounds: b } }) =>
+              b &&
+              b.top >= crop.top &&
+              b.bottom <= crop.bottom &&
+              b.bottom > b.top &&
+              b.left >= crop.left &&
+              b.right <= crop.right &&
+              b.right > b.left,
+          )
+          .map(({ item }) => item);
+        covered = mergeWindows(covered, visible, sameCitation);
+      } catch {
+        this.longScreenshot.rejectPanel();
+        if (this.observedBlocker) throw this.observedBlocker;
+      }
+    };
+    await capturePanel(root, true);
     // Scroll the list until swipes no longer move it. One swipe without effect is not the end
     // of the list (a drag can land while a panel is still settling), two in a row are.
     let complete = items.length === 0;
@@ -2466,6 +2616,7 @@ class Screen {
       } else {
         unmoved = 0;
         items = mergeWindows(items, citationItems(later, contract), sameCitation);
+        await capturePanel(later, false);
       }
       root = later;
     }
@@ -2484,6 +2635,14 @@ class Screen {
           read: items.length,
         });
     }
+    // A title exposed by accessibility but always under a header or outside the reviewed
+    // sheet would otherwise be missing from the image, even with perfect pixel overlaps.
+    if (
+      this.longScreenshot &&
+      !contract.searchResultsOnly &&
+      (items.length !== covered.length || items.some((item, i) => !sameCitation(item, covered[i]!)))
+    )
+      this.longScreenshot.rejectPanel();
     return { items };
   }
   // The source entry opened a screen in between (the tool steps of the answer) whose rows lead
@@ -2602,8 +2761,8 @@ class Screen {
   // One export of a screen that has just opened, taken once it has stopped changing: two
   // exports one lookup interval apart that show the same views at the same places. When the
   // step time is up the last export is taken as it is.
-  private async snapshotAtRest(): Promise<UiNode> {
-    const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
+  private async snapshotAtRest(timeoutMs = this.timings.stepTimeoutMs): Promise<UiNode> {
+    const deadline = this.now().getTime() + timeoutMs;
     let root = await this.snapshot();
     for (;;) {
       await this.pause(this.timings.lookupPollMs);
@@ -3182,6 +3341,18 @@ export class AppAdapter {
       request.task ? request.signal : request.stopping,
       this.options.features,
     );
+    if (
+      this.options.features?.longScreenshot &&
+      contract.longScreenshot &&
+      contract.locale === actual.locale &&
+      contract.appVersions.includes(appVersion)
+    ) {
+      screen.longScreenshot = new LongScreenshot(
+        screen,
+        contract.longScreenshot,
+        request.stopping ? AbortSignal.any([request.signal, request.stopping]) : request.signal,
+      );
+    }
     let restarted = false;
     const retryBeforeSend = async (work: () => Promise<void>, progress?: Progress) => {
       try {
@@ -3396,6 +3567,45 @@ export class AppAdapter {
       // run ends and nothing is recorded as a sample.
       if (fatal) throw fatal.error;
 
+      // final.png remains local. A long screenshot is optional, including on a trial; never
+      // substitute a partial panel, a diagnostic image, or a screen from another conversation.
+      let longScreenshot: AppRecord["longScreenshot"] = null;
+      if (
+        screen.longScreenshot &&
+        failure === null &&
+        !progress.citationsPartial &&
+        !progress.sources?.failed
+      ) {
+        try {
+          const hasCitations =
+            progress.sources?.lists?.some((list) => !list.searchResultsOnly && list.count > 0) ??
+            progress.citations.length > 0;
+          const bytes = await screen.longScreenshot.render(sentText, hasCitations);
+          await writeFile(join(directory, "answer.png"), bytes, {
+            flag: "wx",
+            mode: 0o600,
+            flush: true,
+          });
+          longScreenshot = {
+            file: "answer.png",
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+            bytes: bytes.length,
+          };
+          this.log({ event: "app_screenshot_ready", ...identity, answerId, bytes: bytes.length });
+        } catch (error) {
+          const gate = await screen.blockingState();
+          if (gate && BLOCKER_ORDER.some((code) => code === gate.code)) {
+            failure = gate.code;
+            failureCause = gate.cause ?? null;
+          }
+          this.log({
+            event: "app_screenshot_skipped",
+            ...identity,
+            answerId,
+            reason: screenshotIssue(error),
+          });
+        }
+      }
       const evidenceIssue: EvidenceIssue | undefined =
         outcome.issue ??
         (failure === null && captured.screenshot === null ? "screenshot_failed" : undefined);
@@ -3436,6 +3646,7 @@ export class AppAdapter {
           : {}),
         video: outcome.video,
         screenshot: captured.screenshot,
+        longScreenshot,
         uiDump: captured.uiDump,
         ...(screen.linkStop ? { linkStop: screen.linkStop } : {}),
         ...(evidenceIssue !== undefined ? { evidenceIssue } : {}),
@@ -3472,6 +3683,7 @@ export class AppAdapter {
     const { binding, batchId, questionText } = request;
     await screen.open(this.options.features?.singleActivation && this.options.recorder.disabled);
 
+    await screen.restoreKimiDrawer();
     await screen.restoreSources();
     // A new conversation without history.
     if (screen.wenxin) {
@@ -3591,7 +3803,83 @@ export class AppAdapter {
       at: entry.sentAt,
     });
     if (!request.task) await driver.tap(send);
-    await screen.waitForCompletion();
+    if (screen.wenxin && screen.longScreenshot) {
+      try {
+        await screen.longScreenshot.rememberWenxinQuestion(attempt.sentText);
+      } catch {
+        // Screenshot failure does not invalidate an answer. A genuine guard still wins.
+        const gate = await screen.blockingState();
+        if (gate) throw gate;
+      }
+    }
+    const followUp =
+      request.task && contract.platformCode === "qwen" && contract.answer.method === "copy"
+        ? request.qwenFollowUp
+        : undefined;
+    let turnText = attempt.sentText;
+    let retries = 0;
+    while ((await screen.waitForCompletion(!!followUp, turnText)) === "busy") {
+      const next = QWEN_FOLLOW_UPS[retries];
+      const declined = () =>
+        new AppChannelError("collection_timeout", "post_send", "platform_declined");
+      if (!followUp || !next || questionText === next) throw declined();
+      const previous = new QwenTurn(turnText);
+      const check = async () => {
+        if (request.signal.aborted || request.stopping?.aborted)
+          throw new AppChannelError("collection_timeout", "post_send");
+        followUp.guard();
+        await screen.assertHealthy();
+        for (const notice of contract.completion.notices ?? [])
+          if (notice.as === "rate_limited" && (await screen.visible(notice.marker)))
+            throw new AppChannelError("rate_limited", "post_send", "notice_rate_limited");
+        if (previous.inspect(await screen.snapshot(), contract) !== "busy") throw declined();
+      };
+      // Do not occupy a device for a cooldown if the conversation cannot be identified.
+      if (previous.inspect(await screen.snapshot(), contract) !== "busy") throw declined();
+      await followUp.wait();
+      await check();
+      await screen.runSteps(contract.composer.prepare);
+      const input = await screen.require(contract.composer.input);
+      const draft = await driver.readText(input);
+      if (draft) {
+        // On Qwen 7.8.7 the focused field reports its hint as the live text. A
+        // matching literal alone is never enough to clear a real user's draft.
+        const fields = findNodes(await screen.snapshot(), contract.composer.input);
+        const field = fields[0];
+        if (
+          fields.length !== 1 ||
+          !field?.showingHint ||
+          field.packageName !== contract.package ||
+          field.className !== "android.widget.EditText" ||
+          field.text !== draft ||
+          (await driver.readText(input)) !== draft
+        )
+          throw changed("qwen_draft");
+        followUp.guard();
+        await screen.assertHealthy();
+      }
+      await driver.setText(input, next);
+      if ((await driver.readText(await screen.require(contract.composer.input))) !== next)
+        throw changed("composer_readback_differs");
+      const control = await screen.requireControl(contract.composer.send);
+      await driver.tap(control, async () => {
+        await check();
+        if ((await driver.readText(await screen.require(contract.composer.input))) !== next)
+          throw changed("composer_readback_differs");
+        if (mode !== undefined) await holdAnswerMode(mode);
+        // Count the physical send before the irreversible tap, including on restart.
+        // Do not overwrite the task's original sentAt or send a second API notification.
+        const sentAt = this.now().toISOString();
+        await this.options.store.appendLedger({ ...entry, sentAt });
+        if (request.signal.aborted || request.stopping?.aborted)
+          throw new AppChannelError("collection_timeout", "post_send");
+        followUp.guard();
+        followUp.noteSent(sentAt);
+      });
+      turnText = next;
+      screen.qwenTurn = new QwenTurn(next);
+      this.log({ event: "app_qwen_follow_up_sent", answerId: attempt.answerId, retry: ++retries });
+    }
     progress.completedAt = this.now();
 
     // Retain the observed rows even if returning from a source page later fails.
@@ -3608,7 +3896,7 @@ export class AppAdapter {
           collectedCitations.push(path.label === undefined ? row : { ...row, list: path.label });
       };
       try {
-        sources = await screen.readCitations(path, attempt.sentText, sheetRows, progress.snapshots);
+        sources = await screen.readCitations(path, turnText, sheetRows, progress.snapshots);
       } catch (error) {
         // A later footnote may fail after several native sheets were read. Keep those
         // original rows even if a blocker prevents returning to the conversation.
@@ -3754,6 +4042,33 @@ export class AppAdapter {
         }
         lists.push(await readPath(path));
       }
+      // Doubao can expose its reference title late. Recheck only a clean miss, never
+      // append to a partially read panel or use a search-results list as citations.
+      if (
+        contract.platformCode === "doubao" &&
+        !lists.some((list, i) => !paths[i]!.searchResultsOnly && list.status !== "absent")
+      ) {
+        await screen.pause(this.timings.completionPollMs);
+        await screen.assertHealthy();
+        progress.snapshots.push(await screen.snapshot());
+        if (!(await screen.revealEnd()) && !(await endVisible()))
+          throw changed("answer_end_not_visible");
+        await screen.assertHealthy();
+        progress.snapshots.push(await screen.snapshot());
+        const search = screen.searchState(
+          progress.snapshots,
+          screen.observedQueries,
+          screen.observedAvailability,
+        );
+        this.log({
+          event: "app_doubao_citation_recheck",
+          answerId: attempt.answerId,
+          webSearch: search.webSearch,
+        });
+        for (const [index, path] of paths.entries()) {
+          if (!path.searchResultsOnly) lists[index] = await readPath(path);
+        }
+      }
       // Several paths: every source names its list, and a source that two lists show is kept
       // once for each. One path: the record is what that path gave, as it always was.
       const several = Array.isArray(contract.citations);
@@ -3802,14 +4117,15 @@ export class AppAdapter {
     if (copies && !(await readSources()) && !(await endVisible()))
       throw changed("answer_end_not_visible");
 
-    const answer = await screen.readAnswer(
-      attempt.sentText,
-      this.lastCopied.get(binding.device.id),
-    );
+    const answer = await screen.readAnswer(turnText, this.lastCopied.get(binding.device.id));
     progress.snapshots = answer.snapshots;
     // An empty read or the question coming back is not an answer. Apps re-space the text they
     // show (see `answerWindow`), so whitespace is not compared here either.
-    if (answer.text === "" || squash(answer.text) === squash(questionText))
+    if (
+      answer.text === "" ||
+      squash(answer.text) === squash(questionText) ||
+      (screen.qwenTurn && /^[？?\s]+$/u.test(answer.text))
+    )
       throw changed("answer_empty_or_echo");
     // A transient decline may scroll away before the completion poll. Do not treat a
     // quoted notice, a substring, or an arbitrary selector as an answer-text filter.
@@ -3849,6 +4165,7 @@ export class AppAdapter {
       progress.sources?.lists,
       progress.sources?.status,
       progress.citationsPartial,
+      contract.platformCode,
     );
     // Only after the complete answer and its real citations are safe. A missing tool
     // row must not change either; a blocker or a lost conversation still fails closed.

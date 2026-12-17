@@ -133,9 +133,10 @@ public sealed partial class AppCollectorPoolStore
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
                 var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
                     or AppFailureCode.RateLimited;
-                await ExecuteAsync(c, t, """
-                    UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL, failure_count = failure_count + 1,
-                        last_error_code = @code, last_error_message = @message, next_attempt_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
+                await ExecuteAsync(c, t, $"""
+                    UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL,
+                        next_attempt_at = IF(@status = 'retryable_failed', UTC_TIMESTAMP(6) + INTERVAL ({AppDispatchSql.RetryMinutes}) MINUTE, UTC_TIMESTAMP(6)),
+                        failure_count = failure_count + 1, last_error_code = @code, last_error_message = @message, updated_at = UTC_TIMESTAMP(6)
                     WHERE id = UUID_TO_BIN(@id);
                     """, ct, ("@status", terminal ? "terminal_failed" : "retryable_failed"), ("@code", code),
                     ("@message", FailureMessage), ("@id", task.Id.ToString()));

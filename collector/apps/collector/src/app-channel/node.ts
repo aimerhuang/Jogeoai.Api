@@ -1,3 +1,4 @@
+import { ScreenshotOutbox } from "./screenshot-outbox.ts";
 import { lockDevice } from "../device-foreground.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type {
@@ -44,8 +45,8 @@ import { RuntimeIntervals } from "../runtime-intervals.ts";
 // Control-plane mode (`serve`, task 11-16-app-collector-control-plane design §4–§7): a resident
 // node that reports its bindings, leases App-channel tasks from the Jogeoai control plane, runs
 // each on its device with the reviewed-contract adapter and submits the answer. One serial loop per
-// device; the devices run side by side. Only questions the control plane hands out are sent, as
-// they are. Login, CAPTCHA and device verification are only recognised and reported: the binding
+// device; the devices run side by side. Tasks start verbatim; Qwen alone may continue a busy
+// reply on the same lease. Login, CAPTCHA and device verification are only recognised: the binding
 // then stops until an operator has dealt with it on the emulator.
 
 type Log = (line: Record<string, unknown>) => void;
@@ -64,7 +65,9 @@ export interface NodeOptions {
     | "pendingTaskStates"
     | "readLedger"
     | "taskAttempts"
-  >;
+  > &
+    Partial<Pick<EvidenceStore, "readLongScreenshot">>;
+  uploadScreenshots?: boolean;
   // Every binding of the file; only enabled ones are reported and worked.
   bindings: readonly ResolvedBinding[];
   // LDPlayer's operator holds override both remote admission and device health.
@@ -106,6 +109,9 @@ export interface NodeOptions {
 }
 export interface NodeResult {
   leases: number;
+  newTasks: number;
+  newBackfillTasks: number;
+  retryAttempts: number;
   submitted: number;
   failuresReported: number;
 }
@@ -120,10 +126,12 @@ const DEFAULTS = {
   waitSeconds: 25,
 };
 // Applies when a lease is refused without a retry time (403, unexpected 4xx).
+const DELIVERY_BACKOFF_MS = [1_000, 2_000, 4_000, 8_000, 15_000];
 const REFUSED_BACKOFF_MS = 10 * 60_000;
 const CONTRACT_FAILURE_WINDOW_MS = 10 * 60_000;
 const CONTRACT_FAILURE_LIMIT = 3;
 const CONTRACT_PAUSE_MS = 15 * 60_000;
+const KIMI_REVIEW_MS = [15, 60, 180].map((minutes) => minutes * 60_000);
 const DECLINED_BACKOFF_MS = [120_000, 240_000, 480_000, 900_000];
 const elapsedSeconds = (start: number, end: number, maximum: number) =>
   Math.min(maximum, Math.max(0, Math.floor((end - start) / 1000)));
@@ -247,6 +255,7 @@ export function resultSubmission(
     record.citationLists,
     record.citationsStatus,
     record.citationsPartial,
+    record.platformCode,
   );
   // Local list counts include the rows with missing URLs. Mark only the wire subset
   // partial; the local record still describes a fully enumerated list for replay.
@@ -292,7 +301,11 @@ export function resultSubmission(
       abi: record.abi,
     },
     app: { package: record.package, version: record.appVersion },
-    screenshotSha256: record.screenshot?.sha256 ?? null,
+    // Old pending results must keep their original body for the same idempotency key.
+    screenshotSha256:
+      record.longScreenshot === undefined
+        ? (record.screenshot?.sha256 ?? null)
+        : (record.longScreenshot?.sha256 ?? null),
     // Only for a task that named an answer mode, and only the mode the attempt confirmed on
     // screen before the send. A record without it submits the body it always did.
     ...(record.answerMode?.confirmed ? { confirmedAnswerMode: record.answerMode.requested } : {}),
@@ -327,7 +340,14 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const sleep = options.sleep ?? realSleep;
   const log = options.log ?? (() => undefined);
   const newAnswerId = options.newAnswerId ?? randomUUID;
-  const result: NodeResult = { leases: 0, submitted: 0, failuresReported: 0 };
+  const result: NodeResult = {
+    leases: 0,
+    newTasks: 0,
+    newBackfillTasks: 0,
+    retryAttempts: 0,
+    submitted: 0,
+    failuresReported: 0,
+  };
   const intervals =
     options.runtime ?? new RuntimeIntervals(log, { heartbeatMs: settings.reportIntervalMs });
 
@@ -358,6 +378,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     }
   };
   const declines = new Map<string, number>();
+  const kimiMissing = new Map<string, number>();
   const contractFailures = new Map<string, number[]>();
   const deviceNextAt = new Map<string, number>();
   const platformNextAt = new Map<string, number>();
@@ -372,6 +393,16 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       : Math.max(platformNextAt.get(code) ?? 0, pacing.platformAt(code));
   let stopping = options.stop.aborted;
   let reported = false;
+  // Failed terminal reports must not invalidate the binding snapshot needed by an
+  // already leased task. Pause only admission until the terminal can be heard again.
+  let terminalMisses = 0;
+  const acceptingWork = () => reported && terminalMisses < 2;
+  const terminalContact = (ok: boolean) => {
+    if (ok && terminalMisses >= 2) log({ event: "app_admission_resumed" });
+    terminalMisses = ok ? 0 : terminalMisses + 1;
+    if (terminalMisses === 2)
+      log({ event: "app_admission_paused", reason: "terminal_unavailable" });
+  };
   let authBlocked = false;
   let nodeDisabled = false;
   let disableGeneration = 0;
@@ -630,6 +661,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       ignoredLastReport = ignored;
       nodeDisabled = false;
       reported = true;
+      terminalContact(true);
       capabilities = new Set(response.capabilities ?? []);
       log({
         event: "app_bindings_reported",
@@ -655,6 +687,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
       handleRefusal(error);
+      if (error.kind === "unavailable") terminalContact(false);
       if (error.kind !== "unavailable" || error.status === 200) reported = false;
       log({ event: "app_bindings_report_failed", kind: error.kind, code: error.code });
     }
@@ -671,8 +704,27 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     [route]: code && /^[A-Z_0-9]{1,64}$/u.test(code) ? code : fallback,
   });
 
+  const screenshots = options.uploadScreenshots
+    ? new ScreenshotOutbox({
+        nodeId,
+        client: cp,
+        store,
+        allowed: () => reported && requestsAllowed() && !stopping,
+        signal: AbortSignal.any([options.stop, requestSignal]),
+        now,
+        log,
+        forTask,
+        refused: handleRefusal,
+      })
+    : undefined;
+
   // ---- submissions (design §5, §6)
-  const submit = async (state: TaskState): Promise<void> => {
+  // Only the owner of an active lease waits here. Startup/outbox replay stays single-shot
+  // so an unreachable API cannot strand all of the other devices behind one old answer.
+  type DeliveryWindow = { until: () => number; signal: AbortSignal };
+  const submit = async (state: TaskState, active?: DeliveryWindow): Promise<void> => {
+    if (active && reported && !requestsAllowed() && blockedUntil < active.until())
+      await sleep(blockedUntil - monotonicNow(), active.signal);
     if (!reported || !requestsAllowed()) return;
     const record = await store.readRecord(state.batchId, state.answerId);
     const identity = {
@@ -738,9 +790,45 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       return;
     }
     if (!reported || !requestsAllowed()) return;
+    const deliver = async () => {
+      const retryUntil = monotonicNow() + 600_000;
+      for (let failures = 1; ; failures++) {
+        try {
+          return await cp.submitResult(body, requestSignal);
+        } catch (error) {
+          if (
+            !active ||
+            !(error instanceof AppControlPlaneError) ||
+            (error.kind !== "unavailable" && error.status !== 408 && error.status !== 429)
+          )
+            throw error;
+          handleRefusal(error);
+          const tick = monotonicNow();
+          const delay = Math.max(backoffStep(DELIVERY_BACKOFF_MS, failures), blockedUntil - tick);
+          const end = () => Math.min(active.until(), retryUntil);
+          if (active.signal.aborted || !reported || tick + delay >= end()) throw error;
+          log({
+            event: "app_result_retry",
+            ...identity,
+            status: error.status,
+            code: error.code,
+            retryInSeconds: Math.ceil(delay / 1_000),
+          });
+          await sleep(delay, active.signal);
+          if (
+            active.signal.aborted ||
+            !reported ||
+            !requestsAllowed() ||
+            monotonicNow() >= end() ||
+            slot.remote?.bindingId.toLowerCase() !== state.bindingId?.toLowerCase()
+          )
+            throw error;
+        }
+      }
+    };
     let final: Partial<TaskState>;
     try {
-      const response = await cp.submitResult(body, requestSignal);
+      const response = await deliver();
       log({
         event: "app_result_submitted",
         ...identity,
@@ -752,11 +840,28 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         response.disposition === "accepted" ||
         (response.disposition === "duplicate" && response.sampleId !== null);
       final = accepted ? { state: "submitted", pendingSubmit: false } : { pendingSubmit: false };
-      if (accepted) result.submitted += 1;
+      if (accepted) {
+        result.submitted += 1;
+        if (record.longScreenshot) {
+          final.nodeId = nodeId;
+          final.screenshotUpload = {
+            status: "pending",
+            sha256: record.longScreenshot.sha256,
+            attempts: 0,
+            nextAt: now().toISOString(),
+          };
+        }
+      }
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
-      handleRefusal(error);
-      log({ event: "app_result_submit_failed", ...identity, kind: error.kind, code: error.code });
+      if (!active || error.status !== 429) handleRefusal(error);
+      log({
+        event: "app_result_submit_failed",
+        ...identity,
+        kind: error.kind,
+        status: error.status,
+        code: error.code,
+      });
       // Kept for the next cycle: no answer from the control plane, and refusals that an operator
       // can lift without changing the body (401 reauthorization, 403 disabled node, 429). Stopped:
       // a refusal of this body itself, which every retry would only repeat. The record stays on
@@ -778,7 +883,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           reason: deliveryConflicts.result,
         });
     }
-    await store.writeTaskState({ ...state, ...final, updatedAt: now().toISOString() });
+    const delivered = { ...state, ...final, updatedAt: now().toISOString() };
+    await store.writeTaskState(delivered);
+    screenshots?.add(delivered);
+    screenshots?.kick();
   };
   // ---- failure reports (design §7)
   const holdPending = (state: TaskState) => {
@@ -790,7 +898,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     if (!state.failure?.pending || !BINDING_LEVEL.includes(state.failure.failureCode)) return;
     bindingHolds.set(attemptKey(state), state.failure.bindingId.toLowerCase());
   };
-  const deliverSent = async (state: TaskState): Promise<TaskState> => {
+  const deliverSent = async (state: TaskState, onStale?: () => void): Promise<TaskState> => {
     if (!state.pendingSent || !state.sentAt || !state.bindingId || state.nodeId !== nodeId)
       return state;
     holdPending(state);
@@ -836,6 +944,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       leaseVersion: state.leaseVersion,
       disposition: response.disposition,
     });
+    if (response.disposition === "stale") onStale?.();
     const next = { ...state, pendingSent: false, updatedAt: now().toISOString() };
     await store.writeTaskState(next);
     awaitingSent.delete(attemptKey(state));
@@ -1091,6 +1200,23 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       }
     }
     await store.writeTaskState(current);
+    // Count only an admitted attempt, never a repeated lease or an outbox replay. The
+    // server versions leases across devices, independently for each new task ID.
+    const firstLease = task.leaseVersion === 1;
+    if (firstLease) {
+      result.newTasks += 1;
+      if (task.backfill) result.newBackfillTasks += 1;
+    } else result.retryAttempts += 1;
+    log({
+      event: "app_task_admitted",
+      task: task.id,
+      runId: task.runId,
+      leaseVersion: task.leaseVersion,
+      kind: firstLease ? "new" : "retry",
+      backfill: task.backfill ?? null,
+      device: binding.device.id,
+      platform: binding.platformCode,
+    });
 
     // Heartbeats: renew well before expiry; a stale lease aborts the attempt.
     const attemptAbort = new AbortController();
@@ -1108,10 +1234,18 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     };
     const heartbeatStop = new AbortController();
     const heartbeats = (async () => {
-      const every = Math.max(5, Math.floor(settings.leaseSeconds / 3)) * 1_000;
+      const signal = AbortSignal.any([heartbeatStop.signal, requestSignal]);
+      const every = Math.min(60, Math.max(5, Math.floor(settings.leaseSeconds / 3))) * 1_000;
+      let failures = 0;
       for (;;) {
-        await sleep(every, heartbeatStop.signal).catch(() => undefined);
-        if (heartbeatStop.signal.aborted || authBlocked) return;
+        // A slow lease response or server-side cap can leave less than the requested TTL.
+        // A failed renewal must not spend another full period waiting for the next try.
+        const tick = monotonicNow();
+        const delay = failures ? backoffStep(DELIVERY_BACKOFF_MS, failures) : every;
+        const remaining = leaseUntil - tick;
+        const due = remaining > 0 ? Math.min(delay, Math.max(1_000, remaining / 2)) : delay;
+        await sleep(Math.max(due, blockedUntil - tick), signal);
+        if (signal.aborted || authBlocked) return;
         // Another loop (the binding report) learned first that the node is disabled: end the
         // attempt as a refused heartbeat below does, instead of letting its lease run out.
         if (nodeDisabled) {
@@ -1127,13 +1261,24 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
               leaseVersion: task.leaseVersion,
               extendSeconds: settings.leaseSeconds,
             },
-            requestSignal,
+            signal,
           );
           leaseUntil = renewed.deadlineMs ?? -Infinity;
+          if (failures) log({ event: "app_heartbeat_recovered", task: task.id, failures });
+          failures = 0;
         } catch (error) {
-          if (!(error instanceof AppControlPlaneError)) return;
+          if (signal.aborted || !(error instanceof AppControlPlaneError)) return;
           handleRefusal(error);
-          log({ event: "app_heartbeat_failed", task: task.id, kind: error.kind, code: error.code });
+          if (error.kind === "unavailable" || error.status === 408 || error.status === 429)
+            failures++;
+          else failures = 0;
+          log({
+            event: "app_heartbeat_failed",
+            task: task.id,
+            kind: error.kind,
+            status: error.status,
+            code: error.code,
+          });
           if (error.kind === "stale" || authBlocked || nodeDisabled) {
             attemptAbort.abort();
             return;
@@ -1142,9 +1287,47 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       }
     })();
 
-    let outcome;
+    const noteSent = (sentAt: string) =>
+      pacing.noteSent({
+        answerId,
+        deviceId: binding.device.id,
+        platformCode: binding.platformCode,
+        sentAt,
+      });
+    // The running attempt already holds this platform. Its own reservation is not a
+    // cooldown. The ordinary physical send clocks (including jitter) still apply.
+    const followUpAt = () =>
+      Math.max(
+        deviceReadyAt(binding.device.id),
+        pacing.platformAt(binding.platformCode),
+        platformNextAt.get(binding.platformCode) ?? 0,
+        bindingNextAt.get(binding.key) ?? 0,
+      );
+    let staleSend = false;
+    const markStale = () => {
+      staleSend = true;
+    };
+    const guardFollowUp = () => {
+      assertCanSend();
+      if (
+        staleSend ||
+        current.sendState !== "sent" ||
+        current.pendingSent ||
+        current.deliveryConflicts ||
+        options.stop.aborted ||
+        !reported ||
+        !requestsAllowed() ||
+        capabilityLost ||
+        options.manualStops?.has(binding.key) ||
+        slot.remote?.bindingId !== task.bindingId ||
+        slot.remote.status !== "active" ||
+        now().getTime() < followUpAt() ||
+        now().getTime() >= Date.parse(task.deadlineAt)
+      )
+        throw new AppChannelError("collection_timeout", "post_send", "qwen_follow_up_unavailable");
+    };
     try {
-      outcome = await options.attempt({
+      const outcome = await options.attempt({
         batchId,
         assignedAt: leasedAt,
         lockedSerial,
@@ -1167,12 +1350,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           }
         },
         onConfirmedSend: async (sentAt) => {
-          pacing.noteSent({
-            answerId,
-            deviceId: binding.device.id,
-            platformCode: binding.platformCode,
-            sentAt,
-          });
+          noteSent(sentAt);
           current = {
             ...current,
             sendState: "sent",
@@ -1181,99 +1359,149 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
             updatedAt: now().toISOString(),
           };
           await store.writeTaskState(current);
-          current = await deliverSent(current);
+          current = await deliverSent(current, markStale);
         },
+        qwenFollowUp:
+          binding.platformCode === "qwen"
+            ? {
+                wait: async () => {
+                  assertCanSend();
+                  const ready = followUpAt();
+                  if (
+                    staleSend ||
+                    current.deliveryConflicts ||
+                    ready >= Date.parse(task.deadlineAt)
+                  )
+                    throw new AppChannelError(
+                      "collection_timeout",
+                      "post_send",
+                      "qwen_follow_up_unavailable",
+                    );
+                  const delay = ready - now().getTime();
+                  if (delay > 0) {
+                    log({
+                      event: "app_qwen_follow_up_wait",
+                      task: task.id,
+                      retryInSeconds: Math.ceil(delay / 1000),
+                    });
+                    await sleep(
+                      delay,
+                      AbortSignal.any([options.stop, attemptAbort.signal, graceOver.signal]),
+                    );
+                  }
+                  assertCanSend();
+                  if (current.pendingSent) current = await deliverSent(current, markStale);
+                  guardFollowUp();
+                },
+                guard: guardFollowUp,
+                noteSent,
+              }
+            : undefined,
         onSent: () => undefined,
         answerId,
         task: { taskId: task.id, leaseVersion: task.leaseVersion },
         // Null or absent: the control plane does not ask for a mode.
         ...(task.answerMode ? { answerMode: task.answerMode } : {}),
       });
+      // A temporary queue notice is not a daily quota. Slow down this platform on this
+      // terminal before reporting the failure, so another device cannot immediately re-ask.
+      if (
+        outcome.failureCode === "collection_timeout" &&
+        outcome.failureCause === "platform_declined"
+      ) {
+        const streak = (declines.get(binding.platformCode) ?? 0) + 1;
+        declines.set(binding.platformCode, streak);
+        const pause = backoffStep(DECLINED_BACKOFF_MS, streak);
+        platformNextAt.set(
+          binding.platformCode,
+          Math.max(platformNextAt.get(binding.platformCode) ?? 0, now().getTime() + pause),
+        );
+        log({
+          event: "app_platform_backoff",
+          platform: binding.platformCode,
+          retryInSeconds: pause / 1000,
+        });
+      } else if (outcome.status === "valid") declines.delete(binding.platformCode);
+      // Local brake on a broken UI, never a replacement for server-side task budgets.
+      // Count actual attempts only, not outbox replays. A healthy binding on this VM is unaffected.
+      if (outcome.phase === "pre_send") options.preflight?.forget?.(binding.device.id);
+      if (outcome.failureCode === "app_contract_changed" && outcome.phase === "pre_send") {
+        const tick = monotonicNow();
+        const recent = (contractFailures.get(binding.key) ?? []).filter(
+          (t) => tick - t < CONTRACT_FAILURE_WINDOW_MS,
+        );
+        recent.push(tick);
+        const missing =
+          binding.platformCode === "kimi" && outcome.failureCause === "required_view_missing";
+        if (missing) kimiMissing.set(binding.key, (kimiMissing.get(binding.key) ?? 0) + 1);
+        if (missing || recent.length >= CONTRACT_FAILURE_LIMIT) {
+          const pause = missing
+            ? backoffStep(KIMI_REVIEW_MS, kimiMissing.get(binding.key)!)
+            : CONTRACT_PAUSE_MS;
+          slot.nextLeaseAt = Math.max(slot.nextLeaseAt, now().getTime() + pause);
+          contractFailures.delete(binding.key);
+          log({
+            event: "app_contract_paused",
+            device: binding.device.id,
+            platform: binding.platformCode,
+            retryInSeconds: pause / 1000,
+          });
+        } else contractFailures.set(binding.key, recent);
+      } else {
+        contractFailures.delete(binding.key);
+        if (outcome.phase === "post_send" || outcome.status === "valid")
+          kimiMissing.delete(binding.key);
+      }
+      log({
+        event: "app_task_attempted",
+        task: task.id,
+        device: binding.device.id,
+        platform: binding.platformCode,
+        answerId: outcome.answerId,
+        status: outcome.status,
+        failureCode: outcome.failureCode,
+        phase: outcome.phase,
+      });
+
+      const record =
+        outcome.answerId === null ? undefined : await store.readRecord(batchId, outcome.answerId);
+      if (hasAnswer(record)) {
+        const state = {
+          ...current,
+          finishedAt: record?.finishedAt?.utc ?? now().toISOString(),
+          state: "collected" as const,
+          pendingSubmit: true,
+        };
+        await store.writeTaskState(state);
+        await submit(state, {
+          until: () => leaseUntil,
+          signal: AbortSignal.any([attemptAbort.signal, requestSignal, options.stop]),
+        });
+        return;
+      }
+      // No answer: a classified failure (or an attempt aborted because the lease went stale).
+      // Only the still-live adapter knows that cancellation after intent preceded the tap.
+      // A restart with the same on-disk intent remains unknown.
+      if (current.sendState === "unknown" && outcome.phase === "pre_send")
+        current = { ...current, sendState: "not_sent" };
+      if (current.sendState === "unknown")
+        pacing.noteSent({
+          answerId,
+          deviceId: binding.device.id,
+          platformCode: binding.platformCode,
+          sentAt: now().toISOString(),
+        });
+      await reportFailure(
+        { ...current, finishedAt: record?.finishedAt?.utc ?? now().toISOString() },
+        task.bindingId,
+        localFailure(outcome.failureCode ?? record?.failureCode ?? "collection_timeout"),
+        outcome.failureCause ?? record?.citationFailureCause,
+      );
     } finally {
+      // Keep renewing through the durable write and the last result acknowledgement.
       heartbeatStop.abort();
       await heartbeats;
     }
-    // A temporary queue notice is not a daily quota. Slow down this platform on this
-    // terminal before reporting the failure, so another device cannot immediately re-ask.
-    if (
-      outcome.failureCode === "collection_timeout" &&
-      outcome.failureCause === "platform_declined"
-    ) {
-      const streak = (declines.get(binding.platformCode) ?? 0) + 1;
-      declines.set(binding.platformCode, streak);
-      const pause = backoffStep(DECLINED_BACKOFF_MS, streak);
-      platformNextAt.set(
-        binding.platformCode,
-        Math.max(platformNextAt.get(binding.platformCode) ?? 0, now().getTime() + pause),
-      );
-      log({
-        event: "app_platform_backoff",
-        platform: binding.platformCode,
-        retryInSeconds: pause / 1000,
-      });
-    } else if (outcome.status === "valid") declines.delete(binding.platformCode);
-    // Local brake on a broken UI, never a replacement for server-side task budgets.
-    // Count actual attempts only, not outbox replays. A healthy binding on this VM is unaffected.
-    if (outcome.phase === "pre_send") options.preflight?.forget?.(binding.device.id);
-    if (outcome.failureCode === "app_contract_changed" && outcome.phase === "pre_send") {
-      const tick = monotonicNow();
-      const recent = (contractFailures.get(binding.key) ?? []).filter(
-        (t) => tick - t < CONTRACT_FAILURE_WINDOW_MS,
-      );
-      recent.push(tick);
-      if (recent.length >= CONTRACT_FAILURE_LIMIT) {
-        slot.nextLeaseAt = Math.max(slot.nextLeaseAt, now().getTime() + CONTRACT_PAUSE_MS);
-        contractFailures.delete(binding.key);
-        log({
-          event: "app_contract_paused",
-          device: binding.device.id,
-          platform: binding.platformCode,
-          retryInSeconds: CONTRACT_PAUSE_MS / 1000,
-        });
-      } else contractFailures.set(binding.key, recent);
-    } else contractFailures.delete(binding.key);
-    log({
-      event: "app_task_attempted",
-      task: task.id,
-      device: binding.device.id,
-      platform: binding.platformCode,
-      answerId: outcome.answerId,
-      status: outcome.status,
-      failureCode: outcome.failureCode,
-      phase: outcome.phase,
-    });
-
-    const record =
-      outcome.answerId === null ? undefined : await store.readRecord(batchId, outcome.answerId);
-    if (hasAnswer(record)) {
-      const state = {
-        ...current,
-        finishedAt: record?.finishedAt?.utc ?? now().toISOString(),
-        state: "collected" as const,
-        pendingSubmit: true,
-      };
-      await store.writeTaskState(state);
-      await submit(state);
-      return;
-    }
-    // No answer: a classified failure (or an attempt aborted because the lease went stale).
-    // Only the still-live adapter knows that cancellation after intent preceded the tap.
-    // A restart with the same on-disk intent remains unknown.
-    if (current.sendState === "unknown" && outcome.phase === "pre_send")
-      current = { ...current, sendState: "not_sent" };
-    if (current.sendState === "unknown")
-      pacing.noteSent({
-        answerId,
-        deviceId: binding.device.id,
-        platformCode: binding.platformCode,
-        sentAt: now().toISOString(),
-      });
-    await reportFailure(
-      { ...current, finishedAt: record?.finishedAt?.utc ?? now().toISOString() },
-      task.bindingId,
-      localFailure(outcome.failureCode ?? record?.failureCode ?? "collection_timeout"),
-      outcome.failureCause ?? record?.citationFailureCause,
-    );
   };
 
   // ---- lease refusals (design §4)
@@ -1309,7 +1537,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     const at = now().getTime();
     return (
       !stopping &&
-      reported &&
+      acceptingWork() &&
       requestsAllowed() &&
       !nodeDisabled &&
       !capabilityLost &&
@@ -1391,6 +1619,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       log({
         event: "app_task_leased",
         task: response.task.id,
+        runId: response.task.runId,
+        backfill: response.task.backfill ?? null,
         device: deviceId,
         platform: slot.binding.platformCode,
         leaseVersion: response.task.leaseVersion,
@@ -1427,7 +1657,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       const ready: BindingSlot[] = [];
       const deviceAt = deviceReadyAt(deviceId);
       if (
-        reported &&
+        acceptingWork() &&
         requestsAllowed() &&
         samples.get(deviceId)?.state === "ready" &&
         !admissionBlocked.has(deviceId) &&
@@ -1533,6 +1763,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         await nap(settings.reportIntervalMs);
         continue;
       }
+      screenshots?.kick();
       const remaining = outboxDue - monotonicNow();
       if (flushed === reportsForOutbox && remaining > 0) {
         await nap(Math.min(remaining, settings.reportIntervalMs));
@@ -1571,12 +1802,14 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         requestSignal,
       );
       if (authBlocked) return false;
+      terminalContact(true);
       intervals.update(response.runtime, "terminal_heartbeat");
       if (response.resync) reportRequested = true;
       log({ event: "app_terminal_heartbeat", resync: response.resync });
       return true;
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) throw error;
+      if (error.kind === "unavailable") terminalContact(false);
       log({ event: "app_terminal_heartbeat_failed", kind: error.kind, code: error.code });
       // 404: the route is there but the server has wait mode switched off.
       if (error.status === 404) loseCapability("heartbeat_not_found");
@@ -1803,7 +2036,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     const waitSeconds = Math.min(25, Math.max(1, Math.round(settings.waitSeconds)));
     let streak = 0;
     while (!stopping && !capabilityLost && !fatal) {
-      if (authBlocked || nodeDisabled || !reported) {
+      if (authBlocked || nodeDisabled || !acceptingWork()) {
         await nap(settings.reportIntervalMs);
         continue;
       }
@@ -1946,7 +2179,8 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     pacing: options.pacing ?? DEFAULT_SEND_PACING,
   });
   try {
-    const pending = await store.pendingTaskStates();
+    const pending = await store.pendingTaskStates(!!screenshots);
+    for (const state of pending) screenshots?.add(state);
     for (const entry of await store.readLedger()) pacing.noteSent(entry);
     for (const state of pending) {
       holdPending(state);
@@ -1964,6 +2198,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     await Promise.all([monitorDevices(), reportLoop(), outboxLoop(), dispatch()]);
     if (reported && requestsAllowed()) await flushPending();
   } finally {
+    await screenshots?.settled();
     graceTimer.abort();
     options.stop.removeEventListener("abort", onStop);
   }

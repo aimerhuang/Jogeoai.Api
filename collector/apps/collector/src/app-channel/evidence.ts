@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, mkdir, open, readdir, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join, resolve } from "node:path";
 import {
+  APP_SCREENSHOT_LIMITS,
   appAnswerModeSchema,
   appControlPlaneFailureCodeSchema,
   appFailureDetailSchema,
@@ -282,6 +283,15 @@ export const appRecordSchema = z
     // Evidence, each with its hash. `video` is null when recording is switched off.
     video: videoEvidenceSchema.nullable(),
     screenshot: fileEvidenceSchema.nullable(),
+    // Missing in pre-086 records (preserve their result body on idempotent replay).
+    // null explicitly means no upload. The unredacted final.png is never an upload candidate.
+    longScreenshot: fileEvidenceSchema
+      .extend({
+        file: z.literal("answer.png"),
+        bytes: z.number().int().positive().max(APP_SCREENSHOT_LIMITS.bytes),
+      })
+      .nullable()
+      .optional(),
     uiDump: fileEvidenceSchema.nullable(),
     // Only where reading the links of the sources ended because the list stopped moving: the
     // screen and hierarchy at that moment (`links-stop.png`, `links-stop.xml`), for finding out
@@ -549,6 +559,15 @@ export const taskStateSchema = z
     answerId: z.uuid(),
     state: z.enum(["started", "collected", "submitted", "reported"]),
     pendingSubmit: z.boolean(),
+    screenshotUpload: z
+      .object({
+        status: z.enum(["pending", "stored", "abandoned"]),
+        sha256: sha256Schema,
+        attempts: z.number().int().nonnegative(),
+        nextAt: z.iso.datetime(),
+      })
+      .strict()
+      .optional(),
     // Send facts are persisted independently of the failure class. `unknown` means that the
     // process crossed the send-intent boundary but never confirmed the tap; it must never be
     // treated as a safe pre-send retry.
@@ -581,6 +600,10 @@ export const taskStateSchema = z
     updatedAt: z.iso.datetime(),
   })
   .strict()
+  .refine(
+    (s) => !s.screenshotUpload || (s.state === "submitted" && !s.pendingSubmit && !!s.nodeId),
+    "screenshots require an accepted result",
+  )
   .refine((s) => (s.sendState === "sent") === (s.sentAt !== undefined), {
     path: ["sentAt"],
     message: "only a confirmed send has a timestamp",
@@ -723,6 +746,39 @@ export class EvidenceStore {
     const directory = join(await this.batchDirectory(batchId), "records", z.uuid().parse(answerId));
     await ensurePrivateDirectory(directory);
     return directory;
+  }
+
+  // The upload path is constant, not taken from a record or response. Open once and hash
+  // exactly the bounded bytes being transferred, including on recovery after a restart.
+  async readLongScreenshot(
+    batchId: string,
+    answerId: string,
+    expected: string,
+  ): Promise<Buffer<ArrayBuffer>> {
+    const path = join(await this.recordDirectory(batchId, answerId), "answer.png");
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (
+        !info.isFile() ||
+        info.uid !== process.getuid?.() ||
+        (info.mode & 0o077) !== 0 ||
+        info.size < 1 ||
+        info.size > APP_SCREENSHOT_LIMITS.bytes
+      )
+        throw corrupt();
+      const data = Buffer.alloc(info.size);
+      let offset = 0;
+      while (offset < data.length) {
+        const { bytesRead } = await file.read(data, offset, data.length - offset, offset);
+        if (!bytesRead) throw corrupt();
+        offset += bytesRead;
+      }
+      if (createHash("sha256").update(data).digest("hex") !== expected) throw corrupt();
+      return data;
+    } finally {
+      await file.close();
+    }
   }
 
   // Validates and writes record.json in one atomic step. A record is written once; `replace` is
@@ -996,10 +1052,15 @@ export class EvidenceStore {
   taskAttempts(taskId: string): Promise<TaskState[]> {
     return this.attempts(z.guid().parse(taskId).toLowerCase());
   }
-  async pendingTaskStates(): Promise<TaskState[]> {
+  async pendingTaskStates(includeScreenshots = false): Promise<TaskState[]> {
     return (await this.attempts())
       .filter(
-        (s) => s.state === "started" || s.pendingSubmit || s.pendingSent || s.failure?.pending,
+        (s) =>
+          s.state === "started" ||
+          s.pendingSubmit ||
+          s.pendingSent ||
+          s.failure?.pending ||
+          (includeScreenshots && s.screenshotUpload?.status === "pending"),
       )
       .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
   }

@@ -54,6 +54,33 @@ async function run(
   return { address, tapped };
 }
 describe("reading a source through Android's browser address field", () => {
+  it("reads a stable current resolver handoff without selecting or opening the browser", async () => {
+    let reads = 0;
+    const result = await browserAddress({
+      app,
+      rule: { ...rule, open: undefined },
+      driver: {
+        foregroundPackage: async () => "android",
+        tap: async () => {
+          throw Error("unexpected tap");
+        },
+        readText: async () => "",
+      },
+      find: async () => ({ ref: "control" }) as UiElement,
+      healthy: async () => true,
+      expired: () => false,
+      pause: async () => {
+        throw Error("unexpected wait");
+      },
+      resolverAddress: async () => {
+        reads++;
+        return destination;
+      },
+    });
+    expect(result).toBe(destination);
+    expect(reads).toBe(2);
+  });
+
   it("refocuses a replaced address field instead of accepting two reads across a gap", async () => {
     let poll = 0;
     let taps = 0;

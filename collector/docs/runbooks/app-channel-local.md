@@ -114,7 +114,8 @@ Both must be absolute, outside every Git checkout, and contain an `aivc/` path c
 
 Screenshots and videos show the screen as it was, including an account nickname or avatar.
 They stay in the evidence directory and are never uploaded or committed. Do not open the
-evidence directory while a batch runs.
+evidence directory while a batch runs. An optional [long screenshot](app-answer-screenshot.md)
+can also be reviewed locally with `run`; only `serve` can upload that separate masked file.
 
 Limits are counted from the ledger in the evidence directory. Always use the same directory;
 a second directory starts a second ledger.
@@ -223,7 +224,9 @@ obtained 19 addresses before any interruption in each list, plus nine on a separ
 continuation after an operator-confirmed return from a site prompt. A verification
 screen stopped another list; two rows were not opened. All 27 previously reviewed
 addresses matched by position, with one additional address. This is not a production
-success rate. The embedded WebView still has no answer nodes.
+success rate. The embedded WebView still has no answer nodes. For optional answer
+screenshots see [Wenxin visual boundaries](app-answer-screenshot.md#wenxin-visual-boundaries).
+Search sheets stay out of the image; do not use the native idle control as its bottom.
 
 1. Review `com.baidu.newapp` with a person present. Keep the private `ernie.json` and
    any images outside Git. Only an exact version and locale match with a non-future
@@ -543,7 +546,12 @@ only synthetic fixtures.
   - A reviewed `links.browserAddress` rule can read the focused address field in the
     declared browser. Its optional `open` selector identifies the article's browser button.
     Omit `open` when tapping the source itself brings up the default browser or Android's
-    chooser. In the chooser the collector selects the reviewed browser for this visit only.
+    chooser. For DeepSeek, the collector first checks the foreground Android chooser and
+    reads its current VIEW request twice via the locked device's `dumpsys activity activities`.
+    The resumed activity, launching package and reviewed chooser controls must match. Only a
+    stable, storable public link is used; task history and raw dumps are not saved. This path
+    closes the chooser without visiting the page. Otherwise the ordinary browser path applies:
+    select the reviewed browser for this visit only. Never proceed through a certificate warning.
     DeepSeek also accepts this direct route when `open` is configured. It cancels only the
     reviewed redirect prompt, waits for the reader or external handoff, then reads the
     focused address twice. On return it waits for the App, closes the reader if present,
@@ -713,7 +721,12 @@ lists. Do not round: 4/5 and 8/10 pass, 7/9 and 79/99 fail. The local record ret
 the node submits only rows with usable URLs and sets `citationsPartial: true` if it omits any
 cited rows. Below 80%, the attempt fails with `citation_incomplete`. The same failure applies
 to a partial or unreadable required list or citations exceeding the result limits. An
-answer with no source entry can still complete with `absent` status. A citation failure
+answer with no source entry can still complete with `absent` status **except on Doubao**.
+For a clean miss on Doubao the collector waits one completion poll, checks the App and search
+markers, restores the end of the same reply and scans the reviewed citation paths once more.
+It does not change the prompt, switch modes or tap a new send. If no cited rows are found,
+`absent` describes the observation, not success: `citation_incomplete / doubao_no_citations`.
+A hidden search marker remains unknown. A citation failure
 ends attempts for that question and platform in the current local run. If an operator
 resumes the batch later, cells without a valid sample are eligible again.
 

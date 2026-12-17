@@ -257,10 +257,11 @@ public sealed record AppLeaseCommand(string NodeId, Guid BindingId, int LeaseSec
 /// 任务要求的回答模式（collector_tasks.required_answer_mode，迁移 075）：fast 或 deep 时采集端必须在发题前把 App 切到该模式并在界面上确认；
 /// 为空时不控制模式（平台开关为 0 的快速任务、迁移 075 之前的全部任务）。
 /// </param>
+/// <param name="Backfill">是否由 App 补采运行新建；同一任务重领时该来源不变。</param>
 public sealed record AppLeasedTask(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid SiteId, string PlatformCode,
     string PlatformEntryCode, Guid PromptId, string QuestionText, string Region, string Language, string Channel,
     int PromptRuleVersion, DateTimeOffset DeadlineAt, int LeaseVersion, DateTimeOffset LeaseExpiresAt, Guid BindingId,
-    AnswerMode? AnswerMode = null);
+    AnswerMode? AnswerMode = null, bool Backfill = false);
 
 /// <summary>领取结果：领到任务时只有 <paramref name="Task"/>；没有领到时给出原因和建议的重试间隔。</summary>
 /// <param name="Task">领到的任务；没有时为空。</param>

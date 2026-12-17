@@ -71,6 +71,42 @@ public sealed class CollectionBackfillAppSqlTests
         => CountAsync(cs, "SELECT COUNT(*) FROM schedule_slots WHERE schedule_id = UUID_TO_BIN(@plan);", ("@plan", plan.ToString()));
 
     [AppChannelMySqlFact]
+    public Task ABackfillLeasesANewTaskAndReplacesItsWrittenOffCheckInCycleProgress()
+        => AppLeaseSqlTests.PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var site = await SeedAppBrandAsync(rig, "补采首领", "doubao");
+        var prompt = await SeedPromptAsync(pool.Cs, site, "哪个记账工具好用？", 1);
+        // Yesterday's weekly anchor keeps both instant slots in one cycle even before the main round.
+        await pool.ExecAsync("""
+            UPDATE site_targets SET frequency_anchor = DATE(UTC_TIMESTAMP() + INTERVAL 8 HOUR) - INTERVAL 1 DAY
+            WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';
+            """, ("@site", site.ToString()));
+        var (plan, run) = await StartAndExpandAsync(rig, site);
+        var oldTask = await AppLeaseSqlTests.TaskOfAsync(pool.Cs, run, prompt, "doubao");
+        await TaskOfAsync(pool.Cs, run, prompt, "doubao", WrittenOff);
+        var original = await AppLeaseSqlTests.TaskAsync(pool.Cs, oldTask);
+        var response = await BackfillAsync(Coverage(rig), rig.Tenant, site, "app-new-task-001");
+        Assert.Equal(CollectionBackfillAppStatus.Queued, response.App!.Status);
+        var slot = await PendingSlotAsync(rig, plan);
+        Assert.True(await rig.Schedules.ProcessSlotAsync(slot, rig.Runs));
+        var replacement = await SlotRunAsync(pool.Cs, slot.Id);
+        var query = new AppCollectionStatusQuery(rig.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
+        var view = await query.GetAsync(rig.Tenant, site, DateTimeOffset.UtcNow.AddMinutes(5), default);
+        var cycle = Assert.Single(view.Targets).CurrentCycle!;
+        Assert.Equal((1, 1, 0), (cycle.Planned, cycle.InProgress, cycle.NotCollected));
+        Assert.Empty(cycle.NotCollectedByReason);
+
+        var (node, _) = await pool.NodeAsync("backfill");
+        var binding = await pool.BindAsync(node, "AVD_A", "doubao");
+        var task = Assert.IsType<AppLeasedTask>((await pool.Store(rig.Tenant).LeaseAsync(new(node, binding, 120))).Task);
+        Assert.Equal((replacement, prompt, true, 1), (task.RunId, task.PromptId, task.Backfill, task.LeaseVersion));
+        Assert.NotEqual(oldTask, task.Id);
+        Assert.Equal(original, await AppLeaseSqlTests.TaskAsync(pool.Cs, oldTask));
+        Assert.Equal($"leased|1|{node}|1|0|-|-", await AppLeaseSqlTests.TaskAsync(pool.Cs, task.Id));
+    });
+
+    [AppChannelMySqlFact]
     public Task WrittenOffAndMissingPairsAreQueuedAgainWhileQueuedPairsAndPausedPlatformsAreLeftAlone()
         => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {

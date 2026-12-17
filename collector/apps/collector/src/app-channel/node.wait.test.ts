@@ -514,6 +514,26 @@ describe("wait mode: hints (prd C3)", () => {
     expect(node.world.online).toEqual([DEVICE_A]);
     expect(node.cp.routes("leases")).toEqual([]);
   });
+  it("backs off a missing Kimi view on that binding from the first failure", async () => {
+    const target = bindingOf(DEVICE_A, "kimi");
+    const node = await start({
+      attempt: async () => ({
+        ...failed("app_contract_changed"),
+        failureCause: "required_view_missing",
+      }),
+    });
+    for (const minutes of [15, 60, 180]) {
+      node.cp.queue.push(taskFor(target));
+      node.cp.offer(hint(target));
+      await node.advance(26_000);
+      expect(node.events("app_contract_paused").at(-1)?.retryInSeconds).toBe(minutes * 60);
+      const count = node.attempts.length;
+      node.cp.offer(hint(target));
+      await node.advance(1_000);
+      expect(node.attempts).toHaveLength(count);
+      if (minutes !== 180) await node.advance(minutes * 60_000);
+    }
+  });
   it("pauses only the failing binding after three pre-send contract errors", async () => {
     const target = bindingOf(DEVICE_A, "doubao");
     const other = bindingOf(DEVICE_A, "kimi");

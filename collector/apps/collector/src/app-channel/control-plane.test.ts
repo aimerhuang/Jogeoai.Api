@@ -127,6 +127,59 @@ describe("App control-plane client", () => {
     ).rejects.toMatchObject({ kind: "invalid_request" });
     expect(seen).toHaveLength(0);
   });
+  it("identifies a transport failure without leaking the request or error", async () => {
+    const cause = Object.assign(new Error("private address"), { code: "EAI_AGAIN" });
+    const client = new AppControlPlaneClient(config, async () => {
+      throw new TypeError(config.nodeToken, { cause });
+    });
+    await expect(client.lease(lease, signal)).rejects.toMatchObject({
+      kind: "unavailable",
+      code: "EAI_AGAIN",
+      message: "unavailable:EAI_AGAIN",
+    });
+  });
+  it("budgets a short heartbeat and a longer idempotent result submission", async () => {
+    const timeouts = vi.spyOn(AbortSignal, "timeout");
+    try {
+      const sentAt = new Date().toISOString();
+      const client = new AppControlPlaneClient(
+        { ...config, timeoutMs: 15_000 },
+        fakeFetch(503, {}).request,
+      );
+      await expect(
+        client.heartbeat(
+          { nodeId: "n", taskId: BINDING, leaseVersion: 1, extendSeconds: 180 },
+          signal,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(timeouts).toHaveBeenLastCalledWith(10_000);
+      await expect(
+        client.submitResult(
+          {
+            nodeId: "n",
+            taskId: BINDING,
+            leaseVersion: 1,
+            idempotencyKey: BINDING,
+            collectorBuildRevision: "r",
+            sentAt,
+            completedAt: sentAt,
+            answerText: "test",
+            citations: [],
+            citationsStatus: "absent",
+            citationsIssue: null,
+            searchState: null,
+            device: { deviceId: "d", androidVersion: "10", abi: null },
+            app: { package: "p", version: "1" },
+            screenshotSha256: null,
+          },
+          signal,
+        ),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(timeouts).toHaveBeenLastCalledWith(60_000);
+    } finally {
+      timeouts.mockRestore();
+    }
+  });
   it("computes a conservative monotonic heartbeat deadline from server Date and fails closed without it", async () => {
     const server = new Date("2020-02-02T02:02:02Z");
     const expires = new Date(+server + 12000).toISOString();
@@ -276,5 +329,64 @@ describe("App control-plane client", () => {
     expect(controlPlaneUrlProblem("http://localhost:4312/")).toMatch(/fixture/u);
     expect(controlPlaneUrlProblem("http://user:pass@example.com")).toMatch(/credentials/u);
     expect(controlPlaneUrlProblem("ftp://example.com")).toMatch(/http/u);
+  });
+});
+
+describe("App long screenshot upload (086)", () => {
+  const body = {
+    taskId: BINDING,
+    leaseVersion: 7,
+    sha256: "a".repeat(64),
+    content: Buffer.from([0, 1, 2, 255]),
+  };
+  const receipt = {
+    checkId: BINDING,
+    sha256: body.sha256,
+    contentType: "image/png",
+    width: 800,
+    height: 20000,
+    byteSize: 4,
+  };
+  it.each(["stored", "duplicate"])(
+    "PUTs only the exact binary under the original lease: %s",
+    async (disposition) => {
+      const { request, seen } = fakeFetch(200, { ...receipt, disposition });
+      const client = new AppControlPlaneClient(config, request);
+      await expect(client.uploadScreenshot(body, signal)).resolves.toEqual({
+        ...receipt,
+        disposition,
+      });
+      expect(seen[0]!.url).toBe(
+        `${config.apiUrl}/internal/collector/app/results/${BINDING}/screenshot?leaseVersion=7`,
+      );
+      expect(seen[0]!.init).toMatchObject({
+        method: "PUT",
+        redirect: "error",
+        headers: {
+          authorization: `Bearer ${config.nodeToken}`,
+          "X-Content-Sha256": body.sha256,
+          "content-type": "image/png",
+        },
+      });
+      expect(seen[0]!.init.body).toEqual(body.content);
+    },
+  );
+  it("rejects a bad lease before sending, and a mismatched receipt after sending", async () => {
+    const { request, seen } = fakeFetch(200, {
+      ...receipt,
+      disposition: "stored",
+      sha256: "b".repeat(64),
+    });
+    const client = new AppControlPlaneClient(config, request);
+    await expect(
+      client.uploadScreenshot({ ...body, leaseVersion: 0 }, signal),
+    ).rejects.toMatchObject({ kind: "invalid_request" });
+    await expect(
+      client.uploadScreenshot({ ...body, content: Buffer.alloc(20 * 1024 * 1024 + 1) }, signal),
+    ).rejects.toMatchObject({ kind: "invalid_request" });
+    expect(seen).toHaveLength(0);
+    await expect(client.uploadScreenshot(body, signal)).rejects.toMatchObject({
+      kind: "unavailable",
+    });
   });
 });

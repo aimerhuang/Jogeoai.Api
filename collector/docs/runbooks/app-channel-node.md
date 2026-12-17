@@ -17,15 +17,15 @@ the Appium helper may remain until the next operator or collector takes the lock
 
 ## What it does and does not do
 
-- It sends only the question text of a task it leased, as it is, in a new conversation. It never
-  sends anything from the approved-question file.
+- It starts each leased task verbatim in a new conversation. Only [Qwen busy replies](#qwen-busy-replies)
+  allow additional messages. It never sends anything from the approved-question file.
 - Login, CAPTCHA and device verification are recognised, never handled. The binding is reported
   (`login_required` / `challenge_required`) and the control plane stops it until an operator has
   dealt with it on the emulator and resumed the binding. What happens to the task is listed under
   [Failures](#failures).
 - No fingerprint, stealth or humanized-input changes; no device property is changed.
-- Screenshots, UI dumps and records stay in the local evidence directory. Only the screenshot's
-  SHA-256 is submitted.
+- Diagnostic screenshots, UI dumps and records stay local. Only a reviewed, masked `answer.png`
+  may be uploaded, after result acceptance and explicit opt-in. See [App answer screenshots](app-answer-screenshot.md).
 - The operator starts the emulator and manages its language and time zone. The node reports
   `device_offline` until it sees the emulator online and Android has finished booting. A lost
   login shows up when a task opens the assigned App.
@@ -87,8 +87,8 @@ the Appium helper may remain until the next operator or collector takes the lock
 | `APP_COLLECTOR_NODE_TOKEN`      | override | Secret. Never in Git, logs or shell history.                                                             |
 | `APP_COLLECTOR_EVIDENCE_DIR`    | yes      | Reuse the node's private directory outside Git with an `aivc/` component; its ledger survives restarts.  |
 | `APP_COLLECTOR_CONTRACT_DIR`    | yes      | Operator-reviewed contracts.                                                                             |
-| `APP_COLLECTOR_LEASE_SECONDS`   | no       | Default 180 (60–900); renewed every third of it.                                                         |
-| `APP_COLLECTOR_HTTP_TIMEOUT_MS` | no       | Default 15000.                                                                                           |
+| `APP_COLLECTOR_LEASE_SECONDS`   | no       | Default 180 (60–900); renew after one third, at most 60 s, earlier for short grants.                      |
+| `APP_COLLECTOR_HTTP_TIMEOUT_MS` | no       | Default 15000. Lease heartbeat: at most 10000 ms. Result submission: at least 60000 ms.                  |
 | `APP_COLLECTOR_DISPATCH_MODE`   | no       | `wait` (default) or `legacy`. See [Wait mode](#wait-mode).                                               |
 
 `APP_COLLECTOR_NODE_ID` and `APP_COLLECTOR_NODE_TOKEN` are one identity: set both or neither.
@@ -219,7 +219,7 @@ only to explicit or negotiated **legacy** operation.
   never sent the question. See [Restart without asking twice](#restart-without-asking-twice).
 - Respect empty leases and their `retryAfterSeconds`. A busy or cooling device cannot switch
   Apps to start sooner. The separate platform limit applies even on another device. Without the control plane, do not send.
-- Each answer is submitted with the screenshot hash. If the control plane is unreachable, the answer
+- New answers declare the final long screenshot hash or null. If the control plane is unreachable, the answer
   stays pending in `<evidence>/control-plane/tasks/` and is retried (on the outbox timer, after reports and at
   stop). A retry waits until the control plane has acknowledged the original device, platform and
   account label in this run. If `app_result_waiting_for_binding` appears after an account change,
@@ -252,6 +252,26 @@ only to explicit or negotiated **legacy** operation.
   `searchResultsOnly: true` stay out of the submitted citations. For the Qwen 7.7.6.3122 and
   7.8.7.3135 reviews and the distinction between search hits and inline citations, see [Links read by opening sources](app-channel-local.md#links-read-by-opening-sources).
 
+### Qwen busy replies
+
+On a leased Qwen App task, only the reviewed, exact `declined` notice beginning with
+「当前访问人数过多」 allows a continuation. The collector keeps the conversation and sends
+「？？」, then 「？？？」 only if the same notice returns. Each send waits for both terminal
+clocks (normally 300–360 seconds per device), occupies the Qwen slot and counts in the
+ledger. Lease renewal continues. A stop, expired lease, changed conversation, login,
+verification, quota notice or unconfirmed send prevents further input. Local trials do not
+continue. A non-empty editor blocks a follow-up unless the single matching native EditText
+explicitly reports that it is showing a hint, and the hint and both live text reads agree.
+An actual draft, even if it matches the hint literally, is never cleared for a follow-up.
+Look for `app_qwen_follow_up_wait` and `app_qwen_follow_up_sent`.
+
+Only the latest turn supplies the answer and footnotes. There is one task, one original
+question, one `sentAt` report and at most one accepted result. Persistent busy replies
+use `platform_declined` and the existing platform backoff. A completed answer with no
+citations is valid (`citationsStatus: "absent"`, `citations: []`), including when the App
+shows a search summary but no inline citations. Missing required URLs, unresolved footnotes
+and incomplete lists are not evidence of zero citations.
+
 ### Doubao answer and source checks
 
 A matching question bubble establishes which conversation was read, not whether the reply
@@ -263,9 +283,12 @@ narrow check for unsolicited plan pricing, not a general relevance score.
 
 For Doubao, if a direct reference entry seen in the answer hierarchy goes missing, the
 collector looks for it again before leaving the question. If the normal scan also misses it,
-the list is `unreadable` (`citation_entry_disappeared`), not `absent`. A reply with no observed
-entry may still be valid. Never copy links from another answer or infer that search was off.
-These checks do not alter previously accepted samples.
+the list is `unreadable` (`citation_entry_disappeared`), not `absent`. For a clean miss the node
+waits one completion poll, rechecks App health, search markers and the live entry on the same
+answer (`app_doubao_citation_recheck`). Search-only results are not citations. If no cited rows
+remain, record `citation_incomplete / doubao_no_citations` after the send, also on replay of
+older pending results. A missing marker is not evidence that search was off. Keep the original
+answer and its sources together. A later trial cannot replace an accepted sample or reuse its lease.
 
 To verify a deployed node on an authorized App run, find the accepted sample ID in
 `app_result_submitted`. Compare the citation count in that sample with the usable cited
@@ -482,7 +505,15 @@ local devices for 2, 4, 8, then at most 15 minutes (`app_platform_backoff`). A v
 on that platform or a node restart resets this escalation, not the ledger. This is not a daily quota or an
 account stop. It does not recall leases already in progress or delay other platforms.
 Repeated pre-send contract errors pause the affected binding locally for 15 minutes
-(`app_contract_paused`). Check `GET /api/v1/admin/collector-app/alerts` and the failed UI
+(`app_contract_paused`). Kimi `required_view_missing` is stricter: the first pre-send failure
+pauses that binding for 15 minutes, the second for an hour, then three hours per failure.
+A post-send outcome, valid answer or process restart resets the escalation. One Back is
+allowed on a confirmed Kimi history drawer (Search and Message Center together, no editor
+or WebView); an unidentified WebView does not authorize Back. Inspect it manually.
+After sending, Kimi's exact `额度已用尽 去升级` notice immediately after the current question,
+without a completed answer or WebView, follows the existing `rate_limited` stop rather than
+waiting for the completion timeout.
+These per-binding pauses do not replace the API's cross-device task delay. Check `GET /api/v1/admin/collector-app/alerts` and the failed UI
 evidence before re-enabling a stopped binding. Do not reset send history to force a retry.
 
 To trace one task, `GET /api/v1/admin/collector-app/tasks/{taskId}/attempts` returns its status
@@ -498,7 +529,7 @@ Keep the node's private task states, answer records and send ledger together. Re
 | ------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Full answer, upload not acknowledged                         | Replay the saved result with the original answer ID, lease and source. Do not ask again or put it under another device's lease. If the task has been leased again in the meantime the replay comes back `stale`.  |
 | Confirmed failure before send                                | Report `not_sent`. A newer lease is asked on any device, the same one included: since Jogeoai.Api 2026-12-15 the API grants it to the same device five minutes after that device's last attempt.       |
-| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease from the API can authorize asking again (another device at once, the same device after five minutes).                                                |
+| Confirmed send at `sentAt`, failure before a complete answer | Report `sent` and the original timestamp. Only a new lease can authorize resending the original question. A Qwen busy continuation is not a replay.                                                |
 | Click may have happened, no confirmation                     | Report `unknown`. Do not click again in this attempt and do not report it as `not_sent`. The API may lease the task to another device.                                                                            |
 
 A lease that runs out with no report counts as a failed attempt: the API may lease the task to
@@ -511,6 +542,20 @@ directory sync. Lease and heartbeat responses supply server time through the HTT
 The node uses a monotonic deadline for sending and preserves its actual local UTC send timestamp.
 The deadline is 3 seconds before the lease expiry: the header is cut to whole seconds, the
 server's clock for it can lag by about a second, and the tap takes time.
+
+Renewals continue during evidence writes, submission and retry waits. Missed renewals retry
+at 1, 2, 4, 8 and then 15 seconds, earlier near expiry, subject to terminal rate limits.
+`app_heartbeat_recovered` records recovery. Two consecutive unavailable binding reports or
+terminal heartbeats pause new work (`app_admission_paused`); the next successful report or
+terminal heartbeat resumes admission. Existing renewals and deliveries remain independent.
+
+For a live result, a transport error, 5xx, malformed success response, 408 or 429 triggers
+`app_result_retry` with the same backoff and original body, lease version and idempotency key.
+A 429 also enforces `Retry-After`. No new fast retry starts beyond the confirmed lease window
+or after ten minutes of retries. On stop or loss of that window, unacknowledged results stay
+in the durable outbox. Only `accepted` or `duplicate` with a sample ID counts as delivered.
+The server's overall lease cap and task deadline still apply. A longer lease gives transient
+outages more room, at the cost of slower recovery after a crash.
 
 For rollback, stop issuing new leases first. Drain or reconcile pending sends, answers and failures;
 preserve the evidence directory, attempt history and settlements. Do not reset completed tasks.
@@ -538,6 +583,13 @@ events: `app_bindings_reported` (active / stopped / unhealthy bindings), `app_ta
 `app_lease_failed`, `app_result_submit_failed` (`kind`, `code`), `app_node_stopped`. For a task
 that names an answer mode, `app_answer_mode_confirmed` (`mode`) precedes the send.
 
+Count `app_task_admitted` events, not raw lease responses. `kind: "new"` is the first lease
+of a task ID, including `backfill: true` for new backfill work. `kind: "retry"` is a later
+lease of that ID, even on another device. `runId` identifies the batch. An older API gives
+`backfill: null` (unknown origin). A duplicate lease or outbox replay is not another admission.
+At shutdown `newBackfillTasks` is a subset of `newTasks`; `retryAttempts` is separate.
+`leases` still counts raw nonempty responses. No counter implies a send or result acceptance.
+
 A healthy task shows `app_sent_reported` with `accepted` a few seconds after the send, then
 `app_result_submitted` with `accepted` and a `sampleId`.
 
@@ -548,7 +600,7 @@ waits for `Retry-After`. With `credentialSource` `environment` the 401 message a
 remove the two identity variables.
 
 When the node is disabled while a question is in flight, that attempt is aborted at its next
-heartbeat time (a third of the lease), whichever request learned of it first. Its failure
+heartbeat time (at most a third of the requested lease or 60 seconds under normal conditions), whichever request learned of it first. Its failure
 report is kept in the task state and delivered after the node is enabled again.
 
 The node retries a captured answer while the control plane is unreachable or refuses the node

@@ -118,6 +118,7 @@ public sealed partial class AppCreditSqlTests
             WHERE l.tenant_id = UUID_TO_BIN(@tenant) AND l.entry_type = 'reserve';
             """, ("@tenant", rig.Tenant.ToString())));
 
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: false);
         // A failure requeues the task; another binding leases the same check: no second reservation.
         await store.ReportFailureAsync(new AppFailureCommand(nodeA, a, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
             new CollectorReportedTask(task.Id, task.LeaseVersion), "not_sent"));
@@ -136,6 +137,7 @@ public sealed partial class AppCreditSqlTests
         Assert.Equal("990.000|10.000|0.000|1|1|1", await AccountAsync(pool, rig.Tenant) + "|" + await CreditRowsAsync(pool, rig.Tenant));
         Assert.Equal("20.000|10.000|0.000|0.000|held|10.000|0|0", await ReservationAsync(pool, cycle.Run));
 
+        await pool.SetPromptDueAsync(cycle.Run, 2, due: true);
         // The second check of the run joins the run's one reservation.
         await pool.FinishAsync(task.Id);
         await pool.AgePlatformAsync("doubao");
