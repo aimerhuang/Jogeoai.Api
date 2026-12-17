@@ -248,6 +248,11 @@ export function resultSubmission(
     record.citationsStatus,
     record.citationsPartial,
   );
+  // Local list counts include the rows with missing URLs. Mark only the wire subset
+  // partial; the local record still describes a fully enumerated list for replay.
+  const citedCount = lists.length
+    ? citedLists.reduce((total, list) => total + list.count, 0)
+    : record.citations.length;
   const status = reported.status ?? (citations.length > 0 ? "read" : "not_declared");
   const queries = record.searchState?.searchQueries
     ?.map((query) => query.trim().slice(0, APP_RESULT_LIMITS.searchQueryChars))
@@ -265,6 +270,7 @@ export function resultSubmission(
     completedAt: record.completedAt?.utc ?? context.now.toISOString(),
     answerText: record.answerText ?? "",
     citations,
+    ...(citations.length < citedCount ? { citationsPartial: true } : {}),
     citationsStatus: status,
     citationsIssue: null,
     searchState: record.searchState

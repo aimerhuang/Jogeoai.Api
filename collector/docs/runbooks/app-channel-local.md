@@ -355,8 +355,11 @@ only synthetic fixtures.
   answer equal to that text. A quotation within a longer answer is not an exact match.
   A mobile login form belongs in `blockers.login_required`, not in `popups`.
 - `newConversation.restoreSources: {}` opts into recovery **before** starting a conversation.
-  The reviewed source page marker and an embedded WebView must both be present. The
-  reader and its panel are closed only by their declared controls. For a reviewed reader
+  Yuanbao also runs this check without the key. A reviewed panel alone can remain open
+  over the chat. Close it using its declared control or up to three declared Back presses,
+  checking the foreground and blockers each time. Do not send if it stays open.
+  A reader requires its page marker and an embedded WebView (including Yuanbao's reviewed
+  Tencent WebView). Close the reader first, then the list. For a reviewed reader
   that lost its toolbar, `orphanTitleSha256` may hold the SHA-256 of the exact title in
   UTF-8. Only a nested, non-interactive WebView with that sole label can trigger one Back
   on a path that declares Back. Never use an arbitrary WebView as a dismissal marker.
@@ -536,11 +539,16 @@ only synthetic fixtures.
     to two step timeouts (20 s by default) for loading to finish before looking up Share again.
     A transient empty clipboard is not a new URL. `reopenFromAnswer: {}` allows recovery when
     the reader returned to the completed answer: the same source entry and original list must
-    match before reading continues. Missing required URLs still fail the sample.
+    match before reading continues.
   - A reviewed `links.browserAddress` rule can read the focused address field in the
     declared browser. Its optional `open` selector identifies the article's browser button.
     Omit `open` when tapping the source itself brings up the default browser or Android's
     chooser. In the chooser the collector selects the reviewed browser for this visit only.
+    DeepSeek also accepts this direct route when `open` is configured. It cancels only the
+    reviewed redirect prompt, waits for the reader or external handoff, then reads the
+    focused address twice. On return it waits for the App, closes the reader if present,
+    and reopens the original entry only on the completed answer if the list disappeared.
+    It locates the expected row against the original ordered list before continuing.
   - On LDPlayer, source actions share the same tab cleanup, including a source row,
     share action or footnote that opens the built-in browser directly. The collector
     records the browser's live tabs before the source action. After reading an address,
@@ -573,8 +581,8 @@ only synthetic fixtures.
     share sheet instead of the App's (smoke 11-25, Doubao 15.7.0, Android 15:
     `com.android.intentresolver`). Between the share tap and the clipboard read that package
     may be in front, and its copy button is used. Without `systemShare`, or when its copy fails,
-    the collector leaves the sheet and records `share_external`. A required source still
-    missing its URL after the final attempt makes the collection fail.
+    the collector leaves the sheet and records `share_external`. A missing URL after the
+    last attempt counts against the answer's link coverage.
   - An App outside the packages declared for this step that comes to the front during the link read
     is left with the back key, at most twice, and the source gets `left_app`. A blocker or a
     system dialog is looked for first and keeps its own class; the back key is never pressed on
@@ -593,7 +601,7 @@ only synthetic fixtures.
 | `emulator_rejected`                        | the App refuses the emulator                                           | platform is marked unavailable; do not work around it                                                                   |
 | `app_contract_unverified`                  | contract missing, dated in the future, or for another version/language | review the contract                                                                                                     |
 | `app_contract_changed`                     | the screen is not what the contract describes                          | the log line `app_attempt_failure_cause` names the check; review with `failure.png`, `ui.xml` and the video if recorded |
-| `citation_incomplete`                      | the required citations could not be submitted in full                  | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
+| `citation_incomplete`                      | list incomplete, under 80% usable links, or result limit exceeded      | check the cause in `app_attempt_failure_cause` and the source rows in the local record                                  |
 | `collection_timeout`                       | no finished answer within the time limit                               | check `failure.png` and `ui.xml`, and the video if recorded                                                             |
 | `recording_failed`                         | recording is on and the recorder did not start; nothing was sent       | check the device                                                                                                        |
 | `answer_mode_unconfirmed`                  | a leased task's answer mode was not confirmed; nothing was sent        | see [Answer mode](app-channel-node.md#answer-mode-deep-thinking); review the contract's `answerModes`                   |
@@ -699,9 +707,12 @@ source address through its copy action or a reviewed address field. The collecto
 request to verify reachability. A labeled list explicitly marked `searchResultsOnly: true`
 contains search results and is excluded from the submitted citations.
 
-When a required URL is missing or unusable after collection, the local record retains the
-sources read and the attempt fails with `citation_incomplete`. The same failure applies to
-an unreadable required list or a set of citations that exceeds the result limits. An
+All App platforms attempt every row. At least **80%** of the cited rows across the answer
+must have a storable URL after fallback. Count duplicates separately and exclude search-only
+lists. Do not round: 4/5 and 8/10 pass, 7/9 and 79/99 fail. The local record retains every row;
+the node submits only rows with usable URLs and sets `citationsPartial: true` if it omits any
+cited rows. Below 80%, the attempt fails with `citation_incomplete`. The same failure applies
+to a partial or unreadable required list or citations exceeding the result limits. An
 answer with no source entry can still complete with `absent` status. A citation failure
 ends attempts for that question and platform in the current local run. If an operator
 resumes the batch later, cells without a valid sample are eligible again.
@@ -736,8 +747,8 @@ distinguish a single reviewed quick-reply object with `replyAction`. Do not tap 
 `shape: "publisher"` looks for an icon and site label in a rounded pill (`diameterPx` is
 its height); the default `number` still reads numbered badges. Text and URLs always come
 from the opened native sheets, not from the pixels. A scan finding no inline citations can
-report web search on and citations absent. Unresolved spans, missing sheets and missing
-required URLs still fail the attempt.
+report web search on and citations absent. Unresolved spans and missing sheets still fail
+the attempt. The same 80% rule applies to links on fully enumerated sheets.
 
 In a local review on 2026-12-14 (Pacific time), one answer had a search summary but no
 inline citations. A second answer yielded four titles and publishers. The sheets exposed
@@ -780,8 +791,7 @@ A page that does not close is handled like a source panel left open: the clean-u
 rate-limit or emulator notice on a page keeps its own class.
 
 A stop request (Ctrl-C, or a stop in `serve`) ends the link read before the next source.
-Remaining sources without a URL are marked `not_attempted`. Any missing required URL
-makes the attempt fail.
+Remaining sources without a URL are marked `not_attempted` and count against the 80% threshold.
 
 A failed driver command during the link read ends it too, without giving up the list: the titles
 and the links read so far are kept, the source in hand and those after it are `not_attempted`,

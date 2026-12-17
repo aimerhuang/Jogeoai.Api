@@ -97,7 +97,7 @@ export interface AttemptRequest {
   // Aborts when the run has been asked to stop and the grace period is over: the attempt then
   // ends as a failure with its record.
   signal: AbortSignal;
-  // Soft stop. A local trial can interrupt link reading. A leased answer needs every URL:
+  // Soft stop. A local trial can interrupt link reading. A leased answer attempts every URL:
   // after sending, only the hard deadline or loss of the lease may interrupt that read.
   stopping?: AbortSignal;
   // Called once the question is counted as sent (ledger line written), right before the tap.
@@ -859,14 +859,15 @@ class Screen {
   // HOME can leave the previous citation reader open. Restore only before a fresh ask.
   async restoreSources(): Promise<void> {
     const rule = this.contract.newConversation.restoreSources;
-    if (!rule) return;
+    const yuanbao = this.contract.platformCode === "tencent_yuanbao";
+    if (!rule && !yuanbao) return;
     const guard = async () => {
       await this.assertHealthy();
       if ((await this.driver.foregroundPackage()) !== this.contract.package)
         throw changed("source_foreground_changed");
     };
     const orphan = async () => {
-      if (!rule.orphanTitleSha256) return false;
+      if (!rule?.orphanTitleSha256) return false;
       const nodes = [...descendants(await this.snapshot())];
       const labelled = nodes.filter((n) => n.text || n.desc);
       const page = labelled[0];
@@ -885,37 +886,51 @@ class Screen {
     };
     for (const path of sourcePaths(this.contract)) {
       const links = path.links;
-      if (!links) continue;
-      const web = { className: "android.webkit.WebView" };
-      const page = (await this.visible(links.page)) && (await this.visible(web));
-      if (!page && !("back" in links.close && (await orphan()))) continue;
-      await guard();
-      if ("back" in links.close) {
-        if (
-          page ? !(await this.visible(links.page)) || !(await this.visible(web)) : !(await orphan())
-        )
-          throw changed("source_page_changed");
-        await this.driver.back();
-      } else {
-        const close = await this.require({ ...links.close, pick: "only" }, 0);
+      // Yuanbao's reviewed reader uses Tencent's WebView, not the Android class.
+      const tencentReader =
+        yuanbao && links?.page.className === "com.tencent.tbs.core.webkit.WebView";
+      const reader = async () =>
+        !!links &&
+        (await this.visible(links.page)) &&
+        (tencentReader || (await this.visible({ className: "android.webkit.WebView" })));
+      const page = await reader();
+      if (links && (page || ("back" in links.close && (await orphan())))) {
         await guard();
-        if (!(await this.visible(links.page)) || !(await this.visible(web)))
-          throw changed("source_page_changed");
-        await this.driver.tap(close);
+        if ("back" in links.close) {
+          if (!(page ? await reader() : await orphan())) throw changed("source_page_changed");
+          await this.driver.back();
+        } else {
+          const close = await this.require({ ...links.close, pick: "only" }, 0);
+          await guard();
+          if (!(await reader())) throw changed("source_page_changed");
+          await this.driver.tap(close);
+        }
+        if (!(await this.waitGone(links.page, this.timings.stepTimeoutMs)))
+          throw changed("source_page_still_open");
+        await this.waitFor({ ...path.panel, pick: "first" }, this.timings.stepTimeoutMs);
+        await guard();
+        if (await orphan()) throw changed("source_page_still_open");
       }
-      if (!(await this.waitGone(links.page, this.timings.stepTimeoutMs)))
-        throw changed("source_page_still_open");
-      await this.pause(this.timings.lookupPollMs);
-      await guard();
-      if (await this.visible(path.panel)) {
+      // HOME can also leave just the list, with the conversation still visible underneath.
+      if (!(await this.visible(path.panel))) continue;
+      const presses = "back" in path.close ? PANEL_BACK_PRESSES : 1;
+      for (let n = 0; n < presses; n++) {
+        await guard();
+        if (links && (await this.visible(links.page))) throw changed("source_page_still_open");
+        if (!(await this.visible(path.panel))) break;
         if ("back" in path.close) await this.driver.back();
         else await this.driver.tap(await this.require({ ...path.close, pick: "only" }, 0));
-        if (!(await this.waitGone(path.panel, this.timings.stepTimeoutMs)))
-          throw changed("source_panel_still_open");
+        if (
+          await this.waitGone(
+            path.panel,
+            n + 1 === presses ? this.timings.stepTimeoutMs : PANEL_BACK_WAIT_MS,
+          )
+        )
+          break;
       }
       await guard();
-      if (await orphan()) throw changed("source_page_still_open");
-      return;
+      if (await this.visible(path.panel)) throw changed("source_panel_still_open");
+      if ((await reader()) || (await orphan())) throw changed("source_page_still_open");
     }
   }
 
@@ -1172,10 +1187,7 @@ class Screen {
     }
     if (!opened.ready) throw changed("source_panel_not_opened");
     if (contract.via) return this.readThrough(contract, contract.via, entryText);
-    const reopen =
-      contract.links && "reopenFromAnswer" in contract.links
-        ? contract.links.reopenFromAnswer
-        : undefined;
+    const reopen = contract.links && this.reopenRule(contract.links);
     const read = await this.readPanelSources(
       contract,
       entryText,
@@ -1197,6 +1209,12 @@ class Screen {
     return read;
   }
 
+  private reopenRule(links: SourceLinks): { backIf?: Selector } | undefined {
+    if ("browserAddress" in links)
+      return this.contract.platformCode === "deepseek" ? {} : undefined;
+    return links.reopenFromAnswer;
+  }
+
   private async reopenCitationPanel(
     contract: SourcePath,
     sentText: string,
@@ -1207,8 +1225,8 @@ class Screen {
     let backed = false;
     for (;;) {
       await this.assertHealthy();
-      if (await this.visible(contract.panel)) return true;
       if (contract.links && (await this.visible(contract.links.page))) return false;
+      if (await this.visible(contract.panel)) return true;
       if (backIf && !backed && (await this.visible(backIf))) {
         await this.backFromView(backIf, [contract.panel, this.contract.completion.marker]);
         backed = true;
@@ -1610,15 +1628,14 @@ class Screen {
               waitForArticle,
             );
             if (got.issue === "clipboard_unchanged" || got.copyUnconfirmed) copyUnconfirmed = true;
-            if (
-              !got.closed &&
-              !this.sourceTabUnclosed &&
-              restorePanel &&
-              !halt() &&
-              (await restorePanel())
-            ) {
-              if (!("reopenFromAnswer" in links && links.reopenFromAnswer))
-                return { ...got, closed: true };
+            if (restorePanel && !this.sourceTabUnclosed && !halt()) {
+              // A browser handoff can reset even a still-open sheet to its first row.
+              // Other readers need realignment only when the panel was actually reopened.
+              const reopen = this.reopenRule(links);
+              if (got.closed) {
+                if (!("browserAddress" in links) || !reopen) return got;
+              } else if (!(await restorePanel())) return got;
+              if (!reopen) return { ...got, closed: true };
               const acquired =
                 got.issue === undefined &&
                 (!requireUrls || isStorableCitationUrl(result[index]!.url));
@@ -1783,6 +1800,44 @@ class Screen {
     };
   }
 
+  // A DeepSeek card can open a reader, the resolver or the browser itself. Do not
+  // tap a toolbar behind a redirect prompt, or tap the row again during a handoff.
+  private async deepSeekDestination(
+    contract: SourcePath,
+    links: Extract<SourceLinks, { browserAddress: BrowserAddressRule }>,
+    phase: "opening" | "returning",
+  ) {
+    const rule = links.browserAddress;
+    const deadline = this.now().getTime() + this.timings.stepTimeoutMs;
+    let dismissed = false;
+    for (;;) {
+      const pkg = await this.driver.foregroundPackage();
+      if (pkg === rule.package || pkg === "android") {
+        // Activation is asynchronous. The old foreground can linger for several frames.
+        if (phase === "opening") return "external";
+      } else if (pkg === this.contract.package) {
+        await this.assertHealthy();
+        if (rule.externalPrompt && (await this.visible(rule.externalPrompt))) {
+          if (!dismissed) {
+            await dismissExternalPrompt(this.browserRead(rule));
+            dismissed = true;
+          }
+        } else if (rule.open && (await this.visible(links.page))) {
+          if (phase === "returning" || (await this.visible(rule.open))) return "reader";
+        } else if (phase === "returning") {
+          if (await this.visible(contract.panel)) return "panel";
+          if (await this.visible(this.contract.completion.marker)) return "answer";
+        }
+      } else if (pkg !== null) return "foreign";
+      if (this.now().getTime() >= deadline || (phase === "opening" && this.stopping?.aborted)) {
+        if (dismissed && rule.externalPrompt && (await this.visible(rule.externalPrompt)))
+          throw changed("popup_not_dismissed");
+        return "timeout";
+      }
+      await this.pause(this.timings.lookupPollMs);
+    }
+  }
+
   private async readSourceAddress(
     rule: BrowserAddressRule,
     tab?: ExternalTabObservation,
@@ -1940,6 +1995,7 @@ class Screen {
     const chooserBrowser = chooser && "browser" in chooser ? chooser.browser : undefined;
     const rule = "browserAddress" in links ? links.browserAddress : chooserBrowser;
     const browser = rule ? this.browserRead(rule) : undefined;
+    const deepSeek = this.contract.platformCode === "deepseek" && "browserAddress" in links;
     const canObserve = !rule || rule.package === "com.android.browser";
     const beginTab = canObserve && this.driver.beginExternalTab;
     let resolverOpened = false;
@@ -1971,6 +2027,19 @@ class Screen {
         }
         if (beginTab) externalTab = await this.beginSourceTab(observations);
         await this.driver.tap(row);
+        if (deepSeek) {
+          const destination = await this.deepSeekDestination(contract, links, "opening");
+          if (destination === "foreign") return leaveForeign("left_app");
+          if (destination === "timeout") {
+            const closed =
+              (await this.linkHealth()) &&
+              !(await this.visible(links.page)) &&
+              (await this.visible(contract.panel));
+            return { issue: "page_not_opened", clipboard: previous, closed };
+          }
+          resolverOpened = destination === "external";
+          break;
+        }
         const marker = chooser && ("marker" in chooser ? chooser.marker : chooser);
         if (
           marker &&
@@ -2019,7 +2088,8 @@ class Screen {
       }
       if (!resolverOpened && !(await this.linkHealth())) return leaveForeign("left_app");
       if (browser && (resolverOpened || "browserAddress" in links)) {
-        const { address } = await this.readSourceAddress(browser.rule, externalTab, (value) =>
+        const addressRule = resolverOpened ? { ...browser.rule, open: undefined } : browser.rule;
+        const { address } = await this.readSourceAddress(addressRule, externalTab, (value) =>
           observe?.(value, false),
         );
         externalTab = undefined;
@@ -2029,20 +2099,36 @@ class Screen {
           const pkg = await this.driver.foregroundPackage();
           if (pkg !== browser.rule.package && pkg !== "android") break;
           // The exact tab was closed or could not be proved. Back might now dismiss a user's tab.
-          if (pkg === browser.rule.package && beginTab) break;
+          if (pkg === browser.rule.package && (beginTab || deepSeek)) break;
           if (!(await this.linkHealth(pkg))) break;
           await this.backFromPackage(pkg, pkg === "android" ? browser.rule.package : "android");
         }
         if ((await this.driver.foregroundPackage()) !== this.contract.package) {
           await this.linkHealth();
           await this.driver.activateApp(this.contract.package);
-          if (beginTab && (await this.driver.foregroundPackage()) !== this.contract.package) {
+          if (
+            !deepSeek &&
+            beginTab &&
+            (await this.driver.foregroundPackage()) !== this.contract.package
+          ) {
             return {
               clipboard: previous,
               closed: false,
               ...(address ? { address } : { issue: "not_a_link" }),
             };
           }
+        }
+        if (deepSeek) {
+          const returned = await this.deepSeekDestination(contract, links, "returning");
+          const closed =
+            returned === "reader"
+              ? await this.leaveLinkPage(contract, links)
+              : returned === "panel";
+          return {
+            clipboard: previous,
+            closed,
+            ...(address ? { address } : { issue: "not_a_link" }),
+          };
         }
         await dismissExternalPrompt(browser);
         const returned = await leaveForeign(address ? undefined : "not_a_link");
@@ -2314,10 +2400,10 @@ class Screen {
         gone = await this.waitGone(links.page, this.timings.stepTimeoutMs);
       }
     }
-    if (!gone)
+    if (!gone && (await this.visible(links.page)))
       await this.backOutOf(links.page, true, [contract.panel, this.contract.completion.marker]);
     if (await this.visible(links.page)) return false;
-    if ("reopenFromAnswer" in links && links.reopenFromAnswer) return this.visible(contract.panel);
+    if (this.reopenRule(links)) return this.visible(contract.panel);
     return (await this.waitForControl(contract.panel, this.timings.stepTimeoutMs)) !== undefined;
   }
   // The open source list, read to its end, and the keyword line of its panel.

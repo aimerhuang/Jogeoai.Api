@@ -54,6 +54,30 @@ async function run(
   return { address, tapped };
 }
 describe("reading a source through Android's browser address field", () => {
+  it("refocuses a replaced address field instead of accepting two reads across a gap", async () => {
+    let poll = 0;
+    let taps = 0;
+    const address = await browserAddress({
+      app,
+      rule: { ...rule, open: undefined },
+      driver: {
+        foregroundPackage: async () => browser,
+        tap: async () => {
+          taps++;
+        },
+        readText: async () => (taps === 1 ? "https://old.example/" : destination),
+      },
+      find: async () => (poll === 2 ? undefined : ({ ref: "url" } as UiElement)),
+      healthy: async () => true,
+      pause: async () => {
+        poll++;
+      },
+      expired: () => poll >= 8,
+    });
+    expect(address).toBe(destination);
+    expect(taps).toBe(2);
+  });
+
   async function readWithDialog({
     title = "连接问题",
     message = "net::ERR_EMPTY_RESPONSE",

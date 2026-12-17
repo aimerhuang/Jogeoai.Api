@@ -2231,6 +2231,16 @@ describe("mapping to the control plane", () => {
       expect(resultSubmission(withUrl, context).citations).toEqual([
         { ...withUrl.citations[0], list: null },
       ]);
+      const rows = [...Array(8).fill(withUrl.citations[0]), ...Array(2).fill(record.citations[0])];
+      const replay = resultSubmission({ ...record, citations: rows }, context);
+      expect(replay.citations).toHaveLength(8);
+      expect(replay.citations.every((row) => row.url === url)).toBe(true);
+      expect(replay.citationsStatus).toBe("read");
+      expect(replay.citationsPartial).toBe(true);
+      expect(rows).toHaveLength(10);
+      expect(() => resultSubmission({ ...record, citations: rows.slice(1) }, context)).toThrow(
+        "citation_incomplete",
+      );
       const empty = resultSubmission(
         { ...record, citations: [], citationsStatus: "absent" },
         context,
@@ -2337,6 +2347,21 @@ describe("mapping to the control plane", () => {
     expect(submission.citationsIssue).toBeNull();
     expect(submission.searchState?.searchQueries).toEqual(["实际检索词"]);
     expect(record.citations).toHaveLength(36 + cited.count);
+    if (cited.status === "read") {
+      const rows = sources("cited", 10);
+      rows[1]!.url = null;
+      rows[2]!.url = null;
+      const partial = resultSubmission(
+        {
+          ...record,
+          citations: [...sources("search", 36), ...rows],
+          citationLists: [record.citationLists![0]!, { label: "cited", status: "read", count: 10 }],
+        },
+        context,
+      );
+      expect(partial.citationsPartial).toBe(true);
+      expect(partial.citations).toHaveLength(8);
+    }
     // Names alone in older records carry no role.
     delete record.citationLists![0]!.searchResultsOnly;
     expect(() => resultSubmission(record, context)).toThrow("citation_incomplete");

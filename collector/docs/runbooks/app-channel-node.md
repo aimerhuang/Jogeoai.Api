@@ -237,7 +237,12 @@ only to explicit or negotiated **legacy** operation.
   it or forwarding login parameters. The original copy stays in local evidence. The product
   URL must pass the same storage checks. Unrecognized redirects and unreadable lists still
   fail if the required evidence is incomplete. This does not resubmit previously failed tasks.
-- If a read ends with a required URL missing, including after a stop request, the local
+- All App platforms require storable URLs on at least 80% of the cited rows in an answer,
+  without rounding. The node keeps all local evidence and sends the usable rows in order,
+  setting `citationsPartial: true` if it dropped any cited rows. Search-only rows count
+  toward neither the numerator nor the denominator. A partial or unreadable required list
+  still fails even if every observed row has a URL.
+- If coverage falls below 80%, including after an interrupted link read, the local
   attempt records `citation_incomplete`. The node reports `collection_timeout` with the
   original send state, or `citation_incomplete` with a `failureDetail` once the control plane
   offers `failure-detail-v1` (see [Wait mode](#wait-mode)). The same check applies when replaying an older pending answer.
@@ -263,7 +268,7 @@ entry may still be valid. Never copy links from another answer or infer that sea
 These checks do not alter previously accepted samples.
 
 To verify a deployed node on an authorized App run, find the accepted sample ID in
-`app_result_submitted`. Compare the citation count in that sample with the required source
+`app_result_submitted`. Compare the citation count in that sample with the usable cited
 rows in its local record, and confirm each saved row has a URL. This checks the path through
 storage even when a destination page is unavailable.
 
@@ -567,7 +572,7 @@ with confirmed `empty`, and `null` terms for `unknown`, `not_exposed` or `unread
 An older record with an empty keyword array and no availability is `unknown`.
 See the private contract rules in the [local trial runbook](app-channel-local.md#citation-status).
 
-New App results require a storable public URL for each citation. A required list marked
+New App results require a storable public URL for each submitted citation. A required list marked
 partial or unreadable stays in local failure evidence with the recorded cause. The node
 checks pending records against the same rule before sending them. A list explicitly marked
 `searchResultsOnly: true` supplies search evidence and is excluded from the citation count.

@@ -242,6 +242,221 @@ async function syntheticHarness(options: HarnessOptions) {
 }
 
 describe("stale source recovery and delayed copy", () => {
+  it.each(["panel", "reader", "stuck", "challenge"])(
+    "restores Yuanbao before opening a new conversation: %s",
+    async (scenario) => {
+      let stage = scenario === "reader" ? "reader" : "panel";
+      const web = { className: "com.tencent.tbs.core.webkit.WebView" };
+      const h = await syntheticHarness({
+        platformCode: "tencent_yuanbao",
+        recording: "off",
+        app: { citations: [] },
+        contract: ({ citations }) => {
+          citations.panel = {
+            className: "android.widget.TextView",
+            textMatches: "^合成引用 [0-9]+$",
+          };
+          citations.close = { back: true };
+          citations.links = { ...linksFixture(), page: web, close: { desc: "Mock return" } };
+        },
+        screen: (s) =>
+          stage === "chat"
+            ? s
+            : {
+                ...s,
+                nodes: [
+                  ...s.nodes,
+                  { className: "android.widget.TextView", text: "合成引用 12" },
+                  ...(stage === "reader"
+                    ? [
+                        web,
+                        {
+                          desc: "Mock return",
+                          onTap: () => {
+                            stage = "panel";
+                          },
+                        },
+                      ]
+                    : []),
+                  ...(stage === "challenge" ? [{ id: "com.larus.nova:id/mock_verification" }] : []),
+                ],
+              },
+      });
+      const back = vi.spyOn(h.app, "back").mockImplementation(() => {
+        expect(stage).toBe("panel");
+        if (scenario === "challenge") stage = "challenge";
+        else if (scenario !== "stuck" && back.mock.calls.length === 2) stage = "chat";
+      });
+      const result = await h.collect();
+      if (scenario === "stuck" || scenario === "challenge") {
+        expect(h.app.sent).toEqual([]);
+        expect(back).toHaveBeenCalledTimes(scenario === "stuck" ? 3 : 1);
+        expect(result.failureCode).toBe(
+          scenario === "stuck" ? "app_contract_changed" : "challenge_required",
+        );
+      } else {
+        expect(stage).toBe("chat");
+        expect(result.status).toBe("valid");
+        expect(h.app.sent).toEqual([QUESTION]);
+      }
+    },
+  );
+
+  it("retains all local rows when exactly 80% have usable URLs", async () => {
+    const citations = Array.from({ length: 10 }, (_, i) => ({
+      title: `合成来源${i}`,
+      ...(i === 2 || i === 7 ? {} : { url: `https://source.example/${i}` }),
+    }));
+    const h = await syntheticHarness({ recording: "off", panelUrls: true, app: { citations } });
+    expect(await h.collect()).toMatchObject({ status: "valid" });
+    expect(h.records[0]!.citations).toHaveLength(10);
+    expect(h.records[0]!.citations[2]!.url).toBeNull();
+    expect(h.records[0]!.citations[7]!.url).toBeNull();
+  });
+
+  it.each(["reader", "direct", "chooser", "retry"])(
+    "reads DeepSeek browser addresses and returns to the matching source list: %s",
+    async (route) => {
+      const browser = "com.android.browser";
+      const urls = Array.from({ length: 5 }, (_, i) => `https://source.example/article/${i}`);
+      const titles = urls.map((_, i) => `合成网页 ${i}`);
+      const open = { desc: "Mock open in browser" };
+      const address = { id: "mock-address" };
+      const closed: (string | undefined)[] = [];
+      let focused = false,
+        launched = false,
+        delay = 0,
+        cancels = 0;
+      const h = await syntheticHarness({
+        platformCode: "deepseek",
+        recording: "off",
+        app: {
+          equalCards: true,
+          sourcePages: true,
+          sourcesViewport: 3,
+          pageReturnsToChat: true,
+          citations: titles.map((title) => ({ title, site: "合成网站" })),
+        },
+        contract: ({ citations }) => {
+          delete citations.itemTitle;
+          citations.panel = { text: "参考资料" };
+          citations.cards = { layout: [{ name: "title" }, { name: "site" }] };
+          citations.close = { back: true };
+          citations.links = {
+            page: open,
+            close: { id: "com.larus.nova:id/btn_back" },
+            browserAddress: {
+              open,
+              package: browser,
+              address,
+              chooserOption: { text: "Mock browser" },
+              chooserSelected: { text: "Mock selected" },
+              externalPrompt: { text: "Mock redirect" },
+            },
+          };
+        },
+        screen: (s, app) => {
+          if (delay > 0) {
+            delay--;
+            return { foreground: browser, nodes: [] };
+          }
+          if (!s.nodes.some((n) => n.id === "com.larus.nova:id/bullet_container")) return s;
+          const index = titles.indexOf(app.pagesOpened.at(-1)!);
+          if (!launched && route === "reader")
+            return {
+              ...s,
+              nodes: [
+                ...s.nodes,
+                {
+                  ...open,
+                  onTap: () => {
+                    launched = true;
+                  },
+                },
+                ...(cancels === index
+                  ? [
+                      { text: "Mock redirect" },
+                      {
+                        className: "android.widget.TextView",
+                        text: "取消",
+                        onTap: () => {
+                          cancels++;
+                        },
+                      },
+                    ]
+                  : []),
+              ],
+            };
+          if (!launched && route === "chooser")
+            return {
+              foreground: "android",
+              nodes: [
+                { text: "Mock selected" },
+                {
+                  id: "android:id/button_once",
+                  text: "仅此一次",
+                  onTap: () => {
+                    launched = true;
+                  },
+                },
+              ],
+            };
+          return {
+            foreground: browser,
+            nodes: [
+              {
+                ...address,
+                text:
+                  focused && !(route === "retry" && app.pagesOpened.length === 1)
+                    ? urls[index]
+                    : "source.example",
+                onTap: () => {
+                  focused = true;
+                },
+              },
+            ],
+          };
+        },
+      });
+      const create = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (device) => {
+        const driver = await create(device);
+        driver.beginExternalTab = async () => ({
+          closeOwned: async (url) => {
+            closed.push(url);
+            return true;
+          },
+          dispose: async () => {},
+        });
+        const activate = driver.activateApp.bind(driver);
+        driver.activateApp = async (pkg) => {
+          if ((await driver.foregroundPackage()) === browser) {
+            if (route !== "reader") h.app.back();
+            // Simulate the App rebuilding the sheet at the start of the list on resume.
+            if (route === "direct") {
+              const entry = h.app
+                .screen()
+                .nodes.flatMap((node) => node.children ?? [])
+                .find((node) => node.id === "com.larus.nova:id/ll_reference_title");
+              entry!.onTap!();
+            }
+            launched = focused = false;
+            delay = 2;
+          }
+          await activate(pkg);
+        };
+        return driver;
+      };
+      expect(await h.collect()).toMatchObject({ status: "valid" });
+      expect(h.app.sent).toEqual([QUESTION]);
+      expect(h.app.pagesOpened).toEqual(route === "retry" ? [titles[0], ...titles] : titles);
+      expect(closed).toEqual(route === "retry" ? [undefined, ...urls] : urls);
+      expect(cancels).toBe(route === "reader" ? urls.length : 0);
+      expect(h.records[0]!.citations.map((row) => row.url)).toEqual(urls);
+      expect(h.driverCalls().filter((method) => method === "back")).toHaveLength(1);
+    },
+  );
+
   const article = "Synthetic reviewed source";
   const web = "android.webkit.WebView";
   const source = (c: ReturnType<typeof referenceContract>) => {

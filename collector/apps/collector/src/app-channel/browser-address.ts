@@ -97,6 +97,10 @@ export async function browserAddress(read: BrowserRead): Promise<string | undefi
   for (;;) {
     const pkg = await driver.foregroundPackage();
     let nativeDialog = false;
+    if (pkg !== rule.package) {
+      focused = false;
+      last = undefined;
+    }
     if (pkg === "android" && !confirmed) {
       if (!rule.chooserOption) return undefined;
       if (!(await on(pkg))) return undefined;
@@ -118,12 +122,18 @@ export async function browserAddress(read: BrowserRead): Promise<string | undefi
           // abbreviated display, a transition, or a URL suggestion below the field.
           if (value === last && /^https?:\/\/\S+$/iu.test(value) && URL.canParse(value)) {
             const destination = new URL(value);
-            if (destination.username || destination.password) return undefined;
+            if (destination.username || destination.password || !(await on(pkg))) return undefined;
             return value;
           }
           last = value;
         }
-      } else if (pkg === "com.android.browser" && driver.hierarchy) {
+      } else {
+        // A disappearing field (e.g. a network dialog) breaks the pair of reads.
+        // Refocus after it comes back; the unfocused label can still be the last URL.
+        focused = false;
+        last = undefined;
+      }
+      if (!field && pkg === "com.android.browser" && driver.hierarchy) {
         const title = await read.find({ id: connectionTitle.id });
         if (title) {
           nativeDialog = true;

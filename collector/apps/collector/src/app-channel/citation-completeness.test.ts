@@ -20,9 +20,53 @@ describe("App citation completeness", () => {
         ],
       ),
     ).toEqual(cited);
-    expect(() =>
-      prepareAppCitations([...cited.slice(0, 6), citation(null), ...cited.slice(7)]),
-    ).toThrow("citation_incomplete");
+    expect(prepareAppCitations([...cited.slice(0, 6), citation(null), ...cited.slice(7)])).toEqual([
+      ...cited.slice(0, 6),
+      ...cited.slice(7),
+    ]);
+  });
+
+  it.each([
+    [4, 3, false],
+    [5, 4, true],
+    [9, 7, false],
+    [9, 8, true],
+    [10, 8, true],
+    [11, 9, true],
+    [19, 15, false],
+    [20, 16, true],
+    [99, 79, false],
+  ] as const)(
+    "counts storable links without rounding: %i rows, %i valid",
+    (total, valid, accepted) => {
+      const rows = Array.from({ length: total }, (_, i) =>
+        citation(i < valid ? `https://source.example/${i}` : i === valid ? null : "file:///bad"),
+      );
+      if (accepted) expect(prepareAppCitations(rows)).toHaveLength(valid);
+      else expect(() => prepareAppCitations(rows)).toThrow("citation_incomplete");
+    },
+  );
+
+  it("counts fallback copies, not invalid addresses or search-only rows, across lists", () => {
+    const rows = Array.from({ length: 8 }, () => ({ ...citation("https://a.example"), list: "a" }));
+    const copied = "https://b.example";
+    const other = { ...citation(null), list: "b", link: { copied, restored: false } };
+    const sources = [
+      ...rows,
+      other,
+      { ...citation("http://localhost"), list: "b" },
+      { ...citation(null), list: "hits" },
+    ];
+    const lists = [
+      { label: "a", count: 8, status: "read" },
+      { label: "b", count: 2, status: "read" },
+      { label: "hits", count: 1, status: "read", searchResultsOnly: true },
+    ] as const;
+    expect(prepareAppCitations(sources, [...lists])).toEqual([
+      ...rows,
+      { ...citation(copied), list: "b" },
+    ]);
+    expect(sources).toHaveLength(11);
   });
 
   it("requires every declared citation list and allows a confirmed empty list", () => {

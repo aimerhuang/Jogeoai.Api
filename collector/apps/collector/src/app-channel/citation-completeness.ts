@@ -3,6 +3,8 @@ import { APP_RESULT_LIMITS, estimatedJsonBytes, type AppResultSubmission } from 
 import type { AppRecord } from "./evidence.ts";
 import { AppChannelError } from "./failure.ts";
 
+const MIN_CITATION_URL_PERCENT = 80;
+
 // Checks public HTTP(S) addresses for storage by AppResultRules.NormalizeCitationUrl.
 // Its citation column holds 750 characters after URL escaping. Never fetch the destination.
 export function isStorableCitationUrl(value: string | null): value is string {
@@ -83,13 +85,17 @@ export function prepareAppCitations(
     incomplete("citation_list_partial");
   if (required.length > APP_RESULT_LIMITS.citations) incomplete("citation_limit");
   const citations: AppResultSubmission["citations"] = [];
+  let firstIssue: string | undefined;
   for (const source of required) {
     const title = source.title?.trim().slice(0, APP_RESULT_LIMITS.titleChars) || null;
     const site = source.site?.trim().slice(0, APP_RESULT_LIMITS.siteChars) || null;
     const copied = source.link && "copied" in source.link ? source.link.copied : undefined;
     const url = storableCitationUrl(source.url, copied);
-    if (!url)
-      incomplete(source.url?.trim() || copied ? "citation_url_unusable" : "citation_url_missing");
+    if (!url) {
+      firstIssue ??=
+        source.url?.trim() || copied ? "citation_url_unusable" : "citation_url_missing";
+      continue;
+    }
     citations.push({
       title,
       site,
@@ -97,6 +103,10 @@ export function prepareAppCitations(
       list: source.list ?? null,
     });
   }
+  // Count all cited rows, including duplicates. Leave local evidence intact and do not
+  // round up a near miss or send an unusable address.
+  if (firstIssue && citations.length * 100 < required.length * MIN_CITATION_URL_PERCENT)
+    incomplete(firstIssue);
   if (estimatedJsonBytes(citations) > APP_RESULT_LIMITS.citationsEstimatedBytes)
     incomplete("citation_limit");
   return citations;

@@ -8,6 +8,12 @@ This repository runs a control plane and regional collectors for monitoring ques
 | Real Web    | An operator uses a dedicated browser profile and a reviewed page contract. The task guard admits eight platforms. Gemini supports login and readiness probes only. Claude has no native Web adapter. The optional account pool manages several authorized profiles per platform. |
 | Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                |
 
+All App platforms [check citation links per answer](docs/runbooks/app-channel-local.md#links-read-by-opening-sources).
+At least 80% of cited rows must have storable URLs. The collector retains all local rows,
+submits only usable links and flags a reduced submission as partial. Missing lists still fail.
+DeepSeek resumes the same source list after reading a browser address. Yuanbao closes a
+leftover source reader or list before starting the next conversation.
+
 The [Wenxin App reader](docs/runbooks/app-channel-local.md#wenxin-visual-reader) (`ernie`)
 copies plain-text answers and keeps ordered search titles, including repeated titles.
 An optional second pass reads article addresses from the in-app browser. Missing addresses
