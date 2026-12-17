@@ -115,7 +115,7 @@ Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dis
 - **补哪些组合**：
   - 本周期没有任务的组合，以及任务的检测已记为未采集（`cancelled`，积分已释放）的组合。
   - 仍在排队的组合不动，包括普通失败后等待重新领取的（检测仍为 `pending`）。所以同一组合不会有两条检测同时排队，也不会重复扣费。
-  - 平台暂停（`collector_app_platform_states.paused_at` 非空）时不排队，响应里给出 `APP_PLATFORM_PAUSED`。
+  - 平台暂停（`collector_app_platform_states.paused_at` 非空）时不排队，响应里给出 `APP_PLATFORM_PAUSED`。（这一条与上一条「仍在排队的组合不动」已被 2026-12-17 的口径取代：开着的任务原地重新下发，暂停平台照常排队，见下一条记录。）
   - 周期还没开始的平台不补。
 - **何时不插入**（不绕开即时时隙原有的条件）：
   - 租户未开放；
@@ -135,6 +135,20 @@ Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dis
   - 不套用每轮 1000 次检测上限，沿用 200 个提问上限。
 
   复核口径见 [品牌监控配置 §10](brand-monitoring-config.md#10-复核与一键补采)。
+
+**2026-12-17，补采不受采集端状态影响：开着的任务原地重新下发（Trellis `12-17-backfill-today-regardless-collector`，无迁移，只发布 API；隔离库定向测试通过，本机 5260 未重建，真实设备未验证，未发布）**。
+
+- **入口**：品牌侧 `collection-runs`、管理员按模型「补采今日」、后台「全局补采」（`POST /api/v1/admin/monitoring/backfill-today`）共用 `AppMonitoringPlan.InsertBackfillSlotAsync`。周期口径不变（平台当前频率的周期，已采到或周期没开始的不补）。
+- **开着的任务原地重新下发**（`RequeueOpenTasksAsync`，与补采同一事务，站点 → App 计划之后锁任务行 `FOR UPDATE OF task SKIP LOCKED`，锁内复核仍在 `AppDispatchSql.LeasableStatus`、`deadline_at > now`、检测仍为 pending / running）：
+  - 只改 `next_attempt_at = UTC_TIMESTAMP(6)`、`last_block_reason = NULL`（含重试预算的 `contract_retry_paused`）、`failure_count = 0`、`updated_at`；
+  - 不动 `status`、`lease_*`、`deadline_at`、`attempt_count`、`last_error_code`、检测与积分。租约已过期的任务本来就可领，下一次领取照常把过期租约记为那次尝试的失败；
+  - 同设备 5 分钟重领、设备 100 秒冷却、绑定冷却、平台暂停与 `required_answer_mode` 是设备 / 绑定 / 平台上的门槛，不重置。
+- **跳过**：设备持有有效租约的任务（`lease_until > now`），以及此刻被领取或截止处理锁住的任务，不改，计入结果的 `leasedCount`「正在采集中」，下次补采再看。
+- **新排**：检测已作废（含验证码 / 模拟器被拒 / 限流提前关闭）或没有任务的组合，照旧排入带 `backfill` 标记的补采时隙，Worker 展开路径不变。
+- **平台暂停**：不再以 `APP_PLATFORM_PAUSED` 跳过，暂停平台的组合照常排队 / 重新下发，结果列入 `pausedPlatforms`；领取路径仍按平台暂停挡住，恢复后才会被领取，周期结束仍未恢复的按未采集（`APP_NOT_COLLECTED_PLATFORM`）作废、不扣费。Worker 展开补采时隙本来就不按暂停过滤（隔离库已确认），所以 Worker 不需要发布。
+- **积分**：重新下发不新增也不释放预留（常规时隙的 held 计费项原样保留，即时 / 补采任务仍在第一次领取时预留）。有新组合要排入且余额不足时整个 App 部分不补，开着的任务也不重置；只重新下发时不检查余额。
+- **对任务与未采集原因的影响**：`failure_count` 清零后，到截止仍没采到时，未采集原因不再因失败次数判为 `APP_NOT_COLLECTED_FAILED`，改按保留的 `last_error_code` 与之后新写的 `last_block_reason` 判断（`AppNotCollectedRules.Resolve`）：重置后没有新的失败、也没有失败码时会落为 `APP_NOT_COLLECTED_CAPACITY`。重试预算按设备尝试行累计，重新下发后再遇一次发题前 `contract_changed` 会立即再次暂停（预算本意，不改）。被反复失败的任务会在每次补采后再被领取，由管理员人工触发，不自动循环。
+- **回滚**：回退 API。已重置的任务只是提前可领取，不需要数据回滚。
 
 **2026-12-15，同一设备 5 分钟后可以重新领取同一任务（无迁移，无 Trellis 任务；未发布）**。
 

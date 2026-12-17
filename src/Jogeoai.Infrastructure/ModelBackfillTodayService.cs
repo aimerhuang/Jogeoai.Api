@@ -13,9 +13,10 @@ namespace Jogeoai.Infrastructure;
 /// <list type="number">
 /// <item>团队冻结 → 两个渠道都记 TENANT_FROZEN；团队套餐不含该模型 → PLAN_MODEL_NOT_INCLUDED；都不补。</item>
 /// <item>API 渠道：<see cref="IPromptMonitoringService.ModelBackfillAsync"/>（品牌侧一键补采的同一核心，只补该模型的缺失组合，整轮积分不够不建运行）。</item>
-/// <item>App 渠道（在 API 之后，已被 API 预留的积分不再可用）：只含该模型 App 目标的补采时隙，余额必须覆盖这批组合的预计积分。</item>
+/// <item>App 渠道（在 API 之后，已被 API 预留的积分不再可用）：只含该模型 App 目标的补采，余额必须覆盖新排队组合的预计积分；
+/// 本周期还开着的任务原地重新下发，设备正在采的跳过，暂停的平台照常下发（task 12-17-backfill-today-regardless-collector）。</item>
 /// </list>
-/// 幂等：品牌 × 模型 × 品牌本地日期（主计划时区）一个固定键。不写品牌名单进审计，日志不记提问正文。
+/// 幂等（2026-12-17 起不限次数）：品牌 × 模型 × 本次调用幂等键的摘要；不带键时每次调用生成一个新键。不写品牌名单进审计，日志不记提问正文。
 /// </summary>
 /// <param name="database">业务数据库。</param>
 /// <param name="monitoring">每日监控服务（API 渠道补采）。</param>
@@ -25,19 +26,25 @@ namespace Jogeoai.Infrastructure;
 public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMonitoringService monitoring, AdminAuditWriter audit,
     IOptions<AppChannelOptions>? appChannel = null, ILogger<ModelBackfillTodayService>? logger = null) : IModelBackfillTodayService
 {
+    private const string Label = "补采今日";
+
     /// <inheritdoc />
-    public Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, CancellationToken cancellationToken = default)
-        => BackfillTodayAsync(engine, actor, reason, null, null, cancellationToken);
+    public Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, string? idempotencyKey,
+        CancellationToken cancellationToken = default)
+        => BackfillTodayAsync(engine, actor, reason, idempotencyKey, null, null, cancellationToken);
 
     /// <summary>
     /// The backfill limited to <paramref name="onlyTenants"/> (tests share an isolated database with other classes; null = every tenant)
     /// and with the App part's clock (null = now; App slot keys are seconds).
     /// </summary>
-    internal async Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason,
+    internal async Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, string? idempotencyKey,
         IReadOnlyCollection<Guid>? onlyTenants, DateTimeOffset? appNowUtc, CancellationToken ct)
     {
         ArgumentNullException.ThrowIfNull(actor);
         var auditReason = AdminAuditReason.NormalizeOptional(reason);
+        // Optional: a key the caller gives is validated; without one this call gets its own (no daily limit since 12-17).
+        if (idempotencyKey is not null) CollectionCoverageRules.RequireIdempotencyKey(idempotencyKey);
+        var callDigest = ModelBackfillTodayRules.CallDigest(idempotencyKey ?? Guid.NewGuid().ToString("N"));
         var entry = ModelCatalog.TryGet(engine)
             ?? throw new CollectorStoreException(ModelVisibilityRules.ModelNotFoundCode, "模型不存在。", 404);
         IReadOnlyList<Brand> brands;
@@ -60,7 +67,7 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
                 ModelBackfillTodayItem item;
                 try
                 {
-                    item = await BrandAsync(brand, entry.Engine, plans, appNowUtc, ct);
+                    item = await BrandAsync(brand, entry.Engine, callDigest, plans, appNowUtc, ct);
                 }
                 // An unexpected failure (deadlock, lock wait timeout, connection loss) stops this brand only (each channel also catches
                 // its own): the brands already processed keep their result and the call still returns, so the runs / slots created so
@@ -68,12 +75,12 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
                 catch (Exception exception) when (exception is not OperationCanceledException || !ct.IsCancellationRequested)
                 {
                     logger?.LogWarning(exception, "补采今日 模型 {Engine} 租户 {TenantId} 品牌 {SiteId} 处理失败", entry.Engine, brand.TenantId, brand.SiteId);
-                    item = Item(brand, Failed(), Failed());
+                    item = Item(brand, AdminBackfillChannels.Failed(), AdminBackfillChannels.Failed());
                 }
                 items.Add(item);
-                logger?.LogInformation("补采今日 模型 {Engine} 租户 {TenantId} 品牌 {SiteId} API {ApiStatus} {ApiReason} 组合 {ApiPairs} 重放 {ApiReplayed} App {AppStatus} {AppReason} 组合 {AppPairs} 重放 {AppReplayed}",
-                    entry.Engine, brand.TenantId, brand.SiteId, item.Api.Status, item.Api.ReasonCode, item.Api.PairCount, item.Api.Replayed,
-                    item.App.Status, item.App.ReasonCode, item.App.PairCount, item.App.Replayed);
+                logger?.LogInformation("补采今日 模型 {Engine} 租户 {TenantId} 品牌 {SiteId} API {ApiStatus} {ApiReason} 组合 {ApiPairs} 采集中 {ApiLeased} 重放 {ApiReplayed} App {AppStatus} {AppReason} 组合 {AppPairs} 重新下发 {AppRequeued} 采集中 {AppLeased} 重放 {AppReplayed}",
+                    entry.Engine, brand.TenantId, brand.SiteId, item.Api.Status, item.Api.ReasonCode, item.Api.PairCount, item.Api.LeasedCount, item.Api.Replayed,
+                    item.App.Status, item.App.ReasonCode, item.App.PairCount, item.App.RequeuedCount, item.App.LeasedCount, item.App.Replayed);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -89,30 +96,23 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
         return view;
     }
 
-    private const string FailedCode = "BACKFILL_FAILED";
-
-    private static ModelBackfillChannelResult Failed()
-        => Skipped(FailedCode, "处理该品牌时发生内部错误，未能确认补采结果，请稍后重试（重试不会重复补采）。");
-
     private static ModelBackfillTodayView Summarize(string engine, List<ModelBackfillTodayItem> items)
     {
-        var results = items.SelectMany(item => new[] { item.Api, item.App }).Where(result => result.Status != ModelBackfillChannelStatus.NotApplicable).ToArray();
-        var apiStarted = items.Count(item => item.Api.Status == ModelBackfillChannelStatus.Started && !item.Api.Replayed);
-        var appQueued = items.Count(item => item.App.Status == ModelBackfillChannelStatus.Queued && !item.App.Replayed);
-        var replayed = results.Count(result => result.Replayed);
-        var credit = results.Count(result => !result.Replayed && result.ReasonCode == CreditInsufficientCode);
-        var skipped = results.Count(result => !result.Replayed && result.ReasonCode != CreditInsufficientCode
-            && result.Status is ModelBackfillChannelStatus.Skipped or ModelBackfillChannelStatus.NothingToBackfill);
-        return new ModelBackfillTodayView(engine, items.Count, apiStarted, appQueued, credit, skipped, replayed, items.ToArray());
+        var totals = AdminBackfillChannels.Count(items);
+        return new ModelBackfillTodayView(engine, items.Count, totals.ApiStarted, totals.AppQueued, totals.CreditInsufficient, totals.Skipped,
+            totals.Replayed, items.ToArray())
+        {
+            AppRequeued = totals.AppRequeued, Leased = totals.Leased,
+        };
     }
 
-    // Audit only when something was actually started or queued (a call that only replayed or skipped changes nothing).
+    // Audit only when something was actually started, queued or requeued (a call that only replayed or skipped changes nothing).
     // The backfills were committed brand by brand before this point, so the audit cannot share their transaction (documented
     // exception to admin-audit-log §3.1). A failed audit write is logged as an error and the result is still returned: a 500
     // would hide backfills that did happen, and a retry only replays them.
     private async Task AuditAsync(ModelBackfillTodayView view, string engine, AdminActor actor, string? auditReason, CancellationToken ct)
     {
-        if (view.ApiStarted + view.AppQueued == 0) return;
+        if (view.ApiStarted + view.AppQueued + view.AppRequeued == 0) return;
         try
         {
             await using var connection = database.CreateConnection();
@@ -120,20 +120,20 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
             await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
             await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.ModelBackfillToday,
                 AdminAuditTargetTypes.FeatureFlag, engine, null, auditReason, null,
-                new ModelBackfillTodayAuditSummary(view.BrandCount, view.ApiStarted, view.AppQueued, view.CreditInsufficient, view.Skipped)), ct);
+                new ModelBackfillTodayAuditSummary(view.BrandCount, view.ApiStarted, view.AppQueued, view.AppRequeued, view.CreditInsufficient,
+                    view.Skipped)), ct);
             await transaction.CommitAsync(ct);
         }
         catch (Exception exception) when (exception is not OperationCanceledException || !ct.IsCancellationRequested)
         {
-            logger?.LogError(exception, "补采今日 模型 {Engine} 审计写入失败 API 发起 {ApiStarted} App 排队 {AppQueued}", engine, view.ApiStarted, view.AppQueued);
+            logger?.LogError(exception, "补采今日 模型 {Engine} 审计写入失败 API 发起 {ApiStarted} App 排队 {AppQueued} 重新下发 {AppRequeued}", engine,
+                view.ApiStarted, view.AppQueued, view.AppRequeued);
         }
     }
 
-    private const string CreditInsufficientCode = "CREDIT_INSUFFICIENT";
+    private sealed record Brand(Guid TenantId, string TenantName, bool Frozen, Guid SiteId, string SiteName, bool HasApi, bool HasApp);
 
-    private sealed record Brand(Guid TenantId, string TenantName, bool Frozen, Guid SiteId, string SiteName, string BrandZone, bool HasApi, bool HasApp);
-
-    private async Task<ModelBackfillTodayItem> BrandAsync(Brand brand, string engine, Dictionary<Guid, bool> planExcluded,
+    private async Task<ModelBackfillTodayItem> BrandAsync(Brand brand, string engine, string callDigest, Dictionary<Guid, bool> planExcluded,
         DateTimeOffset? appNowUtc, CancellationToken ct)
     {
         var appOpen = appChannel?.Value.IsOpen(brand.TenantId) == true;
@@ -145,7 +145,6 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
         if (brand.Frozen)
             return Item(brand, apiFixed ?? Skipped(TenantFreeze.Code, "团队已冻结，未补采。"), appFixed ?? Skipped(TenantFreeze.Code, "团队已冻结，未补采。"));
 
-        string runKey;
         await using (var connection = database.CreateConnection())
         {
             await connection.OpenAsync(ct);
@@ -157,70 +156,20 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
                 var message = $"团队套餐不含该模型（{PlanModelRules.NotIncludedReason}），未补采。";
                 return Item(brand, apiFixed ?? Skipped(PlanModelRules.NotIncludedCode, message), appFixed ?? Skipped(PlanModelRules.NotIncludedCode, message));
             }
-            // The brand-local date on the main plan's zone (the brand's own zone without a main plan), as the API backfill counts today.
-            var zone = await AutomaticMonitoringSelection.MainPlanTimeZoneAsync(connection, null, brand.TenantId, brand.SiteId, ct) ?? brand.BrandZone;
-            runKey = ModelBackfillTodayRules.RunKey(brand.SiteId, engine, ManagementStore.BrandLocalDate(zone, DateTimeOffset.UtcNow));
         }
-
-        var api = apiFixed ?? await ApiAsync(brand, engine, runKey, ct);
-        var app = appFixed ?? await AppAsync(brand, engine, ModelBackfillTodayRules.KeyDigest(runKey), appNowUtc, ct);
+        var runKey = ModelBackfillTodayRules.RunKey(brand.SiteId, engine, callDigest);
+        var api = apiFixed ?? await AdminBackfillChannels.ApiAsync(monitoring, brand.TenantId, brand.SiteId, engine, runKey, logger, Label, ct);
+        var app = appFixed ?? await AdminBackfillChannels.AppAsync(database, brand.TenantId, brand.SiteId, engine, ModelBackfillTodayRules.KeyDigest(runKey),
+            appNowUtc, logger, Label, ct);
         return Item(brand, api, app);
-    }
-
-    private async Task<ModelBackfillChannelResult> ApiAsync(Brand brand, string engine, string runKey, CancellationToken ct)
-    {
-        try
-        {
-            return await monitoring.ModelBackfillAsync(brand.TenantId, brand.SiteId, engine, runKey, ct)
-                ?? NotApplicable(null, "品牌没有可监控的 API 目标。");
-        }
-        // Archived between the listing and now (404) or any other business refusal: this brand only.
-        catch (CollectorStoreException exception) { return Skipped(exception.Code, exception.Message); }
-        catch (Exception exception) when (exception is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            logger?.LogWarning(exception, "补采今日 模型 {Engine} 租户 {TenantId} 品牌 {SiteId} 渠道 {Channel} 处理失败", engine, brand.TenantId, brand.SiteId, "api");
-            return Failed();
-        }
-    }
-
-    private async Task<ModelBackfillChannelResult> AppAsync(Brand brand, string engine, string keyDigest, DateTimeOffset? appNowUtc, CancellationToken ct)
-    {
-        CollectionBackfillAppResult? result;
-        try
-        {
-            result = await AppMonitoringPlan.InsertBackfillSlotAsync(database, brand.TenantId, brand.SiteId, true, keyDigest, ct, appNowUtc,
-                onlyEngine: engine, requireFullCredits: true);
-        }
-        catch (CollectorStoreException exception) { return Skipped(exception.Code, exception.Message); }
-        catch (Exception exception) when (exception is not OperationCanceledException || !ct.IsCancellationRequested)
-        {
-            logger?.LogWarning(exception, "补采今日 模型 {Engine} 租户 {TenantId} 品牌 {SiteId} 渠道 {Channel} 处理失败", engine, brand.TenantId, brand.SiteId, "app");
-            return Failed();
-        }
-        if (result is null) return NotApplicable(null, "品牌没有该模型可采集的 App 目标。");
-        switch (result.Status)
-        {
-            case CollectionBackfillAppStatus.Queued:
-                return new(ModelBackfillChannelStatus.Queued, null,
-                    result.Replayed ? $"今天已为该品牌排入这个模型的 App 补采：{result.PairCount} 个组合，不重复补采。" : result.Message,
-                    result.PairCount, result.EstimatedCredits, result.Replayed);
-            case CollectionBackfillAppStatus.NothingToBackfill:
-                // The model's platform was dropped (paused or without an entry): that is the reason, not "nothing missing".
-                if (result.SkippedPlatforms.FirstOrDefault(skip => skip.Engine == engine) is { } platform)
-                    return Skipped(platform.ReasonCode, platform.ReasonCode == CollectionCoverageCodes.AppPlatformPaused
-                        ? "该模型的 App 平台已暂停，未补采。" : "该模型的 App 平台当前没有可用入口，未补采。");
-                return new(ModelBackfillChannelStatus.NothingToBackfill, result.ReasonCode, result.Message, 0, 0m, false);
-            default:
-                return new(ModelBackfillChannelStatus.Skipped, result.ReasonCode, result.Message, result.PairCount, result.EstimatedCredits, result.Replayed);
-        }
     }
 
     private static ModelBackfillTodayItem Item(Brand brand, ModelBackfillChannelResult api, ModelBackfillChannelResult app)
         => new(brand.TenantId, brand.TenantName, brand.SiteId, brand.SiteName, api, app);
 
-    private static ModelBackfillChannelResult Skipped(string code, string message) => new(ModelBackfillChannelStatus.Skipped, code, message, 0, 0m, false);
+    private static ModelBackfillChannelResult Skipped(string code, string message) => AdminBackfillChannels.Skipped(code, message);
 
-    private static ModelBackfillChannelResult NotApplicable(string? code, string message) => new(ModelBackfillChannelStatus.NotApplicable, code, message, 0, 0m, false);
+    private static ModelBackfillChannelResult NotApplicable(string? code, string message) => AdminBackfillChannels.NotApplicable(code, message);
 
     // Active brands of active or frozen tenants with an enabled target of the engine on any channel (the list's affectedBrands, minus
     // the internal system tenants, which have no brand monitoring of their own), with which channels carry that target.
@@ -231,17 +180,16 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
         var system = SystemTenants.All;
         var only = onlyTenants?.ToArray();
         await using var command = new MySqlCommand($"""
-            SELECT BIN_TO_UUID(s.tenant_id), tn.name, tn.status, BIN_TO_UUID(s.id), s.display_name, COALESCE(b.time_zone, ''),
+            SELECT BIN_TO_UUID(s.tenant_id), tn.name, tn.status, BIN_TO_UUID(s.id), s.display_name,
                    MAX(t.provider IN ({string.Join(", ", providers.Select((_, i) => $"@p{i}"))})), MAX(t.provider = @app)
             FROM site_targets t
             JOIN sites s ON s.id = t.site_id AND s.tenant_id = t.tenant_id
             JOIN tenants tn ON tn.id = s.tenant_id
-            LEFT JOIN site_brand_settings b ON b.site_id = s.id AND b.tenant_id = s.tenant_id
             WHERE t.enabled = TRUE AND s.status = 'active' AND LOWER(TRIM(t.engine)) = @engine
               AND tn.status IN (@active, @frozen) AND tn.deleted_at IS NULL
               AND s.tenant_id NOT IN ({string.Join(", ", system.Select((_, i) => $"UUID_TO_BIN(@s{i})"))})
               {(only is null ? "" : only.Length == 0 ? "AND FALSE" : $"AND s.tenant_id IN ({string.Join(", ", only.Select((_, i) => $"UUID_TO_BIN(@o{i})"))})")}
-            GROUP BY s.tenant_id, tn.name, tn.status, s.id, s.display_name, b.time_zone
+            GROUP BY s.tenant_id, tn.name, tn.status, s.id, s.display_name
             ORDER BY tn.name, s.display_name, s.tenant_id, s.id;
             """, connection);
         command.Parameters.AddWithValue("@engine", engine);
@@ -256,9 +204,9 @@ public sealed class ModelBackfillTodayService(MySqlDatabase database, IPromptMon
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             brands.Add(new(Guid.Parse(reader.GetString(0)), reader.GetString(1), TenantStatuses.IsFrozen(reader.GetString(2)),
-                Guid.Parse(reader.GetString(3)), reader.GetString(4), reader.GetString(5),
-                Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture) == 1,
-                Convert.ToInt32(reader.GetValue(7), CultureInfo.InvariantCulture) == 1 && AppChannelDefinition.SupportsEngine(engine)));
+                Guid.Parse(reader.GetString(3)), reader.GetString(4),
+                Convert.ToInt32(reader.GetValue(5), CultureInfo.InvariantCulture) == 1,
+                Convert.ToInt32(reader.GetValue(6), CultureInfo.InvariantCulture) == 1 && AppChannelDefinition.SupportsEngine(engine)));
         return brands;
     }
 }

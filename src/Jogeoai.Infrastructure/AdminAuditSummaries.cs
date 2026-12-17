@@ -29,7 +29,12 @@ internal sealed record CreditGrantAfterAuditSummary(Guid LedgerEntryId, decimal 
 internal sealed record FeatureFlagAuditSummary(bool Enabled);
 
 /// <summary>collection.model_backfill_today 的 after：只含计数，不含品牌或团队名单。</summary>
-internal sealed record ModelBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int CreditInsufficient, int Skipped);
+internal sealed record ModelBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int AppRequeued, int CreditInsufficient,
+    int Skipped);
+
+/// <summary>collection.global_backfill_today 的 after：只含计数，不含品牌、团队名单或提问正文。</summary>
+internal sealed record GlobalBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int AppRequeued, int Leased,
+    int CreditInsufficient, int Skipped);
 
 // User management (Trellis 12-10-admin-user-management, design §8). Never put an email, email hash, password (hash), any token or
 // token hash, a reset link or a password-reset row id in these summaries. A session id is not a credential and may be recorded.

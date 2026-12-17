@@ -94,6 +94,11 @@ builder.Services.AddSingleton<ICollectionCoverageService>(sp => new CollectionCo
 builder.Services.AddSingleton<IModelBackfillTodayService>(sp => new ModelBackfillTodayService(sp.GetRequiredService<MySqlDatabase>(),
     sp.GetRequiredService<IPromptMonitoringService>(), sp.GetRequiredService<AdminAuditWriter>(),
     sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetService<ILogger<ModelBackfillTodayService>>()));
+// 后台任务监控的「全局补采」（POST /api/v1/admin/monitoring/backfill-today，12-17-backfill-today-regardless-collector）：同一套补采核心，
+// 不按模型过滤；App 的原地重新下发在 API 事务内完成，补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
+builder.Services.AddSingleton<IGlobalBackfillTodayService>(sp => new GlobalBackfillTodayService(sp.GetRequiredService<MySqlDatabase>(),
+    sp.GetRequiredService<IPromptMonitoringService>(), sp.GetRequiredService<AdminAuditWriter>(),
+    sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetService<ILogger<GlobalBackfillTodayService>>()));
 builder.Services.AddSingleton<IAnalysisStore, AnalysisStore>();
 builder.Services.AddSingleton<IAnalyticsQueryStore, AnalyticsQueryStore>();
 // 口碑补录任务与情感事实（迁移 038）；缺表时口碑接口返回 503 REPUTATION_SCHEMA_NOT_MIGRATED，其余接口不受影响。

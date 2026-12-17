@@ -361,22 +361,29 @@ internal static class AppMonitoringPlan
     /// pending instant slot of the App plan whose snapshot keeps only the pairs to queue again and carries
     /// <c>"backfill": {"keyHash": …, "requeueCancelled": true}</c>. The Worker expands it like any instant slot, except that a pair
     /// whose check of this cycle is cancelled (written off, credit released) is no longer covered
-    /// (<see cref="AppCollectionStore.CoveredPairsAsync"/> with requeueCancelled). Pairs still queued, including an ordinary failure
-    /// waiting to be leased again, stay covered and are never queued twice.
-    /// <para>One READ COMMITTED transaction, the reconcile lock order: site <c>FOR UPDATE</c> → App plan row <c>FOR UPDATE</c>. In order:
+    /// (<see cref="AppCollectionStore.CoveredPairsAsync"/> with requeueCancelled). Pairs still queued are never queued twice.
+    /// <para>Whatever the collectors did (task 12-17-backfill-today-regardless-collector, design §2.2): a pair of the cycle whose check
+    /// is still open and whose task is queued, waiting for a retry (backoff, retry budget) or behind an expired lease is requeued in
+    /// place in the same transaction (<see cref="RequeueOpenTasksAsync"/>; RequeuedCount); a pair a device holds under a live lease is
+    /// left alone (LeasedCount); a pair with a succeeded check is collected. Paused platforms are queued and requeued too and only
+    /// reported (PausedPlatforms). Only requeued, nothing new → no slot is inserted (status queued, SlotId null).</para>
+    /// <para>One READ COMMITTED transaction, the reconcile lock order: site <c>FOR UPDATE</c> → App plan row <c>FOR UPDATE</c> → the tasks
+    /// requeued (<c>FOR UPDATE SKIP LOCKED</c>). In order:
     /// a slot of this plan with the same key hash → returned as it is (replay); no visible enabled App target → null (channel not
     /// applicable); no App plan → MONITORING_NOT_STARTED; plan paused → MONITORING_PAUSED; latest slot APP_CHANNEL_NOT_OPEN → same
     /// code; regular slot due (the App plan's or the App evening plan's), a pending slot of either plan or a slot with this second's
     /// key → SCHEDULED_SLOT_PENDING; then planning (pairs not
-    /// covered or cancelled, platforms with an entry, platforms whose current cycle has started), paused platforms dropped
-    /// (APP_PLATFORM_PAUSED), nothing left → NOTHING_TO_BACKFILL; balance below one check → CREDIT_INSUFFICIENT.</para>
+    /// covered or cancelled, platforms with an entry, platforms whose current cycle has started) and the open tasks of the covered
+    /// pairs; nothing to queue or requeue → NOTHING_TO_BACKFILL; new pairs and a balance below one check → CREDIT_INSUFFICIENT (the open
+    /// tasks are then not requeued either).</para>
     /// Tenant freeze: an App slot skipped as TENANT_FROZEN does not hold a backfill back (only the automatic instant slot stops,
     /// <see cref="FrozenSkipSql"/>). The tenant status is not read here: a backfill slot queued for a tenant that is frozen before
     /// the Worker expands it is skipped there as TENANT_FROZEN, and a replay of its key then returns that skipped slot.
     /// No run, task or reservation is written here. Returns null for a tenant the channel is not open for or before 049.
     /// <para>The admin「补采今日」(task 12-15-model-reenable-admin-backfill) passes <paramref name="onlyEngine"/> (only that platform's
     /// App target is kept, so no target of it → null) and <paramref name="requireFullCredits"/> (the balance must cover the estimated
-    /// credits of the kept pairs, not just one check). The defaults keep the brand-side backfill unchanged.</para>
+    /// credits of the new pairs, not just one check); the admin global backfill passes <paramref name="requireFullCredits"/> only.
+    /// The defaults keep the brand-side backfill's rules.</para>
     /// </summary>
     internal static async Task<CollectionBackfillAppResult?> InsertBackfillSlotAsync(MySqlDatabase database, Guid tenant, Guid site, bool open,
         string keyDigest, CancellationToken ct, DateTimeOffset? nowUtc = null, string? onlyEngine = null, bool requireFullCredits = false)
@@ -456,76 +463,180 @@ internal static class AppMonitoringPlan
         var coverBound = AppCollectionStore.CoverBoundFunc(times, key, zone, cadences);
         var nominal = AppCycleRules.NominalUtc(key, zone);
         var planned = await AppCollectionStore.PlanPairsAsync(connection, tx, tenant, site, selection, nominal, ct, coverBound, requeueCancelled: true);
-        if (planned.Skip is { } stopped)
-            return stopped.SkipCode is AutomaticMonitoringSelection.AlreadyCollectedCode or SelectionEmptyCode
-                ? Nothing("当前周期没有缺失的 App 组合，没有可补的组合。", [])
+        // Every pair covered no longer means nothing to do (12-17): a covered pair may still be an open task to requeue in place.
+        if (planned.Skip is { } stopped && stopped.SkipCode != AutomaticMonitoringSelection.AlreadyCollectedCode)
+            return stopped.SkipCode is SelectionEmptyCode
+                ? Nothing("当前周期没有缺失的 App 组合，没有可补的组合。", [], 0)
                 : Skipped(stopped.SkipCode!, stopped.SkipMessage ?? "未补采。");
-        var skipped = planned.Unavailable.Select(engine => new CollectionBackfillPlatformSkip(engine, PlatformUnavailableCode)).ToList();
+        var skipped = planned.Skip is null
+            ? planned.Unavailable.Select(engine => new CollectionBackfillPlatformSkip(engine, PlatformUnavailableCode)).ToList()
+            : [];
         // Pairs not due yet are never collected ahead of the schedule: a platform whose current cycle has not started (no due slot
         // yet and no task of the cycle) is left out.
-        var tasks = (await AppCollectionStore.CycleTasksAsync(connection, tx, tenant, site, nominal, ct, coverBound))
-            .Select(task => task.Platform).ToHashSet(StringComparer.Ordinal);
-        var startedEngines = targets.Where(target => tasks.Contains(target.Value.Engine)
+        var cycle = await AppCollectionStore.CycleTaskStatesAsync(connection, tx, tenant, site, nominal, ct, coverBound);
+        var cyclePlatforms = cycle.Select(task => task.Platform).ToHashSet(StringComparer.Ordinal);
+        var startedEngines = targets.Where(target => cyclePlatforms.Contains(target.Value.Engine)
                 || AppCycleCalendar.CurrentCycleStart(times, target.Frequency, target.Anchor, now, zone) is not null)
             .Select(target => target.Value.Engine).ToHashSet(StringComparer.Ordinal);
-        var pairs = planned.Pairs.Where(pair => startedEngines.Contains(planned.Targets[pair.TargetIndex].Engine)).ToArray();
-        var paused = await PausedPlatformsAsync(connection, tx, ct);
-        foreach (var engine in pairs.Select(pair => planned.Targets[pair.TargetIndex].Engine).Distinct(StringComparer.Ordinal).Where(paused.Contains))
-            skipped.Add(new(engine, CollectionCoverageCodes.AppPlatformPaused));
-        pairs = pairs.Where(pair => !paused.Contains(planned.Targets[pair.TargetIndex].Engine)).ToArray();
-        if (pairs.Length == 0)
-            return Nothing(skipped.Any(s => s.ReasonCode == CollectionCoverageCodes.AppPlatformPaused)
-                ? "缺失的 App 组合所在平台已暂停，没有可补的组合。" : "当前周期没有缺失的 App 组合，没有可补的组合。", skipped);
+        var pairs = planned.Skip is null
+            ? planned.Pairs.Where(pair => startedEngines.Contains(planned.Targets[pair.TargetIndex].Engine)).ToArray()
+            : [];
+
+        // The covered pairs of the cycle (12-17-backfill-today-regardless-collector, design §2.2), among the pairs the slot would plan:
+        // a succeeded check → collected, nothing to do; a live lease (or another state still in progress, such as a result being
+        // stored) → left alone and counted as leased; otherwise an open check whose task is queued, waiting for a retry (backoff,
+        // retry budget) or behind an expired lease → requeued in place below. Written-off pairs are not covered (requeueCancelled) and
+        // are in `pairs`.
+        var eligible = await AppCollectionStore.EligiblePairsAsync(connection, tx, tenant, site, selection, ct);
+        var queuedPairs = pairs.Select(pair => (pair.PromptId, planned.Targets[pair.TargetIndex].Engine)).ToHashSet();
+        var leased = 0;
+        var openTasks = new List<(string Platform, Guid[] Tasks)>();
+        foreach (var group in cycle.Where(task => startedEngines.Contains(task.Platform) && eligible.Contains((task.PromptId, task.Platform))
+                         && !queuedPairs.Contains((task.PromptId, task.Platform)))
+                     .GroupBy(task => (task.PromptId, task.Platform)))
+        {
+            var live = group.Where(task => task.CheckStatus is "pending" or "running").ToArray();
+            if (live.Length == 0 || group.Any(task => task.CheckStatus == "succeeded")) continue;
+            var resettable = live.Where(task => task.Leasable && !task.LeaseValid).Select(task => task.TaskId).ToArray();
+            if (live.Any(task => task.LeaseValid) || resettable.Length == 0) leased++;
+            else openTasks.Add((group.Key.Platform, resettable));
+        }
+        if (pairs.Length == 0 && openTasks.Count == 0)
+            return Nothing(NothingMessage(leased), skipped, leased);
 
         // The checks are priced by their platform's target mode as the Worker will write them (12-12-app-answer-mode-deep: a deep
-        // check is 15, AppAnswerModeControl.TaskModesAsync); without a deep target this is pairs × 10, as before.
+        // check is 15, AppAnswerModeControl.TaskModesAsync); without a deep target this is pairs × 10, as before. Only new pairs are
+        // priced: a requeued task keeps its check and its reservation (held for a regular slot, taken on lease otherwise).
         var modes = await AppAnswerModeControl.TaskModesAsync(connection, tx, tenant, site, ct);
         var estimated = EstimateCredits(pairs.Select(pair => planned.Targets[pair.TargetIndex].Engine), modes);
 
-        // Credits are reserved per check when leased; refuse only when not even one check can be paid for.
-        await using (var balance = Scoped(connection, tx, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant, site))
-        {
-            var value = await balance.ExecuteScalarAsync(ct);
-            var available = value is null or DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
-            if (available < PromptMonitoringPricing.UnitPrice)
-                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
-                    "CREDIT_INSUFFICIENT", $"余额不足，未补采：当前可用 {available:0.###} 积分，不足一次检测（{PromptMonitoringPricing.UnitPrice:0} 积分）。", false);
-            // Admin「补采今日」: the whole batch must be affordable now (credits already held by the API backfill are not available).
-            if (requireFullCredits && available < estimated)
-                return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
-                    "CREDIT_INSUFFICIENT", $"余额不足，未补采：本次需要 {estimated:0.###} 积分，当前可用 {available:0.###} 积分。", false);
-        }
+        // Credits are reserved per check when leased; refuse only when not even one check can be paid for. Only checked when new pairs
+        // are queued; a refusal leaves the open tasks as they are too (the whole App part is not backfilled).
+        if (pairs.Length > 0)
+            await using (var balance = Scoped(connection, tx, "SELECT available_credits FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant, site))
+            {
+                var value = await balance.ExecuteScalarAsync(ct);
+                var available = value is null or DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
+                if (available < PromptMonitoringPricing.UnitPrice)
+                    return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
+                        "CREDIT_INSUFFICIENT", $"余额不足，未补采：当前可用 {available:0.###} 积分，不足一次检测（{PromptMonitoringPricing.UnitPrice:0} 积分）。", false)
+                    { LeasedCount = leased };
+                // Admin「补采今日」/ global backfill: the whole batch must be affordable now (credits already held by the API backfill are not available).
+                if (requireFullCredits && available < estimated)
+                    return new(CollectionBackfillAppStatus.Skipped, null, pairs.Length, estimated, null, skipped,
+                        "CREDIT_INSUFFICIENT", $"余额不足，未补采：本次需要 {estimated:0.###} 积分，当前可用 {available:0.###} 积分。", false)
+                    { LeasedCount = leased };
+            }
 
-        var frozen = InstantCollectionPlanner.BuildRun(pairs.Select(pair => new PromptTargetPair(pair.PromptId, pair.TargetKey)).ToArray(),
-            planned.Targets, 1);
-        var snapshot = JsonSerializer.SerializeToNode(frozen, Json)!.AsObject();
-        snapshot["backfill"] = new System.Text.Json.Nodes.JsonObject { ["keyHash"] = keyDigest, ["requeueCancelled"] = true };
-        var slotId = Guid.NewGuid();
-        await using (var insert = new MySqlCommand("""
-            INSERT INTO schedule_slots
-                (id, schedule_id, local_slot_key, selection_snapshot, run_id, missed_slots, created_at, status, skip_code, skip_message)
-            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@plan), @key, @selection, NULL, 0, @now, 'pending', NULL, NULL);
-            """, connection, tx))
+        // Requeue in place: a task locked right now (being leased, or handled by the deadline pass) is skipped and counted as leased;
+        // the next backfill looks at it again.
+        var reset = await RequeueOpenTasksAsync(connection, tx, openTasks.SelectMany(pair => pair.Tasks).ToArray(), ct);
+        var requeued = openTasks.Where(pair => pair.Tasks.Any(reset.Contains)).ToArray();
+        leased += openTasks.Count - requeued.Length;
+        if (pairs.Length == 0 && requeued.Length == 0)
+            return Nothing(NothingMessage(leased), skipped, leased);
+
+        // R4: a paused platform is queued and requeued like any other; it is only reported (collected once it is resumed; a cycle that
+        // ends first writes the pair off as not collected, nothing charged).
+        var pausedSet = await PausedPlatformsAsync(connection, tx, ct);
+        var paused = pairs.Select(pair => planned.Targets[pair.TargetIndex].Engine).Concat(requeued.Select(pair => pair.Platform))
+            .Where(pausedSet.Contains).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+
+        Guid? slotId = null;
+        DateTimeOffset? deadline = null;
+        if (pairs.Length > 0)
         {
-            insert.Parameters.AddWithValue("@id", slotId.ToString());
-            insert.Parameters.AddWithValue("@plan", app.Id.ToString());
-            insert.Parameters.AddWithValue("@key", key);
-            insert.Parameters.AddWithValue("@selection", snapshot.ToJsonString(Json));
-            insert.Parameters.AddWithValue("@now", now.UtcDateTime);
-            await insert.ExecuteNonQueryAsync(ct);
+            var frozen = InstantCollectionPlanner.BuildRun(pairs.Select(pair => new PromptTargetPair(pair.PromptId, pair.TargetKey)).ToArray(),
+                planned.Targets, 1);
+            var snapshot = JsonSerializer.SerializeToNode(frozen, Json)!.AsObject();
+            snapshot["backfill"] = new System.Text.Json.Nodes.JsonObject { ["keyHash"] = keyDigest, ["requeueCancelled"] = true };
+            slotId = Guid.NewGuid();
+            await using (var insert = new MySqlCommand("""
+                INSERT INTO schedule_slots
+                    (id, schedule_id, local_slot_key, selection_snapshot, run_id, missed_slots, created_at, status, skip_code, skip_message)
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@plan), @key, @selection, NULL, 0, @now, 'pending', NULL, NULL);
+                """, connection, tx))
+            {
+                insert.Parameters.AddWithValue("@id", slotId.Value.ToString());
+                insert.Parameters.AddWithValue("@plan", app.Id.ToString());
+                insert.Parameters.AddWithValue("@key", key);
+                insert.Parameters.AddWithValue("@selection", snapshot.ToJsonString(Json));
+                insert.Parameters.AddWithValue("@now", now.UtcDateTime);
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+            // The deadline the Worker gives these tasks (CreateCycleRunAsync with the backfill marker): the end of the current cycle.
+            var deadlineOf = AppCollectionStore.DeadlineFunc(times, key, zone, cadences, backfill: true);
+            deadline = pairs.Select(pair => deadlineOf(planned.Targets[pair.TargetIndex].Engine)).Max();
         }
         await tx.CommitAsync(ct);
-        // The deadline the Worker gives these tasks (CreateCycleRunAsync with the backfill marker): the end of the current cycle.
-        var deadlineOf = AppCollectionStore.DeadlineFunc(times, key, zone, cadences, backfill: true);
-        var deadline = pairs.Select(pair => deadlineOf(planned.Targets[pair.TargetIndex].Engine)).Max();
-        var credits = estimated;
-        return new(CollectionBackfillAppStatus.Queued, slotId, pairs.Length, credits, deadline, skipped, null,
-            $"已排入 App 补采：{pairs.Length} 个组合，约 {credits:0.###} 积分（领取时逐条预留），截止 {deadline:yyyy-MM-dd HH:mm} UTC。", false);
 
+        var parts = new List<string>();
+        if (pairs.Length > 0)
+            parts.Add($"已排入 App 补采：{pairs.Length} 个组合，约 {estimated:0.###} 积分（领取时逐条预留），截止 {deadline:yyyy-MM-dd HH:mm} UTC");
+        if (requeued.Length > 0) parts.Add($"已重新下发 {requeued.Length} 个本周期还没采到的 App 任务（立即可领取，不另预留积分）");
+        if (leased > 0) parts.Add($"{leased} 个组合正在采集中");
+        if (paused.Length > 0) parts.Add($"平台 {string.Join("、", paused)} 暂停中，恢复后才会采集");
+        return new(CollectionBackfillAppStatus.Queued, slotId, pairs.Length, estimated, deadline, skipped, null, string.Join("；", parts) + "。", false)
+        {
+            RequeuedCount = requeued.Length, LeasedCount = leased, PausedPlatforms = paused,
+        };
+
+        static string NothingMessage(int leased) => leased > 0
+            ? $"当前周期没有缺失的 App 组合，{leased} 个组合正在采集中。"
+            : "当前周期没有缺失的 App 组合，没有可补的组合。";
         static CollectionBackfillAppResult Skipped(string code, string message)
             => new(CollectionBackfillAppStatus.Skipped, null, 0, 0m, null, [], code, message, false);
-        static CollectionBackfillAppResult Nothing(string message, IReadOnlyList<CollectionBackfillPlatformSkip> platforms)
-            => new(CollectionBackfillAppStatus.NothingToBackfill, null, 0, 0m, null, platforms, CollectionCoverageCodes.NothingToBackfill, message, false);
+        static CollectionBackfillAppResult Nothing(string message, IReadOnlyList<CollectionBackfillPlatformSkip> platforms, int leased)
+            => new(CollectionBackfillAppStatus.NothingToBackfill, null, 0, 0m, null, platforms, CollectionCoverageCodes.NothingToBackfill, message, false)
+            { LeasedCount = leased };
+    }
+
+    /// <summary>
+    /// Requeues open App tasks of the current cycle in place (12-17-backfill-today-regardless-collector, design §2.2), inside the
+    /// backfill transaction after the site and App plan locks. Each task is locked <c>FOR UPDATE SKIP LOCKED</c> and re-checked: still
+    /// in <see cref="AppDispatchSql.LeasableStatus"/> (queued, waiting for a retry, or behind an expired lease), its deadline not passed and
+    /// its check still pending / running. For those, the claim gates a task carries itself are cleared: <c>next_attempt_at</c> = now
+    /// (no backoff, no retry-budget stop), <c>last_block_reason</c> = NULL (incl. contract_retry_paused) and <c>failure_count</c> = 0.
+    /// Status, lease columns, deadline, attempt count, the check and every credit row stay as they are: an expired lease is already
+    /// leasable (the next lease records it as that attempt's failure), and the device-level gates (same-device five minutes, cooldown)
+    /// are device protection, not task state. No lock is waited for (SKIP LOCKED), so the lease (binding → device → platform → task →
+    /// credit account) and the deadline pass (task → credit account → check → run) cannot deadlock with it. Returns the tasks reset.
+    /// </summary>
+    private static async Task<HashSet<Guid>> RequeueOpenTasksAsync(MySqlConnection connection, MySqlTransaction tx, IReadOnlyList<Guid> tasks,
+        CancellationToken ct)
+    {
+        var reset = new HashSet<Guid>();
+        var leasable = AppDispatchSql.LeasableStatus.Replace("status", "task.status", StringComparison.Ordinal)
+            .Replace("lease_until", "task.lease_until", StringComparison.Ordinal);
+        foreach (var chunk in tasks.Chunk(500))
+        {
+            var ids = string.Join(", ", chunk.Select((_, i) => $"UUID_TO_BIN(@t{i})"));
+            var locked = new List<Guid>();
+            await using (var select = new MySqlCommand($"""
+                SELECT BIN_TO_UUID(task.id) FROM collector_tasks task
+                WHERE task.id IN ({ids}) AND task.channel = @channel AND task.deadline_at > UTC_TIMESTAMP(6) AND {leasable}
+                  AND EXISTS (SELECT 1 FROM visibility_checks chk WHERE chk.id = task.check_id AND chk.status IN ('pending', 'running'))
+                FOR UPDATE OF task SKIP LOCKED;
+                """, connection, tx))
+            {
+                select.Parameters.AddWithValue("@channel", AppChannelDefinition.CollectorChannel);
+                for (var i = 0; i < chunk.Length; i++) select.Parameters.AddWithValue($"@t{i}", chunk[i].ToString());
+                await using var reader = await select.ExecuteReaderAsync(ct);
+                while (await reader.ReadAsync(ct)) locked.Add(Guid.Parse(reader.GetString(0)));
+            }
+            if (locked.Count == 0) continue;
+            await using (var update = new MySqlCommand($"""
+                UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6), last_block_reason = NULL, failure_count = 0,
+                    updated_at = UTC_TIMESTAMP(6)
+                WHERE id IN ({string.Join(", ", locked.Select((_, i) => $"UUID_TO_BIN(@t{i})"))});
+                """, connection, tx))
+            {
+                for (var i = 0; i < locked.Count; i++) update.Parameters.AddWithValue($"@t{i}", locked[i].ToString());
+                await update.ExecuteNonQueryAsync(ct);
+            }
+            reset.UnionWith(locked);
+        }
+        return reset;
     }
 
     // A backfill slot of the plan with the same key hash, reported as it stands (its pairs, its current status). A skipped one

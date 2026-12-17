@@ -244,6 +244,7 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         { "GET", "/api/v1/admin/monitoring/runs" },
         { "GET", "/api/v1/admin/monitoring/schedule-slots" },
         { "GET", "/api/v1/admin/monitoring/overdue-schedules" },
+        { "POST", "/api/v1/admin/monitoring/backfill-today" },
     };
 
     [Theory]

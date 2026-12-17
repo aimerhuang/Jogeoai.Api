@@ -8,10 +8,11 @@
 - 证据：构建、隔离库上的定向测试、前端测试与构建、内存夹具走查，以及 2026-12-12 本机 5260 重建后在管理员会话下的一次真实后端核对，逐项见文末「验证状态」。
 - **没有验证**：未登录 401 与非管理员 403 的真实请求；轮次、时隙两个页签在真实后端上的渲染与筛选；执行计划和生产量级下的耗时；没有发布到任何环境。
 - 发布前必读：执行计划核对按用户 2026-12-12 的决定延后到发布前，见「发布与回滚」。
+- **2026-12-17 新增「全局补采」**（写操作，Trellis `12-17-backfill-today-regardless-collector`）：`POST /api/v1/admin/monitoring/backfill-today`，见下文「全局补采」。后端源码与隔离库测试完成；前端按钮在 `Jogeoai.web` 源码中实现；本机 5260 未重建，未发布。
 
 ## 接口
 
-全部仅系统管理员可用，只读，不写审计：未登录 401 `AUTHENTICATION_REQUIRED`，非系统管理员 403 `ADMIN_REQUIRED`，权限校验先于任何数据读取。
+全部仅系统管理员可用；四个 GET 只读、不写审计，「全局补采」见下文：未登录 401 `AUTHENTICATION_REQUIRED`，非系统管理员 403 `ADMIN_REQUIRED`，权限校验先于任何数据读取。
 
 | 接口 | 说明 |
 | --- | --- |
@@ -19,6 +20,7 @@
 | `GET /api/v1/admin/monitoring/runs` | 轮次列表，游标分页。返回 `{ items, nextCursor }` |
 | `GET /api/v1/admin/monitoring/schedule-slots` | 某一天（北京时间）的计划时隙与当天汇总。返回 `{ date, summary, items, nextCursor }` |
 | `GET /api/v1/admin/monitoring/overdue-schedules` | 逾期未生成时隙的计划，游标分页。返回 `{ items, nextCursor }` |
+| `POST /api/v1/admin/monitoring/backfill-today` | 全局补采（2026-12-17）：全部活动品牌当前周期还缺的组合重新下发，返回 `GlobalBackfillTodayView`；有实际下发时写一条审计 |
 
 公共约定：
 
@@ -96,6 +98,21 @@
 | 403 | `ADMIN_REQUIRED` | 不是系统管理员 |
 
 `tenantId`、`siteId` 不是合法 GUID，布尔、整数、小数或时间无法解析时，由框架返回默认的 400，不带上表的错误码。窗口查询超时（每条 15 秒）返回 500。
+
+### 全局补采（2026-12-17）
+
+用户 2026-12-17 决定：不做租户侧补采按钮，由系统管理员在后台一键检查全部品牌、全部平台，当前周期没有采到结果的组合不管采集端是什么原因都重新下发。
+
+- **接口**：`POST /api/v1/admin/monitoring/backfill-today`。仅系统管理员（未登录 401、非管理员 403，先于其他校验）；冻结豁免为 `SystemAdministrator`。请求头 `Idempotency-Key` 必填：缺失 400 `IDEMPOTENCY_KEY_REQUIRED`，不是 8–191 个字符 400 `INVALID_IDEMPOTENCY_KEY`；请求体可省略，`{ "reason"?: string }` 超过 500 字符 400 `INVALID_REASON`。
+- **范围**：活动或冻结团队下、有任一启用 API 或 App 监控目标的活动品牌，排除内部系统租户（与按模型「补采今日」相同，只是不按模型过滤）。按团队名称、品牌名称逐个、顺序、同步处理，每个品牌最多等 5 秒品牌锁。
+- **每个品牌**：团队冻结 → 两个渠道都记 `TENANT_FROZEN`；否则先 API（全部模型，补今天失败或未生成的组合，整轮积分够才建运行），再 App（全部平台：本周期开着的任务原地重新下发、已作废或没有任务的组合排入补采时隙、设备正在采的跳过、暂停平台照常下发；余额须够这批新组合的预计积分）。套餐不含、全局停用的模型与关闭的渠道由补采核心的排除判定自然剔除。余额不足、监控暂停 / 未开启、渠道未开放、定时采集进行中等按原因码跳过，不影响其他品牌；单个品牌内部错误记 `BACKFILL_FAILED`，其余继续。App 规则详见 [品牌监控配置 §10](brand-monitoring-config.md#10-复核与一键补采)。
+- **响应 `GlobalBackfillTodayView`**：`brandCount`、`apiStarted`（新建 API 运行数）、`appQueued`（新插入 App 补采时隙数，不含只重新下发的品牌）、`appRequeued`（App 重新下发的组合数）、`leased`（两个渠道「正在采集中」的组合数）、`creditInsufficient`、`skipped`、`replayed`（渠道数），以及逐品牌 `items[]`（与按模型补采同形：`api` / `app` 的 `status`、`reasonCode`、`message`、`pairCount`、`estimatedCredits`、`replayed`、`requeuedCount`、`leasedCount`、`pausedPlatforms`）。渠道不适用的不计入。
+- **幂等与次数**：不限次数，每次按当时状态重新检查。服务端只保存键的摘要（`ModelBackfillTodayRules.CallDigest`），API 运行键 `admin-global-backfill:{siteId:N}:{摘要}`，App 时隙键摘要为运行键的 SHA-256 前 32 位。同一个键重试（如超时）返回已建的运行 / 时隙，不会重复下发；只重新下发的品牌没有可重放的行，会再检查一次并重置仍开着的任务（重置本身幂等）。
+- **审计**：发起、排队或重新下发任一大于 0 时写一条 `collection.global_backfill_today`，`target_type = feature_flag`、`target_id = all`，摘要只含计数（`brandCount`、`apiStarted`、`appQueued`、`appRequeued`、`leased`、`creditInsufficient`、`skipped`），不含品牌名单与提问正文。请求中途取消时，已下发的部分仍写审计。审计写入失败记 Error 日志，接口照常返回。
+- **注意**：第二次点击（新键）通常还会看到「重新下发」——刚重置的任务还没被领取，会被再次重置，并再写一条审计。
+- **页面**：`/admin/monitoring` 的「全局补采」按钮，点后先确认，再显示汇总与按品牌两个渠道的结果（含「正在采集中」「平台暂停中」提示）。按钮已在 `Jogeoai.web` 源码中实现，未发布。
+- **发布**：无迁移，Worker 不改；先发布 API，再重新生成前端类型并发布前端。回滚：回退前端与 API，已重置的任务不需要数据回滚。
+- **验证**：构建；隔离库（001–088）`GlobalBackfillTodaySqlTests`、`AdminMonitoringApiTests`（401 / 403 / 缺键 400 / 200）等定向测试通过。未验证：本机 5260 未重建、真实页面走查、生产量级下同步请求的耗时（品牌多时耗时长，超时后用同一个键重试是安全的；必要时再改为后台作业）、未发布。
 
 ## 口径
 

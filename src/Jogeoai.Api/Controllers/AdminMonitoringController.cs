@@ -1,8 +1,9 @@
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
-/// 后台全平台任务大盘与计划时隙监控（只读，不写审计）：实时的排队、执行与分析数量，窗口内的成功率与失败原因，
-/// 轮次列表，某一天的计划时隙与当天汇总，以及逾期未生成时隙的计划。
+/// 后台全平台任务大盘与计划时隙监控：实时的排队、执行与分析数量，窗口内的成功率与失败原因，
+/// 轮次列表，某一天的计划时隙与当天汇总，以及逾期未生成时隙的计划（以上四个查询只读，不写审计）；
+/// 另有「全局补采」（POST backfill-today）对全部活动品牌补采当前周期还缺的组合，实际下发时写一条审计。
 /// 仅系统管理员可用：未登录 401 AUTHENTICATION_REQUIRED、非系统管理员 403 ADMIN_REQUIRED，权限校验在任何数据读取之前完成。
 /// 只统计未删除的租户；includeSystemTenants 默认为 false，此时排除全部系统租户（免费体检、网页采集验证题、公开榜单）。
 /// 参数非法返回 400：limit 超出 1–100 为 INVALID_LIMIT，游标无法解析为 INVALID_CURSOR，其余取值错误为 INVALID_QUERY；
@@ -11,8 +12,10 @@ namespace Jogeoai.Api.Controllers;
 /// </summary>
 /// <param name="store">任务监控存储。</param>
 /// <param name="adminStore">系统管理员校验。</param>
+/// <param name="backfill">「全局补采」服务。</param>
 [ApiController, Route("api/v1/admin/monitoring")]
-public sealed class AdminMonitoringController(IAdminMonitoringStore store, IResearchStore adminStore) : JogeoaiController
+public sealed class AdminMonitoringController(IAdminMonitoringStore store, IResearchStore adminStore, IGlobalBackfillTodayService backfill)
+    : JogeoaiController
 {
     /// <summary>
     /// 任务大盘概览：实时部分（排队中、执行中、规则解析与口碑判定的分析中、进行中的轮次与租户、最早排队时间）与窗口部分
@@ -119,5 +122,34 @@ public sealed class AdminMonitoringController(IAdminMonitoringStore store, IRese
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
         return await Query(() => store.ListOverdueSchedulesAsync(new AdminMonitoringOverdueQuery(kind, tenantId, siteId,
             includeSystemTenants, cursor, limit), cancellationToken));
+    }
+
+    /// <summary>
+    /// 全局补采：一次查遍全部活动品牌（活动或冻结团队下、有任一启用的 API 或 App 监控目标，排除内部系统租户）的全部启用平台，
+    /// 当前周期没有采到结果的组合都重新下发，不受采集端状态影响。逐品牌顺序处理、同步返回：API 渠道补今天失败或未生成的组合
+    /// （整轮积分够才建运行，按每日监控口径扣费）；App 渠道把本周期还开着的任务（排队未领取、失败等待重试、重试预算暂停、租约已过期）
+    /// 原地重新下发为立即可领取（不新建任务、不新增积分预留），为已作废或没有任务的组合排入补采（余额须覆盖这批组合的预计积分，领取时逐条预留），
+    /// 设备正在采的组合跳过并计入「正在采集中」，暂停的平台照常下发并在结果里提示。App 渠道按平台当前频率的周期判断（3天1次、1周1次的平台
+    /// 本周期已采到就不补，本周期还没开始的不补）。余额不足、团队冻结、监控暂停或未开启、渠道未开放、定时采集进行中等按原因码跳过，
+    /// 不影响其他品牌。不限次数：每次按当时状态重新检查；请求头 Idempotency-Key 必填，超时后用同一个键重试不会重复下发。
+    /// 实际发起、排队或重新下发了补采时写一条后台审计记录（collection.global_backfill_today，摘要只含计数）。
+    /// 未登录 401、非系统管理员 403，权限校验先于其他校验；缺少幂等键 400 IDEMPOTENCY_KEY_REQUIRED，长度不符 400 INVALID_IDEMPOTENCY_KEY，
+    /// 原因超过 500 字符 400 INVALID_REASON。
+    /// </summary>
+    /// <param name="idempotencyKey">幂等键（请求头 Idempotency-Key，8–191 个字符，每次点击生成一个）；服务端只保存它的摘要。</param>
+    /// <param name="request">可选的操作原因；请求体可省略。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    [HttpPost("backfill-today"), ProducesResponseType<GlobalBackfillTodayView>(200), ProducesResponseType(400), ProducesResponseType(401)]
+    [ProducesResponseType(403)]
+    [TenantFreezeExempt(TenantFreezeExemption.SystemAdministrator)]
+    public async Task<ActionResult<GlobalBackfillTodayView>> BackfillToday([FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
+        [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] GlobalBackfillTodayRequest? request, CancellationToken cancellationToken)
+    {
+        if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
+        return await Query(() =>
+        {
+            CollectionCoverageRules.RequireIdempotencyKey(idempotencyKey);
+            return backfill.BackfillTodayAsync(AdminActorFactory.From(HttpContext), idempotencyKey, request?.Reason, cancellationToken);
+        });
     }
 }

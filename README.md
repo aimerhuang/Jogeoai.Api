@@ -325,9 +325,30 @@ Worker 每轮最多从最早的 100 个待处理时隙中尝试 20 个。单个�
 - `GET /api/v1/sites/{siteId}/collection-coverage`：当前周期应采、已采、进行中、失败、未生成、未到采集时间的组合数，以及缺失的「提问 × 目标」和原因码。API 渠道按主计划时区的今天计算，App 渠道按各平台当前频率的周期计算。应采按当前配置重算。所有成员可读，查看者看不到补采预计积分。
 - `POST /api/v1/sites/{siteId}/collection-runs`：必须带 `Idempotency-Key`（8–191 字符）。补采两个渠道的失败和未生成组合，未到采集时间的组合不补。查看者返回 403，业务结果一律 200，各渠道单独给出原因码。
   - API 渠道：建一轮按每日监控计费的 Run，发起人与立即采集相同，之后的立即采集与补采按同日去重认它；只在当天主时隙已生成且没有未处理的主 / 凌晨时隙时提交（凌晨时隙本身不做逐组合去重）。主计划或凌晨计划有未处理时隙时，返回 `SCHEDULED_SLOT_PENDING`。补采不会自动开启监控。
-  - App 渠道：插入一个带 `backfill` 标记的即时时隙。只重新排队本周期已记为未采集（积分已释放）或还没有任务的组合，不碰仍在排队的组合，跳过已暂停的平台。补采任务的截止为本周期结束（下一个到期时隙），不会挡住当天随后的常规时隙。离周期结束很近时可能来不及采，到截止记为未采集、不扣费。
+  - App 渠道：插入一个带 `backfill` 标记的即时时隙。只重新排队本周期已记为未采集（积分已释放）或还没有任务的组合，不碰仍在排队的组合，跳过已暂停的平台（2026-12-17 起改为重新下发仍开着的任务、暂停平台照常排队，见下一小节）。补采任务的截止为本周期结束（下一个到期时隙），不会挡住当天随后的常规时隙。离周期结束很近时可能来不及采，到截止记为未采集、不扣费。
   - 同一个键对每个渠道最多建一轮 Run 或一个补采时隙，重复调用返回它们。服务端只保存键的摘要。
 - 无迁移。**API 与 Worker 必须同版本发布，先停旧 Worker。** 旧 Worker 会把补采时隙当普通即时时隙处理，未采集的组合仍算已覆盖，最坏结果是跳过、不扣费。细节见[品牌监控配置](docx/brand-monitoring-config.md#10-复核与一键补采)与 [App 渠道说明](docx/app-channel.md)。
+
+#### 2026-12-17：补采不受采集端状态影响 + 后台一键全局补采（源码与隔离库测试完成，未发布）
+
+Trellis `12-17-backfill-today-regardless-collector`。用户 2026-12-17 决定：当前周期没有采到结果的组合，不管采集端是什么原因都能重新下发；不做租户侧补采按钮，改由系统管理员在后台一键全局补采。
+
+- **判定口径不变（按周期）**：API 渠道 = 主计划时区的今天；App 渠道 = 平台当前频率的周期。3天1次 / 1周1次的平台本周期已采到就不补，本周期还没开始的平台不补。
+- **App 渠道新口径**（品牌侧 `collection-runs`、按模型「补采今日」、全局补采共用 `AppMonitoringPlan.InsertBackfillSlotAsync`）：
+  - 本周期还开着的任务（排队未领取、失败等待重试、被重试预算暂停、租约已过期；检测仍为 pending / running）**原地重新下发**：只改 `next_attempt_at = now`、`last_block_reason = NULL`、`failure_count = 0` 和 `updated_at`；状态、租约列、截止、`attempt_count`、检测与积分都不动。不新建任务、不新增也不释放预留，计入 `requeuedCount`。
+  - 检测已作废（验证码 / 模拟器 / 限流提前关闭）或没有任务的组合，照旧排入补采时隙，计入 `pairCount`。
+  - 设备持有有效租约（正在采）的组合不打断、不重发，计入 `leasedCount`「正在采集中」；正在被领取或截止处理而锁住的任务也跳过并计入这里，下次补采再看。
+  - 运营暂停或验证熔断暂停的平台**不再跳过**（删除 `APP_PLATFORM_PAUSED` 分支），照常排队 / 重新下发，结果在 `pausedPlatforms` 里提示「暂停中，恢复后才会采集」；周期结束仍未恢复的按未采集作废、不扣费。没有可用入口的平台（`APP_PLATFORM_UNAVAILABLE`）仍剔除。
+  - 积分：有新组合要排入且余额不足时，该品牌 App 部分整体不补（开着的任务也不重新下发）；只重新下发、不新排时不检查余额。品牌侧要求余额够一次检测，后台两种补采要求够这批新组合的预计积分。
+  - 只重新下发、没有新组合时不插入补采时隙：状态仍是 `queued`，`slotId` 为空、`pairCount` 为 0。
+- **API 渠道**判定不变；今天已有排队或进行中检测的组合计入 `leasedCount`。
+- **新接口 `POST /api/v1/admin/monitoring/backfill-today`**：仅系统管理员（未登录 401、非管理员 403），冻结豁免按系统管理员；请求头 `Idempotency-Key` 必填（8–191），请求体可省略（`{ "reason"?: string }`）。对全部活动品牌（活动或冻结团队下有任一启用的 API 或 App 目标，排除内部系统租户）逐个、顺序、同步处理：先 API（全部模型），再 App（全部平台）；团队冻结、余额不足、监控暂停 / 未开启、渠道未开放、定时采集进行中等按原因码跳过，不影响其他品牌。返回 `GlobalBackfillTodayView`（`brandCount`、`apiStarted`、`appQueued`、`appRequeued`、`leased`、`creditInsufficient`、`skipped`、`replayed`、`items[]`）。运行键 `admin-global-backfill:{siteId:N}:{摘要}`，摘要 = `ModelBackfillTodayRules.CallDigest`。不限次数：每次按当时状态重新检查；同一个键重试不会重复建运行或时隙。实际发起、排队或重新下发时写一条审计 `collection.global_backfill_today`（`feature_flag` / `all`，摘要只含计数）。
+  - 注意：第二次点击（新键）通常还会看到「重新下发」（刚重置的任务还没被领取），并再写一条审计；同键重试只重放运行 / 时隙，但只重新下发的品牌会被再次重置（重置本身幂等）。
+- **按模型「补采今日」**改为不限次数，见下文「补采今日」2026-12-17 一条。
+- **品牌侧 `POST /sites/{siteId}/collection-runs`** 契约不变，App 结果新增 `requeuedCount`、`leasedCount`、`pausedPlatforms`，API 结果新增 `leasedCount`；前端仍没有租户侧入口。
+- **发布**：无迁移，Worker 不改。只发布 API，再重新生成前端类型并发布前端（后台任务监控页「全局补采」按钮在 `Jogeoai.web` 源码中实现）。回滚：回退 API（及前端）；已重置的任务只是提前可领取，不需要数据回滚。
+- **已验证（2026-12-17）**：`dotnet build Jogeoai.slnx`；隔离库 `jogeoai_app_channel_test_bf1217` / `jogeoai_answer_mode_test_bf1217`（001–088）上定向测试 71/71（`CollectionBackfillAppSqlTests`、`ModelBackfillTodaySqlTests`、`GlobalBackfillTodaySqlTests`、`AdminMonitoringApiTests`、`CollectionCoverageRulesTests`、`CollectionBackfillDeadlineTests`、`CollectionCoverageAppSqlTests`、`CollectionCoverageSqlTests`、`ModelVisibilityApiTests`），`AppLeaseSqlTests` + `AppCycleRunSqlTests` 63/63；独立复核。已知旧失败 `TenantFreezeEndpointTests.ExemptWriteEndpointsMatchTheReviewedList`（`ModelVisibilityController.BackfillToday`、`AdminMonitoringRoundTimesController.Update`）不是本任务引入。
+- **未验证**：本机 5260 未重建；重置后真实设备领取；真实页面走查；生产量级下同步全局请求的耗时；未发布。
 
 ### 任务透视：采集任务运行状态（2026-12-07，源码、定向单测与隔离库 SQL 测试；真实运行态见本机状态核对）
 
@@ -409,6 +430,7 @@ Trellis `12-01-model-visibility-toggle`。后台「模型配置」页把采集�
     - 经用户同意对 Copilot 真实补采：优联 12 个组合建了一个 `admin-model-backfill:…:copilot:20261215` 运行，审计一条只含计数；这些检测因 Cloro `CLORO_MODEL_UNAVAILABLE` 再次失败，可用 / 预留积分不变；
     - 第二次点击显示「今天已发起，重复提交」，没有新运行或审计；审计页显示「模型补采今日」；临时实例日志无错误。
   - 未验证：App 渠道的真实补采时隙（今天 App 组合都在排队中，没有可补的）、积分不足的真实拒绝、非管理员 403、5260 正式重建，未发布。
+  - **2026-12-17 起**（Trellis `12-17-backfill-today-regardless-collector`，未发布）：不再限制每天一次。请求头 `Idempotency-Key` 可选（8–191），运行键改为 `admin-model-backfill:{siteId:N}:{engine}:{调用键摘要}`；不带键时服务端每次生成新键，同一个键重试返回已发起的补采。App 部分采用新口径（本周期开着的任务原地重新下发、设备正在采的跳过、暂停平台照常下发，删除 `APP_PLATFORM_PAUSED` 分支）；渠道结果新增 `requeuedCount`、`leasedCount`、`pausedPlatforms`，汇总新增 `appRequeued`、`leased`，审计摘要新增 `appRequeued`，「重新下发」大于 0 也写审计。上文 12-15 记录的「第二次点击显示今天已发起」已不再适用。无迁移，只发布 API 再发布前端。见上文「复核与一键补采」2026-12-17 一节。
 
 见 [模型显示开关说明](docx/model-visibility.md)。
 
