@@ -53,6 +53,9 @@ public static class AdminAuditActions
     /// <summary>对用到某个采集模型、今天还没采到的品牌各补采一次（后台「模型配置」的「补采今日」；目标为引擎代码，摘要只含计数）。</summary>
     public const string ModelBackfillToday = "collection.model_backfill_today";
 
+    /// <summary>后台「全局补采」：对全部活动品牌补采当前周期还缺的组合（目标为 feature_flag / all，摘要只含计数）。</summary>
+    public const string GlobalBackfillToday = "collection.global_backfill_today";
+
     /// <summary>禁用用户账号（同时吊销其有效会话、创建的有效 MCP 令牌，作废未使用的重置链接）。</summary>
     public const string UserDisable = "user.disable";
 

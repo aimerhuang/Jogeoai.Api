@@ -207,6 +207,52 @@ public sealed partial class AppCollectionStore
         return tasks;
     }
 
+    /// <summary>
+    /// The prompt × platform pairs <see cref="PlanPairsAsync"/> starts from before the coverage step: the frozen selection's eligible
+    /// pairs (<see cref="ReadPlanInputsAsync"/>, <see cref="ExpandEligible"/>) on platforms with an enabled consumer_app entry. Empty when
+    /// planning would stop before the coverage step. Same building blocks as <see cref="PlanPairsAsync"/>, so both drop the same pairs;
+    /// used by the backfill (task 12-17-backfill-today-regardless-collector) to judge the covered pairs it may requeue in place.
+    /// </summary>
+    internal static async Task<HashSet<(Guid PromptId, string Platform)>> EligiblePairsAsync(MySqlConnection c, MySqlTransaction t,
+        Guid tenantId, Guid siteId, CollectionScheduleSelection selection, CancellationToken ct)
+    {
+        var inputs = await ReadPlanInputsAsync(c, t, tenantId, siteId, selection, ct);
+        if (inputs.Skip is not null) return [];
+        var entries = await EnabledEntriesAsync(c, t, ct);
+        return ExpandEligible(selection, inputs).Select(pair => (pair.PromptId, inputs.Targets[pair.TargetIndex].Engine))
+            .Where(pair => entries.ContainsKey(pair.Engine)).ToHashSet();
+    }
+
+    /// <summary>One task of the current App cycle with what the backfill needs to judge it (<see cref="CycleTaskStatesAsync"/>).</summary>
+    /// <param name="TaskId">The collector task.</param>
+    /// <param name="PromptId">The prompt of its check.</param>
+    /// <param name="Platform">The App platform.</param>
+    /// <param name="CheckStatus">The check status (pending, running, succeeded, failed or cancelled).</param>
+    /// <param name="LeaseValid">The task is leased or collecting and its lease has not run out (a device is working on it).</param>
+    /// <param name="Leasable">The task is in <see cref="AppDispatchSql.LeasableStatus"/> (queued, waiting for a retry, or an expired lease).</param>
+    internal sealed record CycleTaskState(Guid TaskId, Guid PromptId, string Platform, string CheckStatus, bool LeaseValid, bool Leasable);
+
+    /// <summary>
+    /// The tasks <see cref="CoveredPairsAsync"/> counts as covering at <paramref name="atUtc"/> (same filter, same bound), with the task
+    /// identity, the check status and the lease state against the database clock. Plain read, no lock: the backfill locks the tasks it
+    /// resets afterwards with <c>FOR UPDATE SKIP LOCKED</c> and re-checks their state there.
+    /// </summary>
+    internal static async Task<IReadOnlyList<CycleTaskState>> CycleTaskStatesAsync(MySqlConnection c, MySqlTransaction? t,
+        Guid tenantId, Guid siteId, DateTimeOffset atUtc, CancellationToken ct, Func<string, CoverWindow?>? coverBound = null)
+    {
+        var (bound, parameters) = CycleTaskFilter(tenantId, siteId, atUtc, coverBound);
+        var leasable = AppDispatchSql.LeasableStatus.Replace("status", "task.status", StringComparison.Ordinal)
+            .Replace("lease_until", "task.lease_until", StringComparison.Ordinal);
+        return (await QueryRowsAsync(c, t, $"""
+                SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(chk.prompt_id), task.platform_code, chk.status,
+                       task.status IN ('leased', 'collecting') AND task.lease_until > UTC_TIMESTAMP(6), {leasable}
+                FROM collector_tasks task JOIN visibility_checks chk ON chk.id = task.check_id
+                WHERE task.tenant_id = UUID_TO_BIN(@tenant) AND task.channel = @channel AND task.deadline_at > @at {bound}
+                  AND chk.tenant_id = UUID_TO_BIN(@tenant) AND chk.site_id = UUID_TO_BIN(@site) AND chk.prompt_id IS NOT NULL;
+                """, ct, parameters))
+            .Select(row => new CycleTaskState(Guid.Parse(row[0]), Guid.Parse(row[1]), row[2], row[3], Flag(row[4]), Flag(row[5]))).ToArray();
+    }
+
     // The task filter shared by CoveredPairsAsync and CycleTasksAsync: the parameters @tenant, @site, @channel, @at and, for each
     // bounded platform, @p{i} / @d{i} / @c{i}, plus the bound clause appended after "task.deadline_at > @at".
     private static (string Bound, object[] Parameters) CycleTaskFilter(Guid tenantId, Guid siteId, DateTimeOffset atUtc,

@@ -35,10 +35,12 @@ public sealed class CollectionCoverageController(ICollectionCoverageService cove
 
     /// <summary>
     /// 一键补采：对 API 与 App 两个渠道当前周期的缺失项（失败与未生成）发起补采，还没到采集时间的组合不补。
-    /// API 渠道为缺失组合建立一轮按每日监控计费的运行；App 渠道插入一个补采时隙，只重新排队本周期内已记为未采集（积分已释放）
-    /// 或还没有任务的组合，仍在排队的组合与已暂停的平台不排队。同一个 Idempotency-Key 对每个渠道最多建立一轮运行或一个补采时隙，
+    /// API 渠道为缺失组合建立一轮按每日监控计费的运行（今天已有排队或进行中检测的组合不重复，计入 leasedCount）；App 渠道不受采集端状态影响：
+    /// 本周期还开着的任务（排队未领取、失败等待重试、重试预算暂停、租约已过期）原地重新下发为立即可领取（requeuedCount，不新建任务、不新增积分预留），
+    /// 本周期已记为未采集（积分已释放）或还没有任务的组合插入一个补采时隙重新排队，设备正持有有效租约的组合跳过（leasedCount），
+    /// 暂停的平台照常下发并在 pausedPlatforms 里提示。同一个 Idempotency-Key 对每个渠道最多建立一轮运行或一个补采时隙，
     /// 重复调用返回它们。业务结果一律 200，未提交的原因见各渠道的 reasonCode（余额不足、Provider 未配置、计划暂停、监控未开始、
-    /// 定时采集进行中、平台暂停、渠道未开放等）。owner、admin、member 可调用，查看者返回 403。
+    /// 定时采集进行中、渠道未开放等）。owner、admin、member 可调用，查看者返回 403。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="idempotencyKey">幂等键（请求头 Idempotency-Key，8–191 个字符）；服务端只保存它的摘要。</param>

@@ -81,7 +81,8 @@ public enum CollectionBackfillApiStatus
 /// <summary>一键补采中 App 渠道的处理结果。</summary>
 public enum CollectionBackfillAppStatus
 {
-    /// <summary>已排队：插入了一个补采时隙，后台会为缺失的组合排入采集任务（或按同一幂等键返回了已插入的时隙）。</summary>
+    /// <summary>已排队：插入了一个补采时隙，后台会为缺失的组合排入采集任务（或按同一幂等键返回了已插入的时隙）；
+    /// 和 / 或把本周期还开着的任务重新下发为立即可领取（见 RequeuedCount；只重新下发时不插入时隙）。</summary>
     [JsonStringEnumMemberName("queued")]
     Queued,
 
@@ -175,17 +176,22 @@ public sealed record CollectionCoverageView(DateTimeOffset GeneratedAt, Collecti
 /// <param name="Replayed">是否按同一幂等键返回了之前建立的运行。</param>
 /// <param name="Shortfall">余额不足时的积分缺口；其他情况为空。</param>
 public sealed record CollectionBackfillApiResult(CollectionBackfillApiStatus Status, Guid? RunId, int CheckCount, decimal EstimatedCredits,
-    string? ReasonCode, string Message, bool Replayed, decimal? Shortfall = null);
+    string? ReasonCode, string Message, bool Replayed, decimal? Shortfall = null)
+{
+    /// <summary>正在采集中、本次跳过的「提问 × 目标」组合数：今天已有排队或进行中检测的组合（API 检测有超时，最终成功或失败；失败后再次补采即可补上）。
+    /// 重放、或在判断组合之前就未补采时为 0。</summary>
+    public int LeasedCount { get; init; }
+}
 
 /// <summary>补采时没有排队的 App 平台及原因。</summary>
 /// <param name="Engine">App 平台标识。</param>
-/// <param name="ReasonCode">原因码，例如 APP_PLATFORM_PAUSED（平台已暂停）。</param>
+/// <param name="ReasonCode">原因码：APP_PLATFORM_UNAVAILABLE（平台没有可用入口）。暂停的平台照常排队，不在这里出现，见 PausedPlatforms。</param>
 public sealed record CollectionBackfillPlatformSkip(string Engine, string ReasonCode);
 
 /// <summary>一键补采中 App 渠道的结果。</summary>
-/// <param name="Status">处理结果。</param>
+/// <param name="Status">处理结果。queued 表示有新排队的组合（插入了补采时隙）或有重新下发的任务（只重新下发时不插入时隙，SlotId 为空）。</param>
 /// <param name="SlotId">补采时隙标识；没有插入时隙时为空。</param>
-/// <param name="PairCount">排队的「提问 × 平台」组合数。</param>
+/// <param name="PairCount">新排队的「提问 × 平台」组合数（本周期已记为未采集或还没有任务的组合），不含重新下发的任务。</param>
 /// <param name="EstimatedCredits">预计积分（组合数 × 单价）；App 在领取时逐条预留，余额用完后剩余组合以 APP_NOT_COLLECTED_CREDIT 结束，不扣费。</param>
 /// <param name="DeadlineAt">补采任务的截止时间（本周期结束，UTC）；没有插入时隙时为空。</param>
 /// <param name="SkippedPlatforms">没有排队的平台及原因。</param>
@@ -195,7 +201,19 @@ public sealed record CollectionBackfillPlatformSkip(string Engine, string Reason
 /// <param name="Message">面向用户的中文说明。</param>
 /// <param name="Replayed">是否按同一幂等键返回了之前插入的补采时隙。</param>
 public sealed record CollectionBackfillAppResult(CollectionBackfillAppStatus Status, Guid? SlotId, int PairCount, decimal EstimatedCredits,
-    DateTimeOffset? DeadlineAt, IReadOnlyList<CollectionBackfillPlatformSkip> SkippedPlatforms, string? ReasonCode, string Message, bool Replayed);
+    DateTimeOffset? DeadlineAt, IReadOnlyList<CollectionBackfillPlatformSkip> SkippedPlatforms, string? ReasonCode, string Message, bool Replayed)
+{
+    /// <summary>重新下发的组合数：本周期还开着的任务（排队未领取、失败后等待重试、被重试预算暂停、租约已过期）被原地重置为立即可领取，
+    /// 不新建任务、不新增或释放积分预留，截止时间不变。</summary>
+    public int RequeuedCount { get; init; }
+
+    /// <summary>正在采集中、本次跳过的组合数：设备正持有有效租约的任务（不打断、不重发；它失败或租约过期后再次补采即可补上）。</summary>
+    public int LeasedCount { get; init; }
+
+    /// <summary>本次排队或重新下发、但平台当前处于暂停（运营暂停或验证熔断）的 App 平台标识：任务照常下发，平台恢复后才会被领取；
+    /// 周期结束仍未恢复的按未采集作废，不扣费。</summary>
+    public IReadOnlyList<string> PausedPlatforms { get; init; } = [];
+}
 
 /// <summary>一键补采的结果：两个渠道分别说明提交了多少、预计积分，以及没有提交的原因。</summary>
 /// <param name="Api">API 渠道；品牌没有可监控的 API 目标时为空。</param>
@@ -214,7 +232,7 @@ public static class CollectionCoverageCodes
     /// <summary>定时采集进行中：主计划或已停用的凌晨计划（App 渠道为 App 计划或已停用的 App 晚间计划）有已生成但还没处理的时隙，稍后再试。</summary>
     public const string ScheduledSlotPending = "SCHEDULED_SLOT_PENDING";
 
-    /// <summary>App 平台已被运营暂停，补采不为它排队。</summary>
+    /// <summary>App 平台已被运营暂停。2026-12-17 起补采不再因平台暂停跳过（照常排队，结果的 PausedPlatforms 给出提示），保留常量只为兼容旧结果。</summary>
     public const string AppPlatformPaused = "APP_PLATFORM_PAUSED";
 
     /// <summary>未生成的原因：当天主时隙已生成，还在等待后台建立运行。</summary>

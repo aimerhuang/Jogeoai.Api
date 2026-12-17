@@ -47,25 +47,30 @@ public sealed class ModelVisibilityController(IModelVisibilityStore store, IRese
     }
 
     /// <summary>
-    /// 补采今日：对所有用到该模型的活动品牌（与列表 affectedBrands 同口径，排除内部系统租户）逐个判断，今天已到定时采集时间、
-    /// 且该模型今天有应采但没采到的组合时，按渠道各补采一次，只含该模型的组合：先 API（整轮积分够才建运行，按每日监控口径扣费），
-    /// 再 App（余额够这批组合的预计积分才排入补采时隙）。积分不够的渠道不补、不预留，结果标 CREDIT_INSUFFICIENT；
-    /// 团队冻结、套餐不含该模型、监控暂停、还没到定时采集时间、定时采集进行中、该模型今天已采到等情况跳过并给出原因码。
-    /// 同一品牌、同一模型、同一品牌本地日期最多补采一次，重复调用返回已有的补采（replayed）。同步执行、逐品牌顺序处理。
-    /// 本次新发起了补采时写一条后台审计记录（collection.model_backfill_today，摘要只含计数）。
-    /// 未知模型 404 MODEL_NOT_FOUND；模型当前停用 400 MODEL_DISABLED；原因超过 500 字符 400 INVALID_REASON。
+    /// 补采今日：对所有用到该模型的活动品牌（与列表 affectedBrands 同口径，排除内部系统租户）逐个判断，当前周期已到定时采集时间、
+    /// 且该模型有应采但没采到的组合时，按渠道各补采一次，只含该模型的组合：先 API（整轮积分够才建运行，按每日监控口径扣费），
+    /// 再 App（本周期还开着的任务原地重新下发为立即可领取；已作废或没有任务的组合在余额够这批组合的预计积分时排入补采；
+    /// 设备正在采的跳过、计入「正在采集中」；暂停的平台照常下发并提示）。积分不够的渠道不补、不预留，结果标 CREDIT_INSUFFICIENT；
+    /// 团队冻结、套餐不含该模型、监控暂停、还没到定时采集时间、定时采集进行中、该模型已采到等情况跳过并给出原因码。
+    /// 不限次数：每次按当时状态重新检查；带同一个 Idempotency-Key 重试时返回该键已发起的补采（replayed），不带时每次调用都是新的一次。
+    /// 同步执行、逐品牌顺序处理。本次新发起、新排队或重新下发了补采时写一条后台审计记录（collection.model_backfill_today，摘要只含计数）。
+    /// 未知模型 404 MODEL_NOT_FOUND；模型当前停用 400 MODEL_DISABLED；原因超过 500 字符 400 INVALID_REASON；
+    /// 幂等键长度不在 8–191 之间 400 INVALID_IDEMPOTENCY_KEY。
     /// </summary>
     /// <param name="engine">引擎代码，如 ernie、doubao、chatgpt。</param>
+    /// <param name="idempotencyKey">幂等键（请求头 Idempotency-Key，可选，8–191 个字符，建议每次点击生成一个）；服务端只保存它的摘要。</param>
     /// <param name="request">可选的操作原因；请求体可省略。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("{engine}/backfill-today"), ProducesResponseType<ModelBackfillTodayView>(200), ProducesResponseType(400), ProducesResponseType(401)]
     [ProducesResponseType(403), ProducesResponseType(404), ProducesResponseType(503)]
     public async Task<ActionResult<ModelBackfillTodayView>> BackfillToday(string engine,
+        [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
         [FromBody(EmptyBodyBehavior = EmptyBodyBehavior.Allow)] ModelBackfillTodayRequest? request, CancellationToken cancellationToken)
     {
         if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } failure) return failure;
         if (ModelCatalog.TryGet(engine) is null)
             return NotFound(new { error = new { code = ModelVisibilityRules.ModelNotFoundCode, message = "模型不存在。" } });
-        return await Query(() => backfill.BackfillTodayAsync(engine, AdminActorFactory.From(HttpContext), request?.Reason, cancellationToken));
+        return await Query(() => backfill.BackfillTodayAsync(engine, AdminActorFactory.From(HttpContext), request?.Reason, idempotencyKey,
+            cancellationToken));
     }
 }

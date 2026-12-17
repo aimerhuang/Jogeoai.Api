@@ -60,6 +60,7 @@ public sealed class TenantFreezeEndpointTests(ITestOutputHelper output) : IAsync
 
         // 只允许系统管理员调用，操作对象不是调用者自己的租户；管理员自己的租户被冻结时后台仍要可用。
         const TenantFreezeExemption admin = TenantFreezeExemption.SystemAdministrator;
+        Add(admin, "AdminMonitoringController", "BackfillToday");
         Add(admin, "AdminTenantsController", "SetStatus", "UpdateMember", "AddMember");
         Add(admin, "AdminUsersController", "SetStatus", "RevokeSessions", "UnlockLogin", "SendPasswordReset", "SetSystemAdmin");
         Add(admin, "AdminViewSessionsController", "Start", "End");

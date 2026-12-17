@@ -28,8 +28,8 @@ public sealed class ModelVisibilityApiTests
         AssertError((await f.Controller.List(default)).Result!, status, code);
         AssertError((await f.Controller.Update("ernie", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
         AssertError((await f.Controller.Update("unknown", new ModelVisibilityUpdateRequest(false), default)).Result!, status, code);
-        AssertError((await f.Controller.BackfillToday("ernie", null, default)).Result!, status, code);
-        AssertError((await f.Controller.BackfillToday("unknown", new ModelBackfillTodayRequest("原因"), default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("ernie", null, null, default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("unknown", "x", new ModelBackfillTodayRequest("原因"), default)).Result!, status, code);
         Assert.Empty(f.Store.Calls);
         Assert.Empty(f.Backfill.Calls);
     }
@@ -40,7 +40,7 @@ public sealed class ModelVisibilityApiTests
         var f = new Fixture();
         AssertError((await f.Controller.Update("wenxin", new ModelVisibilityUpdateRequest(false), default)).Result!, 404,
             ModelVisibilityRules.ModelNotFoundCode);
-        AssertError((await f.Controller.BackfillToday("wenxin", null, default)).Result!, 404, ModelVisibilityRules.ModelNotFoundCode);
+        AssertError((await f.Controller.BackfillToday("wenxin", "backfill-key-0001", null, default)).Result!, 404, ModelVisibilityRules.ModelNotFoundCode);
         Assert.Empty(f.Store.Calls);
         Assert.Empty(f.Backfill.Calls);
     }
@@ -49,13 +49,14 @@ public sealed class ModelVisibilityApiTests
     public async Task BackfillTodayPassesTheActorAndReasonAndReturnsTheSummary()
     {
         var f = new Fixture();
-        var ok = Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("Doubao", new ModelBackfillTodayRequest(" 重新开启 "), default)).Result);
+        var ok = Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("Doubao", "backfill-key-0001", new ModelBackfillTodayRequest(" 重新开启 "),
+            default)).Result);
         var view = Assert.IsType<ModelBackfillTodayView>(ok.Value);
-        Assert.Equal(("Doubao", f.UserId, " 重新开启 "), Assert.Single(f.Backfill.Calls));
+        Assert.Equal(("Doubao", f.UserId, " 重新开启 ", "backfill-key-0001"), Assert.Single(f.Backfill.Calls));
         Assert.Equal("doubao", view.Engine);
-        // No body at all is accepted: no reason.
-        Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("doubao", null, default)).Result);
-        Assert.Equal(("doubao", f.UserId, (string?)null), f.Backfill.Calls[1]);
+        // No body and no key at all are accepted: no reason, the service makes a key for this call.
+        Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("doubao", null, null, default)).Result);
+        Assert.Equal(("doubao", f.UserId, (string?)null, (string?)null), f.Backfill.Calls[1]);
         // The JSON contract the admin page reads: camelCase members, channel statuses as their camelCase names.
         var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web)
         {
@@ -63,7 +64,8 @@ public sealed class ModelVisibilityApiTests
         });
         foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"creditInsufficient\":0", "\"skipped\":0",
                      "\"replayed\":0", "\"tenantName\":", "\"siteName\":", "\"status\":\"started\"",
-                     "\"status\":\"notApplicable\"", "\"pairCount\":2", "\"estimatedCredits\":20" })
+                     "\"status\":\"queued\"", "\"pairCount\":2", "\"estimatedCredits\":20", "\"appRequeued\":3", "\"leased\":1",
+                     "\"requeuedCount\":3", "\"leasedCount\":1", "\"pausedPlatforms\":[\"kimi\"]", "\"pausedPlatforms\":[]" })
             Assert.Contains(member, json, StringComparison.Ordinal);
     }
 
@@ -75,23 +77,32 @@ public sealed class ModelVisibilityApiTests
     {
         var f = new Fixture();
         f.Backfill.Failure = new CollectorStoreException(code, "failure", status);
-        AssertError((await f.Controller.BackfillToday("doubao", null, default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("doubao", null, null, default)).Result!, status, code);
     }
 
     [Fact]
-    public void BackfillTodayKeysArePerBrandModelAndLocalDate()
+    public void BackfillTodayKeysArePerBrandModelAndCall()
     {
         var site = Guid.Parse("0f8fad5b-d9cb-469f-a165-70867728950e");
-        var key = ModelBackfillTodayRules.RunKey(site, "doubao", new DateOnly(2026, 12, 15));
-        Assert.Equal("admin-model-backfill:0f8fad5bd9cb469fa16570867728950e:doubao:20261215", key);
-        Assert.True(key.Length <= 191);
+        var call = ModelBackfillTodayRules.CallDigest("backfill-key-0001");
+        Assert.Matches("^[0-9a-f]{32}$", call);
+        Assert.Equal(call, ModelBackfillTodayRules.CallDigest("backfill-key-0001"));
+        Assert.NotEqual(call, ModelBackfillTodayRules.CallDigest("backfill-key-0002"));
+        var key = ModelBackfillTodayRules.RunKey(site, "doubao", call);
+        Assert.Equal($"admin-model-backfill:0f8fad5bd9cb469fa16570867728950e:doubao:{call}", key);
+        Assert.DoesNotContain("backfill-key-0001", key, StringComparison.Ordinal);
         var digest = ModelBackfillTodayRules.KeyDigest(key);
         Assert.Matches("^[0-9a-f]{32}$", digest);
         Assert.Equal(digest, ModelBackfillTodayRules.KeyDigest(key));
-        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "doubao", new DateOnly(2026, 12, 16))));
-        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "kimi", new DateOnly(2026, 12, 15))));
+        // Another call (another key), another model or the global backfill of the same call: another key.
+        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "doubao", ModelBackfillTodayRules.CallDigest("backfill-key-0002"))));
+        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(ModelBackfillTodayRules.RunKey(site, "kimi", call)));
+        var global = GlobalBackfillTodayRules.RunKey(site, call);
+        Assert.Equal($"admin-global-backfill:0f8fad5bd9cb469fa16570867728950e:{call}", global);
+        Assert.NotEqual(digest, ModelBackfillTodayRules.KeyDigest(global));
         // The longest engine code still fits the run idempotency key column.
-        Assert.All(ModelCatalog.All, entry => Assert.True(ModelBackfillTodayRules.RunKey(site, entry.Engine, DateOnly.MaxValue).Length <= 191));
+        Assert.All(ModelCatalog.All, entry => Assert.True(ModelBackfillTodayRules.RunKey(site, entry.Engine, call).Length <= 191));
+        Assert.True(global.Length <= 191);
     }
 
     [Fact]
@@ -166,6 +177,9 @@ public sealed class ModelVisibilityApiTests
             Assert.True(HasChinese(backfill.GetProperty("summary").GetString()));
             Assert.True(HasChinese(backfill.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "engine")
                 .GetProperty("description").GetString()));
+            var header = backfill.GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "Idempotency-Key");
+            Assert.Equal("header", header.GetProperty("in").GetString());
+            Assert.True(HasChinese(header.GetProperty("description").GetString()));
             var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
             foreach (var (schema, property) in new[]
             {
@@ -181,6 +195,8 @@ public sealed class ModelVisibilityApiTests
                 ("ModelBackfillTodayItem", "siteName"), ("ModelBackfillTodayItem", "api"), ("ModelBackfillTodayItem", "app"),
                 ("ModelBackfillChannelResult", "status"), ("ModelBackfillChannelResult", "reasonCode"), ("ModelBackfillChannelResult", "message"),
                 ("ModelBackfillChannelResult", "pairCount"), ("ModelBackfillChannelResult", "estimatedCredits"), ("ModelBackfillChannelResult", "replayed"),
+                ("ModelBackfillChannelResult", "requeuedCount"), ("ModelBackfillChannelResult", "leasedCount"),
+                ("ModelBackfillChannelResult", "pausedPlatforms"), ("ModelBackfillTodayView", "appRequeued"), ("ModelBackfillTodayView", "leased"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
@@ -272,17 +288,21 @@ public sealed class ModelVisibilityApiTests
 
     internal sealed class FakeBackfill : IModelBackfillTodayService
     {
-        internal List<(string Engine, Guid Actor, string? Reason)> Calls { get; } = [];
+        internal List<(string Engine, Guid Actor, string? Reason, string? Key)> Calls { get; } = [];
         internal Exception? Failure { get; set; }
 
-        public Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, CancellationToken cancellationToken = default)
+        public Task<ModelBackfillTodayView> BackfillTodayAsync(string engine, AdminActor actor, string? reason, string? idempotencyKey,
+            CancellationToken cancellationToken = default)
         {
-            Calls.Add((engine, actor.UserId, reason));
+            Calls.Add((engine, actor.UserId, reason, idempotencyKey));
             if (Failure is not null) throw Failure;
             var started = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Started, null, "已提交补采", 2, 20m, false);
-            var none = new ModelBackfillChannelResult(ModelBackfillChannelStatus.NotApplicable, null, "品牌没有该模型的 App 监控目标。", 0, 0m, false);
+            var app = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已重新下发", 0, 0m, false)
+            {
+                RequeuedCount = 3, LeasedCount = 1, PausedPlatforms = ["kimi"],
+            };
             return Task.FromResult(new ModelBackfillTodayView(ModelCatalog.TryGet(engine)!.Engine, 1, 1, 0, 0, 0, 0,
-                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, none)]));
+                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, app)]) { AppRequeued = 3, Leased = 1 });
         }
     }
 

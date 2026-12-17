@@ -29,10 +29,7 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
     internal async Task<CollectionBackfillView> BackfillAsync(Guid tenantId, Guid siteId, string? idempotencyKey, DateTimeOffset? appNowUtc,
         CancellationToken ct)
     {
-        if (string.IsNullOrEmpty(idempotencyKey))
-            throw new CollectorStoreException("IDEMPOTENCY_KEY_REQUIRED", "补采请求必须带 Idempotency-Key。", 400);
-        if (!CollectionCoverageRules.IsValidIdempotencyKey(idempotencyKey))
-            throw new CollectorStoreException("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 长度须为 8–191 个字符。", 400);
+        CollectionCoverageRules.RequireIdempotencyKey(idempotencyKey);
         await using (var c = database.CreateConnection())
         {
             await c.OpenAsync(ct);
@@ -54,8 +51,8 @@ public sealed class CollectionCoverageService(MySqlDatabase database, IOptions<A
         {
             var level = app.Status == CollectionBackfillAppStatus.Skipped && app.ReasonCode is not (CollectionCoverageCodes.MonitoringNotStarted
                 or "MONITORING_PAUSED" or CollectionCoverageCodes.ScheduledSlotPending) ? LogLevel.Warning : LogLevel.Information;
-            logger?.Log(level, "补采 渠道 {Channel} 租户 {TenantId} 品牌 {SiteId} 状态 {Status} 原因 {ReasonCode} 组合 {PairCount} 检测 {CheckCount} 重放 {Replayed} 键摘要 {KeyDigest}",
-                "app", tenantId, siteId, app.Status, app.ReasonCode, app.PairCount, app.PairCount, app.Replayed, digest[..8]);
+            logger?.Log(level, "补采 渠道 {Channel} 租户 {TenantId} 品牌 {SiteId} 状态 {Status} 原因 {ReasonCode} 组合 {PairCount} 检测 {CheckCount} 重新下发 {RequeuedCount} 采集中 {LeasedCount} 重放 {Replayed} 键摘要 {KeyDigest}",
+                "app", tenantId, siteId, app.Status, app.ReasonCode, app.PairCount, app.PairCount, app.RequeuedCount, app.LeasedCount, app.Replayed, digest[..8]);
         }
         return new CollectionBackfillView(api, app);
     }

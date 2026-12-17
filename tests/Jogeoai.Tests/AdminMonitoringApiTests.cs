@@ -22,6 +22,8 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// 全平台任务大盘与计划时隙监控（Trellis 12-12-admin-monitoring-overview）不连数据库的接口契约：四个接口的 401 / 403 先于任何存储调用
 /// （验收标准第 9 条）、参数原样传到存储（含默认值与多值参数）、存储错误码与状态码原样返回、只读且不豁免冻结、进程内 Swagger 的中文说明。
+/// 「全局补采」（12-17-backfill-today-regardless-collector）：401 / 403 / 缺少或长度不符的幂等键 400 都不调用服务，200 原样传入操作人、键与原因，
+/// 只有它豁免冻结（系统管理员）。
 /// </summary>
 public sealed class AdminMonitoringApiTests
 {
@@ -49,8 +51,45 @@ public sealed class AdminMonitoringApiTests
             "???", 0)).Result!, status, code);
         AssertError((await f.Controller.OverdueSchedules(null, null, null)).Result!, status, code);
         AssertError((await f.Controller.OverdueSchedules("bogus", tenant, site, true, "???", 101)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday("global-backfill-0001", null, default)).Result!, status, code);
+        AssertError((await f.Controller.BackfillToday(null, new GlobalBackfillTodayRequest("原因"), default)).Result!, status, code);
         Assert.Empty(f.Calls.Calls);
         foreach (var method in StoreMethods) Assert.Equal(0, f.Calls.Count(method));
+        Assert.Empty(f.Backfill.Calls);
+    }
+
+    [Theory]
+    [InlineData(null, "IDEMPOTENCY_KEY_REQUIRED")]
+    [InlineData("", "IDEMPOTENCY_KEY_REQUIRED")]
+    [InlineData("short", "INVALID_IDEMPOTENCY_KEY")]
+    public async Task GlobalBackfillRefusesAMissingOrMalformedKeyWithoutAServiceCall(string? key, string code)
+    {
+        var f = new Fixture();
+        AssertError((await f.Controller.BackfillToday(key, null, default)).Result!, 400, code);
+        AssertError((await f.Controller.BackfillToday(new string('k', 192), null, default)).Result!, 400, "INVALID_IDEMPOTENCY_KEY");
+        Assert.Empty(f.Backfill.Calls);
+    }
+
+    [Fact]
+    public async Task GlobalBackfillPassesTheActorKeyAndReasonAndKeepsServiceErrors()
+    {
+        var f = new Fixture();
+        var ok = Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("global-backfill-0001", new GlobalBackfillTodayRequest(" 采集端异常 "),
+            default)).Result);
+        var view = Assert.IsType<GlobalBackfillTodayView>(ok.Value);
+        Assert.Equal((f.UserId, "global-backfill-0001", " 采集端异常 "), Assert.Single(f.Backfill.Calls));
+        // No body: no reason.
+        Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("global-backfill-0002", null, default)).Result);
+        Assert.Equal((f.UserId, "global-backfill-0002", (string?)null), f.Backfill.Calls[1]);
+        // The JSON contract the admin page reads.
+        var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } });
+        foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"appRequeued\":2", "\"leased\":1",
+                     "\"creditInsufficient\":0", "\"skipped\":0", "\"replayed\":0", "\"requeuedCount\":2", "\"leasedCount\":1",
+                     "\"pausedPlatforms\":[\"kimi\"]", "\"status\":\"queued\"", "\"status\":\"started\"" })
+            Assert.Contains(member, json, StringComparison.Ordinal);
+
+        f.Backfill.Failure = new CollectorStoreException("INVALID_REASON", "failure", 400);
+        AssertError((await f.Controller.BackfillToday("global-backfill-0003", null, default)).Result!, 400, "INVALID_REASON");
     }
 
     [Theory]
@@ -119,13 +158,18 @@ public sealed class AdminMonitoringApiTests
     }
 
     [Fact]
-    public void TheControllerIsReadOnlyAndNotExemptFromTheFreezeGate()
+    public void TheQueriesAreReadOnlyAndOnlyTheGlobalBackfillIsExemptFromTheFreezeGate()
     {
         var actions = typeof(AdminMonitoringController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
-        Assert.Equal(4, actions.Length);
-        Assert.All(actions, action => Assert.NotNull(action.GetCustomAttribute<HttpGetAttribute>()));
+        Assert.Equal(5, actions.Length);
+        var queries = actions.Where(action => action.Name != nameof(AdminMonitoringController.BackfillToday)).ToArray();
+        Assert.Equal(4, queries.Length);
+        Assert.All(queries, action => Assert.NotNull(action.GetCustomAttribute<HttpGetAttribute>()));
         Assert.Null(typeof(AdminMonitoringController).GetCustomAttribute<TenantFreezeExemptAttribute>());
-        Assert.All(actions, action => Assert.Null(action.GetCustomAttribute<TenantFreezeExemptAttribute>()));
+        Assert.All(queries, action => Assert.Null(action.GetCustomAttribute<TenantFreezeExemptAttribute>()));
+        var backfill = typeof(AdminMonitoringController).GetMethod(nameof(AdminMonitoringController.BackfillToday))!;
+        Assert.Equal("backfill-today", backfill.GetCustomAttribute<HttpPostAttribute>()?.Template);
+        Assert.Equal(TenantFreezeExemption.SystemAdministrator, backfill.GetCustomAttribute<TenantFreezeExemptAttribute>()?.Reason);
     }
 
     [Fact]
@@ -146,6 +190,7 @@ public sealed class AdminMonitoringApiTests
         builder.Services.AddControllers().AddApplicationPart(typeof(AdminMonitoringController).Assembly)
             .AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
         builder.Services.AddSingleton(store);
+        builder.Services.AddSingleton<IGlobalBackfillTodayService>(new FakeGlobalBackfill());
         builder.Services.AddSingleton(AdminResearch(admin: true));
         builder.Services.AddEndpointsApiExplorer();
         builder.Services.AddSwaggerGen(options =>
@@ -243,6 +288,18 @@ public sealed class AdminMonitoringApiTests
                     "includeSystemTenants", "cursor", "limit"]),
                 ($"{prefix}/overdue-schedules", ["kind", "tenantId", "siteId", "includeSystemTenants", "cursor", "limit"]),
             };
+            // The global backfill: POST only, the Idempotency-Key header and an optional body, documented in Chinese.
+            var post = paths.GetProperty($"{prefix}/backfill-today");
+            Assert.Equal(new[] { "post" }, post.EnumerateObject().Select(p => p.Name).ToArray());
+            var backfillOperation = post.GetProperty("post");
+            Assert.True(AdminUsersApiTests.HasChinese(backfillOperation.GetProperty("summary").GetString()), "backfill-today 缺少中文摘要");
+            var header = Assert.Single(backfillOperation.GetProperty("parameters").EnumerateArray());
+            Assert.Equal(("Idempotency-Key", "header"), (header.GetProperty("name").GetString(), header.GetProperty("in").GetString()));
+            Assert.True(AdminUsersApiTests.HasChinese(header.GetProperty("description").GetString()));
+            Assert.True(backfillOperation.TryGetProperty("requestBody", out _));
+            Assert.Equal(new[] { 200, 400, 401, 403 },
+                backfillOperation.GetProperty("responses").EnumerateObject().Select(p => int.Parse(p.Name)).Order().ToArray());
+
             foreach (var (path, parameters) in operations)
             {
                 Assert.True(paths.TryGetProperty(path, out var item), $"Swagger 缺少 {path}");
@@ -280,6 +337,7 @@ public sealed class AdminMonitoringApiTests
                 nameof(AdminMonitoringSkipReason), nameof(AdminMonitoringProblemTenant), nameof(AdminMonitoringSlotItem),
                 nameof(AdminMonitoringScheduleRef), nameof(AdminMonitoringSlotRun), nameof(AdminMonitoringSlotRunChecks),
                 nameof(AdminMonitoringOverduePage), nameof(AdminMonitoringOverdueSchedule),
+                nameof(GlobalBackfillTodayView), nameof(GlobalBackfillTodayRequest), nameof(ModelBackfillTodayItem), nameof(ModelBackfillChannelResult),
             };
             foreach (var dto in dtos)
             {
@@ -351,13 +409,35 @@ public sealed class AdminMonitoringApiTests
             var context = new DefaultHttpContext();
             if (authenticated)
                 context.Items[SessionAuthenticationMiddleware.ContextItemKey] = new AuthenticatedRequestContext(
-                    new(Guid.NewGuid(), "admin@example.test", "Admin", "active", []), Guid.NewGuid(), "session");
+                    new(UserId, "admin@example.test", "Admin", "active", []), Guid.NewGuid(), "session");
             var (store, proxy) = McpStoreProxy.Create<IAdminMonitoringStore>();
             Calls = proxy;
-            Controller = new AdminMonitoringController(store, AdminResearch(admin)) { ControllerContext = new() { HttpContext = context } };
+            Controller = new AdminMonitoringController(store, AdminResearch(admin), Backfill) { ControllerContext = new() { HttpContext = context } };
         }
 
+        internal Guid UserId { get; } = Guid.NewGuid();
         internal McpStoreProxy Calls { get; }
+        internal FakeGlobalBackfill Backfill { get; } = new();
         internal AdminMonitoringController Controller { get; }
+    }
+
+    private sealed class FakeGlobalBackfill : IGlobalBackfillTodayService
+    {
+        internal List<(Guid Actor, string? Key, string? Reason)> Calls { get; } = [];
+        internal Exception? Failure { get; set; }
+
+        public Task<GlobalBackfillTodayView> BackfillTodayAsync(AdminActor actor, string? idempotencyKey, string? reason,
+            CancellationToken cancellationToken = default)
+        {
+            Calls.Add((actor.UserId, idempotencyKey, reason));
+            if (Failure is not null) throw Failure;
+            var api = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Started, null, "已提交补采", 2, 20m, false);
+            var app = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已重新下发", 0, 0m, false)
+            {
+                RequeuedCount = 2, LeasedCount = 1, PausedPlatforms = ["kimi"],
+            };
+            return Task.FromResult(new GlobalBackfillTodayView(1, 1, 0, 2, 1, 0, 0, 0,
+                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", api, app)]));
+        }
     }
 }

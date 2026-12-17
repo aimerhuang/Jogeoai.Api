@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -108,6 +109,20 @@ public static class CollectionCoverageRules
     /// <param name="latestSlotSkipCode">最近一个 App 时隙的跳过原因码。</param>
     public static string AppNotGeneratedReason(string? latestSlotSkipCode)
         => string.IsNullOrEmpty(latestSlotSkipCode) ? CollectionCoverageCodes.NotInCycle : latestSlotSkipCode;
+
+    /// <summary>
+    /// 校验补采幂等键：缺少（为空）时抛 400 IDEMPOTENCY_KEY_REQUIRED，长度不在 8–191 之间时抛 400 INVALID_IDEMPOTENCY_KEY。
+    /// 品牌侧补采与后台「全局补采」共用；按模型「补采今日」的键可省略，带了才校验。
+    /// </summary>
+    /// <param name="key">客户端提交的 Idempotency-Key。</param>
+    /// <exception cref="CollectorStoreException">见上。</exception>
+    public static void RequireIdempotencyKey([NotNull] string? key)
+    {
+        if (string.IsNullOrEmpty(key))
+            throw new CollectorStoreException("IDEMPOTENCY_KEY_REQUIRED", "补采请求必须带 Idempotency-Key。", 400);
+        if (!IsValidIdempotencyKey(key))
+            throw new CollectorStoreException("INVALID_IDEMPOTENCY_KEY", "Idempotency-Key 长度须为 8–191 个字符。", 400);
+    }
 
     /// <summary>补采幂等键长度是否在 8–191 之间。</summary>
     /// <param name="key">客户端提交的 Idempotency-Key。</param>

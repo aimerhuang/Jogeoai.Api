@@ -485,10 +485,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     }
 
     /// <inheritdoc />
-    public async Task<ModelBackfillChannelResult?> ModelBackfillAsync(Guid tenantId, Guid siteId, string engine, string runKey,
+    public async Task<ModelBackfillChannelResult?> ModelBackfillAsync(Guid tenantId, Guid siteId, string? engine, string runKey,
         CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrEmpty(engine);
+        if (engine is not null) ArgumentException.ThrowIfNullOrEmpty(engine);
         ArgumentException.ThrowIfNullOrEmpty(runKey);
         await RequireBrand(tenantId, siteId, cancellationToken);
         var pairs = 0;
@@ -511,9 +511,12 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             _ => ModelBackfillChannelStatus.Skipped,
         };
         var message = result.Replayed
-            ? $"今天已为该品牌补采过这个模型：{result.CheckCount} 次检测，不重复补采。"
+            ? $"同一次补采已提交：{result.CheckCount} 次检测，不重复补采。"
             : result.Message;
-        return new ModelBackfillChannelResult(status, result.ReasonCode, message, pairs, result.EstimatedCredits, result.Replayed);
+        return new ModelBackfillChannelResult(status, result.ReasonCode, message, pairs, result.EstimatedCredits, result.Replayed)
+        {
+            LeasedCount = result.LeasedCount,
+        };
     }
 
     private async Task<int> RunPairCountAsync(Guid runId, CancellationToken ct)
@@ -527,7 +530,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     }
 
     // The API backfill (design「补采 / API 渠道」). Null when the brand has no enabled API monitoring target. engine (admin「补采今日」):
-    // only the missing pairs whose target is that model; null keeps the brand-side backfill of every missing pair.
+    // only the missing pairs whose target is that model; null keeps the backfill of every missing pair (brand side, admin global).
+    // In-progress pairs (a pending / running check today) are never collected again; they are reported as LeasedCount
+    // (12-17-backfill-today-regardless-collector: the same judgement, now counted).
     private async Task<CollectionBackfillApiResult?> BackfillCoreAsync(Guid tenantId, Guid siteId, string runKey, Action<int> pairCount,
         CancellationToken ct, string? engine = null)
     {
@@ -543,6 +548,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         if (schedule is null) return BackfillSkipped(CollectionCoverageCodes.MonitoringNotStarted, "品牌还没有开启每日监控，未补采。");
         if (!schedule.Enabled) return BackfillSkipped("MONITORING_PAUSED", "品牌监控已暂停，未补采。");
         var replayed = false;
+        var leased = 0;
+        var missingCount = 0;
         var view = await CollectLockedAsync(tenantId, siteId, async (connection, _, token) =>
         {
             // Under the brand lock: a concurrent call with the same key has committed its run by now.
@@ -559,6 +566,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             if (coverage is not { Started: true })
                 return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "还没到今天的定时采集时间，没有可补的组合；到期的组合会由定时采集采集。"));
             var missing = coverage.Classification.Missing;
+            var inProgress = coverage.Classification.Pairs.Where(item => item.Status == CollectionCoverageStatus.InProgress);
             if (engine is not null)
             {
                 // Only this model's pairs: the expected targets of today's selection whose engine is the model.
@@ -568,28 +576,38 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                     return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill,
                         "该模型今天没有应采的组合（不在今天的采集频率内、渠道已关闭或不在提问的平台范围内），没有可补的组合。"));
                 missing = missing.Where(item => keys.Contains(item.Pair.TargetKey)).ToArray();
+                inProgress = inProgress.Where(item => keys.Contains(item.Pair.TargetKey));
+                leased = inProgress.Count();
                 if (missing.Count == 0)
-                    return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "该模型今天没有缺失的组合，没有可补的组合。"));
+                    return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, leased > 0
+                        ? $"该模型今天没有缺失的组合，{leased} 个组合正在采集中。" : "该模型今天没有缺失的组合，没有可补的组合。"));
             }
+            leased = inProgress.Count();
             if (missing.Count == 0)
-                return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, "今天没有缺失的组合，没有可补的组合。"));
+                return new([], InstantSkipped(CollectionCoverageCodes.NothingToBackfill, leased > 0
+                    ? $"今天没有缺失的组合，{leased} 个组合正在采集中。" : "今天没有缺失的组合，没有可补的组合。"));
+            missingCount = missing.Count;
             pairCount(missing.Count);
             return new(missing.GroupBy(item => item.Pair.PromptId)
                 .Select(group => new InstantCollectionRequest(group.Key, group.Select(item => item.Pair.TargetKey).ToArray())).ToArray());
         }, runKey, ct, "本次补采");
         if (view is null) return BackfillSkipped(CollectionCoverageCodes.MonitoringNotStarted, "品牌还没有开启每日监控，未补采。");
         if (replayed) return BackfillReplayed(view.RunId!.Value, view.CheckCount);
-        return view.Status switch
+        // The same-day dedup found every missing pair live (a check queued or running since the coverage read): in progress too.
+        if (view.Status == InstantCollectionStatus.AlreadyCollected) leased += missingCount;
+        CollectionBackfillApiResult result = view.Status switch
         {
             InstantCollectionStatus.Started => new(CollectionBackfillApiStatus.Started, view.RunId, view.CheckCount, view.EstimatedCredits, null,
-                (view.Message ?? "").Replace("已开始采集：", "已提交补采：", StringComparison.Ordinal), false),
+                (view.Message ?? "").Replace("已开始采集：", "已提交补采：", StringComparison.Ordinal)
+                    + (leased > 0 ? $"另有 {leased} 个组合正在采集中。" : ""), false),
             InstantCollectionStatus.AlreadyCollected => new(CollectionBackfillApiStatus.NothingToBackfill, null, 0, 0m,
-                CollectionCoverageCodes.NothingToBackfill, "缺失的组合今天已有排队、进行中或成功的检测，没有可补的组合。", false),
+                CollectionCoverageCodes.NothingToBackfill, $"缺失的组合今天已有排队、进行中或成功的检测，{leased} 个组合正在采集中，没有可补的组合。", false),
             _ when view.ReasonCode == CollectionCoverageCodes.NothingToBackfill => new(CollectionBackfillApiStatus.NothingToBackfill, null, 0, 0m,
                 view.ReasonCode, view.Message ?? "", false),
             _ => new(CollectionBackfillApiStatus.Skipped, null, view.CheckCount, view.EstimatedCredits, view.ReasonCode,
                 BackfillMessage(view), false, view.Shortfall),
         };
+        return result with { LeasedCount = leased };
     }
 
     private static CollectionBackfillApiResult BackfillReplayed(Guid runId, int checks)
