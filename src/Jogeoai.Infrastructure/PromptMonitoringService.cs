@@ -49,6 +49,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 await AutomaticMonitoringSelection.ReconcileAsync(database, tenantId, siteId, cancellationToken);
                 // The App plan is reconciled at the same moment (created when the brand now has App targets, snapshot, pause).
                 await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
+                // Starting monitoring again also starts the web plan of a brand that now has web targets (every tenant).
+                await ReconcileWebPlanAsync(tenantId, siteId, true, cancellationToken);
                 return await View(tenantId, siteId, await FindSchedule(tenantId, siteId, cancellationToken), cancellationToken);
             }
             // KD-24: a brand may monitor through the App plan alone. With an App plan and no main plan this is not a first
@@ -57,6 +59,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             var appOpen = AppOpen(tenantId);
             var appPlan = appOpen
                 ? await FindSchedule(tenantId, siteId, cancellationToken, PromptMonitoringIdentity.AppScheduleName) : null;
+            // The web plan works the same way for every tenant: a brand that only monitors through it (e.g. only ERNIE on the
+            // web channel) is not at its first start either.
+            var webPlan = await FindSchedule(tenantId, siteId, cancellationToken, PromptMonitoringIdentity.WebScheduleName);
+            var channelPlan = appPlan is not null || webPlan is not null;
             var prompts = new List<PromptView>();
             string? cursor = null;
             do
@@ -67,8 +73,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             } while (cursor is not null);
             if (prompts.Count == 0)
             {
-                if (appPlan is null) return new PromptMonitoringView([], null, null);
+                if (!channelPlan) return new PromptMonitoringView([], null, null);
                 await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
+                await ReconcileWebPlanAsync(tenantId, siteId, true, cancellationToken);
                 return await View(tenantId, siteId, null, cancellationToken);
             }
             if (prompts.Count > 200)
@@ -79,7 +86,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // A following brand with no enabled monitoring target starts with the effective team default — saved ?? main brand ??
             // baseline, the cells GET /team/monitoring-config shows (internal write: the follow flag is kept). Otherwise (an
             // individually configured brand, unmigrated 048, an empty baseline) the same baseline rule below.
-            if (appPlan is null
+            if (!channelPlan
                 && await management.MaterializeTeamDefaultAsync(tenantId, siteId, cancellationToken) is { Count: > 0 } teamDefault)
             {
                 targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
@@ -87,9 +94,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             }
             // 057 / 060: rows of a model disabled system-wide or of a closed channel are hidden from Items but still stored; such a
             // brand is not "without targets" and never gets the baseline target added while its own models / channels are hidden.
-            else if (appPlan is null && targets.Items.Count == 0 && !await HasHiddenTargetsAsync(connection, tenantId, siteId, cancellationToken))
+            else if (!channelPlan && targets.Items.Count == 0 && !await HasHiddenTargetsAsync(connection, tenantId, siteId, cancellationToken))
             {
-                // 首次引导没有目标选择步骤：默认启用租户目录中全部可用的 App 国内平台与 Cloro 模型（与团队默认的系统基线同一规则）；
+                // 首次引导没有目标选择步骤：默认启用租户目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型（与团队默认的系统基线同一规则）；
                 // Cloro 地区采用 Provider 目录，中文问题仍保持原文。没有可用行时 503 MONITORING_PROVIDER_UNAVAILABLE。
                 targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
                     targets.ConfigVersion, PromptMonitoringDefaults.Targets(catalog, brand.DefaultLocale)), cancellationToken);
@@ -99,13 +106,17 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // below (provider unavailable, too large) does not keep App monitoring from starting; it never gets a run here.
             // App rows are only listed for a tenant the App channel is open for.
             var appSide = appPlan is not null || appOpen && targets.Items.Any(t => t.Enabled && MonitoringProviders.IsApp(t.Provider));
-            if (appSide)
+            // The web side is ensured the same way, for every tenant (never behind the App open list); it is independent of the
+            // App side, so a brand with only web targets (ERNIE included) can start monitoring.
+            var webSide = webPlan is not null || targets.Items.Any(t => t.Enabled && MonitoringProviders.IsWeb(t.Provider));
+            if (appSide) await AppMonitoringPlan.ReconcileAsync(database, tenantId, siteId, true, true, cancellationToken);
+            if (webSide) await WebMonitoringPlan.ReconcileAsync(database, tenantId, siteId, true, cancellationToken);
+            if (appSide || webSide)
             {
-                await AppMonitoringPlan.ReconcileAsync(database, tenantId, siteId, true, true, cancellationToken);
-                // App only: no main plan, no initial run, no baseline target.
+                // App / web only: no main plan, no initial run, no baseline target.
                 if (selected.Length == 0)
                 {
-                    // A brand that only uses the App channel is a normal state, not a fault.
+                    // A brand that only uses the App or web channel is a normal state, not a fault.
                     LogPlanSkipped(tenantId, siteId, "MONITORING_TARGETS_REQUIRED", LogLevel.Information);
                     return await View(tenantId, siteId, null, cancellationToken);
                 }
@@ -122,7 +133,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                     .OrderBy(CollectionIdentity.TargetKey).ToArray(), 1);
             // No prompt is collected on an enabled API target. With an App side this is a valid state (every prompt scoped
             // to App targets): there is no main plan to create. Without one it is refused as before.
-            if (selection.PromptIds.Count == 0 && appSide)
+            if (selection.PromptIds.Count == 0 && (appSide || webSide))
             {
                 LogPlanSkipped(tenantId, siteId, "MONITORING_TARGETS_REQUIRED");
                 return await View(tenantId, siteId, null, cancellationToken);
@@ -134,9 +145,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             var initial = MonitoringMatrix.WithoutTargets(selection, t => !availableModels.Contains((t.Provider, t.Engine)));
             if (MonitoringMatrix.CountChecks(initial) == 0)
                 throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务当前不可用，请联系管理员检查采集配置。", 503);
-            // Pause is one brand-level switch: a brand whose App plan is paused gets its main plan paused as well, without an
-            // initial run. Without an App plan (every API-only brand) the plan is created enabled, as always.
-            var paused = appPlan is { Enabled: false };
+            // Pause is one brand-level switch: a brand whose App or web plan is paused gets its main plan paused as well, without an
+            // initial run. Without either plan (every API-only brand) the plan is created enabled, as always.
+            var paused = appPlan is { Enabled: false } || webPlan is { Enabled: false };
             // Internal entry point: the public CreateAsync refuses the reserved monitoring names.
             // The store re-reads the main round time in its insert transaction; the cached value only fills the command.
             var roundTimes = await MonitoringRoundSettingsStore.CurrentAsync(database, cancellationToken);
@@ -174,9 +185,10 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             // failure here must not abort Ensure. The lazy ReconcileAsync (before each slot, on GET/POST) repeats it.
             try { await AutomaticMonitoringSelection.RetireNightScheduleAsync(database, tenantId, siteId, cancellationToken); }
             catch (Exception exception) when (exception is CollectorStoreException or System.Data.Common.DbException) { }
-            // The App plan now follows the new main plan (pause flag, zone). Best effort like the night-plan retirement; the lazy
-            // reconcile repeats it.
+            // The App and web plans now follow the new main plan (pause flag, zone). Best effort like the night-plan retirement;
+            // the lazy reconcile repeats it.
             await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
+            await ReconcileWebPlanAsync(tenantId, siteId, true, cancellationToken);
             return await View(tenantId, siteId, schedule, cancellationToken);
         }
         catch (CollectorStoreException exception) when (exception.Code is "MONITORING_TARGETS_REQUIRED"
@@ -209,6 +221,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         }
         // Lazy App plan reconcile, with or without a main plan (a no-op for a tenant the App channel is not open for).
         await ReconcileAppPlanAsync(tenantId, siteId, cancellationToken);
+        // Lazy web plan reconcile: never starts monitoring (no new plan for a brand that does not monitor yet).
+        await ReconcileWebPlanAsync(tenantId, siteId, false, cancellationToken);
         return await View(tenantId, siteId, schedule, cancellationToken);
     }
 
@@ -232,6 +246,14 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     {
         if (!AppOpen(tenantId)) return;
         try { await AppMonitoringPlan.ReconcileAsync(database, tenantId, siteId, true, false, ct); }
+        catch (Exception exception) when (exception is CollectorStoreException or System.Data.Common.DbException) { }
+    }
+
+    // Best-effort reconcile of the web plan (every tenant). starting = true only where monitoring is being started (POST
+    // prompt-monitoring); every lazy moment passes false, which never creates a plan, an instant slot or a reservation.
+    private async Task ReconcileWebPlanAsync(Guid tenantId, Guid siteId, bool starting, CancellationToken ct)
+    {
+        try { await WebMonitoringPlan.ReconcileAsync(database, tenantId, siteId, starting, ct); }
         catch (Exception exception) when (exception is CollectorStoreException or System.Data.Common.DbException) { }
     }
 
@@ -259,11 +281,17 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         balance.Parameters.AddWithValue("@tenant", tenantId.ToString());
         var value = await balance.ExecuteScalarAsync(cancellationToken);
         var available = value is null || value is DBNull ? 0m : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
-        // KD-24: a brand that only has App targets is not "without a monitoring platform". Only read when it has no API target.
+        // KD-24: a brand that only has App or web targets is not "without a monitoring platform". Only read when it has no API target.
         var appTargetCount = snapshot.Targets.Count == 0 && AppOpen(tenantId)
             ? CollectionChannelRules.Visible(await AppMonitoringPlan.TargetsAsync(connection, transaction, tenantId, siteId, cancellationToken),
                 target => target.Value.Engine, target => target.Value.Provider,
                 await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, cancellationToken)).Count : 0;
+        // Web targets count for every tenant (the web channel has no open list).
+        if (snapshot.Targets.Count == 0 && appTargetCount == 0)
+            appTargetCount = CollectionChannelRules.Visible(
+                (await PromptMonitoringScale.EnabledWebEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken)).ToArray(),
+                engine => engine, _ => WebChannelDefinition.Provider,
+                await ModelVisibilityStore.ReadExclusionAsync(connection, transaction, cancellationToken)).Count;
         await transaction.CommitAsync(cancellationToken);
         return PromptMonitoringScale.Estimate(snapshot, request.NewPromptCount, scope, available, limit, current, appTargetCount);
     }
@@ -286,6 +314,12 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var appTargets = normalized.Where(t => t.App).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
         ManagementStore.EnsureAppTargetsAllowed(appTargets, catalog, appOpen, appOpen
             ? await ManagementStore.EnabledAppEnginesIfNeededAsync(database, tenantId, siteId, appTargets, catalog, cancellationToken) : null);
+        // Same web rule as PUT /targets (every tenant, no open list): 400 for a platform without a web row in the catalog and for
+        // newly enabling one whose consumer_web entry is unavailable (a web target the brand already has enabled does not fail the
+        // estimate). Web rows of a closed channel were dropped above (ignored like the save keeps them as stored).
+        var webTargets = normalized.Where(t => t.Web).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
+        ManagementStore.EnsureWebTargetsAllowed(webTargets, catalog,
+            await ManagementStore.EnabledWebEnginesIfNeededAsync(database, tenantId, siteId, webTargets, catalog, cancellationToken));
         // Same deep-thinking rule as PUT /targets: 503 before 075, 400 for newly switching it on for a platform that does not
         // offer it (a target the brand already has deep does not fail the estimate). Drafts without a deep App target read nothing.
         await ManagementStore.EnsureAppDeepAllowedAsync(database, ManagementStore.DeepAppTargets(normalized), catalog,
@@ -293,8 +327,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         foreach (var target in normalized)
             if (!catalog.Any(c => c.Provider == target.Write.Provider && c.Engine == target.Write.Engine))
                 throw new CollectorStoreException("TARGET_NOT_ALLOWED", "目标不在 Provider 目录中。", 400);
-        // App drafts are not Eligible: every figure below counts the API cells only (the App part of the estimate is added
-        // with the per-channel breakdown). They only keep MONITORING_TARGETS_REQUIRED from being reported (see below).
+        // App and web drafts are not Eligible: every figure below counts the API cells only (the App and web parts of the estimate
+        // are added with the per-channel breakdown). They only keep MONITORING_TARGETS_REQUIRED from being reported (see below).
         var drafts = normalized.Where(t => t.Eligible && t.Write.Enabled).ToArray();
         var unsupported = await RuntimeUnsupportedKeysAsync(drafts, cancellationToken);
         // Display figures (next round, first App result): the cached round times are enough.
@@ -351,20 +385,35 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 .Select(pair => pair.Platform).ToHashSet(StringComparer.Ordinal);
             appCapacity = await AppCapacityQuery.ReadAsync(connection, transaction, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
         }
+        // design 7: the web part is only read for a draft with an enabled web cell (every tenant). Web prompts pass the static App
+        // prompt check without the App operator exclusions; the capacity counts web bindings only (AppCapacityQuery.ReadWebAsync).
+        var webDraftCells = normalized.Where(t => t.Web && t.Write.Enabled)
+            .Select(t => new AppMonitoringEstimate.WebCell(t.Write.Engine, t.Write.Frequency)).ToArray();
+        AppMonitoringEstimate.BrandPrompts? webPrompts = null;
+        AppCapacityQuery.Snapshot? webCapacity = null;
+        if (webDraftCells.Length > 0)
+        {
+            webPrompts = await AppMonitoringEstimate.BrandPromptsAsync(connection, transaction, tenantId, siteId, cancellationToken, false);
+            webCapacity = await AppCapacityQuery.ReadWebAsync(connection, transaction, cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
         var cells = PromptMonitoringScale.ProjectCells(drafts, existing, today);
-        // KD-24: enabled App drafts decide whether MONITORING_TARGETS_REQUIRED is reported; every API figure stays API-only.
-        var appDrafts = normalized.Where(t => t.App && t.Write.Enabled)
+        // KD-24: enabled App and web drafts decide whether MONITORING_TARGETS_REQUIRED is reported; every API figure stays API-only.
+        var channelDrafts = normalized.Where(t => t.PlatformChannel && t.Write.Enabled)
             .Select(t => AutomaticMonitoringSelection.StoredTarget(t.Write.Provider, t.Write.Engine, t.Write.Locale, t.Write.Country, null)).ToArray();
-        var estimate = PromptMonitoringScale.EstimateTargets(snapshot, cells, unsupported, now, zone, available, appDrafts, times);
-        if (appPrompts is null || appCapacity is null) return estimate;
+        var estimate = PromptMonitoringScale.EstimateTargets(snapshot, cells, unsupported, now, zone, available, channelDrafts, times);
+        var web = webPrompts is null || webCapacity is null ? null
+            : new AppMonitoringEstimate.WebDraft(webPrompts, webDraftCells,
+                (engine, demand) => webCapacity.ForBrand(engine, tenantId, siteId, demand));
+        if (appPrompts is null || appCapacity is null)
+            return web is null ? estimate : AppMonitoringEstimate.Combine(estimate, null, [], null, now, zone, times, web);
         // A newly enabled cell, or a stored one that no current cycle covers yet, starts at once through an instant slot of the
         // App plan (11-27-app-first-cycle-now).
         var appCells = appDraftCells.Select(cell => new AppMonitoringEstimate.AppCell(cell.Engine, appAnchors[cell.Engine],
             !appStored.Any(target => target.Value.Engine == cell.Engine && target.Anchor is not null) || !appCovered.Contains(cell.Engine),
             cell.Frequency, cell.Mode)).ToArray();
         return AppMonitoringEstimate.Combine(estimate, appPrompts, appCells,
-            (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone, times);
+            (engine, demand) => appCapacity.ForBrand(engine, tenantId, siteId, demand), now, zone, times, web);
     }
 
     /// <inheritdoc />
@@ -378,7 +427,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         {
             // Exactly the brand target estimate on the brand's materialized draft (anchors, scopes, sample count, next slot).
             var estimate = await EstimateTargetsAsync(tenantId, brand.SiteId, new MonitoringTargetsEstimateRequest(brand.Targets), cancellationToken);
-            // The brand's channel breakdown is carried over as it is; it is null (and not written) without App cells.
+            // The brand's channel breakdown is carried over as it is; it is null (and not written) without App and web cells.
             rows.Add(new(brand.SiteId, brand.DisplayName, estimate.PromptCount, estimate.WeeklyChecks, estimate.WeeklyCredits,
                 estimate.NextSlotChecks, estimate.NextSlotCredits, WithTeamLimit(estimate.Blockers, brand.TeamTooLarge), estimate.Channels));
         }
@@ -447,9 +496,9 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                     return InstantStarted(initial.RunId, initial.TotalChecks);
                 // An initial run refused for credits (402) leaves the plan: continue, the run below reports the shortfall.
                 schedule = await FindSchedule(tenantId, siteId, ct);
-                // A brand that only monitors through the App plan has no main plan and nothing to collect instantly: the
+                // A brand that only monitors through the App or web plan has no main plan and nothing to collect instantly: the
                 // same result as before the App plan existed (Ensure refused with this code), never a main plan or baseline.
-                if (schedule is null && ensured.AppSchedule is not null)
+                if (schedule is null && (ensured.AppSchedule is not null || ensured.WebSchedule is not null))
                     return InstantSkipped("MONITORING_TARGETS_REQUIRED", "请启用至少一个可用于每日监控的采集目标。");
                 if (schedule is null) return null;
             }
@@ -930,11 +979,13 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         var promptSummary = await management.SummarizePromptsAsync(tenantId, siteId, ct);
         // The App plan next to the main plan (KD-24). Run and Billing below stay the API round only.
         var appSchedule = AppOpen(tenantId) ? await FindSchedule(tenantId, siteId, ct, PromptMonitoringIdentity.AppScheduleName) : null;
+        // The web plan (every tenant, no open list), so that a brand that only monitors on the web channel shows as started.
+        var webSchedule = await FindSchedule(tenantId, siteId, ct, PromptMonitoringIdentity.WebScheduleName);
         if (schedule is null)
             return new PromptMonitoringView([], null, null,
                 new PromptMonitoringBillingView(promptSummary.EnabledCount, 0, 1,
                     PromptMonitoringPricing.UnitPrice, 0, await AvailableCredits(tenantId, ct),
-                    0, 0, 0, "not_started"), appSchedule);
+                    0, 0, 0, "not_started"), appSchedule, webSchedule);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
         // The latest run also covers instant collections (new prompts / added models), so their progress shows in the banner.
@@ -966,7 +1017,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         if (AutomaticMonitoringSelection.InvalidReason(AutomaticMonitoringSelection.CapacitySelection(schedule.Selection, exclusion)) is { } selectionError)
             billing = billing with { Status = "selection_invalid", Reason = selectionError == "MONITORING_SELECTION_EMPTY"
                 ? "自动监控当前没有有效问题或目标，新轮次将跳过。" : "自动监控选择超过规模限制，新轮次将跳过，不会缩减后收费。" };
-        return new PromptMonitoringView(schedule.Selection.PromptIds, schedule, run, billing, appSchedule);
+        return new PromptMonitoringView(schedule.Selection.PromptIds, schedule, run, billing, appSchedule, webSchedule);
     }
 
     private async Task<IReadOnlyDictionary<Guid, MonitoringPromptScope>> PromptScopes(Guid tenantId, Guid siteId, CancellationToken ct)
@@ -983,12 +1034,13 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             ? MonitoringMatrix.CountChecks(selection)
             : (long)Math.Max(0, enabledPromptCount) * selection.Targets.Count * Math.Max(0, selection.SampleCount);
 
-    // Enabled prompts whose custom scope names App target keys only (0 for every brand without such a prompt). The daily
+    // Enabled prompts whose custom scope names App / web target keys only (0 for every brand without such a prompt). The daily
     // plan drops them — they have no API cell — and when they are the brand's only custom prompts the plan carries no
     // PromptTargets, so the enabled-prompt product above would count them on every target.
     private static async Task<int> AppOnlyPromptCountAsync(MySqlConnection connection, Guid tenantId, Guid siteId, CancellationToken ct)
     {
-        var appKeys = AppChannelDefinition.Engines.Select(CollectionIdentity.AppTargetKey).ToHashSet(StringComparer.Ordinal);
+        var appKeys = AppChannelDefinition.Engines.Select(CollectionIdentity.AppTargetKey)
+            .Concat(WebChannelDefinition.Engines.Select(CollectionIdentity.WebTargetKey)).ToHashSet(StringComparer.Ordinal);
         return (await AutomaticMonitoringSelection.Prompts(connection, null, tenantId, siteId, ct))
             .Count(p => p.TargetKeys is { Count: > 0 } keys && keys.All(appKeys.Contains));
     }

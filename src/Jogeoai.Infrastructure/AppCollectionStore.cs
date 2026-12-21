@@ -33,9 +33,13 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
     /// <see cref="AppMonitoringPlan.InsertBackfillSlotAsync"/>); false for every other slot.
     /// <see cref="SiblingCredits"/> is the estimated credits of the main plan's slot of the same main round that has not run yet
     /// (12-14-monitoring-round-1201): the regular morning slot only runs when the balance covers both channels. 0 otherwise.
+    /// <see cref="Channel"/> is the slot's channel (12-21-web-channel-monitoring): the App plan's slots are <see cref="CycleChannel.App"/>,
+    /// the web plan's <see cref="CycleChannel.Web"/>. For a web slot <see cref="SiblingCredits"/> is what the same round's main plan and
+    /// App plan have not reserved yet: the web slot leaves it to them (it is judged alone, but yields).
     /// </summary>
     internal sealed record CycleSlot(Guid TenantId, Guid SiteId, Guid ScheduleId, string LocalSlotKey, string TimeZone,
-        CollectionScheduleSelection Selection, bool RequeueCancelled = false, decimal SiblingCredits = 0);
+        CollectionScheduleSelection Selection, bool RequeueCancelled = false, decimal SiblingCredits = 0,
+        CycleChannel Channel = CycleChannel.App);
 
     /// <summary>How the slot ends: completed with <see cref="RunId"/>, or skipped with a code and a message.</summary>
     internal sealed record CycleOutcome(Guid? RunId, string? SkipCode, string? SkipMessage, SlotRemovalCounts Removed = default);
@@ -67,6 +71,12 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
     /// </list>
     /// No provider task is written. The excluded prompts and their reasons are stored in the run's <c>selection_snapshot</c>
     /// under <c>$.app</c>.
+    /// <para>A web slot (<see cref="CycleSlot.Channel"/> = web, 12-21-web-channel-monitoring) takes the same steps with the web
+    /// channel's rows: web_collector checks, consumer_web + web_node tasks on the consumer_web entry, no required answer mode (fast only)
+    /// and deadlines 30 minutes before the next round. <paramref name="open"/> is always true for it (the web channel is open to every
+    /// tenant). Every web slot — regular, instant and backfill — reserves its whole run here (checks × 10), and
+    /// the balance must also leave <see cref="CycleSlot.SiblingCredits"/> to the same round's main plan and App plan.
+    /// The run audit carries <c>$.app.channel = "web"</c>.</para>
     /// </summary>
     internal static async Task<CycleOutcome> CreateCycleRunAsync(MySqlConnection c, MySqlTransaction t, CycleSlot slot,
         bool open, bool active, CancellationToken ct)
@@ -77,9 +87,12 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
             "SELECT BIN_TO_UUID(id) FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key = @key;",
             ct, ("@tenant", tenant), ("@key", key));
         if (existing is not null) return new(Guid.Parse(existing[0]), null, null);
-        if (!open) return Skip(AppMonitoringPlan.NotOpenCode);
-        if (!active) return Skip(AppMonitoringPlan.MainPausedCode);
+        var channel = slot.Channel;
+        if (!open) return Skip(AppMonitoringPlan.NotOpenCode, channel);
+        if (!active) return Skip(AppMonitoringPlan.MainPausedCode, channel);
         await AppChannelSchema.RequireAsync(c, t, ct);
+        // Before 090 no web_node task can be written (its executor CHECK): nothing can be collected on the web channel.
+        if (channel == CycleChannel.Web && !await AppCollectorPoolStore.HasWebNodeAsync(c, t, ct)) return Skip(AppMonitoringPlan.PlatformUnavailableCode, channel);
 
         var cycle = await PlanCycleAsync(c, t, slot, true, ct);
         if (cycle.Skip is { } skipped) return skipped;
@@ -89,13 +102,15 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
             (plan.Targets, plan.CreationOrder, plan.Excluded, plan.Unavailable, plan.Brand!);
         // The mode of each platform's target and the platform switches as they are now (design 2.4): with every switch off
         // and no deep target this is "fast, no required mode", exactly what was written before migration 075.
-        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        var modes = await ModesAsync(c, t, slot, ct);
         // Regular slot: the whole cycle is reserved now. The balance is checked under the account lock before anything is written.
         var upfront = ReservesUpfront(slot);
         var price = CyclePrice(pairs, targets, modes);
         if (upfront && await AppCreditReservations.LockAvailableAsync(c, t, slot.TenantId, ct) is var available
             && available < price + slot.SiblingCredits)
-            return new(null, CreditInsufficientCode, CreditInsufficientMessage(price, slot.SiblingCredits, available));
+            return new(null, CreditInsufficientCode, channel == CycleChannel.Web
+                ? WebCreditInsufficientMessage(price, slot.SiblingCredits, available)
+                : CreditInsufficientMessage(price, slot.SiblingCredits, available));
         var now = DateTime.UtcNow;
         var deadline = pairs.Select(pair => DeadlineOf(targets[pair.TargetIndex].Engine)).Max();
         var configVersion = int.Parse(brand[0], CultureInfo.InvariantCulture);
@@ -121,21 +136,29 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
                 UnavailablePlatforms = unavailable,
             },
         }, Web);
-        // Backfill runs carry $.app.backfill = true; every other run's audit stays byte-identical.
-        if (slot.RequeueCancelled)
+        // Backfill runs carry $.app.backfill = true and web runs $.app.channel = "web"; every other run's audit stays byte-identical.
+        if (slot.RequeueCancelled || channel == CycleChannel.Web)
         {
             var node = System.Text.Json.Nodes.JsonNode.Parse(audit)!;
-            node["app"]!["backfill"] = true;
+            if (slot.RequeueCancelled) node["app"]!["backfill"] = true;
+            if (channel == CycleChannel.Web) node["app"]!["channel"] = "web";
             audit = node.ToJsonString(Web);
         }
         var run = new AppRunWrite(tenant, site, key, $"schedule:{slot.ScheduleId:N}", now, audit);
-        var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, modes, ct);
-        if (upfront) await AppCreditReservations.ReserveRunAsync(c, t, slot.TenantId, runId, price, ct);
+        var runId = await InsertAppRunAsync(c, t, run, selection, plan with { Pairs = pairs }, ranks, DeadlineOf, modes, ct, channel);
+        if (upfront) await AppCreditReservations.ReserveRunAsync(c, t, slot.TenantId, runId, price, ct, channel.ReserveReason());
         var removed = new SlotRemovalCounts(selection.Targets.Count - pairs.Select(p => p.TargetKey).Distinct().Count(),
             selection.PromptIds.Count - pairs.Select(p => p.PromptId).Distinct().Count(), MonitoringMatrix.CountChecks(selection) - pairs.Length);
         return removed == default ? new(runId, null, null)
-            : new(runId, "APP_SELECTION_TRIMMED", "按本周期可采集的提问与平台生成 App 任务。", removed);
+            : new(runId, "APP_SELECTION_TRIMMED", $"按本周期可采集的提问与平台生成{(channel == CycleChannel.App ? " App " : "网页端")}任务。", removed);
     }
+
+    // The web channel has fast answers only (no deep target, no platform switch, no required mode column written), so every web check
+    // is priced at 10 and its task carries no required answer mode.
+    private static readonly AppAnswerModeControl.TaskModes WebModes = new(new HashSet<string>(), new HashSet<string>(), false);
+
+    private static async Task<AppAnswerModeControl.TaskModes> ModesAsync(MySqlConnection c, MySqlTransaction t, CycleSlot slot, CancellationToken ct)
+        => slot.Channel == CycleChannel.Web ? WebModes : await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
 
     private sealed record AppRunWrite(string Tenant, string Site, string Key, string RequestedBy, DateTime CreatedAt, string Audit);
 
@@ -160,16 +183,17 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
         // its anchor continues unchanged. Read live, like the instant path always did; a platform whose target is no longer
         // enabled reads as weekly without an anchor (slot + 7 days).
         var instant = AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
-        var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        var channel = slot.Channel;
+        var cadences = await CadencesAsync(c, t, slot.TenantId, slot.SiteId, ct, channel);
         // The current round times, read in the slot transaction (never the process cache): deadlines and coverage bounds follow
         // the times the plans were last aligned to.
         var times = await MonitoringRoundSettingsStore.ReadAsync(c, t, ct);
         // A backfill slot's tasks end with the current cycle (the platform's next due slot), never past a regular slot later the
         // same day; its coverage bound stays the instant slot's, so a pair still queued by an earlier instant slot is not queued twice.
-        var deadlineOf = DeadlineFunc(times, slot.LocalSlotKey, zone, cadences, slot.RequeueCancelled);
+        var deadlineOf = DeadlineFunc(times, slot.LocalSlotKey, zone, cadences, slot.RequeueCancelled, channel);
         // A backfill slot also queues pairs whose check in this cycle was written off as not collected (its credit is released).
         var plan = await PlanPairsAsync(c, t, slot.TenantId, slot.SiteId, slot.Selection, AppCycleRules.NominalUtc(slot.LocalSlotKey, zone), ct,
-            CoverBoundFunc(times, slot.LocalSlotKey, zone, cadences), slot.RequeueCancelled, lockRows);
+            CoverBoundFunc(times, slot.LocalSlotKey, zone, cadences, channel), slot.RequeueCancelled, lockRows, channel);
         if (plan.Skip is { } skipped) return new(skipped, instant, deadlineOf, null, []);
         var pairs = plan.Pairs;
         // An instant slot expanded late (the Worker was down) never queues tasks that are already past their deadline: the
@@ -178,16 +202,19 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
         {
             var now = DateTime.UtcNow;
             pairs = pairs.Where(pair => deadlineOf(plan.Targets[pair.TargetIndex].Engine) > now).ToArray();
-            if (pairs.Length == 0) return new(Skip(AutomaticMonitoringSelection.AlreadyCollectedCode), instant, deadlineOf, null, []);
+            if (pairs.Length == 0) return new(Skip(AutomaticMonitoringSelection.AlreadyCollectedCode, channel), instant, deadlineOf, null, []);
         }
         return new(null, instant, deadlineOf, plan, pairs);
     }
 
     /// <summary>
     /// Whether a slot's cycle is reserved as a whole when the slot runs (12-14-monitoring-round-1201): the regular App slots
-    /// (13-character keys, whatever round time they were made at). Instant and backfill slots keep reserving per check on first lease.
+    /// (13-character keys, whatever round time they were made at). Instant and backfill App slots keep reserving per check on first lease.
+    /// Every web slot (regular, instant and backfill) reserves its whole run when it runs (12-21-web-channel-monitoring, C1): the web
+    /// lease never reserves.
     /// </summary>
-    internal static bool ReservesUpfront(CycleSlot slot) => !slot.RequeueCancelled && !AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
+    internal static bool ReservesUpfront(CycleSlot slot)
+        => slot.Channel == CycleChannel.Web || !slot.RequeueCancelled && !AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey);
 
     // Each check's own price (fast 10, deep 15), the same one the lease reservation would take (AppCreditReservations.ReserveAsync).
     private static decimal CyclePrice(IReadOnlyList<MonitoringCheckPair> pairs, IReadOnlyList<CloroVisibilityTarget> targets,
@@ -209,9 +236,17 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
         if (existing is not null) return 0;
         var cycle = await PlanCycleAsync(c, t, slot, false, ct);
         if (cycle.Skip is not null) return 0;
-        var modes = await AppAnswerModeControl.TaskModesAsync(c, t, slot.TenantId, slot.SiteId, ct);
+        var modes = await ModesAsync(c, t, slot, ct);
         return CyclePrice(cycle.Pairs, cycle.Plan!.Targets, modes);
     }
+
+    /// <summary>The message of a web slot skipped as <see cref="CreditInsufficientCode"/> (judged alone, after the same round's main plan and App).</summary>
+    internal static string WebCreditInsufficientMessage(decimal own, decimal sibling, decimal available)
+        => sibling > 0
+            ? string.Create(CultureInfo.InvariantCulture,
+                $"网页端本轮预计需要 {own:0.###} 积分，当前可用 {available:0.###} 积分，其中 {sibling:0.###} 积分留给同一轮尚未执行的每日监控与 App，本时隙未提交，也未预留积分。")
+            : string.Create(CultureInfo.InvariantCulture,
+                $"网页端本轮预计需要 {own:0.###} 积分，当前可用 {available:0.###} 积分，本时隙未提交，也未预留积分。");
 
     /// <summary>The message of a regular App slot skipped as <see cref="CreditInsufficientCode"/>.</summary>
     internal static string CreditInsufficientMessage(decimal own, decimal sibling, decimal available)
@@ -224,10 +259,14 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
     // Both scheduled and free checks must write the same snapshots, targets and collector task fields. This is the only place
     // that inserts App checks and consumer_app collector tasks (regular, evening, instant and backfill slots, and the free
     // check), so the answer mode of the check and the required mode of the task are decided here for all of them.
+    // The web channel (12-21-web-channel-monitoring) writes the same rows with its own values: web_collector run targets and checks
+    // (target key WebTargetKey, capture consumer_web / scraped), consumer_web tasks on the consumer_web entry with
+    // required_web_executor = 'web_node' and no required answer mode.
     private static async Task<Guid> InsertAppRunAsync(MySqlConnection c, MySqlTransaction t, AppRunWrite run,
         CollectionScheduleSelection selection, PairPlan plan, IReadOnlyList<int> ranks, Func<string, DateTimeOffset> deadlineOf,
-        AppAnswerModeControl.TaskModes modes, CancellationToken ct)
+        AppAnswerModeControl.TaskModes modes, CancellationToken ct, CycleChannel channel = CycleChannel.App)
     {
+        var web = channel == CycleChannel.Web;
         var runId = Guid.NewGuid();
         var (tenant, site, key, requestedBy, now, audit) = run;
         var (targets, pairs, prompts, entries, brand) = (plan.Targets, plan.Pairs, plan.Prompts, plan.Entries, plan.Brand!);
@@ -247,14 +286,15 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
         foreach (var index in pairs.Select(pair => pair.TargetIndex).Distinct().Order())
         {
             var targetId = Guid.NewGuid();
-            await ExecuteAsync(c, t, """
+            await ExecuteAsync(c, t, $"""
                 INSERT INTO run_engines (id, run_id, engine, provider, request_options, sort_order, target_key,
                     capture_mode, country, locale, created_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run), @engine, @provider, JSON_OBJECT(), @sort, @target_key,
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run), @engine, @provider,
+                    {(web ? "JSON_OBJECT('requiredWebExecutor', 'web_node')" : "JSON_OBJECT()")}, @sort, @target_key,
                     @capture, @country, @locale, @now);
                 """, ct, ("@id", targetId.ToString()), ("@run", runId.ToString()), ("@engine", targets[index].Engine),
-                ("@provider", AppChannelDefinition.Provider), ("@sort", runTargets.Count),
-                ("@target_key", CollectionIdentity.AppTargetKey(targets[index].Engine)), ("@capture", AppChannelDefinition.CaptureMode),
+                ("@provider", channel.Provider()), ("@sort", runTargets.Count),
+                ("@target_key", channel.TargetKey(targets[index].Engine)), ("@capture", channel.RunCaptureMode()),
                 ("@country", AppChannelDefinition.Country), ("@locale", AppChannelDefinition.Locale), ("@now", now));
             runTargets[index] = targetId;
         }
@@ -274,8 +314,8 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
                     UUID_TO_BIN(@target), 1, UUID_TO_BIN(@version_id), @tags, @branded, @source, @config_version,
                     FALSE, @answer_mode, @now, @now);
                 """, ct, ("@id", checkId.ToString()), ("@tenant", tenant), ("@site", site), ("@run", runId.ToString()),
-                ("@prompt", prompt[0]), ("@engine", engine), ("@provider", AppChannelDefinition.Provider), ("@snapshot", prompt[1]),
-                ("@capture", AppChannelDefinition.CaptureMode), ("@evidence", AppChannelDefinition.EvidenceClass),
+                ("@prompt", prompt[0]), ("@engine", engine), ("@provider", channel.Provider()), ("@snapshot", prompt[1]),
+                ("@capture", channel.CheckCaptureMode()), ("@evidence", channel.EvidenceClass()),
                 ("@locale", AppChannelDefinition.Locale), ("@country", AppChannelDefinition.Country),
                 ("@target", runTargets[pairs[i].TargetIndex].ToString()), ("@version_id", prompt[2].Length == 0 ? null : prompt[2]),
                 ("@tags", prompt[5]), ("@branded", prompt[3]), ("@source", prompt[4]), ("@config_version", configVersion),
@@ -284,14 +324,17 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
             // required_answer_mode exists from migration 075 on; before it the statement is the one it always was.
             object[] task = [("@id", Guid.NewGuid().ToString()), ("@tenant", tenant), ("@run", runId.ToString()), ("@check", checkId.ToString()),
                 ("@entry", entries[engine].ToString()), ("@platform", engine), ("@language", AppChannelDefinition.Locale),
-                ("@channel", AppChannelDefinition.CollectorChannel), ("@question", prompt[1]), ("@now", now),
+                ("@channel", channel.TaskChannel()), ("@question", prompt[1]), ("@now", now),
                 ("@deadline", deadlineOf(engine).UtcDateTime), ("@rank", ranks[i]), ("@rule", AppPromptRules.RuleVersion)];
+            // The web task names its executor; an App task has none (the column keeps its NULL default, as before).
+            var executor = web ? ", required_web_executor" : "";
             await ExecuteAsync(c, t, $"""
                 INSERT INTO collector_tasks (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region, language,
-                    channel, question_snapshot, status, next_attempt_at, deadline_at, fair_rank, prompt_rule_version{(modes.Migrated ? ", required_answer_mode" : "")}, created_at, updated_at)
+                    channel, question_snapshot, status, next_attempt_at, deadline_at, fair_rank, prompt_rule_version{(modes.Migrated ? ", required_answer_mode" : "")}{executor}, created_at, updated_at)
                 VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@run), UUID_TO_BIN(@check), UUID_TO_BIN(@entry),
-                    @platform, 'cn', @language, @channel, @question, 'pending', @now, @deadline, @rank, @rule{(modes.Migrated ? ", @required_mode" : "")}, @now, @now);
-                """, ct, modes.Migrated ? [.. task, ("@required_mode", modes.RequiredMode(engine))] : task);
+                    @platform, 'cn', @language, @channel, @question, 'pending', @now, @deadline, @rank, @rule{(modes.Migrated ? ", @required_mode" : "")}{(web ? ", @executor" : "")}, @now, @now);
+                """, ct, [.. task, .. modes.Migrated ? [("@required_mode", modes.RequiredMode(engine))] : Array.Empty<object>(),
+                    .. web ? [("@executor", (object?)WebChannelDefinition.Executor)] : Array.Empty<object>()]);
         }
         return runId;
     }
@@ -334,20 +377,21 @@ public sealed partial class AppCollectionStore(MySqlDatabase database, Microsoft
                 """, ct, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString())))
             .Select(row => Guid.Parse(row[0])).ToHashSet();
 
-    // The enabled consumer_app entry of each platform (highest enabled version). collector_platforms.enabled is the web
-    // channel's switch and is not read.
-    internal static async Task<Dictionary<string, Guid>> EnabledEntriesAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    // The enabled consumer_app entry (web channel: consumer_web entry) of each platform (highest enabled version).
+    // collector_platforms.enabled is the old desktop web switch and is not read.
+    internal static async Task<Dictionary<string, Guid>> EnabledEntriesAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct,
+        CycleChannel channel = CycleChannel.App)
     {
         var entries = new Dictionary<string, Guid>(StringComparer.Ordinal);
         foreach (var row in await QueryRowsAsync(c, t, """
             SELECT platform_code, BIN_TO_UUID(id) FROM collector_platform_entries
-            WHERE channel = 'consumer_app' AND region = 'cn' AND enabled = TRUE ORDER BY platform_code, version DESC;
-            """, ct))
+            WHERE channel = @channel AND region = 'cn' AND enabled = TRUE ORDER BY platform_code, version DESC;
+            """, ct, ("@channel", channel.TaskChannel())))
             entries.TryAdd(row[0], Guid.Parse(row[1]));
         return entries;
     }
 
-    private static CycleOutcome Skip(string code) => new(null, code, AppMonitoringPlan.SkipMessage(code));
+    private static CycleOutcome Skip(string code, CycleChannel channel = CycleChannel.App) => new(null, code, AppMonitoringPlan.SkipMessage(code, channel));
 
     private static string ReasonSummary(IEnumerable<(Guid PromptId, string Reason)> excluded)
         => string.Join("，", excluded.GroupBy(item => item.Reason, StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)

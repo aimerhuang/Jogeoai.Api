@@ -19,7 +19,7 @@ internal static class AnalyticsChannelSql
           WHEN {alias}.capture_mode IN ('app','api') THEN {alias}.capture_mode
           WHEN {alias}.capture_mode = 'scraped' THEN 'web'
           WHEN {alias}.provider = 'app_collector' THEN 'app'
-          WHEN {alias}.provider IN ('cloro','domestic_collector') THEN 'web'
+          WHEN {alias}.provider IN ('cloro','domestic_collector','web_collector') THEN 'web'
           WHEN {alias}.provider IN ({ApiProviders}) THEN 'api'
           ELSE 'unknown'
         END

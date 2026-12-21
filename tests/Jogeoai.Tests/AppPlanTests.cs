@@ -260,8 +260,10 @@ public sealed class AppPlanTests
         // Existing callers (three positional arguments, or four with billing) still compile and leave the new member empty.
         var legacy = new PromptMonitoringView([], null, null);
         Assert.Null(legacy.AppSchedule);
+        Assert.Null(legacy.WebSchedule);
         var json = JsonSerializer.SerializeToNode(legacy, Api)!.AsObject();
-        Assert.Equal(["promptIds", "schedule", "run", "billing", "appSchedule"], json.Select(member => member.Key));
+        // 12-21-web-channel-monitoring: webSchedule (the web plan) is appended after appSchedule.
+        Assert.Equal(["promptIds", "schedule", "run", "billing", "appSchedule", "webSchedule"], json.Select(member => member.Key));
         // AppChannelOptions: the same switch the Worker binds (4.1c) — closed unless the tenant is listed.
         var tenant = Guid.NewGuid();
         Assert.False(new AppChannelOptions().IsOpen(tenant));

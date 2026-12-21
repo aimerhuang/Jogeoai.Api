@@ -6,9 +6,20 @@
 
 > **2026-12-16 起（源码完成，未发布、未在任何库执行 088）：每天只有一轮监控，频率只留三档。** 「1天2次」「2天1次」取消，只剩 1天1次（默认）/ 3天1次 / 1周1次（`daily` / `every_three_days` / `weekly`），两个渠道相同；凌晨计划与 App 晚间计划退役。已保存的旧频率按 `twice_daily → daily`、`every_other_day → every_three_days` 解释，迁移 [088](../db/migrations/088_monitoring_single_round_frequency.sql) 改写数据并收紧 CHECK。对应 Trellis `12-16-monitoring-three-rounds-api`（父任务 `12-16-monitoring-three-rounds`）。现行口径见 §3、§5、§6、§7；下文其余提到「2次/天」「每2天1次」「凌晨轮 / 凌晨计划」的段落是历史记录。
 
+## 国内网页端（迁移 091；2026-12-21，源码与隔离库测试完成，本机 `jogeoai` 已执行并真实采集一次，未发布）
+
+网页采集重做 T5（Trellis `12-21-web-channel-monitoring`）。部署、回滚与验证边界见 README「国内模型监控配置增加网页端采集」，开关见[采集渠道开关说明](collection-channel-switches.md)。
+
+- **页面**：国内 6 张卡片（豆包、DeepSeek、通义千问、智谱清言、Kimi、腾讯元宝）在「手机 App」行下增加「网页端」行（「网页」标签、「启用」开关、「基础 10 积分/次」）；新增文心卡片，只有网页端行；国外卡片不变。网页端只有快速回答，不显示深度思考。「全选可用」包括可用的网页端行，只勾网页端也可保存并开启监控。只在「网页采集」开关打开时出现，对全部租户开放。
+- **目标**：provider `web_collector`，`captureMode=consumer_web`、`country=CN`、`locale=zh-CN` 固定，`supportedAnswerModes=[fast]`（写 deep 返回 400 `ANSWER_MODE_UNSUPPORTED`）；平台可用性只看 `consumer_web` 入口，新启用不可用平台 400 `TARGET_NOT_ALLOWED`，保存前已启用的保留。网页端行不占 20 个名额；`scope=monitoring` 会替换网页端行，开关关闭时隐藏的网页端行原样保留。旧 `domestic_collector`（管理员 web_node 测试运行）仍 `monitoringEligible=false`，不在本页出现。
+- **频率与时刻**：使用品牌统一频率（三档），在每日监控时刻由网页计划 `jogeoai:auto-prompt-monitoring:web:v1` 到期采集，由网页节点领取。网页计划启停跟随主计划，没有主计划时跟随 App 计划；取消全部网页端后计划保留，时隙按没有到期目标跳过。网页任务截止 = 下一轮时刻前 30 分钟，到期按未采集收尾、不重派；覆盖按「本周期已有网页任务」判断。
+- **积分**：每条 10 积分，展开时整批预留，余额单独判断并先让出同轮主计划与 App 的估算；不足时网页部分整批 `CREDIT_INSUFFICIENT`，主计划与 App 不受影响；采到结算，未采到释放。流水说明「网页采集预留 / 网页采集已提交」。
+- **预估**：`targets/estimate` 新增 `channels.web`（单元格数、每周检测、每周积分、按平台预计未采到数）；顶层每周合计 = API + App + 网页，`nextSlot*`、`shortfall`、`blockers` 仍只算 API。页面明细三行：官方接口与国外大模型 / 国内手机 App / 国内网页端。
+- **补采**：见 §10 2026-12-21 一条。
+
 ## 新品牌的默认目标与首次开启（2026-12-15）
 
-新品牌首次开启监控时，如果没有启用的可监控目标，写入有效团队默认配置；回退到系统基线时，基线 = 租户目录中全部可用的国内 App 平台 + 全部可用的 Cloro 目标。**国内 API 渠道默认不可用**，基线不含国内 API 与国内网页行，国内模型默认走 App 采集渠道。只有 App 目标的品牌不建主计划，只建 App 计划并插入即时时隙。引导完成接口在首次完成时会自动触发这一过程，不需要先打开「提问」页。规则细节见 [团队默认配置](team-monitoring-config.md) §2，App 渠道开放范围见 [App 渠道说明](app-channel.md) 第 2 节。
+新品牌首次开启监控时，如果没有启用的可监控目标，写入有效团队默认配置；回退到系统基线时，基线 = 租户目录中全部可用的国内 App 平台 + 全部可用的 Cloro 目标。**国内 API 渠道默认不可用**，基线不含国内 API 与国内网页行，国内模型默认走 App 采集渠道。2026-12-21（091）起基线另含全部可用的国内网页端行（「网页采集」开关关闭时目录没有网页端行，不会写入，打开后也不会自动补上），仍不含国内 API 与旧 `domestic_collector`。只有 App 目标的品牌不建主计划，只建 App 计划并插入即时时隙。引导完成接口在首次完成时会自动触发这一过程，不需要先打开「提问」页。规则细节见 [团队默认配置](team-monitoring-config.md) §2，App 渠道开放范围见 [App 渠道说明](app-channel.md) 第 2 节。
 
 ## 目标变更与时隙排查
 
@@ -349,6 +360,10 @@ Trellis `11-27-sec-manual-run-charging`。没有数据库迁移。状态（2026-
 - **API 渠道**判定不变；今天已有排队或进行中检测的组合计入 API 结果的 `leasedCount`。
 - **接口变化**：`collection-runs` 契约不变，App 结果新增 `requeuedCount`、`leasedCount`、`pausedPlatforms`，API 结果新增 `leasedCount`。前端仍没有租户侧补采入口（用户决定不做），补采由系统管理员在后台任务监控页「全局补采」或模型配置页「补采今日」发起，见 [后台任务监控说明](admin-monitoring-overview.md) 与 [模型显示开关说明](model-visibility.md)。
 - **已验证**：构建；隔离库（001–088）定向测试 `CollectionBackfillAppSqlTests` 等 71 项与 `AppLeaseSqlTests` + `AppCycleRunSqlTests` 63 项。**未验证**：本机 5260 未重建，重置后的真实设备领取、真实页面走查，未发布。
+
+### 网页端补采（091，2026-12-21，隔离库测试完成，真实后端未验证）
+
+按模型「补采今日」与后台「全局补采」同样覆盖网页端（`web_collector`），周期口径同 App，与 App 分开判断：已采到不动；租约有效跳过（计「正在采集」）；从未领取的 pending 与最后一次失败为未发出的 retryable_failed 原地重置；**可能已发出**（租约过期未提交、终态失败且有已发 / 状态不明记录）的组合不原地重置，先按未采集收尾（释放积分），再在补采时隙里新建任务重问一次；没有任务的组合排入补采时隙。新组合需要「新组合数 × 10」全额，不够则该品牌网页部分整体跳过并计「积分不足」，只重置不查余额。结果 DTO：`ModelBackfillTodayItem.Web`（形态同 `App`），`GlobalBackfillTodayView.WebQueued` / `WebRequeued`；只有网页目标的文心在按模型补采里 API / App 部分为不适用。
 
 ### 发布与回滚
 

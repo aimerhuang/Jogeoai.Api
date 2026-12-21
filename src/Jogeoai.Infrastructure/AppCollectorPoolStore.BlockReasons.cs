@@ -32,9 +32,10 @@ public sealed partial class AppCollectorPoolStore
     {
         // Only a binding the operator approved can work (migration 052; the lease that calls this has already required it):
         // one that an older build left active and unapproved is not a usable binding.
-        var usable = await QuerySingleAsync(c, t, """
+        // A web account (090) cannot take an App task, so it does not make the platform's App tasks leasable.
+        var usable = await QuerySingleAsync(c, t, $"""
             SELECT 1 FROM collector_app_bindings
-            WHERE platform_code = @platform AND status = 'active' AND approved_at IS NOT NULL
+            WHERE platform_code = @platform AND status = 'active' AND approved_at IS NOT NULL{await AppBindingChannelSql.AppOnlyAsync(c, t, "", ct)}
               AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE LIMIT 1;
             """, ct, ("@platform", platformCode), ("@offline", AppPoolRules.BindingOfflineMinutes));
         if (usable is null) await StampWaitingTasksAsync(c, t, platformCode, AppTaskBlockReasons.BindingStopped, ct);

@@ -6,8 +6,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 采集渠道全局开关（迁移 060 collection_channel_switches）的 MySQL 实现。缺行按 <see cref="CollectionChannelRules.EnabledWhenMissing"/>
-/// （国内 API 关闭，App 与 Cloro 安卓开启）；未迁移或表已回滚时读取为「全部开启」。
+/// 采集渠道全局开关（迁移 060 collection_channel_switches，062 加 cloro_android，091 加 web）的 MySQL 实现。缺行按
+/// <see cref="CollectionChannelRules.EnabledWhenMissing"/>（国内 API 与网页采集关闭，App 与 Cloro 安卓开启）；未迁移 060 或表已回滚时读取为「全部开启」。
 /// 运行侧不直接用本类读开关：<see cref="ModelVisibilityStore.ExclusionAsync"/>（缓存）与 <see cref="ModelVisibilityStore.ReadExclusionAsync"/>
 /// （事务内直读）把它与 057 模型开关合成一个 <see cref="CollectionExclusion"/>；这里的写入使同一进程缓存失效。
 /// </summary>
@@ -17,7 +17,8 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
 {
     /// <summary>
     /// 不走缓存，直接读当前已关闭的渠道（可在调用方事务内使用；普通一致性读，不加锁）：enabled = FALSE 的行，加上缺行且
-    /// <see cref="CollectionChannelRules.EnabledWhenMissing"/> 为关闭的渠道（只有国内 API）；未迁移或表已回滚时为空集合。
+    /// <see cref="CollectionChannelRules.EnabledWhenMissing"/> 为关闭的渠道（国内 API、网页采集；未执行 091 时没有 web 行，所以网页采集按关闭）；
+    /// 未迁移 060 或表已回滚时为空集合。
     /// </summary>
     internal static async Task<IReadOnlyList<CollectionChannelSwitch>> ReadDisabledChannelsAsync(MySqlConnection connection,
         MySqlTransaction? transaction, CancellationToken ct)
@@ -61,6 +62,7 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
         await connection.OpenAsync(cancellationToken);
         await CollectionChannelSchema.RequireAsync(connection, null, cancellationToken);
         if (parsed == CollectionChannelSwitch.CloroAndroid) await DeviceSchema.RequireAsync(connection, null, cancellationToken);
+        if (parsed == CollectionChannelSwitch.Web) await WebChannelSchema.RequireAsync(connection, null, cancellationToken);
         await using (var transaction = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken))
         {
             bool? current = null;
@@ -91,7 +93,7 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
                 write.Parameters.AddWithValue("@actor", actor.UserId.ToString());
                 await write.ExecuteNonQueryAsync(cancellationToken);
             }
-            // A missing row takes the per-channel default (api off, others on): submitting that effective value is not audited.
+            // A missing row takes the per-channel default (api / web off, others on): submitting that effective value is not audited.
             var effective = current ?? CollectionChannelRules.EnabledWhenMissing(parsed);
             if (effective != enabled)
                 await audit.AppendAsync(connection, transaction, new AdminAuditEntry(actor, AdminAuditActions.CollectionChannelSet,
@@ -118,9 +120,12 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
                     rows[channel] = (reader.GetBoolean(1), Utc(reader.GetDateTime(2)),
                         reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3)), reader.IsDBNull(4) ? null : reader.GetString(4));
         // Active brands with an enabled target of the channel's providers (the API channel never counts Cloro targets).
+        // cloro_android is listed only after 062, web only after 091 (before it the CHECK refuses the row and the channel reads as closed).
         var affected = new Dictionary<CollectionChannelSwitch, int>();
         var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, ct);
-        var switches = CollectionChannelRules.Switchable.Where(c => deviceSchema || c != CollectionChannelSwitch.CloroAndroid).ToArray();
+        var webSchema = await WebChannelSchema.IsMigratedAsync(connection, transaction, ct);
+        var switches = CollectionChannelRules.Switchable
+            .Where(c => (deviceSchema || c != CollectionChannelSwitch.CloroAndroid) && (webSchema || c != CollectionChannelSwitch.Web)).ToArray();
         foreach (var channel in switches)
         {
             var providers = CollectionChannelRules.ProvidersOf(channel);

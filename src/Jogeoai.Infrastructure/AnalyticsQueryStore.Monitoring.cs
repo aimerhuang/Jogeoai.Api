@@ -143,7 +143,8 @@ public sealed partial class AnalyticsQueryStore
             analysis?.Mentions.Any(m => m.SubjectType == "brand") ?? false);
         // app 块与没有 URL 的引用来自同一份回答元数据；与正文、引用一样，未到达的记录不返回。
         var (app, sourcesWithoutUrl) = arrived ? AppAnswerMetadataCodec.Decode(row.ResultMetadata) : (null, null);
-        var web = arrived && fact.Provider == "domestic_collector" ? AppAnswerMetadataCodec.ReadWebEvidence(row.ResultMetadata) : default;
+        var web = arrived && fact.Provider is MonitoringProviders.DomesticWebProvider or WebChannelDefinition.Provider
+            ? AppAnswerMetadataCodec.ReadWebEvidence(row.ResultMetadata) : default;
         return new MonitoringAnswerDetailView(row.SiteId, fact.CheckId, fact.RunId, fact.PromptId,
             fact.PromptSnapshot ?? "", fact.Provider, fact.Engine, fact.ModelVersion,
             row.Country, row.Locale, fact.Status, arrived && fact.AnswerPresent,

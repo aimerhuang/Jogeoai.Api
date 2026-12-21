@@ -26,10 +26,11 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         IReadOnlyList<AnalyticsCheckFact> Facts, TimeZoneInfo Zone, AnalyticsMeta Meta, IReadOnlyList<AnalyticsCheckFact> RecordFacts);
     private sealed record PageCursor(string SnapshotHash, string Kind, string Scope, int Offset);
 
-    // 可以显式筛选的 Provider：八个默认来源加 App 渠道。App 只在请求明确指定时出现，不在任何默认集合里（DefaultProviders 不含它）。
-    private static readonly HashSet<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", AppChannelDefinition.Provider];
-    // Default population of the detailed/dashboard views: every registered API answer provider plus the domestic collector.
-    internal static readonly string[] DefaultProviders = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"];
+    // 可以显式筛选的 Provider：九个默认来源加 App 渠道。App 只在请求明确指定时出现，不在任何默认集合里（DefaultProviders 不含它）。
+    private static readonly HashSet<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", WebChannelDefinition.Provider, AppChannelDefinition.Provider];
+    // Default population of the detailed/dashboard views: every registered API answer provider plus the domestic collector and the
+    // web channel (web_collector, 12-21-web-channel-monitoring; its answers are stored as scraped / observed_surface like the old one).
+    internal static readonly string[] DefaultProviders = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", WebChannelDefinition.Provider];
     private static readonly HashSet<string> Modes = ["api", "scraped", AppChannelDefinition.CaptureMode];
     private static readonly HashSet<string> EvidenceClasses = ["observed_surface", "api_response", "unknown"];
 
@@ -308,13 +309,13 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         if (snapshot.Filter.CollectionScope is not null)
         {
             await using var recovery = new MySqlCommand($"""
-                SELECT BIN_TO_UUID(c.id), c.provider, recovered.citations, CASE WHEN c.provider = 'app_collector'
+                SELECT BIN_TO_UUID(c.id), c.provider, recovered.citations, CASE WHEN c.provider IN ('app_collector', 'web_collector')
                          THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
                 FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
                 {CollectorEvidenceRecovery.AcceptedJoin}
                 WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
                   AND c.prompt_id = UUID_TO_BIN(@prompt) AND ar.id <= @arrival AND c.captured_at >= @from AND c.captured_at < @to
-                  AND c.provider IN ('app_collector', 'domestic_collector') AND recovered.id IS NOT NULL;
+                  AND c.provider IN ('app_collector', 'domestic_collector', 'web_collector') AND recovered.id IS NOT NULL;
                 """, connection);
             foreach (MySqlParameter parameter in command.Parameters) recovery.Parameters.AddWithValue(parameter.ParameterName, parameter.Value);
             await using var reader = await recovery.ExecuteReaderAsync(cancellationToken);
@@ -699,7 +700,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                         OR JSON_VALUE(c.result_metadata, '$.app.citationsWithUrl' RETURNING UNSIGNED)
                            > (SELECT COUNT(*) FROM citations ci WHERE ci.check_id = c.id AND ci.created_at <= @evidenceAsOf)
                  THEN recovered.citations END,
-            CASE WHEN c.provider = 'app_collector' AND c.query_availability <> 'available'
+            CASE WHEN c.provider IN ('app_collector', 'web_collector') AND c.query_availability <> 'available'
                  THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
             """;
         await using var command = new MySqlCommand($"""

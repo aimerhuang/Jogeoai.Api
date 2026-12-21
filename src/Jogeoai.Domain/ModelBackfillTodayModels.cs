@@ -11,7 +11,7 @@ public enum ModelBackfillChannelStatus
     [JsonStringEnumMemberName("started")]
     Started,
 
-    /// <summary>App 渠道已排队：插入了一个补采时隙（PairCount 为新排队的组合数），和 / 或把本周期还开着的任务重新下发为立即可领取
+    /// <summary>App / 网页端渠道已排队：插入了一个补采时隙（PairCount 为新排队的组合数），和 / 或把本周期还开着的任务重新下发为立即可领取
     /// （RequeuedCount）；或按同一幂等键返回了已插入的时隙（见 Replayed）。</summary>
     [JsonStringEnumMemberName("queued")]
     Queued,
@@ -24,7 +24,7 @@ public enum ModelBackfillChannelStatus
     [JsonStringEnumMemberName("skipped")]
     Skipped,
 
-    /// <summary>渠道不适用：品牌在该渠道没有该模型的启用目标，或团队未开放 App 渠道（ReasonCode 为 APP_CHANNEL_NOT_OPEN）。</summary>
+    /// <summary>渠道不适用：品牌在该渠道没有该模型的启用目标（网页端渠道含「网页采集」开关关闭），或团队未开放 App 渠道（ReasonCode 为 APP_CHANNEL_NOT_OPEN）。</summary>
     [JsonStringEnumMemberName("notApplicable")]
     NotApplicable,
 }
@@ -38,20 +38,22 @@ public enum ModelBackfillChannelStatus
 /// 或其他业务错误码；已提交、已排队时为空。平台暂停不再跳过补采（见 PausedPlatforms）。</param>
 /// <param name="Message">中文说明。</param>
 /// <param name="PairCount">本次新补采（或同一幂等键已补采）的「提问 × 模型」组合数，App 渠道不含重新下发的任务；未补采时为预计的组合数，无法计算时为 0。</param>
-/// <param name="EstimatedCredits">预计积分：API 渠道按每日监控口径（检测次数 × 单价），App 渠道按新排队的组合数与回答模式（领取时逐条预留）。</param>
+/// <param name="EstimatedCredits">预计积分：API 渠道按每日监控口径（检测次数 × 单价），App 渠道按新排队的组合数与回答模式（领取时逐条预留），
+/// 网页端渠道为新排队的组合数 × 10（只有快速回答，补采时隙展开时整批预留）。</param>
 /// <param name="Replayed">是否按同一幂等键返回了之前发起的补采（同一次请求重试不会再次补采）。</param>
 public sealed record ModelBackfillChannelResult(ModelBackfillChannelStatus Status, string? ReasonCode, string Message, int PairCount,
     decimal EstimatedCredits, bool Replayed)
 {
-    /// <summary>App 渠道重新下发的组合数：本周期还开着的任务（排队未领取、失败后等待重试、被重试预算暂停、租约已过期）被原地重置为立即可领取，
-    /// 不新建任务、不新增或释放积分预留。API 渠道恒为 0。</summary>
+    /// <summary>重新下发的组合数：App 渠道为本周期还开着的任务（排队未领取、失败后等待重试、被重试预算暂停、租约已过期）被原地重置为立即可领取；
+    /// 网页端渠道只重置从未发出的任务（从未被领取，或每次失败都是「未发送」），可能已发出的（租约过期未提交、已发送或发送状态未知）
+    /// 绝不原地重置，而是先按未采集收尾、退回积分，再计入 PairCount 新建任务重问一次。不新建任务、不新增或释放积分预留。API 渠道恒为 0。</summary>
     public int RequeuedCount { get; init; }
 
-    /// <summary>正在采集中、本次跳过的组合数：App 渠道为设备正持有有效租约的任务，API 渠道为今天已有排队或进行中检测的组合。
+    /// <summary>正在采集中、本次跳过的组合数：App 与网页端渠道为采集端正持有有效租约的任务，API 渠道为今天已有排队或进行中检测的组合。
     /// 它们失败或租约过期后再次补采即可补上。</summary>
     public int LeasedCount { get; init; }
 
-    /// <summary>本次排队或重新下发、但当前处于暂停（运营暂停或验证熔断）的 App 平台标识：任务照常下发，平台恢复后才会被领取。API 渠道恒为空。</summary>
+    /// <summary>本次排队或重新下发、但当前处于暂停（运营暂停或验证熔断）的 App 平台标识：任务照常下发，平台恢复后才会被领取。API 与网页端渠道恒为空。</summary>
     public IReadOnlyList<string> PausedPlatforms { get; init; } = [];
 }
 
@@ -62,12 +64,14 @@ public sealed record ModelBackfillChannelResult(ModelBackfillChannelStatus Statu
 /// <param name="SiteName">品牌名称。</param>
 /// <param name="Api">API 渠道（Cloro 与国内 API）的结果。</param>
 /// <param name="App">App 渠道的结果。</param>
+/// <param name="Web">网页端渠道（国内大模型网页端，网页节点采集）的结果，形态同 App；品牌没有（该模型的）网页端目标或「网页采集」开关关闭时为 notApplicable。</param>
 public sealed record ModelBackfillTodayItem(Guid TenantId, string TenantName, Guid SiteId, string SiteName,
-    ModelBackfillChannelResult Api, ModelBackfillChannelResult App);
+    ModelBackfillChannelResult Api, ModelBackfillChannelResult App, ModelBackfillChannelResult Web);
 
 /// <summary>
 /// 管理员「补采今日」的结果：对所有用到该模型的活动品牌（与列表 affectedBrands 同口径，排除内部系统租户）逐个判断后的汇总与明细。
-/// 各计数按「品牌 × 渠道」的结果统计，渠道不适用的不计。
+/// 各计数按「品牌 × 渠道」的结果统计，渠道不适用的不计；CreditInsufficient、Skipped、Replayed 与 Leased 是 API、App、网页端三个渠道的合计，
+/// 排队与重新下发按渠道分列（AppQueued / AppRequeued、WebQueued / WebRequeued）。
 /// </summary>
 /// <param name="Engine">引擎代码。</param>
 /// <param name="BrandCount">判断的品牌数。</param>
@@ -83,8 +87,14 @@ public sealed record ModelBackfillTodayView(string Engine, int BrandCount, int A
     /// <summary>App 渠道重新下发的组合数合计（各品牌 RequeuedCount 之和）。</summary>
     public int AppRequeued { get; init; }
 
-    /// <summary>正在采集中、本次跳过的组合数合计（两个渠道各品牌 LeasedCount 之和）。</summary>
+    /// <summary>正在采集中、本次跳过的组合数合计（API、App、网页端三个渠道各品牌 LeasedCount 之和）。</summary>
     public int Leased { get; init; }
+
+    /// <summary>本次新插入的网页端补采时隙数（不含同一幂等键返回的已有时隙，也不含只重新下发的渠道）。</summary>
+    public int WebQueued { get; init; }
+
+    /// <summary>网页端渠道重新下发的组合数合计（各品牌网页端 RequeuedCount 之和，只含从未发出的任务）。</summary>
+    public int WebRequeued { get; init; }
 }
 
 /// <summary>管理员「补采今日」请求（请求体可省略）。</summary>

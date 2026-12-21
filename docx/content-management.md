@@ -109,6 +109,13 @@ Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的�
 | DELETE | `/content/owned-urls/{urlHash}` | 移除自有标记：停用该 URL 的全部有效链接，无剩余链接的导入文章归档；viewer 403；2026-11-09 新增 |
 | GET | `/article-monitoring/recommended-channels` | 内容详情「推荐渠道」：全品牌近 30 天引用中，域名类型字典（迁移 034）判定为媒体平台的非自有域名按平台合并后的 Top N（名称、图标域名、前往链接、引用次数）；2026-10-28 新增 |
 | GET | `/article-monitoring/billing` | 链接追踪计费摘要：单价、可计费链接数、下一轮预计、可用积分、今日轮次与最近 7 轮；viewer 403；2026-10-20 新增，依赖 027 |
+| GET | `/sources` | 信源清单：每行一条有效发布链接（全部来源类型），附全部历史的引用次数、各平台次数、最早 / 最近被引、自有域名命中与 `urlHash`；分段计数与总数。2026-12-18 新增 |
+| POST | `/source-imports/preview` | 信源导入预览：1–200 行 `{url, title?, publishedDate?}`，只校验与去重、不抓网页、不写库；2026-12-18 新增 |
+| POST | `/source-imports/confirm` | 按预览确认导入（`Idempotency-Key` 必填）；只写入 ok / reactivate 行；2026-12-18 新增 |
+| GET | `/source-imports/template` | 下载 Excel 导入模板；writer 才可用；2026-12-18 新增 |
+| POST | `/source-imports/parse-excel` | 解析上传的 xlsx（≤ 2 MiB、≤ 200 行）为导入行；writer 才可用；2026-12-18 新增 |
+| GET / POST | `/owned-domains` | 自有域名（品牌主域名 + 附加域名）列表与统计 / 添加附加域名；2026-12-18 新增，备注依赖 089 |
+| PATCH / DELETE | `/owned-domains/{domain}` | 修改备注 / 删除附加域名（主域名 400 `PRIMARY_DOMAIN_LOCKED`）；2026-12-18 新增 |
 
 | 方法 | 租户 / 管理路径 | 用途 |
 |---|---|---|
@@ -236,6 +243,18 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 - 前端 `/content` 右栏去掉「文章标签」卡片；点击引用域名排行打开与概览相同的域名详情抽屉，文章排行显示「自有 / 非自有」并可「标记 / 移除」，「数据详情」按提问分组显示引用次数（`analytics/citation-domain-summary/url-prompts`）。
 - 标记复用发布链接（不新增表），因此会在内容列表出现 `published_import` 文章并进入链接追踪计费口径（与「导入链接」相同）；「我的引用次数」不回算标记前的历史引用。若同一 URL 已由生成类文章登记，「移除」只停用链接、不归档该文章。
 - 待验收：viewer 页面走查、隔离库 SQL 测试（`ContentStoreSqlTests` 新增用例）。
+
+## 信源管理（2026-12-18，迁移 089，Trellis `12-18-source-management`）
+
+用户 2026-12-18 要求把被引用的信源从内容管理中拆出来：`/content` 只列平台生成（`ai_generated`）的文章，新增前端页面「信源管理」（`/sources`，「信源清单」「自有域名」两个标签页）。后端子任务 `12-18-source-management-api`，前端子任务 `12-18-source-management-frontend`。
+
+- **信源 = 一条有效发布链接**（链接未停用、文章未归档），三类来源都列出：平台生成文章的发布链接带「平台生成」标记，导入和自动发现的文章只出现在信源管理。`/articles` 接口本身不变，内容管理由前端固定传 `sourceKind=ai_generated`；`TeamSummaryQuery` 的文章总数仍是全部文章。
+- **引用口径**：与文章列表相同（发布后、停用前、追踪窗口内、已发布分析版本），但不加 `citationDays` 窗口，统计全部历史。`engine` 筛选只保留被该平台引用过的行，且行内统计全部收窄到该平台（此时 `uncited` 恒为 0）；`totalLinks` / `citedLinks` 不受筛选影响。无值的行在排序中始终排最后。清单在内存中筛选、排序、分页，有效信源超过 10000 条时返回 422 `SOURCE_LIST_TOO_LARGE`；发布前需在目标库核对执行计划与上限。
+- **导入**：文本（每行「链接」「链接 | 标题」「链接 | 标题 | 日期」「链接 || 日期」）和 Excel 都先预览、再确认。确认复用自有标记的建文路径（`published_import`、开启追踪，与「导入链接」同样计费）。填写了发布日期时，`published_at` 记为站点时区当日 00:00，追踪窗口从 max(发布日期, 导入时刻 − 30 天) 开始，历史引用只计入统计、不补收追踪费（用户 2026-12-18 确认）；不填日期从导入时刻开始。不填标题时用规范化链接占位，交给 `ArticleLinkMonitoringWorker` 读取网页标题（与自动发现共用每轮 20 条上限）。幂等记录复用 `article_import_previews`，因此同一个 `Idempotency-Key` 不能同时用于旧的「导入链接」和信源导入（两边都 409）。旧接口 `article-imports/*` 保留，新前端不再使用。同一幂等键的并发确认先插入占位记录占住键，只写入一次，其余请求重放结果（2026-12-18 复核修复，隔离库并发测试覆盖）。恢复已移除的信源（`reactivate`）只在带日期时更新 `published_at`，不调整原追踪窗口，统计可能早于导入前 30 天。
+- **自有域名**：就是品牌配置的主域名和附加域名（与团队管理 · 品牌管理同一份配置），增删走与 `PATCH /sites/{id}` 相同的写入路径（`expectedVersion`、`CONFIG_VERSION_CONFLICT`、`SUBJECT_TERM_CONFLICT`、配置版本 +1 并触发全站分析重算）。同一事务内按新域名集合重算本站点全部发布链接的 `ownership_match`。新 release 发布后，自动发现会回溯近 30 天并为新域名下被引用的 URL 建文、开启追踪（每条每天 10 积分，用户 2026-12-18 确认保持现状，添加弹窗中写明）。增删域名与「登记发布链接」或 Worker 自动发现同时进行时，可能出现数据库检测到的死锁并回滚其中一方；增删域名一方没有自动重试，接口返回错误后重新提交即可。备注存 089 新表 `site_owned_domain_notes`；未迁移时备注返回 null、改备注 503 `OWNED_DOMAIN_NOTES_SCHEMA_NOT_MIGRATED`，增删照常（忽略备注）。
+- **权限**：读取对品牌成员（含 viewer）开放；导入、模板、Excel 解析、增删域名、改备注只对 owner / admin / member 开放，viewer 403 `CONTENT_FORBIDDEN`。系统管理员只读视角不开放这些接口与页面。
+- **发布**：执行 089（应用账号、utf8mb4）→ **同时**发布 API / Worker（Worker 扩大了标题读取范围）→ 重新生成前端类型并发布前端。回滚：前端 → API / Worker → 089 回滚脚本。
+- **验证边界**（2026-12-18）：构建；不连库的定向测试与隔离库 `jogeoai_content_test_src1218` 上的 089 执行 / 重放 / 回滚 / 再执行及 SQL 测试；临时 5280 API（连隔离库）导出的 OpenAPI 中文摘要已核对；前端定向 vitest、构建与夹具走查。本机 `jogeoai` 已于 2026-12-18 18:34 备份后执行 089 并同时重建 API / Worker，真实只读接口与页面已核对（见[本机状态核对](local-state-verification.md) 2026-12-18 一节）；真实写操作、viewer 真实会话与执行计划未核对，未发布。
 
 ## 待完成的需求与验收
 

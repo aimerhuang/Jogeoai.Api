@@ -59,8 +59,8 @@ public sealed partial class ContentStore
             docsPage.Items.Select(d => d.Language).Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.OrdinalIgnoreCase).ToArray(), ["default", "brand_only"], 20, 24, 24000);
         // 「指定产品」列出品牌知识库「产品/服务」条目（未删除且已有检索投影文档）；DTO 形状不变。
         var approvedProducts = products is null ? [] : await products.ListOptionsAsync(tenantId, siteId, cancellationToken);
-        // 文章生成不提供 App 口径：可选的目标平台不含 App 目标。
-        return new ArticleGenerationOptionsView(targets.Items.Where(target => !MonitoringProviders.IsApp(target.Provider)).ToArray(), prompts.Items.Where(p => p.Enabled && p.ArchivedAt is null).ToArray(), tags.Items,
+        // 文章生成不提供 App 与网页端口径：可选的目标平台不含 App 目标与网页端目标。
+        return new ArticleGenerationOptionsView(targets.Items.Where(target => !MonitoringProviders.IsPlatformChannel(target.Provider)).ToArray(), prompts.Items.Where(p => p.Enabled && p.ArchivedAt is null).ToArray(), tags.Items,
             ["zh-CN", "en-US"], ArticleWritingRules.Strategies, ArticleWritingRules.LengthProfiles,
             ["professional", "plain_explainer", "purchase_decision"],
             providerConfigured, providerModel, providerCheckedAt, account, docs, approvedProducts);
@@ -269,8 +269,8 @@ public sealed partial class ContentStore
             promptSnapshots[promptId] = JsonSerializer.Serialize(prompt, JsonOptions);
         }
         var targetCatalog = await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken);
-        // App 目标不是文章生成的可选目标（与 GetGenerationOptionsAsync 一致）；预览里带着它时按配置已变化处理。
-        var selectedTargets = targetCatalog.Items.Where(target => target.TargetId is not null && !MonitoringProviders.IsApp(target.Provider)
+        // App 与网页端目标不是文章生成的可选目标（与 GetGenerationOptionsAsync 一致）；预览里带着它们时按配置已变化处理。
+        var selectedTargets = targetCatalog.Items.Where(target => target.TargetId is not null && !MonitoringProviders.IsPlatformChannel(target.Provider)
             && preview.TargetIds.Contains(target.TargetId.Value)).ToArray();
         if (selectedTargets.Length != preview.TargetIds.Distinct().Count() || selectedTargets.Any(target => !target.Enabled))
             throw new CollectorStoreException("SELECTION_STALE", "目标平台配置已变化，请重新预览。", 409);

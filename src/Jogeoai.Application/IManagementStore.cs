@@ -17,6 +17,18 @@ public interface IManagementStore
     Task<CursorPage<BrandView>> ListBrandsAsync(Guid tenantId, string? cursor, int limit, CancellationToken cancellationToken = default);
     /// <summary>按版本修改或归档品牌。</summary>
     Task<BrandView> UpdateBrandAsync(Guid tenantId, Guid siteId, BrandPatch request, CancellationToken cancellationToken = default);
+    /// <summary>
+    /// 添加一个附加域名（与 PATCH 品牌只改 additionalDomains 同一写入路径：版本校验、主体冲突、递增主体配置版本），
+    /// 并在同一事务中按新域名集合重算本品牌全部发布链接的 ownership_match；可选备注写入 089 备注表（未迁移时忽略）。
+    /// </summary>
+    Task<OwnedDomainWriteResult> AddOwnedDomainAsync(Guid tenantId, Guid siteId, OwnedDomainCreateRequest request,
+        CancellationToken cancellationToken = default);
+    /// <summary>删除一个附加域名（主域名返回 400 PRIMARY_DOMAIN_LOCKED），同时删除其备注，并在同一事务中重算 ownership_match。</summary>
+    Task<OwnedDomainWriteResult> RemoveOwnedDomainAsync(Guid tenantId, Guid siteId, string domain, uint? expectedVersion,
+        CancellationToken cancellationToken = default);
+    /// <summary>保存或清空自有域名（主域名或附加域名）的备注，不改变主体配置版本；089 未迁移时返回 503。</summary>
+    Task<OwnedDomainNoteView> SetOwnedDomainNoteAsync(Guid tenantId, Guid siteId, string domain, string? note,
+        CancellationToken cancellationToken = default);
     /// <summary>建立竞品。</summary>
     Task<CompetitorView> CreateCompetitorAsync(Guid tenantId, Guid siteId, CompetitorWrite request, CancellationToken cancellationToken = default);
     /// <summary>列出竞品。</summary>

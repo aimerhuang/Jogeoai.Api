@@ -2,6 +2,8 @@
 
 > 对应 Trellis `11-11-team-monitoring-config`（后端子任务 `-api`、前端子任务 `-web`），迁移 [048](../db/migrations/048_team_monitoring_defaults.sql)。本文按 2026-11-11 的源码、已执行的迁移和本机真实验收编写；命令与证据见 [后端 verification.md](../.trellis/tasks/archive/2026-12/11-11-team-monitoring-config-api/verification.md)。单元格本身（回答模式、频率、积分口径）的规则见 [品牌监控模型配置说明](brand-monitoring-config.md)。
 
+> **2026-12-21 更新（网页采集重做 T5，Trellis `12-21-web-channel-monitoring-api`，迁移 [091](../db/migrations/091_web_channel_monitoring.sql)；本机 `jogeoai` 已于 2026-12-21 执行 091，未发布）**：团队默认与系统基线增加国内网页端单元格（provider `web_collector`，只有快速，`answer_mode` 存空串）。系统基线 = 可用 App + 可用网页端 + Cloro，仍不含国内 API；网页端单元格不经 App 开放名单过滤，不可用平台跳过、已启用的保留；「网页采集」开关关闭时隐藏的网页端单元格不占 20 个名额。091 只在首次写入 `web` 开关行时，给已有单元格的租户补 `consumer_web` 入口已启用平台的网页端单元格（频率取该租户占多数的频率，并列取更高频），有插入的租户 `config_version + 1`；不改任何品牌的 `site_targets`，已在运行的品牌不变；重放不补回被删的单元格。开关关闭期间首次开启监控的品牌不带网页端，打开后不会自动补上。
+>
 > **2026-12-16 更新（Trellis `12-16-monitoring-three-rounds-api`；源码完成；本机 `jogeoai` 已于 2026-12-16 执行 088，未发布）**：频率只剩 1天1次 / 3天1次 / 1周1次（`daily` / `every_three_days` / `weekly`），团队默认单元格与品牌目标相同；`twice_daily`、`every_other_day` 写入返回 400，读取旧值时按 `twice_daily → daily`、`every_other_day → every_three_days` 解释。迁移 088 同时改写品牌目标与团队默认单元格里的旧值；「跟随团队默认」是存储的标记（`site_brand_settings.monitoring_follows_default`），不按单元格签名比较，所以改写后跟随 / 单独配置的状态不变（例如品牌单独配置了「1天2次」、团队默认是「1天1次」，改写后两边单元格相同，但该品牌仍是单独配置，团队保存仍跳过它）。下发到跟随品牌时，旧值按映射比较，「2天1次」改为「3天1次」不移动锚点。下文「五档」均指 2026-11-30 至 2026-12-16 的历史口径。
 >
 > **2026-11-30 更新（Trellis `11-30-monitoring-unified-frequency`）**：团队从未保存过默认配置时，改为取主品牌当前启用的监控单元格（§2）；页面频率改为一个五档通用频率（含手机 App，见品牌说明 §1），并去掉了「品牌配置一览」列表。主品牌回退不需要迁移；「3天1次」与手机 App 非每周频率依赖迁移 055。本机状态同品牌说明顶部：本机库已执行 055、API / Worker 已重启为新构建；主品牌回退只有定向单测、隔离库 SQL 测试和前端夹具预览证据（团队接口需真实会话，未在本机真实 API 上验证）。
@@ -30,7 +32,7 @@
 - **同一模型多个地区**：同步后只保留一个地区，其余停用；与品牌矩阵弹窗保存的行为一致。本机执行 048 时没有这样的品牌。
 - **有效团队默认配置**（2026-11-30 起）= 已保存的配置 ?? 主品牌当前启用的监控单元格 ?? 系统基线。主品牌指团队内 `status='active'` 的品牌按 `created_at, id` 排序的第一个（与团队视图的品牌顺序相同）。主品牌单元格按「provider | engine | 模式」去重、按目录排序；租户未开放 App 渠道时不含 App 单元格。读取、恢复跟随和新品牌首次开启监控三处用同一口径。
 - **从未保存过**：`GET` 返回上述回退结果，`configVersion = 0`，不落库；`defaultSource` 为 `main_brand`（附 `mainBrandSiteId`、`mainBrandDisplayName`）或 `baseline`（主品牌不存在或没有启用的单元格时，返回系统基线，见下一条）。已保存时为 `saved`，两个主品牌字段为空。保存一次后不再回退。
-- **系统基线**（2026-12-15 起，Trellis `12-15-new-user-monitoring-autostart`）：租户目录中全部可用（启用且 `available`）的**国内 App 平台** + **Cloro 目标**（Cloro 安卓行仅在其渠道开关开启时出现），1次/天，Cloro 用 Provider 默认模式、App 用快速回答，按目录排序。**国内 API 渠道默认不可用**：基线永远不含国内 API（豆包 / DeepSeek / PackyAPI 系列）与国内网页行，国内模型默认走 App。目录已按套餐剔除国外模型，所以体验版基线只有 App 国内平台。基线为空时，`GET` 返回空单元格，首次开启监控与恢复跟随返回 503 `MONITORING_PROVIDER_UNAVAILABLE`。此前的基线是单个 ChatGPT 快速回答 1次/天。
+- **系统基线**（2026-12-15 起，Trellis `12-15-new-user-monitoring-autostart`）：租户目录中全部可用（启用且 `available`）的**国内 App 平台** + **Cloro 目标**（Cloro 安卓行仅在其渠道开关开启时出现），1次/天，Cloro 用 Provider 默认模式、App 用快速回答，按目录排序。**国内 API 渠道默认不可用**：基线永远不含国内 API（豆包 / DeepSeek / PackyAPI 系列）与旧国内网页行（`domestic_collector`），国内模型默认走 App。2026-12-21（091）起另含全部可用的国内网页端（`web_collector`，快速）。目录已按套餐剔除国外模型，所以体验版基线只有 App 国内平台。基线为空时，`GET` 返回空单元格，首次开启监控与恢复跟随返回 503 `MONITORING_PROVIDER_UNAVAILABLE`。此前的基线是单个 ChatGPT 快速回答 1次/天。
 - **新品牌**：默认跟随。首次开启监控且没有启用的可监控目标时，写入有效团队默认配置（已保存的、主品牌的或系统基线），与 `GET` 返回的单元格一致。
 - **并发**：团队默认配置和品牌目标各有版本号，版本不符返回 409。团队保存先锁租户再按 `site_id` 顺序锁品牌，与品牌保存不会反向加锁。恢复跟随依次锁 tenants → 本品牌 sites → 共享读 `tenant_monitoring_defaults`、主品牌的 sites 行与其 `site_targets` → 本品牌 `site_targets`（写入）；主品牌可以就是本品牌。
 

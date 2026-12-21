@@ -112,11 +112,12 @@ public sealed partial class AppCollectorPoolStore
         if (logger is null) return;
         var now = DateTimeOffset.UtcNow;
         if (PlatformContractWarnings.TryGetValue(platformCode, out var last) && now - last < TimeSpan.FromMinutes(PlatformContractWarnWindowMinutes)) return;
-        var rows = await QueryRowsAsync(c, t, """
+        // App bindings only (090): a web account's page is not the App's.
+        var rows = await QueryRowsAsync(c, t, $"""
             SELECT COALESCE(b.reviewed_app_version, ''), COUNT(DISTINCT a.node_id, a.device_id)
             FROM collector_app_bindings b
             JOIN collector_app_device_attempts a ON a.binding_id = b.id
-            WHERE b.platform_code = @platform AND a.failed_at > UTC_TIMESTAMP(6) - INTERVAL @window MINUTE
+            WHERE b.platform_code = @platform{await AppBindingChannelSql.AppOnlyAsync(c, t, "b", ct)} AND a.failed_at > UTC_TIMESTAMP(6) - INTERVAL @window MINUTE
               AND a.failure_code = 'contract_changed' AND a.failure_phase = 'pre_send'
             GROUP BY COALESCE(b.reviewed_app_version, '')
             HAVING COUNT(DISTINCT a.node_id, a.device_id) >= @devices;

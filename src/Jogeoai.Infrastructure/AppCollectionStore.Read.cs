@@ -6,7 +6,10 @@ using MySqlConnector;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>App 周期 Run 的检测读取（implement 4.4a）。视图与 API 检测相同，Provider 为 app_collector。</summary>
+/// <summary>
+/// App 周期 Run 的检测读取（implement 4.4a）。视图与 API 检测相同，Provider 为 app_collector。网页端周期 Run
+/// （Provider web_collector，12-21-web-channel-monitoring）的检测用同一读取：一个周期 Run 只属于一个渠道。
+/// </summary>
 public sealed partial class AppCollectionStore
 {
     private static readonly HashSet<string> CheckStatuses = ["pending", "running", "succeeded", "failed", "cancelled"];
@@ -20,7 +23,9 @@ public sealed partial class AppCollectionStore
         if (limit is < 1 or > 100) throw Bad("INVALID_LIMIT", "limit 必须在 1 到 100 之间。");
         engine = string.IsNullOrWhiteSpace(engine) ? null : engine.Trim().ToLowerInvariant();
         status = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
-        if (engine is not null && !AppChannelDefinition.SupportsEngine(engine)) throw Bad("UNSUPPORTED_ENGINE", "引擎不受支持。");
+        // Web cycle runs share this view (12-21-web-channel-monitoring): their platform codes include ernie.
+        if (engine is not null && !AppChannelDefinition.SupportsEngine(engine) && !WebChannelDefinition.IsPlatform(engine))
+            throw Bad("UNSUPPORTED_ENGINE", "引擎不受支持。");
         if (status is not null && !CheckStatuses.Contains(status)) throw Bad("INVALID_STATUS", "检查状态无效。");
         var scope = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
             JsonSerializer.Serialize(new { tenantId, runId, provider = AppChannelDefinition.Provider, engine, status })))).ToLowerInvariant();
@@ -47,7 +52,7 @@ public sealed partial class AppCollectionStore
                    c.branded_status_snapshot, c.subject_config_version, c.snapshot_missing, c.query_availability, c.answer_mode
             FROM visibility_checks c
             JOIN visibility_runs r ON r.id = c.run_id AND r.tenant_id = c.tenant_id
-            WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND c.run_id = UUID_TO_BIN(@run) AND c.provider = @provider
+            WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND c.run_id = UUID_TO_BIN(@run) AND c.provider IN (@provider, @webProvider)
             """);
         if (engine is not null) sql.Append(" AND c.engine = @engine");
         if (status is not null) sql.Append(" AND c.status = @status");
@@ -59,6 +64,7 @@ public sealed partial class AppCollectionStore
             command.Parameters.AddWithValue("@tenant", tenantId.ToString());
             command.Parameters.AddWithValue("@run", runId.ToString());
             command.Parameters.AddWithValue("@provider", AppChannelDefinition.Provider);
+            command.Parameters.AddWithValue("@webProvider", WebChannelDefinition.Provider);
             command.Parameters.AddWithValue("@limit", limit + 1);
             if (engine is not null) command.Parameters.AddWithValue("@engine", engine);
             if (status is not null) command.Parameters.AddWithValue("@status", status);

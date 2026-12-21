@@ -101,14 +101,15 @@ public sealed partial class AppCollectorPoolStore
         return NodeView(row);
     }
 
-    private static string BindingSelect(string where) => $"""
+    // channel: the binding channel expression (AppBindingChannelSql.ChannelColumnAsync; the constant 'app' before 090).
+    private static string BindingSelect(string where, string channel) => $"""
         SELECT BIN_TO_UUID(id), node_id, device_id, platform_code, account_label, app_package, reviewed_app_version, installed_app_version,
                android_version, status, stop_reason, {Iso("stopped_at")},
                CASE WHEN stopped_at IS NULL THEN NULL ELSE GREATEST(0, TIMESTAMPDIFF(SECOND, stopped_at, UTC_TIMESTAMP(6))) END,
                {Iso("NULLIF(GREATEST(UTC_TIMESTAMP(6), IFNULL(cooldown_until, UTC_TIMESTAMP(6)), IFNULL(fence.until_at, UTC_TIMESTAMP(6))), UTC_TIMESTAMP(6))")},
                last_seen_at IS NULL OR last_seen_at <= UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.BindingOfflineMinutes} MINUTE,
                {Iso("last_seen_at")}, {Iso("last_leased_at")}, {Iso("last_success_at")}, {AppPoolRules.DeviceCooldownSeconds}, NULL,
-               {Iso("created_at")}, {Iso("updated_at")}, approved_at IS NULL, {Iso("approved_at")}
+               {Iso("created_at")}, {Iso("updated_at")}, approved_at IS NULL, {Iso("approved_at")}, {channel}
         FROM collector_app_bindings
         {DeviceFenceJoin}
           ON fence.fence_node = node_id AND fence.fence_device = device_id
@@ -122,7 +123,7 @@ public sealed partial class AppCollectorPoolStore
             AppContractNames.TryParse<AppBindingStopReason>(row[10], out var reason) ? reason : null, ParseIsoOrNull(row[11]),
             row[12].Length == 0 ? null : AppAdminSql.Long(row[12]), ParseIsoOrNull(row[13]), Flag(row[14]), ParseIsoOrNull(row[15]),
             ParseIsoOrNull(row[16]), ParseIsoOrNull(row[17]), Int(row[18]), AppAdminSql.IntOrNull(row[19]), ParseIso(row[20]), ParseIso(row[21]))
-        { ApprovalPending = Flag(row[22]), ApprovedAt = ParseIsoOrNull(row[23]) };
+        { ApprovalPending = Flag(row[22]), ApprovedAt = ParseIsoOrNull(row[23]), Channel = row[24] };
 
     /// <inheritdoc />
     public async Task<IReadOnlyList<AppBindingAdminView>> ListBindingsAsync(string? nodeId, string? platformCode, AppBindingStatus? status,
@@ -149,7 +150,8 @@ public sealed partial class AppCollectorPoolStore
         await AppChannelSchema.RequireDeviceDispatchAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireBindingApprovalAsync(connection, null, cancellationToken);
         var where = conditions.Count == 0 ? "" : "WHERE " + string.Join(" AND ", conditions);
-        return (await QueryRowsAsync(connection, null, BindingSelect(where), cancellationToken, [.. parameters])).Select(BindingView).ToArray();
+        var channel = await AppBindingChannelSql.ChannelColumnAsync(connection, null, "", cancellationToken);
+        return (await QueryRowsAsync(connection, null, BindingSelect(where, channel), cancellationToken, [.. parameters])).Select(BindingView).ToArray();
     }
 
     /// <inheritdoc />
@@ -158,7 +160,8 @@ public sealed partial class AppCollectorPoolStore
         await using var connection = await OpenMigratedAsync(cancellationToken);
         await AppChannelSchema.RequireDeviceDispatchAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireBindingApprovalAsync(connection, null, cancellationToken);
-        var row = await QuerySingleAsync(connection, null, BindingSelect("WHERE id = UUID_TO_BIN(@id)"), cancellationToken,
+        var channel = await AppBindingChannelSql.ChannelColumnAsync(connection, null, "", cancellationToken);
+        var row = await QuerySingleAsync(connection, null, BindingSelect("WHERE id = UUID_TO_BIN(@id)", channel), cancellationToken,
                 ("@id", bindingId.ToString()))
             ?? throw new CollectorStoreException("APP_BINDING_NOT_FOUND", "绑定不存在。", 404);
         return BindingView(row);
@@ -182,10 +185,11 @@ public sealed partial class AppCollectorPoolStore
         // switched-on platform hands its tasks to). Before 075 every platform reads as switched off with no such binding.
         var modes = new Dictionary<string, (bool Control, int Capable)>(StringComparer.Ordinal);
         if (await AppChannelSchema.HasAnswerModeControlAsync(connection, null, cancellationToken))
-            foreach (var row in await QueryRowsAsync(connection, null, """
+            foreach (var row in await QueryRowsAsync(connection, null, $"""
                     SELECT p.platform_code, p.answer_mode_control,
                            (SELECT COUNT(*) FROM collector_app_bindings b WHERE b.platform_code = p.platform_code AND b.answer_mode_control = 1
-                              AND b.status = 'active' AND b.approved_at IS NOT NULL AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE)
+                              AND b.status = 'active' AND b.approved_at IS NOT NULL AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE
+                              {await AppBindingChannelSql.AppOnlyAsync(connection, null, "b", cancellationToken)})
                     FROM collector_app_platform_states p;
                     """, cancellationToken, ("@offline", AppPoolRules.BindingOfflineMinutes)))
                 modes[row[0]] = (Flag(row[1]), Int(row[2]));

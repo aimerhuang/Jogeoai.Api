@@ -131,10 +131,10 @@ public sealed partial class AppCollectorPoolStore
                     ("@code", code), ("@state", state), ("@phase", phase),
                     ("@detail", command.Detail is { } detail ? AppContractNames.ToStorage(detail) : null));
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
+                // 090: a web node task that may have been sent (sent / unknown) is never queued again: another account would ask
+                // the question a second time, and nothing proves it was not answered (PRD 4.5). Only a not-sent failure is requeued.
                 var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
                     or AppFailureCode.RateLimited
-                    // 090: a web node task that may have been sent (sent / unknown) is never queued again: another account would ask
-                    // the question a second time, and nothing proves it was not answered (PRD 4.5). Only a not-sent failure is requeued.
                     || binding.Channel == WebBindingChannel && state != "not_sent";
                 await ExecuteAsync(c, t, $"""
                     UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL,
@@ -162,7 +162,8 @@ public sealed partial class AppCollectorPoolStore
                     ("@code", attemptCode), ("@binding", binding.Id.ToString()), ("@id", task.Id.ToString()));
 
                 // AppChannel:RetryPolicy (from 079): a pre-send contract_changed counts towards the task's budget and the binding's streak.
-                if (policy.Enabled && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
+                // App bindings only: the web node does not go through the retry budget (090).
+                if (policy.Enabled && binding.Channel != WebBindingChannel && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
                 {
                     await ApplyTaskContractBudgetAsync(c, t, command.NodeId, binding, task, policy, ct);
                     if (await ApplyBindingContractStreakAsync(c, t, command.NodeId, binding, policy, ct) is { } stoppedFor) next = stoppedFor;
@@ -179,12 +180,15 @@ public sealed partial class AppCollectorPoolStore
 
             // Platform: the verification breaker, and an App that refuses the emulator.
             var paused = platform.Paused;
-            if (!paused && AppPoolRules.CountsTowardVerificationBreaker(command.FailureCode))
+            // 090: the breaker and the emulator verdict act on the App platform (its pause and its consumer_app entry). A web
+            // account's login or challenge screen says nothing about the App, so it neither trips nor counts towards them.
+            var appBinding = binding.Channel != WebBindingChannel;
+            if (appBinding && !paused && AppPoolRules.CountsTowardVerificationBreaker(command.FailureCode))
             {
                 // Second line of defence for RF3: only bindings the operator approved are counted, whatever events exist.
-                var bindings = await QuerySingleAsync(c, t, """
+                var bindings = await QuerySingleAsync(c, t, $"""
                     SELECT COUNT(DISTINCT e.binding_id) FROM collector_app_events e
-                    JOIN collector_app_bindings b ON b.id = e.binding_id AND b.approved_at IS NOT NULL
+                    JOIN collector_app_bindings b ON b.id = e.binding_id AND b.approved_at IS NOT NULL{await AppBindingChannelSql.AppOnlyAsync(c, t, "b", ct)}
                     WHERE e.platform_code = @platform AND e.event_kind = 'failure_reported'
                       AND e.occurred_at > UTC_TIMESTAMP(6) - INTERVAL @window MINUTE
                       AND JSON_UNQUOTE(JSON_EXTRACT(e.detail, '$.failureCode')) IN ('login_required', 'challenge_required')
@@ -207,7 +211,8 @@ public sealed partial class AppCollectorPoolStore
             // platform with a single such binding qualifies on its one report). Reports of one platform are serialized by
             // the platform row lock, so the second of two concurrent reports sees the first one's binding.
             var unavailable = !await EntryEnabledAsync(c, t, binding.PlatformCode, ct);
-            if (!unavailable && command.FailureCode == AppFailureCode.EmulatorRejected && await AllBindingsRejectedAsync(c, t, binding.PlatformCode, ct))
+            if (appBinding && !unavailable && command.FailureCode == AppFailureCode.EmulatorRejected
+                && await AllBindingsRejectedAsync(c, t, binding.PlatformCode, ct))
             {
                 await ExecuteAsync(c, t, $"""
                     UPDATE collector_platform_entries SET enabled = FALSE, unavailable_reason = @reason
@@ -228,9 +233,10 @@ public sealed partial class AppCollectorPoolStore
 
     private static async Task<bool> AllBindingsRejectedAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
     {
-        var row = await QuerySingleAsync(c, t, """
+        // App bindings only (090): the web accounts of the platform do not keep its App entry alive, nor are they rejected by it.
+        var row = await QuerySingleAsync(c, t, $"""
             SELECT COUNT(*), COALESCE(SUM(status = 'stopped' AND stop_reason = @rejected), 0) FROM collector_app_bindings
-            WHERE platform_code = @platform AND approved_at IS NOT NULL AND (stop_reason IS NULL OR stop_reason <> @operator);
+            WHERE platform_code = @platform AND approved_at IS NOT NULL AND (stop_reason IS NULL OR stop_reason <> @operator){await AppBindingChannelSql.AppOnlyAsync(c, t, "", ct)};
             """, ct, ("@platform", platformCode), ("@rejected", AppContractNames.ToStorage(AppBindingStopReason.EmulatorRejected)),
             ("@operator", AppContractNames.ToStorage(AppBindingStopReason.DisabledByOperator)));
         return row is not null && Int(row[0]) > 0 && Int(row[0]) == Int(row[1]);

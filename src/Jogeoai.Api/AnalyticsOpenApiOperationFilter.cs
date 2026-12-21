@@ -24,7 +24,7 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
 
     private static readonly Dictionary<string, string> AllSourceDescriptions = new()
     {
-        ["provider"] = "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；可重复或用逗号分隔，默认全部八个。App 口径须显式传 app_collector，它不在默认集合里。",
+        ["provider"] = "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；可重复或用逗号分隔，默认全部九个。App 口径须显式传 app_collector，它不在默认集合里。",
         ["captureMode"] = "采集模式筛选；可重复或用逗号分隔，默认 api 与 scraped。App 口径须显式传 app（同时 provider=app_collector）；app 不能与其他采集模式一起传，否则返回 INVALID_FILTER。",
         ["evidenceClass"] = "证据类别筛选；可重复或用逗号分隔，默认 api_response、observed_surface 与 unknown。"
     };
@@ -39,7 +39,7 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         ("from", "包含的起点：带时区的 ISO 时间；默认最近三十个当地自然日。", JsonSchemaType.String, "date-time"),
         ("to", "不包含的终点：带时区的 ISO 时间；默认当前时间，最长三百六十六个当地自然日。", JsonSchemaType.String, "date-time"),
         ("timeZone", "用于按日统计的 IANA 时区；默认工作区时区。", JsonSchemaType.String, null),
-        ("provider", "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；可重复或用逗号分隔，默认 cloro。App 口径须显式传 app_collector。", JsonSchemaType.String, null),
+        ("provider", "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；可重复或用逗号分隔，默认 cloro。App 口径须显式传 app_collector。", JsonSchemaType.String, null),
         ("collectionScope", CollectionScopeDescription, JsonSchemaType.String, null),
         ("device", DeviceDescription, JsonSchemaType.String, null),
         ("engine", "引擎筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),

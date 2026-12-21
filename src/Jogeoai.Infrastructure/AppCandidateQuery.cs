@@ -56,13 +56,15 @@ public sealed class AppCandidateQuery(MySqlDatabase database, IOptions<AppChanne
         var nodes = nodeIds.Distinct(StringComparer.Ordinal).ToArray();
         var nodeList = string.Join(", ", nodes.Select((_, i) => $"@node{i}"));
         var modeFilter = answerModes ? " AND (task.required_answer_mode IS NULL OR (ps.answer_mode_control = 1 AND b.answer_mode_control = 1))" : "";
+        // 090: a web account of a waiting node cannot take an App task (TaskMatchesBinding); it is never an App candidate.
+        var appOnly = await AppBindingChannelSql.AppOnlyAsync(c, null, "b", cancellationToken);
         var rows = await QueryRowsAsync(c, null, $"""
             SELECT b.node_id, BIN_TO_UUID(b.id), b.device_id, b.platform_code, b.status = 'active'
             FROM collector_app_bindings b
             JOIN collector_app_nodes n ON n.node_id = b.node_id AND n.status = 'active'
             JOIN collector_app_devices d ON d.node_id = b.node_id AND d.device_id = b.device_id
             JOIN collector_app_platform_states ps ON ps.platform_code = b.platform_code AND ps.paused_at IS NULL
-            WHERE b.node_id IN ({nodeList}) AND b.approved_at IS NOT NULL
+            WHERE b.node_id IN ({nodeList}) AND b.approved_at IS NOT NULL{appOnly}
               AND ((b.status = 'active' AND (b.cooldown_until IS NULL OR b.cooldown_until <= UTC_TIMESTAMP(6)))
                    OR (b.status = 'stopped' AND b.stop_reason = 'device_offline'))
               AND EXISTS (SELECT 1 FROM collector_platform_entries e WHERE e.platform_code = b.platform_code AND e.channel = '{Channel}'

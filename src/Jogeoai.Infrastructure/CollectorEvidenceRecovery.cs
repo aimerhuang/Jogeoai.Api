@@ -39,13 +39,17 @@ internal static class CollectorEvidenceRecovery
         LEFT JOIN collector_result_submissions recovered ON recovered.id = (
           SELECT MIN(cs.id) FROM collector_tasks ct
           JOIN collector_result_submissions cs ON cs.collector_task_id = ct.id AND cs.tenant_id = ct.tenant_id
-          WHERE c.provider IN ('app_collector', 'domestic_collector') AND c.status = 'succeeded'
+          WHERE c.provider IN ('app_collector', 'domestic_collector', 'web_collector') AND c.status = 'succeeded'
             AND ct.check_id = c.id AND ct.tenant_id = c.tenant_id AND cs.disposition = 'accepted'
             AND (c.result_hash IS NULL OR c.result_hash = cs.payload_hash) AND cs.received_at <= COALESCE(@evidenceAsOf, UTC_TIMESTAMP(6))
           HAVING COUNT(*) = 1)
         """;
 
-    internal static bool Supports(string provider) => provider is "app_collector" or "domestic_collector";
+    internal static bool Supports(string provider) => provider is "app_collector" or "domestic_collector" or WebChannelDefinition.Provider;
+
+    // The web channel (web_collector, 12-21-web-channel-monitoring) is collected by a web node through the App node protocol, so its
+    // accepted submission has the App shape (sources with titles, searchState); the old desktop web path's does not.
+    private static bool AppShaped(string provider) => provider is "app_collector" or WebChannelDefinition.Provider;
 
     internal static async Task<CollectorSubmissionEvidence?> ReadAsync(MySqlConnection connection, MySqlTransaction? transaction,
         Guid tenantId, Guid siteId, Guid checkId, DateTimeOffset? asOf, CancellationToken ct)
@@ -73,7 +77,7 @@ internal static class CollectorEvidenceRecovery
         var availability = "unknown";
         AppAnswerView? app = null;
         if (!Supports(provider)) return new(queries, availability, links, titles, null);
-        var isApp = provider == "app_collector";
+        var isApp = AppShaped(provider);
         using var sources = Parse(citationsJson);
         if (sources?.RootElement is { ValueKind: JsonValueKind.Array } items)
         {

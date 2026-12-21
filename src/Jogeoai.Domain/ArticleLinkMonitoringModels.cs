@@ -48,7 +48,7 @@ public static class ArticleMonitoringCalendar
 public sealed record ArticleDiscoverySummary(Guid CheckId, DateTimeOffset DiscoveredAt, string Provider, string Engine,
     string? CaptureMode = null)
 {
-    /// <summary>该回答的采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
+    /// <summary>该回答的采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 

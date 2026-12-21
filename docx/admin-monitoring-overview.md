@@ -50,7 +50,7 @@
 | `state` | `active`（默认，`queued`、`running`）、`finished`（`succeeded`、`partial_failed`、`failed`、`cancelled`）、`all` |
 | `status` | 可重复，轮次的 6 个状态之一；与 `state` 取交集，交集为空返回空页；未知状态 `INVALID_QUERY` |
 | `tenantId`、`siteId` | GUID |
-| `provider` | `AnswerProviderDefinition.All` 的 Provider、`app_collector`、`domestic_collector` 之一，其他值 `INVALID_QUERY`。轮次里任意一个目标属于该 Provider 即命中 |
+| `provider` | `AnswerProviderDefinition.All` 的 Provider、`app_collector`、`web_collector`（网页端采集，2026-12-21 起）、`domestic_collector`（桌面网页采集）之一，其他值 `INVALID_QUERY`。轮次里任意一个目标属于该 Provider 即命中 |
 | `minFailureRate` | 0 到 1，只对已结束的轮次；传了以后结果只含已结束的轮次；检测总数为 0 的轮次不命中 |
 | `stuckMinutes` | 1 到 14400，只对进行中的轮次：创建时间早于 N 分钟前 |
 | `from`、`to` | 按创建时间 `[from, to)`。都不传时：`state=active` 不设时间范围，`finished`、`all` 为最近 24 小时；只传一个时另一个按 24 小时补齐（只传 `from` 时 `to` 不晚于现在）。`from >= to` 或跨度超过 7 天 `INVALID_QUERY` |
@@ -66,7 +66,7 @@
 | 参数 | 规则 |
 | --- | --- |
 | `date` | `yyyy-MM-dd`，北京时间，默认今天；按时隙的物化时间（`schedule_slots.created_at`）归日。早于 30 天前、晚于今天或格式不对 `INVALID_QUERY` |
-| `kind` | `daily`、`app`、`custom` |
+| `kind` | `daily`、`app`、`web`（网页端计划，2026-12-21 起）、`custom` |
 | `outcome` | 可重复，9 种执行结果之一（见「执行结果判定表」），未知值 `INVALID_QUERY` |
 | `skipCode` | 1–64 个字符，只匹配状态为 `skipped` 的时隙，区分大小写。completed 时隙上的说明码在 `noteCode` 里，不被匹配 |
 | `problemOnly` | 布尔，只看异常时隙 |
@@ -74,11 +74,11 @@
 | `cursor`、`limit` | 同轮次列表，按物化时间倒序 |
 
 - **`summary` 是当天全量**，只受 `date` 和 `includeSystemTenants` 影响，不受其余筛选影响（原因筛选项由它生成，不会随筛选消失）：
-  - `byKind`：固定三行 `daily`、`app`、`custom`，每行是 9 种执行结果的数量、总数和异常数；
+  - `byKind`：固定四行 `daily`、`app`、`web`、`custom`，每行是 9 种执行结果的数量、总数和异常数；
   - `skipReasons`：当天实际出现的跳过原因（原因码、数量、涉及的租户数、`normal` 是否在「正常跳过」名单内），按数量倒序、再按原因码；空码写 `UNKNOWN`；
   - `problemTenants`：异常租户，按异常时隙数倒序最多 50 个，每个带 `topReason`（skipped 用原因码，其余用执行结果名）；`problemTenantCount` 是真实总数；
   - `overdueSchedules`：此刻逾期未生成时隙的计划数，与 `date` 无关。
-- 每行：时隙 ID、租户、品牌、计划（ID、名称、`kind`、`variant`）、`localSlotKey`、时区、`instant`（App 即时或补采时隙，只在 `kind=app` 时判定）、物化时间、原始状态、`outcome`、`problem`、`skipCode` / `skipMessage`（只有 skipped 有值）、`noteCode` / `noteMessage`、`missedSlots`、关联轮次（ID、状态、检测数；没有时为 `null`）。
+- 每行：时隙 ID、租户、品牌、计划（ID、名称、`kind`、`variant`）、`localSlotKey`、时区、`instant`（App / 网页端的即时或补采时隙，只在 `kind=app` 或 `kind=web` 时判定）、物化时间、原始状态、`outcome`、`problem`、`skipCode` / `skipMessage`（只有 skipped 有值）、`noteCode` / `noteMessage`、`missedSlots`、关联轮次（ID、状态、检测数；没有时为 `null`）。
 - 任何查询都不读 `selection_snapshot`（大 JSON）。
 
 ### 逾期计划的参数
@@ -135,7 +135,7 @@
 
 ### 桌面网页采集器
 
-- 桌面网页采集器失败时只改采集任务（`terminal_failed` / `retryable_failed`），检测保持 `pending`。所以它们不进失败数、成功率和失败原因 Top 10，而是单独给出 `collectorFailedTasks`：窗口内（按采集任务的 `updated_at`）变成 `terminal_failed` 的采集任务数，只有 web 渠道分组有值。`retryable_failed` 还会重试，不计。
+- 桌面网页采集器失败时只改采集任务（`terminal_failed` / `retryable_failed`），检测保持 `pending`。网页节点任务（`required_web_executor = 'web_node'`：网页端采集 `web_collector` 与管理员测试运行）终态失败时检测记为未采集（`cancelled`），算在未采集里，不计入 `collectorFailedTasks`（2026-12-21 起，源码完成、未发布）。所以它们不进失败数、成功率和失败原因 Top 10，而是单独给出 `collectorFailedTasks`：窗口内（按采集任务的 `updated_at`）变成 `terminal_failed` 的采集任务数，只有 web 渠道分组有值。`retryable_failed` 还会重试，不计。
 - 这些检测在轮次结束前一直算在「排队中」，与租户侧相同。
 - 轮次行的 `checks` 取轮次行上的汇总列：桌面网页轮次的 `failed` 含仍会重试的 `retryable_failed` 采集任务，重新领取时不重算，所以进行中的桌面网页轮次 `failed` 偏大、`open` 偏小，并可能在还有任务排队时就已是 `partial_failed`。大盘照轮次行展示，不另行重算。`notCollected` 是该轮次 `cancelled` 检测的数量，只有 App 轮次可能非 0。
 
@@ -160,7 +160,7 @@
 - `partial_failed` 包含「有成功也有未采集」的 App 轮次。
 - 同一判定在 C#（`AdminMonitoringRules.SlotOutcome`）和 SQL（`AdminMonitoringStore.Slots.cs` 的 `SlotOutcomeSql`）各有一份；SQL 测试用同一批数据断言两者逐条一致。
 
-计划类型按计划名精确匹配（区分大小写，SQL 用 `utf8mb4_0900_bin`），只引用 `PromptMonitoringIdentity` 的四个常量：
+计划类型按计划名精确匹配（区分大小写，SQL 用 `utf8mb4_0900_bin`），只引用 `PromptMonitoringIdentity` 的五个常量：
 
 | 计划名 | `kind` | `variant` |
 | --- | --- | --- |
@@ -168,6 +168,7 @@
 | `jogeoai:auto-prompt-monitoring:night:v1`（00:05） | `daily` | `night` |
 | `jogeoai:auto-prompt-monitoring:app:v1`（09:11） | `app` | `app` |
 | `jogeoai:auto-prompt-monitoring:app-evening:v1`（21:11） | `app` | `app_evening` |
+| `jogeoai:auto-prompt-monitoring:web:v1`（每日监控时刻；网页端计划，12-21-web-channel-monitoring） | `web` | `web` |
 | 其他任何名字（含保留名改大小写） | `custom` | `custom` |
 
 ## 「正常跳过」名单

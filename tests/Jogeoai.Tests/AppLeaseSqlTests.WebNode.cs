@@ -11,7 +11,7 @@ namespace Jogeoai.Tests;
 /// </summary>
 public sealed partial class AppLeaseSqlTests
 {
-    private static async Task<Guid> WebBindAsync(Pool pool, string node, string device, string platform, string label)
+    internal static async Task<Guid> WebBindAsync(Pool pool, string node, string device, string platform, string label)
     {
         var result = await pool.Store().ReportBindingsAsync(new AppBindingReportCommand(node, "web-rev",
             [new AppBindingReport(device, platform, label, "camoufox", "152.0.4", "152.0.4", "macOS", "ok", Channel: "web")]));

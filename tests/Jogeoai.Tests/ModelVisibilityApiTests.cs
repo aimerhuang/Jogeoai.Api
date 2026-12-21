@@ -65,7 +65,8 @@ public sealed class ModelVisibilityApiTests
         foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"creditInsufficient\":0", "\"skipped\":0",
                      "\"replayed\":0", "\"tenantName\":", "\"siteName\":", "\"status\":\"started\"",
                      "\"status\":\"queued\"", "\"pairCount\":2", "\"estimatedCredits\":20", "\"appRequeued\":3", "\"leased\":1",
-                     "\"requeuedCount\":3", "\"leasedCount\":1", "\"pausedPlatforms\":[\"kimi\"]", "\"pausedPlatforms\":[]" })
+                     "\"requeuedCount\":3", "\"leasedCount\":1", "\"pausedPlatforms\":[\"kimi\"]", "\"pausedPlatforms\":[]", "\"webQueued\":0",
+                     "\"webRequeued\":0", "\"status\":\"notApplicable\"" })
             Assert.Contains(member, json, StringComparison.Ordinal);
     }
 
@@ -197,6 +198,7 @@ public sealed class ModelVisibilityApiTests
                 ("ModelBackfillChannelResult", "pairCount"), ("ModelBackfillChannelResult", "estimatedCredits"), ("ModelBackfillChannelResult", "replayed"),
                 ("ModelBackfillChannelResult", "requeuedCount"), ("ModelBackfillChannelResult", "leasedCount"),
                 ("ModelBackfillChannelResult", "pausedPlatforms"), ("ModelBackfillTodayView", "appRequeued"), ("ModelBackfillTodayView", "leased"),
+                ("ModelBackfillTodayItem", "web"), ("ModelBackfillTodayView", "webQueued"), ("ModelBackfillTodayView", "webRequeued"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
@@ -301,8 +303,9 @@ public sealed class ModelVisibilityApiTests
             {
                 RequeuedCount = 3, LeasedCount = 1, PausedPlatforms = ["kimi"],
             };
+            var web = new ModelBackfillChannelResult(ModelBackfillChannelStatus.NotApplicable, null, "品牌没有该模型的网页端监控目标。", 0, 0m, false);
             return Task.FromResult(new ModelBackfillTodayView(ModelCatalog.TryGet(engine)!.Engine, 1, 1, 0, 0, 0, 0,
-                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, app)]) { AppRequeued = 3, Leased = 1 });
+                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, app, web)]) { AppRequeued = 3, Leased = 1 });
         }
     }
 

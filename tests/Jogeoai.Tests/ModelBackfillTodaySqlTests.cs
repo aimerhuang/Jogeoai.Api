@@ -91,7 +91,7 @@ public sealed class ModelBackfillTodaySqlTests
                     audit[..6]);
                 var after = JsonDocument.Parse(audit[6]!).RootElement;
                 // The JSON column normalizes key order, so compare the key set only.
-                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "skipped"],
+                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "skipped", "webQueued", "webRequeued"],
                     after.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
                 Assert.Equal((1, 1, 0), (after.GetProperty("brandCount").GetInt32(), after.GetProperty("apiStarted").GetInt32(), after.GetProperty("appQueued").GetInt32()));
                 Assert.DoesNotContain(site.ToString(), audit[6]!, StringComparison.OrdinalIgnoreCase);
@@ -245,7 +245,7 @@ public sealed class ModelBackfillTodaySqlTests
             {
                 var audit = Assert.Single(await AuditAsync(cs, actor));
                 Assert.Equal(new string?[] { AdminAuditActions.GlobalBackfillToday, AdminAuditTargetTypes.FeatureFlag, "all", null, null, null }, audit[..6]);
-                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "leased", "skipped"],
+                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "leased", "skipped", "webQueued", "webRequeued"],
                     JsonDocument.Parse(audit[6]!).RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
                 Assert.DoesNotContain(site.ToString(), audit[6]!, StringComparison.OrdinalIgnoreCase);
             }

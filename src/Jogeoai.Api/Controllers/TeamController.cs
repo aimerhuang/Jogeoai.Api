@@ -13,7 +13,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <param name="from">起点（含）：带时区的 ISO 时间；默认最近 7 个当地自然日的起点。</param>
     /// <param name="to">终点（不含）：带时区的 ISO 时间；默认当前时间，跨度最长 366 个当地自然日。</param>
     /// <param name="timeZone">IANA 时区；默认最早创建的启用品牌时区，没有品牌时为 Asia/Shanghai。</param>
-    /// <param name="provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；省略时统计全部。</param>
+    /// <param name="provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；省略时统计全部。</param>
     /// <param name="engine">可选引擎；省略时统计全部。</param>
     /// <param name="siteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -87,6 +87,7 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
     /// <summary>
     /// 预估团队默认监控配置草稿对所有启用且跟随品牌的影响：各品牌与合计的每周检测 / 积分、下一轮积分、阻断项，以及团队余额与缺口；
     /// 只计算，不保存。校验与保存相同，但单元格超过 20 个不返回 400，而在各品牌的 blockers 中报告；余额不足只体现在 shortfall。
+    /// 品牌草稿含 App 或网页端单元格时，该品牌行带 channels（api / app / web），口径与品牌目标预估相同。
     /// 仅团队所有者或管理员可调用（响应包含团队余额）。
     /// </summary>
     /// <param name="request">草稿单元格。</param>

@@ -77,7 +77,7 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
     CheckBrandMetrics? BrandMetrics = null, ReputationSentimentView? ReputationSentiment = null,
     AnswerMode? AnswerMode = null, string? CaptureMode = null, string? ErrorCode = null, string? Device = null)
 {
-    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
+    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 
@@ -141,7 +141,7 @@ public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid 
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? WebSourceStatus = null,
     AppScreenshotView? Screenshot = null)
 {
-    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
+    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 

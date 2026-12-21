@@ -281,6 +281,101 @@ public sealed class ContentApiDocumentationTests
     private static readonly string[] ArticleStageValues =
         ["generating", "generation_failed", "pending_publish", "publishing", "tracking", "archived"];
 
+    [Fact]
+    public async Task OwnedDomainsContractIsDocumentedInChinese()
+    {
+        const string listPath = "/api/v1/sites/{siteId}/owned-domains";
+        const string itemPath = "/api/v1/sites/{siteId}/owned-domains/{domain}";
+        var (openApi, swagger) = await LoadDocumentsAsync();
+        using (openApi)
+        using (swagger)
+        {
+            var paths = swagger.RootElement.GetProperty("paths");
+            foreach (var (path, method, response, statuses) in new[]
+                     {
+                         (listPath, "get", "OwnedDomainListView", new[] { "400", "401", "403", "404" }),
+                         (listPath, "post", "OwnedDomainListView", new[] { "400", "401", "403", "404", "409" }),
+                         (itemPath, "patch", "OwnedDomainNoteView", new[] { "400", "401", "403", "404", "503" }),
+                         (itemPath, "delete", "OwnedDomainListView", new[] { "400", "401", "403", "404", "409" })
+                     })
+            {
+                var operation = paths.GetProperty(path).GetProperty(method);
+                AssertChinese(operation.GetProperty("summary").GetString(), $"{method} {path}");
+                AssertChinese(operation.GetProperty("description").GetString(), $"{method} {path} remarks");
+                foreach (var parameter in operation.GetProperty("parameters").EnumerateArray())
+                    AssertChinese(parameter.GetProperty("description").GetString(), parameter.GetProperty("name").GetString());
+                foreach (var status in statuses)
+                    Assert.True(operation.GetProperty("responses").TryGetProperty(status, out _), $"{method} {path} {status}");
+                Assert.EndsWith("/" + response, ResponseRef(operation));
+            }
+            var delete = paths.GetProperty(itemPath).GetProperty("delete").GetProperty("parameters").EnumerateArray()
+                .Select(parameter => parameter.GetProperty("name").GetString()!).ToArray();
+            Assert.Equal(["siteId", "domain", "expectedVersion"], delete);
+
+            var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
+            foreach (var schema in new[] { "OwnedDomainListView", "OwnedDomainView", "OwnedDomainSummary", "OwnedDomainCreateRequest",
+                         "OwnedDomainNoteRequest", "OwnedDomainNoteView" })
+                foreach (var property in schemas.GetProperty(schema).GetProperty("properties").EnumerateObject())
+                    AssertChinese(property.Value.TryGetProperty("description", out var description) ? description.GetString() : null,
+                        $"{schema}.{property.Name}");
+            var kinds = schemas.GetProperty("OwnedDomainKind")
+                .GetProperty("enum").EnumerateArray().Select(value => value.GetString()!).ToArray();
+            Assert.Equal(["primary", "additional"], kinds);
+        }
+    }
+
+    [Fact]
+    public async Task SourcesAndSourceImportsContractIsDocumentedInChinese()
+    {
+        const string sourcesPath = "/api/v1/sites/{siteId}/sources";
+        const string importsPath = "/api/v1/sites/{siteId}/source-imports";
+        var (openApi, swagger) = await LoadDocumentsAsync();
+        using (openApi)
+        using (swagger)
+        {
+            var paths = swagger.RootElement.GetProperty("paths");
+            foreach (var (path, method, response, statuses) in new[]
+                     {
+                         (sourcesPath, "get", "SourceListPage", new[] { "400", "401", "403", "404", "422" }),
+                         (importsPath + "/preview", "post", "SourceImportPreview", new[] { "400", "401", "403", "404" }),
+                         (importsPath + "/confirm", "post", "SourceImportConfirmResult", new[] { "400", "401", "403", "404", "409" }),
+                         (importsPath + "/parse-excel", "post", "SourceExcelParseResult", new[] { "400", "401", "403", "413" }),
+                         (importsPath + "/template", "get", null, new[] { "401", "403" })
+                     })
+            {
+                var operation = paths.GetProperty(path).GetProperty(method);
+                AssertChinese(operation.GetProperty("summary").GetString(), $"{method} {path}");
+                AssertChinese(operation.GetProperty("description").GetString(), $"{method} {path} remarks");
+                if (operation.TryGetProperty("parameters", out var parameters))
+                    foreach (var parameter in parameters.EnumerateArray())
+                        AssertChinese(parameter.GetProperty("description").GetString(), parameter.GetProperty("name").GetString());
+                foreach (var status in statuses)
+                    Assert.True(operation.GetProperty("responses").TryGetProperty(status, out _), $"{method} {path} {status}");
+                if (response is not null) Assert.EndsWith("/" + response, ResponseRef(operation));
+            }
+            var listParameters = paths.GetProperty(sourcesPath).GetProperty("get").GetProperty("parameters").EnumerateArray()
+                .Select(parameter => parameter.GetProperty("name").GetString()!).ToArray();
+            Assert.Equal(["siteId", "q", "cited", "engine", "lastCitedDays", "ownership", "sourceKind", "sort", "cursor", "limit",
+                "collectionScope"], listParameters);
+            var template = paths.GetProperty(importsPath + "/template").GetProperty("get").GetProperty("responses").GetProperty("200");
+            Assert.True(template.GetProperty("content").TryGetProperty(SourceImportExcelContentType, out _));
+
+            var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
+            foreach (var schema in new[] { "SourceListPage", "SourceView", "SourceListCounts", "SourceEngineCount", "SourceImportRow",
+                         "SourceImportPreviewRequest", "SourceImportConfirmRequest", "SourceImportPreview", "SourceImportPreviewItem",
+                         "SourceImportConfirmResult", "SourceImportConfirmItem", "SourceExcelParseResult" })
+                foreach (var property in schemas.GetProperty(schema).GetProperty("properties").EnumerateObject())
+                    AssertChinese(property.Value.TryGetProperty("description", out var description) ? description.GetString() : null,
+                        $"{schema}.{property.Name}");
+            Assert.Equal(["ok", "invalid_url", "invalid_date", "duplicate_in_batch", "already_tracked", "reactivate"],
+                schemas.GetProperty("SourceImportRowStatus").GetProperty("enum").EnumerateArray().Select(value => value.GetString()!));
+            Assert.Equal(["created", "reactivated", "skipped"],
+                schemas.GetProperty("SourceImportOutcome").GetProperty("enum").EnumerateArray().Select(value => value.GetString()!));
+        }
+    }
+
+    private const string SourceImportExcelContentType = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
     private static JsonElement Operation(JsonDocument document, string path)
         => document.RootElement.GetProperty("paths").GetProperty(path).GetProperty("get");
 

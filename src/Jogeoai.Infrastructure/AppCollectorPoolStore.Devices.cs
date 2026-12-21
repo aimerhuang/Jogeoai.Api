@@ -145,7 +145,7 @@ public sealed partial class AppCollectorPoolStore
             LEFT JOIN LATERAL (
                 SELECT task.platform_code, a.leased_at FROM collector_app_device_attempts a
                 JOIN collector_tasks task ON task.id = a.task_id AND task.lease_version = a.lease_version
-                    AND task.lease_app_binding_id = a.binding_id AND task.channel = '{AppChannel}'
+                    AND task.lease_app_binding_id = a.binding_id AND {NodeTaskSql("task")}
                     AND task.status IN ('leased','collecting') AND task.lease_until > UTC_TIMESTAMP(6)
                 WHERE a.node_id = d.node_id AND a.device_id = d.device_id ORDER BY a.leased_at DESC, a.task_id LIMIT 1
             ) lease ON TRUE

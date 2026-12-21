@@ -78,11 +78,13 @@ public sealed partial class AppCollectorPoolStore
         return new PlatformRow(Flag(row[0]));
     }
 
-    private static async Task<bool> EntryEnabledAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
-        => await QuerySingleAsync(c, t, $"""
+    // The platform's entry of the channel (consumer_app by default; the web lease passes consumer_web).
+    private static async Task<bool> EntryEnabledAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct,
+        string channel = AppChannel)
+        => await QuerySingleAsync(c, t, """
             SELECT 1 FROM collector_platform_entries
-            WHERE platform_code = @platform AND channel = '{AppChannel}' AND region = 'cn' AND enabled = TRUE LIMIT 1;
-            """, ct, ("@platform", platformCode)) is not null;
+            WHERE platform_code = @platform AND channel = @channel AND region = 'cn' AND enabled = TRUE LIMIT 1;
+            """, ct, ("@platform", platformCode), ("@channel", channel)) is not null;
 
     private static Outcome<AppLeaseResult> Empty(AppLeaseEmptyReason reason, double? seconds)
         => Done(new AppLeaseResult(null, reason, AppPoolRules.ClampRetry(seconds)));
@@ -121,7 +123,8 @@ public sealed partial class AppCollectorPoolStore
             // 3. Stopped, then cooling (the binding is approved here).
             if (binding.Status != "active")
             {
-                await StampBindingStoppedAsync(c, t, binding.PlatformCode, ct);
+                // The reason is written on waiting App tasks only; a stopped web binding has nothing to stamp.
+                if (binding.Channel != WebBindingChannel) await StampBindingStoppedAsync(c, t, binding.PlatformCode, ct);
                 return Empty(AppLeaseEmptyReason.BindingStopped, null);
             }
             if (!binding.CooldownDue && binding.CooldownRemaining > 0) return Empty(AppLeaseEmptyReason.BindingCooldown, binding.CooldownRemaining);
@@ -244,12 +247,14 @@ public sealed partial class AppCollectorPoolStore
     private static async Task<ModeGate?> ModeGateAsync(MySqlConnection c, MySqlTransaction t, BindingRow binding, CancellationToken ct)
     {
         if (!await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct)) return null;
+        // Only App bindings can take App tasks with a required mode (web bindings share the table from 090).
+        var appOnly = await AppBindingChannelSql.AppOnlyAsync(c, t, "", ct);
         // The platform row is already locked by this lease; the binding row too (whole device).
-        var row = (await QuerySingleAsync(c, t, """
+        var row = (await QuerySingleAsync(c, t, $"""
             SELECT COALESCE((SELECT answer_mode_control FROM collector_app_platform_states WHERE platform_code = @platform), 0),
                    COALESCE((SELECT answer_mode_control FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id)), 0),
                    EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND answer_mode_control = 1
-                           AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE);
+                           AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE{appOnly});
             """, ct, ("@platform", binding.PlatformCode), ("@id", binding.Id.ToString()), ("@offline", AppPoolRules.BindingOfflineMinutes)))!;
         var control = Flag(row[0]);
         return new ModeGate(control && Flag(row[1]), !(control && Flag(row[2])));

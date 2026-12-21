@@ -406,6 +406,123 @@ public sealed class AppEstimateTests
         Assert.True(JsonNode.DeepEquals(JsonSerializer.SerializeToNode(estimate.Channels, Api), rowJson["channels"]));
     }
 
+    // ---- the web part of the target estimate (12-21-web-channel-monitoring design 7) ----
+
+    private static readonly string ErnieWebKey = CollectionIdentity.WebTargetKey("ernie");
+    private static readonly string DeepSeekWebKey = CollectionIdentity.WebTargetKey("deepseek");
+
+    // all · all TOO_LONG · ERNIE web only · doubao App only (not a web key) · ChatGPT only · DeepSeek web only × 2.
+    private static readonly AppMonitoringEstimate.BrandPrompt[] WebMixed =
+    [
+        Prompt(null), Prompt(null, AppPromptRules.ReasonTooLong), Prompt([ErnieWebKey]), Prompt([DoubaoKey]), Prompt([ChatGptKey]),
+        Prompt([DeepSeekWebKey]), Prompt([DeepSeekWebKey]),
+    ];
+
+    // deepseek: one web binding (6048 a week); ernie: no web binding.
+    private static AppBrandCapacityShare WebShare(string engine, long demand) => engine == "deepseek"
+        ? AppCapacityRules.ForBrand(Input("deepseek", bindings: 1), [], demand)
+        : AppCapacityRules.ForBrand(Input(engine), [], demand);
+
+    private static AppMonitoringEstimate.WebCell W(string engine, MonitoringFrequency frequency = MonitoringFrequency.Daily) => new(engine, frequency);
+
+    private static AppMonitoringEstimate.WebDraft WebDraft(IReadOnlyList<AppMonitoringEstimate.BrandPrompt> prompts, params AppMonitoringEstimate.WebCell[] cells)
+        => new(new(prompts, false), cells, WebShare);
+
+    [Fact]
+    public void AWebOnlyDraftAddsTheWebPartWithAnEmptyAppPart()
+    {
+        var api = ApiEstimate(WebMixed, ChatGpt);
+        var estimate = AppMonitoringEstimate.Combine(api, null, [], null, BeforeMain, Shanghai, null,
+            WebDraft(WebMixed, W("ernie", MonitoringFrequency.Daily), W("deepseek", MonitoringFrequency.EveryThreeDays)));
+
+        // API: the two 'all' prompts and the ChatGPT one × 7 = 21 a week; every API-only figure is unchanged.
+        Assert.Equal((21m, 210m), (api.WeeklyChecks, api.WeeklyCredits));
+        Assert.Equal((api.NextSlotChecks, api.NextSlotCredits, api.Shortfall, api.Blockers, api.NextSlotAt, api.NextSlotKind, api.PromptCount),
+            (estimate.NextSlotChecks, estimate.NextSlotCredits, estimate.Shortfall, estimate.Blockers, estimate.NextSlotAt, estimate.NextSlotKind, estimate.PromptCount));
+        Assert.Equal(new ApiChannelEstimate(1, 21m, 210m), estimate.Channels!.Api);
+        // No App cell: an App part with zero figures and empty lists.
+        var app = estimate.Channels.App;
+        Assert.Equal((0, 0m, 0m, 0, 0, (DateTimeOffset?)null), (app.Targets, app.WeeklyChecks, app.WeeklyCredits, app.ExcludedPrompts.Count, app.Platforms.Count, app.FirstResultAt));
+
+        // Web: ernie daily has the 'all' prompt and the ERNIE-only prompt (2 × 7 = 14); deepseek every three days the 'all' prompt and
+        // the two DeepSeek-only prompts (3 × 7/3 = 7). The too-long prompt does not pass; the App-key and ChatGPT prompts are out of scope.
+        Assert.Equal([CollectionChannel.Api, CollectionChannel.Web, CollectionChannel.Web], estimate.Cells.Select(c => c.Channel));
+        Assert.Equal(new MonitoringTargetCellEstimate(DeepSeekWebKey, "deepseek", AnswerMode.Fast, MonitoringFrequency.EveryThreeDays,
+            MonitoringFrequencyRules.WeeklyRuns(MonitoringFrequency.EveryThreeDays), 3, CollectionChannel.Web), estimate.Cells[1]);
+        Assert.Equal(new MonitoringTargetCellEstimate(ErnieWebKey, "ernie", AnswerMode.Fast, MonitoringFrequency.Daily, 7m, 2, CollectionChannel.Web),
+            estimate.Cells[2]);
+        var web = estimate.Channels.Web;
+        Assert.Equal((2, 21m, 210m), (web.Targets, web.WeeklyChecks, web.WeeklyCredits));
+        // The cost is the whole demand; ernie has no web capacity, so its 14 checks are expected uncollected.
+        Assert.Equal([new WebPlatformEstimate("deepseek", 6048, 7, 0), new WebPlatformEstimate("ernie", 0, 14, 14)], web.Platforms);
+        // Top level: API plus web.
+        Assert.Equal((42m, 420m), (estimate.WeeklyChecks, estimate.WeeklyCredits));
+    }
+
+    [Fact]
+    public void WebCreditsAreChecksTimesRunsTimesTenAndRoundLikeTheApp()
+    {
+        // 1 prompt × weekly, 2 × daily, 1 × every three days: 1 + 14 + 7/3 = 17.33 (two decimals), 173.3 credits; web is fast only.
+        AppMonitoringEstimate.BrandPrompt[] prompts = [Prompt(null), Prompt([DeepSeekWebKey])];
+        var estimate = AppMonitoringEstimate.Combine(ApiEstimate(prompts), null, [], null, BeforeMain, Shanghai, null,
+            WebDraft([prompts[0]], W("kimi", MonitoringFrequency.Weekly)));
+        Assert.Equal((1, 1m, 10m), (estimate.Channels!.Web.Targets, estimate.Channels.Web.WeeklyChecks, estimate.Channels.Web.WeeklyCredits));
+        estimate = AppMonitoringEstimate.Combine(ApiEstimate(prompts), null, [], null, BeforeMain, Shanghai, null,
+            WebDraft(prompts, W("kimi", MonitoringFrequency.Weekly), W("deepseek", MonitoringFrequency.Daily), W("ernie", MonitoringFrequency.EveryThreeDays)));
+        var web = estimate.Channels!.Web;
+        Assert.Equal((3, 1m + 14m + 2.33m, 173.3m), (web.Targets, web.WeeklyChecks, web.WeeklyCredits));
+        Assert.Equal(web.WeeklyCredits, web.WeeklyChecks * PromptMonitoringPricing.UnitPrice);
+        Assert.All(estimate.Cells.Where(c => c.Channel == CollectionChannel.Web), c => Assert.Equal(AnswerMode.Fast, c.AnswerMode));
+        // No API cell: the top level is the web part alone.
+        Assert.Equal((web.WeeklyChecks, web.WeeklyCredits), (estimate.WeeklyChecks, estimate.WeeklyCredits));
+        // A brand whose prompts exceed 200 has every web slot skipped: no demand, no cost.
+        var tooLarge = AppMonitoringEstimate.Combine(ApiEstimate(prompts), null, [], null, BeforeMain, Shanghai, null,
+            new AppMonitoringEstimate.WebDraft(new(prompts, true), [W("deepseek", MonitoringFrequency.Daily)], WebShare));
+        Assert.Equal((0m, 0m), (tooLarge.Channels!.Web.WeeklyChecks, tooLarge.Channels.Web.WeeklyCredits));
+    }
+
+    [Fact]
+    public void AppAndWebCellsAreSummedAndListedAfterTheApiCells()
+    {
+        var api = ApiEstimate(Mixed, ChatGpt);
+        var appOnly = AppMonitoringEstimate.Combine(api, new(Mixed, false), Tomorrow, Share, BeforeMain, Shanghai);
+        // The web prompts are read without the App operator exclusion: the excluded 'all' prompt passes on the web channel.
+        AppMonitoringEstimate.BrandPrompt[] webPrompts = [.. Mixed.Select(p => p.Eligibility.ReasonCode == AppPromptRules.ReasonExcludedByOperator
+            ? p with { Eligibility = new AppPromptEligibility(true, null) } : p)];
+        var both = AppMonitoringEstimate.Combine(api, new(Mixed, false), Tomorrow, Share, BeforeMain, Shanghai, null,
+            WebDraft(webPrompts, W("doubao", MonitoringFrequency.Weekly)));
+        // The App part is exactly the App-only one; the web doubao cell has the two 'all' prompts that pass (1 + the formerly excluded).
+        Assert.Equal(appOnly.Channels!.App.WeeklyCredits, both.Channels!.App.WeeklyCredits);
+        Assert.Equal(appOnly.Channels.App.Platforms, both.Channels.App.Platforms);
+        Assert.Equal((1, 2m, 20m), (both.Channels.Web.Targets, both.Channels.Web.WeeklyChecks, both.Channels.Web.WeeklyCredits));
+        Assert.Equal(appOnly.Cells.Append(new MonitoringTargetCellEstimate(CollectionIdentity.WebTargetKey("doubao"), "doubao", AnswerMode.Fast,
+            MonitoringFrequency.Weekly, 1m, 2, CollectionChannel.Web)), both.Cells);
+        Assert.Equal((appOnly.WeeklyChecks + 2m, appOnly.WeeklyCredits + 20m), (both.WeeklyChecks, both.WeeklyCredits));
+        Assert.Equal(api.WeeklyCredits + both.Channels.App.WeeklyCredits + both.Channels.Web.WeeklyCredits, both.WeeklyCredits);
+        // An App-only draft carries an empty web part.
+        Assert.Equal((0, 0m, 0m, 0), (appOnly.Channels.Web.Targets, appOnly.Channels.Web.WeeklyChecks, appOnly.Channels.Web.WeeklyCredits,
+            appOnly.Channels.Web.Platforms.Count));
+        // Web cells without the App inputs are fine; App cells without them are a programming error.
+        Assert.Throws<ArgumentException>(() => AppMonitoringEstimate.Combine(api, null, Tomorrow, null, BeforeMain, Shanghai));
+    }
+
+    [Fact]
+    public void TheWebPartUsesTheContractFieldNames()
+    {
+        var estimate = AppMonitoringEstimate.Combine(ApiEstimate(WebMixed, ChatGpt), null, [], null, BeforeMain, Shanghai, null,
+            WebDraft(WebMixed, W("ernie")));
+        var json = JsonSerializer.SerializeToNode(estimate, Api)!.AsObject();
+        Assert.Equal(14, json.Count);
+        var channels = json["channels"]!.AsObject();
+        Assert.Equal(["api", "app", "web"], channels.Select(member => member.Key));
+        var web = channels["web"]!.AsObject();
+        Assert.Equal(["targets", "weeklyChecks", "weeklyCredits", "platforms"], web.Select(member => member.Key));
+        Assert.Equal(["engine", "weeklyCapacity", "weeklyDemand", "expectedUncollected"], web["platforms"]!.AsArray()[0]!.AsObject().Select(member => member.Key));
+        Assert.Equal(["api", "web"], json["cells"]!.AsArray().Select(cell => cell!["channel"]!.GetValue<string>()));
+        Assert.Equal("fast", json["cells"]!.AsArray()[1]!["answerMode"]!.GetValue<string>());
+        Assert.Empty(channels["app"]!["platforms"]!.AsArray());
+    }
+
     [Fact]
     public void TheNewMembersAreDocumentedInChinese()
     {
@@ -415,7 +532,8 @@ public sealed class AppEstimateTests
         foreach (var (type, name) in new[] { ("MonitoringTargetsEstimateView", "Channels"), ("MonitoringTargetCellEstimate", "Channel"),
                      ("TeamMonitoringBrandEstimate", "Channels"), ("AppChannelEstimate", "FirstResultAt"), ("AppPlatformEstimate", "ExpectedUncollected"),
                      ("AppCollectionCycleStatus", "NotCollectedByReason"), ("AppTargetCollectionStatus", "ExpectedFirstResultAt"),
-                     ("AppPlatformCapacity", "WeeklyCapacity") })
+                     ("AppPlatformCapacity", "WeeklyCapacity"), ("WebChannelEstimate", "WeeklyCredits"), ("WebChannelEstimate", "Platforms"),
+                     ("WebPlatformEstimate", "ExpectedUncollected"), ("MonitoringEstimateChannels", "Web"), ("PromptMonitoringView", "WebSchedule") })
             Assert.Contains(Param(type, name), c => c is >= '一' and <= '鿿');
     }
 }

@@ -208,6 +208,8 @@ public sealed partial class AdminMonitoringStore
 
         // 3. 桌面网页采集器的失败只改采集任务、不回写检测：单独数 terminal_failed 的 consumer_web 任务（ix_collector_tasks_run）。
         //    桌面网页轮次的 run_engines.engine 就是平台码，所以平台码直接对应分组 (domestic_collector, 平台码)。
+        //    网页节点任务（required_web_executor = 'web_node'：网页端监控 web_collector 与管理员测试运行）终态失败时检测已记为未采集
+        //    （cancelled），已经计入第 2 步的未采集，这里排除，避免同一次失败算两遍。
         parameters = WindowParameters(range);
         tenantScope = TenantScopeSql(scope, "s.id", parameters);
         await using (var command = Command(connection, transaction, $"""
@@ -219,6 +221,7 @@ public sealed partial class AdminMonitoringStore
             STRAIGHT_JOIN collector_tasks ct ON ct.run_id = r.id
             WHERE {tenantScope}
               AND ct.channel = 'consumer_web' AND ct.status = 'terminal_failed'
+              AND (ct.required_web_executor IS NULL OR ct.required_web_executor <> 'web_node')
               AND ct.updated_at >= @from AND ct.updated_at < @to
             GROUP BY ct.platform_code;
             """, parameters, WindowCommandTimeoutSeconds))

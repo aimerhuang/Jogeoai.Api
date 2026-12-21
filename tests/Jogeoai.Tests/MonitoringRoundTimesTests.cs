@@ -53,12 +53,15 @@ public sealed class MonitoringRoundTimesTests
     {
         Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.ScheduleName));
         Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.AppScheduleName));
+        // The web plan (12-21-web-channel-monitoring) runs in the same round.
+        Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.WebScheduleName));
         // The retired night and App evening plans follow no round time any more.
         Assert.Null(Changed.For(PromptMonitoringIdentity.NightScheduleName));
         Assert.Null(Changed.For(PromptMonitoringIdentity.AppEveningScheduleName));
         Assert.Null(Changed.For("weekly report"));
         Assert.Null(Changed.For(null));
-        Assert.Equal([PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.AppScheduleName], MonitoringRoundTimes.SystemScheduleNames);
+        Assert.Equal([PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.AppScheduleName, PromptMonitoringIdentity.WebScheduleName],
+            MonitoringRoundTimes.SystemScheduleNames);
     }
 
     // ---- App cycles under a changed round time (one App slot a day) ----

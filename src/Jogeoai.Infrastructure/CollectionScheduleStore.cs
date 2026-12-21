@@ -184,6 +184,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         // App plan (design 4.1): its snapshot holds App targets, which Normalize below refuses. Only its pause switch is editable.
         if (PromptMonitoringIdentity.IsAppSchedule(old.Name))
             return await UpdateAppPlanAsync(connection, tx, command, old, cancellationToken);
+        // The web plan (12-21-web-channel-monitoring): the same rule, it follows the main plan, or the App plan without one.
+        if (PromptMonitoringIdentity.IsWebSchedule(old.Name))
+            return await UpdateWebPlanAsync(connection, tx, command, old, cancellationToken);
         // The name decides which plan is the system-maintained monitoring plan (reconciliation, same-day guard, per-prompt
         // scopes), so a monitoring plan keeps its name and a custom plan cannot take one. Charging does not depend on it.
         var automatic = PromptMonitoringIdentity.IsAutomaticSchedule(old.Name);
@@ -277,6 +280,9 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 if (AppOpen(tenant))
                     try { await AppMonitoringPlan.ReconcileAsync(database, tenant, site, true, false, cancellationToken); }
                     catch (Exception exception) when (exception is CollectorStoreException or DbException) { }
+                // The web plan too (12-21-web-channel-monitoring): open to every tenant, never behind the App open check.
+                try { await WebMonitoringPlan.ReconcileAsync(database, tenant, site, false, cancellationToken); }
+                catch (Exception exception) when (exception is CollectorStoreException or DbException) { }
             }
             await using var tx = await connection.BeginTransactionAsync(IsolationLevel.ReadCommitted, cancellationToken);
             DueSchedule? due;
@@ -394,6 +400,14 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                     AppOpen(due.TenantId), due.SelectionJson, window.LocalSlotKey, cancellationToken, appKind);
                 slotMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip);
             }
+            // Web plan slot (12-21-web-channel-monitoring): planned like an App slot over the web targets, for every tenant; its
+            // pause follows the main plan (the App plan without one). A due slot stays pending for ProcessSlotAsync's web branch.
+            if (!frozen && PromptMonitoringIdentity.IsWebSchedule(due.Name))
+            {
+                (slotSelection, skip, unmatchedPrompts) = await AppMonitoringPlan.PlanSlotAsync(connection, tx, due.TenantId, due.SiteId,
+                    true, due.SelectionJson, window.LocalSlotKey, cancellationToken, MonitoringSlotKind.App, CycleChannel.Web);
+                slotMessage = skip is null ? null : AppMonitoringPlan.SkipMessage(skip, CycleChannel.Web);
+            }
             await using (var insert = Command(connection, tx, """
                 INSERT INTO schedule_slots
                     (id, schedule_id, local_slot_key, selection_snapshot, run_id, missed_slots, created_at, status, skip_code, skip_message)
@@ -446,12 +460,18 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         if (limit is < 1 or > 100) throw new ArgumentOutOfRangeException(nameof(limit));
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // Web plan slots come after every other pending slot (12-21-web-channel-monitoring): a regular web slot waits (returns false,
+        // nothing written) while its brand's main or App slot of the round is pending, and the Worker takes the oldest pending slots
+        // first. Listed in creation order with the others, enough waiting web slots at the head would fill every batch and keep the
+        // very siblings they wait for (and every other tenant's slots) from ever being processed. The order among the other slots is
+        // unchanged.
         await using var sql = Command(connection, null, """
             SELECT BIN_TO_UUID(slot.id), BIN_TO_UUID(slot.schedule_id), BIN_TO_UUID(plan.tenant_id),
                    BIN_TO_UUID(plan.site_id), slot.local_slot_key, slot.selection_snapshot, slot.missed_slots, plan.name
             FROM schedule_slots slot JOIN collection_schedules plan ON plan.id=slot.schedule_id
-            WHERE slot.status='pending' AND slot.run_id IS NULL ORDER BY slot.created_at, slot.id LIMIT @limit;
+            WHERE slot.status='pending' AND slot.run_id IS NULL ORDER BY plan.name = @web, slot.created_at, slot.id LIMIT @limit;
             """);
+        sql.Parameters.AddWithValue("@web", PromptMonitoringIdentity.WebScheduleName);
         sql.Parameters.AddWithValue("@limit", limit);
         var result = new List<PendingCollectionSlot>();
         await using var reader = await sql.ExecuteReaderAsync(cancellationToken);
@@ -626,6 +646,13 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
                 catch (Exception exception) when (exception is CollectorStoreException or DbException) { }
             return created;
         }
+        // Web plan slot (12-21-web-channel-monitoring): the same path as an App slot, for the web channel (ProcessWebSlotAsync).
+        if (PromptMonitoringIdentity.IsWebSchedule(scheduleName))
+        {
+            var webSlot = new AppCollectionStore.CycleSlot(tenantId, siteId, scheduleId, keyPart, timeZone, selection,
+                requeueCancelled && AppCycleRules.IsInstantSlotKey(keyPart), Channel: CycleChannel.Web);
+            return await ProcessWebSlotAsync(connection, tx, webSlot, enabled, FinishAsync, cancellationToken);
+        }
         // The main plan, and a slot of the retired night plan made before it was disabled (same lock and per-prompt scopes as before).
         var automatic = PromptMonitoringIdentity.IsMonitoringRunPlan(scheduleName);
         var monitoringLock = automatic
@@ -758,6 +785,107 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
     }
 
     /// <summary>
+    /// A web plan slot (12-21-web-channel-monitoring, design §4 / §5). One brand-level web lock (<c>web-cycle:{site}</c>, not the App
+    /// lock: App and web expansions of a brand never wait for each other) keeps two web slots of a brand from covering the same pair
+    /// twice. Tenant freeze as for App: skipped as TENANT_FROZEN, the plan stays enabled. Credits (C1): every web slot reserves its whole
+    /// run in <see cref="AppCollectionStore.CreateCycleRunAsync"/>; the balance is judged for the web slot alone, but it yields to the
+    /// same round: what the brand's main plan and App plan slots of the same local date have not reserved yet is left to them
+    /// (<see cref="WebYieldCreditsAsync"/>). The main + App joint judgement does not look at the web channel.
+    /// A regular web slot also waits for them (review #4b): while the brand's main plan or App plan is due for this round and its
+    /// regular slot has not run yet (<see cref="RoundSiblingsOutstandingAsync"/>), the transaction is rolled back and false returned,
+    /// so the slot is tried again at the next Worker pass. Instant and backfill web slots never wait.
+    /// After the slot, the web plan is reconciled again (best effort), like the App plan.
+    /// </summary>
+    private async Task<bool> ProcessWebSlotAsync(MySqlConnection connection, MySqlTransaction tx, AppCollectionStore.CycleSlot slot,
+        bool enabled, Func<string, Guid?, string?, string?, SlotRemovalCounts, string?, Task> finish, CancellationToken ct)
+    {
+        var (tenantId, siteId) = (slot.TenantId, slot.SiteId);
+        var webLock = CycleChannel.Web.CycleLockName(siteId);
+        if (!await TryAcquireNamedLockAsync(connection, tx, webLock, ct))
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
+        bool created;
+        try
+        {
+            if (await IsTenantFrozenForSlotAsync(connection, tx, tenantId, ct))
+            {
+                await finish("skipped", null, TenantFreeze.Code, TenantFreeze.SlotMessage, default, null);
+                created = false;
+            }
+            else if (!AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey) && await RoundSiblingsOutstandingAsync(connection, tx, slot, ct))
+            {
+                // Nothing was written; the slot row lock goes with the rollback and the named lock in finally.
+                await tx.RollbackAsync(ct);
+                return false;
+            }
+            else
+            {
+                var yielded = await WebYieldCreditsAsync(connection, tx, slot, ct);
+                var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, tx, slot with { SiblingCredits = yielded }, true,
+                    enabled && await IsSiteActiveForSlotAsync(connection, tx, siteId, ct), ct);
+                await finish(cycle.RunId is null ? "skipped" : "completed", cycle.RunId, cycle.SkipCode, cycle.SkipMessage, cycle.Removed, null);
+                created = cycle.RunId is not null;
+            }
+        }
+        finally
+        {
+            await ReleaseNamedLockAsync(connection, tx, webLock);
+        }
+        try { await WebMonitoringPlan.ReconcileAsync(database, tenantId, siteId, false, ct); }
+        catch (Exception exception) when (exception is CollectorStoreException or DbException) { }
+        return created;
+    }
+
+    /// <summary>
+    /// Whether a regular web slot must wait for its round (review #4b): the brand's main plan or App plan is enabled and due at or
+    /// before the web slot's nominal time (not materialized yet), or has a pending regular slot (13-character key) on the same local
+    /// date that has not run. Plain reads.
+    /// </summary>
+    private static async Task<bool> RoundSiblingsOutstandingAsync(MySqlConnection connection, MySqlTransaction tx,
+        AppCollectionStore.CycleSlot slot, CancellationToken ct)
+    {
+        await using var query = Command(connection, tx, """
+            SELECT EXISTS (SELECT 1 FROM collection_schedules plan
+                           WHERE plan.tenant_id = UUID_TO_BIN(@tenant) AND plan.site_id = UUID_TO_BIN(@site) AND plan.name IN (@main, @app)
+                             AND plan.enabled = TRUE AND plan.next_slot_at <= @nominal)
+                OR EXISTS (SELECT 1 FROM collection_schedules plan JOIN schedule_slots slot ON slot.schedule_id = plan.id
+                           WHERE plan.tenant_id = UUID_TO_BIN(@tenant) AND plan.site_id = UUID_TO_BIN(@site) AND plan.name IN (@main, @app)
+                             AND slot.status = 'pending' AND slot.run_id IS NULL
+                             AND slot.local_slot_key LIKE @prefix AND CHAR_LENGTH(slot.local_slot_key) = 13);
+            """);
+        query.Parameters.AddWithValue("@tenant", slot.TenantId.ToString());
+        query.Parameters.AddWithValue("@site", slot.SiteId.ToString());
+        query.Parameters.AddWithValue("@main", PromptMonitoringIdentity.ScheduleName);
+        query.Parameters.AddWithValue("@app", PromptMonitoringIdentity.AppScheduleName);
+        query.Parameters.AddWithValue("@nominal", AppCycleRules.NominalUtc(slot.LocalSlotKey,
+            CollectionScheduleCalendar.ParseTimeZone(slot.TimeZone)).UtcDateTime);
+        query.Parameters.AddWithValue("@prefix", RegularKeyPrefix(slot.LocalSlotKey));
+        return Convert.ToInt32(await query.ExecuteScalarAsync(ct), CultureInfo.InvariantCulture) == 1;
+    }
+
+    /// <summary>
+    /// What a web slot leaves to the same round (design §5): the estimate of the brand's main plan slot and App plan regular slot of the
+    /// same local date that have not run yet (<see cref="RoundSiblingAsync"/>, <see cref="MainSlotCreditsAsync"/>,
+    /// <see cref="AppCollectionStore.CycleCreditsAsync"/>). A sibling that already ran has reserved its own credits (0 here). Read only.
+    /// </summary>
+    private async Task<decimal> WebYieldCreditsAsync(MySqlConnection connection, MySqlTransaction tx, AppCollectionStore.CycleSlot slot,
+        CancellationToken ct)
+    {
+        var yielded = 0m;
+        if (await RoundSiblingAsync(connection, tx, slot.TenantId, slot.SiteId, PromptMonitoringIdentity.ScheduleName, slot.LocalSlotKey, ct)
+                is { Pending: true } main)
+            yielded += await MainSlotCreditsAsync(connection, tx, slot.TenantId, slot.SiteId, main, ct);
+        if (AppOpen(slot.TenantId)
+            && await RoundSiblingAsync(connection, tx, slot.TenantId, slot.SiteId, PromptMonitoringIdentity.AppScheduleName, slot.LocalSlotKey, ct)
+                is { Pending: true, Enabled: true } app)
+            yielded += await AppCollectionStore.CycleCreditsAsync(connection, tx, new AppCollectionStore.CycleSlot(slot.TenantId, slot.SiteId,
+                app.ScheduleId, app.Key, app.TimeZone, ReadSelection(app.SelectionJson)), ct);
+        return yielded;
+    }
+
+    /// <summary>
     /// The other channel's slot of a main round (12-14-monitoring-round-1201): the same brand's <paramref name="planName"/> regular
     /// slot (13-character key) on the local date of <paramref name="localSlotKey"/>, whatever round time it was made at — a plan has
     /// at most one regular slot per local date, also across a change of the round times (12-16-monitoring-round-time-api).
@@ -855,8 +983,96 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
             if (await sql.ExecuteNonQueryAsync(ct) != 1)
                 throw new CollectorStoreException("SCHEDULE_VERSION_CONFLICT", "计划版本已变化，请刷新后重试。", 409);
         }
+        // Without a main plan the web plan follows the App plan (12-21-web-channel-monitoring, review #7): same transaction, lock order
+        // site → App plan → web plan (the web reconcile takes site → web plan).
+        if (enabled != old.Enabled) await MirrorWebPlanAsync(connection, tx, command.TenantId, command.SiteId, enabled, now, ct);
         await tx.CommitAsync(ct);
         return old with { Enabled = enabled, NextSlotAt = next, Version = old.Version + 1, UpdatedAt = now };
+    }
+
+    /// <summary>
+    /// The web plan is maintained by AppMonitoringPlan (web channel); through this API only its enabled flag can change, and only for a
+    /// brand without a main plan and without an App plan (with one of them, pause is that plan's switch and the web plan follows it).
+    /// </summary>
+    private static async Task<CollectionScheduleView> UpdateWebPlanAsync(MySqlConnection connection, MySqlTransaction tx,
+        UpdateCollectionScheduleCommand command, CollectionScheduleView old, CancellationToken ct)
+    {
+        if (command.Name is not null || command.Cadence is not null || command.DayOfWeek is not null || command.LocalTime is not null
+            || command.TimeZone is not null || command.Selection is not null)
+            throw Bad("INVALID_SCHEDULE", "网页端采集计划由系统维护，只能修改启用状态（enabled）。");
+        var enabled = command.Enabled ?? old.Enabled;
+        if (enabled != old.Enabled && (await MainPlanSelectionAsync(connection, tx, command.TenantId, command.SiteId, ct) is not null
+                || await PlanEnabledAsync(connection, tx, command.TenantId, command.SiteId, PromptMonitoringIdentity.AppScheduleName, ct) is not null))
+            throw new CollectorStoreException("WEB_SCHEDULE_FOLLOWS_MAIN", "品牌已有每日监控计划或 App 采集计划，网页端采集计划的启停跟随它们，请暂停或恢复每日监控计划（或 App 采集计划）。", 409);
+        var now = DateTimeOffset.UtcNow;
+        var next = !enabled ? null : !old.Enabled
+            ? CollectionScheduleCalendar.NextAfter(old.Cadence, old.DayOfWeek, CollectionScheduleCalendar.ParseLocalTime(old.LocalTime),
+                CollectionScheduleCalendar.ParseTimeZone(old.TimeZone), now)
+            : old.NextSlotAt;
+        await using (var sql = Command(connection, tx, """
+            UPDATE collection_schedules SET enabled=@enabled, next_slot_at=@next, version=version+1, updated_at=@now
+            WHERE id=UUID_TO_BIN(@id) AND tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND version=@expected;
+            """))
+        {
+            sql.Parameters.AddWithValue("@enabled", enabled);
+            sql.Parameters.AddWithValue("@next", next is null ? DBNull.Value : next.Value.UtcDateTime);
+            sql.Parameters.AddWithValue("@now", now.UtcDateTime);
+            sql.Parameters.AddWithValue("@id", command.ScheduleId.ToString());
+            sql.Parameters.AddWithValue("@tenant", command.TenantId.ToString());
+            sql.Parameters.AddWithValue("@site", command.SiteId.ToString());
+            sql.Parameters.AddWithValue("@expected", command.ExpectedVersion);
+            if (await sql.ExecuteNonQueryAsync(ct) != 1)
+                throw new CollectorStoreException("SCHEDULE_VERSION_CONFLICT", "计划版本已变化，请刷新后重试。", 409);
+        }
+        await tx.CommitAsync(ct);
+        return old with { Enabled = enabled, NextSlotAt = next, Version = old.Version + 1, UpdatedAt = now };
+    }
+
+    // The enabled flag of the brand's plan with this name; null without one. Plain read.
+    private static async Task<bool?> PlanEnabledAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenantId, Guid siteId,
+        string name, CancellationToken ct)
+    {
+        await using var query = Command(connection, tx, """
+            SELECT enabled FROM collection_schedules
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name ORDER BY created_at, id LIMIT 1;
+            """);
+        query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        query.Parameters.AddWithValue("@site", siteId.ToString());
+        query.Parameters.AddWithValue("@name", name);
+        return await query.ExecuteScalarAsync(ct) is { } value and not DBNull ? Convert.ToBoolean(value, CultureInfo.InvariantCulture) : null;
+    }
+
+    // Pauses or resumes the brand's web plan with its lead plan (same next-slot rule as a schedule update: none while paused, the
+    // next slot at the row's own time when resumed). Nothing without a web plan, or when it already has that flag.
+    private static async Task MirrorWebPlanAsync(MySqlConnection connection, MySqlTransaction tx, Guid tenantId, Guid siteId, bool enabled,
+        DateTimeOffset now, CancellationToken ct)
+    {
+        string id, zone, localTime;
+        await using (var query = Command(connection, tx, """
+            SELECT BIN_TO_UUID(id), time_zone, TIME_FORMAT(local_time, '%H:%i') FROM collection_schedules
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name AND enabled<>@enabled
+            ORDER BY created_at, id LIMIT 1 FOR UPDATE;
+            """))
+        {
+            query.Parameters.AddWithValue("@tenant", tenantId.ToString());
+            query.Parameters.AddWithValue("@site", siteId.ToString());
+            query.Parameters.AddWithValue("@name", PromptMonitoringIdentity.WebScheduleName);
+            query.Parameters.AddWithValue("@enabled", enabled);
+            await using var reader = await query.ExecuteReaderAsync(ct);
+            if (!await reader.ReadAsync(ct)) return;
+            (id, zone, localTime) = (reader.GetString(0), reader.GetString(1), reader.GetString(2));
+        }
+        await using var update = Command(connection, tx, """
+            UPDATE collection_schedules SET enabled=@enabled, next_slot_at=@next, version=version+1, updated_at=@now WHERE id=UUID_TO_BIN(@id);
+            """);
+        update.Parameters.AddWithValue("@enabled", enabled);
+        update.Parameters.AddWithValue("@next", enabled
+            ? CollectionScheduleCalendar.NextAfter("daily", null, CollectionScheduleCalendar.ParseLocalTime(localTime),
+                CollectionScheduleCalendar.ParseTimeZone(zone), now).UtcDateTime
+            : DBNull.Value);
+        update.Parameters.AddWithValue("@now", now.UtcDateTime);
+        update.Parameters.AddWithValue("@id", id);
+        await update.ExecuteNonQueryAsync(ct);
     }
 
     // The frozen slot request. Every plan's slot run reserves credits: charging never depends on the plan name.
@@ -982,7 +1198,7 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
     }
 
     // Serializes the expansion of a brand's App slots (regular and instant) across workers.
-    private static string AppCycleLockName(Guid siteId) => $"app-cycle:{siteId:N}";
+    private static string AppCycleLockName(Guid siteId) => CycleChannel.App.CycleLockName(siteId);
 
     // GET_LOCK without waiting, like TryAcquireMonitoringLockAsync; session-scoped, released by ReleaseNamedLockAsync.
     private static async Task<bool> TryAcquireNamedLockAsync(MySqlConnection connection, MySqlTransaction tx, string name, CancellationToken ct)
@@ -1108,6 +1324,8 @@ public sealed class CollectionScheduleStore(MySqlDatabase database, ICloroKeyPoo
         // The App plans (the App plan and the retired App evening plan) are created and maintained by AppMonitoringPlan only; no plan
         // can be created as, or renamed to, their names.
         if (PromptMonitoringIdentity.IsAppChannelPlan(name)) throw Bad("INVALID_SCHEDULE_NAME", "该计划名称为 App 采集计划保留，不能使用。");
+        // The web plan (12-21-web-channel-monitoring) likewise: maintained by AppMonitoringPlan (web channel) only.
+        if (PromptMonitoringIdentity.IsWebSchedule(name)) throw Bad("INVALID_SCHEDULE_NAME", "该计划名称为网页端采集计划保留，不能使用。");
         cadence = cadence?.Trim().ToLowerInvariant() ?? "";
         var time = CollectionScheduleCalendar.ParseLocalTime(localTime ?? "");
         var zone = CollectionScheduleCalendar.ParseTimeZone(timeZone ?? "");

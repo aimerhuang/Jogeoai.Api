@@ -7,7 +7,11 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 
 namespace Jogeoai.Infrastructure;
 
-/// <summary>截止处理（design 4.3）：周期结束仍未成功的 App 检测置为未采集。</summary>
+/// <summary>
+/// 截止处理（design 4.3）：周期结束仍未成功的 App 检测置为未采集。网页节点任务（consumer_web + web_node，12-21-web-channel-monitoring）
+/// 另走一遍同样的扫尾：过了截止、仍在排队 / 等待重试或租约已过期的，按未采集收尾并释放积分，从不重新派发；租约仍有效的等租约结束后再收尾。
+/// 网页监控任务与管理员发起的网页节点测试运行都在内。
+/// </summary>
 public sealed partial class AppCollectionStore
 {
     /// <summary>Tasks handled per transaction.</summary>
@@ -31,6 +35,14 @@ public sealed partial class AppCollectionStore
             expired += handled;
             if (handled < DeadlineBatchSize) break;
         }
+        // Web node tasks (090) need the web_node executor value; before 090 there is none.
+        if (await AppCollectorPoolStore.HasWebNodeAsync(connection, null, cancellationToken))
+            for (var batch = 0; batch < MaxDeadlineBatches; batch++)
+            {
+                var handled = await ExpireBatchAsync(connection, cancellationToken, CycleChannel.Web);
+                expired += handled;
+                if (handled < DeadlineBatchSize) break;
+            }
         return expired;
     }
 
@@ -51,6 +63,8 @@ public sealed partial class AppCollectionStore
         // pass itself.
         if (!await AppChannelSchema.HasBindingApprovalAsync(c, null, ct)) return;
         var answerModes = await AppChannelSchema.HasAnswerModeControlAsync(c, null, ct);
+        // From 090 web bindings (channel = 'web') share the table: only App bindings can take these App tasks.
+        var appBindings = await AppBindingChannelSql.AppOnlyAsync(c, null, "", ct);
         await using var t = await c.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
         var tasks = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), task.platform_code, {(answerModes ? "task.required_answer_mode IS NOT NULL" : "0")},
@@ -72,11 +86,11 @@ public sealed partial class AppCollectionStore
                        EXISTS (SELECT 1 FROM collector_platform_entries WHERE platform_code = @platform
                                AND channel = '{AppChannelDefinition.CollectorChannel}' AND region = 'cn' AND enabled = TRUE),
                        EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND status = 'active' AND approved_at IS NOT NULL
-                               AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE),
-                       {(answerModes ? """
+                               AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE{appBindings}),
+                       {(answerModes ? $"""
                            COALESCE((SELECT answer_mode_control FROM collector_app_platform_states WHERE platform_code = @platform), 0) = 1
                            AND EXISTS (SELECT 1 FROM collector_app_bindings WHERE platform_code = @platform AND answer_mode_control = 1
-                                       AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE)
+                                       AND status = 'active' AND approved_at IS NOT NULL AND last_seen_at > UTC_TIMESTAMP(6) - INTERVAL @offline MINUTE{appBindings})
                            """ : "0")};
                 """, ct, ("@platform", platform), ("@offline", AppPoolRules.BindingOfflineMinutes)))!;
             platforms[platform] = (Flag(state[0]), Flag(state[1]), Flag(state[2]), Flag(state[3]));
@@ -101,17 +115,21 @@ public sealed partial class AppCollectionStore
 
     // One batch in one READ COMMITTED transaction. Lock order: task → the tenant's credit account (the reservation is
     // released) → check (and the brand's analysis state, inside AnalysisEnqueue) → run, runs in id order.
-    private static async Task<int> ExpireBatchAsync(MySqlConnection c, CancellationToken ct)
+    // The web channel (12-21-web-channel-monitoring) takes the same steps over web node tasks (consumer_web + web_node): an overdue
+    // task that is queued, waiting for a retry or behind an expired lease is written off (never dispatched again, its credits
+    // released); a live lease is left until it runs out. The old desktop web tasks (no executor) are never touched.
+    private static async Task<int> ExpireBatchAsync(MySqlConnection c, CancellationToken ct, CycleChannel channel = CycleChannel.App)
     {
         await using var t = await c.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        // The App claim index starts with the channel, so only App tasks are read and locked; a web task is never touched.
+        // The App claim index starts with the channel, so only the channel's tasks are read and locked.
         // A task whose lease has not expired is left for a later pass, as is a task another worker is handling (SKIP LOCKED).
         // The check must still be open: an overdue task is handled exactly once.
+        var executor = channel == CycleChannel.Web ? $" AND task.required_web_executor = '{WebChannelDefinition.Executor}'" : "";
         var tasks = await QueryRowsAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
                    task.failure_count, task.last_block_reason, task.last_error_code
             FROM collector_tasks task FORCE INDEX (ix_collector_tasks_app_claim)
-            WHERE task.channel = '{AppChannelDefinition.CollectorChannel}'
+            WHERE task.channel = '{channel.TaskChannel()}'{executor}
               AND task.deadline_at <= UTC_TIMESTAMP(6)
               AND (task.status IN ('pending', 'retryable_failed', 'terminal_failed')
                    OR (task.status IN ('leased', 'collecting') AND task.lease_until <= UTC_TIMESTAMP(6)))

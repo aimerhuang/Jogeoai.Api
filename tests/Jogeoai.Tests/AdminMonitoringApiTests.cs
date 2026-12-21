@@ -85,7 +85,8 @@ public sealed class AdminMonitoringApiTests
         var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } });
         foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"appRequeued\":2", "\"leased\":1",
                      "\"creditInsufficient\":0", "\"skipped\":0", "\"replayed\":0", "\"requeuedCount\":2", "\"leasedCount\":1",
-                     "\"pausedPlatforms\":[\"kimi\"]", "\"status\":\"queued\"", "\"status\":\"started\"" })
+                     "\"pausedPlatforms\":[\"kimi\"]", "\"status\":\"queued\"", "\"status\":\"started\"", "\"webQueued\":1", "\"webRequeued\":1",
+                     "\"web\":{" })
             Assert.Contains(member, json, StringComparison.Ordinal);
 
         f.Backfill.Failure = new CollectorStoreException("INVALID_REASON", "failure", 400);
@@ -436,8 +437,9 @@ public sealed class AdminMonitoringApiTests
             {
                 RequeuedCount = 2, LeasedCount = 1, PausedPlatforms = ["kimi"],
             };
+            var web = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已排入网页端补采", 1, 10m, false) { RequeuedCount = 1 };
             return Task.FromResult(new GlobalBackfillTodayView(1, 1, 0, 2, 1, 0, 0, 0,
-                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", api, app)]));
+                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", api, app, web)]) { WebQueued = 1, WebRequeued = 1 });
         }
     }
 }

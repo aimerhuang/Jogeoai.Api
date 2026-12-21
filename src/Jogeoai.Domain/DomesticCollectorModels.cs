@@ -229,7 +229,7 @@ public sealed record CollectorResultResponse(
 /// <param name="ErrorCode">错误代码。</param>
 /// <param name="ErrorMessage">错误说明。</param>
 /// <param name="Provider">运行使用的 Provider。</param>
-/// <param name="CancelledChecks">未采集的检查数（状态为 cancelled）。只有 App 周期运行会有未采集的检查，其他运行恒为零。</param>
+/// <param name="CancelledChecks">未采集的检查数（状态为 cancelled）。只有 App 与网页端（web_collector）周期运行会有未采集的检查，其他运行恒为零。</param>
 /// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
 public sealed record VisibilityRunSummary(
     Guid RunId,

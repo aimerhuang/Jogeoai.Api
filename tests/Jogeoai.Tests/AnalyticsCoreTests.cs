@@ -17,6 +17,27 @@ public sealed class AnalyticsCoreTests
         [new(Brand, "brand", "name", "acme"), new(Brand, "brand", "alias", "艾可米"),
          new(Brand, "brand", "primary_domain", "a.test"), new(B, "competitor", "name", "beta")], true);
 
+    // 12-21-web-channel-monitoring: the web channel (web_collector) is a web answer whether its capture mode is stored (scraped) or
+    // missing (a check that was not collected); the old desktop web collector and Cloro keep their classification.
+    [Theory]
+    [InlineData("web_collector", "scraped", "web")]
+    [InlineData("web_collector", null, "web")]
+    [InlineData("domestic_collector", null, "web")]
+    [InlineData("cloro", null, "web")]
+    [InlineData("app_collector", null, "app")]
+    [InlineData("doubao_api", null, "api")]
+    [InlineData("someone_else", null, "unknown")]
+    public void TheCollectionScopeClassifiesTheWebChannel(string provider, string? captureMode, string expected)
+    {
+        Assert.Equal(expected, AnalyticsCollectionScope.Classify(provider, captureMode));
+        Assert.True(AnalyticsCollectionScope.Matches(expected, provider, captureMode));
+    }
+
+    [Fact]
+    public void TheSqlClassificationKnowsTheWebChannel()
+        => Assert.Contains("'cloro','domestic_collector','web_collector') THEN 'web'",
+            Jogeoai.Infrastructure.AnalyticsChannelSql.Classification("c"), StringComparison.Ordinal);
+
     [Fact]
     public void FixedFourCheckFixtureUsesCheckPresenceNotWordFrequency()
     {

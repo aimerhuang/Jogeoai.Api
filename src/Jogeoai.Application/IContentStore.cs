@@ -47,6 +47,28 @@ public interface IContentStore
     Task<OwnedUrlMarkResult> UnmarkOwnedUrlAsync(Guid tenantId, Guid siteId, Guid userId, string urlHash,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 读取品牌自有域名（主域名与附加域名）、备注与被引统计：统计对象是命中自有域名的有效发布链接（未停用、文章未归档），
+    /// 引用口径与文章引用摘要相同（发布后、停用前、追踪范围内、已发布分析版本），不限统计区间。
+    /// </summary>
+    Task<OwnedDomainListView> ListOwnedDomainsAsync(Guid tenantId, Guid siteId, string? collectionScope = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 读取信源清单：一行对应一条有效发布链接（未停用、文章未归档），引用统计不限统计区间（口径同自有域名统计），
+    /// 支持搜索、是否被引、引用平台、最近被引、归属与来源类型筛选、八种排序（空值在后）和游标分页。
+    /// </summary>
+    Task<SourceListPage> ListSourcesAsync(Guid tenantId, Guid siteId, SourceListFilter filter, bool canEdit,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>信源导入预览：1–200 行，只做规范化、校验与去重，不抓取网页、不写库。</summary>
+    Task<SourceImportPreview> PreviewSourceImportAsync(Guid tenantId, Guid siteId, IReadOnlyList<SourceImportRow>? rows,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>信源导入确认：重新校验后只写入 ok / reactivate 行；同一幂等键重放返回同一结果，用于不同内容返回 409。</summary>
+    Task<SourceImportConfirmResult> ConfirmSourceImportAsync(Guid tenantId, Guid siteId, Guid userId, SourceImportConfirmRequest request,
+        string idempotencyKey, CancellationToken cancellationToken = default);
+
     /// <summary>生成文章选项目录。</summary>
     Task<ArticleGenerationOptionsView> GetGenerationOptionsAsync(Guid tenantId, Guid siteId,
         CancellationToken cancellationToken = default);
