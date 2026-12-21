@@ -2,6 +2,15 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-21 16:4x 按 PR #2 同步后同时重建 API / Worker，关闭「网页采集」
+
+- **授权**：用户 2026-12-21 要求「重建 5260 并关闭网页采集开关」。
+- **重建前**：没有租约中的任务；排队中的 App 任务 87 条、旧桌面网页（`domestic_collector`，2026-10）任务 14 条，没有在途的网页端（`web_collector`）任务。
+- **部署**：回滚镜像 `jogeoai-api:pre-590sync-20261221`（`5f224e7db300`）、`jogeoai-worker:pre-590sync-20261221`（`2c7b0d19a669`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `dd857b486fa9`、Worker `97e6fddb5b0b`，两者同时启动。代码为本地按公开仓库 PR #2（`88129bc`）同步后的工作树，含远端 `590aa83`（App 首领优先与失败退避），无新迁移。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `/api/v1/admin/collection-channels` 401；OpenAPI 327 个路径；启动日志只有既有的「078 未执行」警告。
+- **关闭开关**：3029（`jogeoai-web-real-3029`，新前端代码）系统管理员会话在「模型配置 → 总控」关闭「网页采集」，确认框显示「当前有 2 个品牌启用了该渠道」与「已勾选的网页端配置保留」。之后接口返回 `web` 为关闭，品牌目标接口不再返回网页端行；库里 `collection_channel_switches.web=0`，两个品牌的 4 个网页端目标仍为启用（保留），在途网页端任务 0 条。
+- **回滚**：把两个 `pre-590sync-20261221` 镜像重新打成 `:local` 后 `up -d --no-build api worker`；重新打开开关在后台「总控」操作。
+
 ## 2026-12-21 14:01 执行 091，同时重建 API / Worker（国内模型监控配置增加网页端采集，T5），即时时隙真实采集通过
 
 - **授权**：用户 2026-12-21 同意备份并执行 091、重建 5260，打开「网页采集」开关，狮心格斗俱乐部勾网页端并采集（Trellis `12-21-web-channel-monitoring`）；优联科技勾 DeepSeek 网页端由用户另行指定；网页节点由用户要求启动、之后要求停止。
@@ -13,7 +22,8 @@
 - **当前状态**：网页节点已停止；「网页采集」开关仍为开启，两个品牌的网页端仍勾选。按设计，之后的 12:01 轮次会为这两个品牌生成网页时隙并预留积分；网页节点不运行时，这些任务到截止（下一轮前 30 分钟）按未采集收尾、退回积分——这一点尚未在真实轮次上观察到。
 - **未验证**：真实 12:01 常规轮次；补采与截止扫尾在真实后端；文心 / 豆包 / Kimi / 智谱网页端（无绑定）；前端夹具全量走查；生产量级执行计划（领取、截止、待执行时隙排序的文件排序）；同平台多账号并发派单；App 终端在新代码上的领取。
 - **回滚**：后台关闭「网页采集」→ 执行 `db/migrations/rollback/091_web_channel_monitoring_pre_rollback.sql` → 把两个 `pre-091-20261221` 镜像重新打成 `:local` 后 `up -d --no-build api worker` → 再执行一次 pre_rollback → 需要时执行 `rollback/091_web_channel_monitoring_rollback.sql`（有在途网页监控任务时拒绝）。
-- **待清理**（未执行，删除前须逐项确认）：Compose MySQL 里除 `jogeoai` 与 `jogeoai_schema_probe_test` 外，现有本任务及另一会话（后台任务监控）的隔离库 `jogeoai_admin_monitoring_test`、`jogeoai_admin_tenants_test`、`jogeoai_admin_tenants_test_wc1221a`、`jogeoai_admin_tenants_test_wc1221old`、`jogeoai_answer_mode_test_wc1221f`、`jogeoai_app_channel_test_wc1221a` / `c` / `d` / `e`、`jogeoai_collection_channel_wc1221b`、`jogeoai_prompt_scope_wc1221a`、`jogeoai_team_monitoring_test_wc1221a`（2026-12-21 只读列出）。是否关闭「网页采集」开关、取消两个品牌的网页端由用户决定。
+- **清理**（用户 2026-12-21 确认）：本任务经用户同意建的 12 个隔离库 `jogeoai_admin_monitoring_test`、`jogeoai_admin_tenants_test`、`jogeoai_admin_tenants_test_wc1221a`、`jogeoai_admin_tenants_test_wc1221old`、`jogeoai_answer_mode_test_wc1221f`、`jogeoai_app_channel_test_wc1221a` / `c` / `d` / `e`、`jogeoai_collection_channel_wc1221b`、`jogeoai_prompt_scope_wc1221a`、`jogeoai_team_monitoring_test_wc1221a`（各 162 张表）已撤销应用账号授权后删除；Compose MySQL 现有 `jogeoai` 与 `jogeoai_schema_probe_test`。网页节点已停止；「网页采集」开关已于 16:4x 关闭（见上一节），两个品牌的网页端配置保留。
+- **后续同步**：公开仓库 PR #2（分支 `web-channel-monitoring-t5`，提交 `88129bc`）在本任务与 089 信源管理之外三方合并了远端 `590aa83`（App 首领优先与失败退避）；本地后端已于同日按该提交同步 21 个文件（原文件备份 `.backups/sync-88129bc-20261221/`），构建与 App 定向测试 163 项通过。本机 5260 已于 16:4x 按同步后的代码重建（见上一节），本地采集端仍比公开仓库旧（37 个文件，未同步）。
 
 ## 2026-12-20 22:11 执行 090，同时重建 API / Worker（网页节点接入 API），端到端通过
 
