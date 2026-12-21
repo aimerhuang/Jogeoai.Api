@@ -617,13 +617,16 @@ public sealed partial class ContentStore(
         return result;
     }
 
-    /// <summary>新建一篇导入文章所需的值；<see cref="ExistingReferenceId"/> 非空时复用已有的发布引用而不再插入。</summary>
+    /// <summary>
+    /// 新建一篇导入文章所需的值；<see cref="ExistingReferenceId"/> 非空时复用已有的发布引用而不再插入。
+    /// <see cref="PublishedAt"/> 写入发布链接（null 为未填写）；<see cref="MonitorFrom"/> 为追踪窗口起点（null 为现在）。
+    /// </summary>
     private sealed record ImportedArticleInsert(Guid TenantId, Guid SiteId, Guid UserId, Guid ArticleId, string Title,
         string? BodyMarkdown, string UrlOriginal, string UrlNormalized, string UrlHash, string ReadStatus, string? Channel,
-        bool? Ownership, Guid? ExistingReferenceId);
+        bool? Ownership, Guid? ExistingReferenceId, DateTimeOffset? PublishedAt = null, DateTimeOffset? MonitorFrom = null);
 
     /// <summary>
-    /// 导入确认与自有标记共用的建文章写入：published_import 文章（追踪开启）、从现在起的监控窗口、
+    /// 导入确认、自有标记与信源导入共用的建文章写入：published_import 文章（追踪开启）、从 MonitorFrom（默认现在）起的监控窗口、
     /// 有正文时的 imported 版本、发布引用（未复用时）和一条有效发布链接。调用方负责事务与重复检查。
     /// </summary>
     private static async Task InsertImportedArticleAsync(MySqlConnection connection, MySqlTransaction transaction,
@@ -638,10 +641,11 @@ public sealed partial class ContentStore(
         var referenceSql = insert.ExistingReferenceId is not null
             ? ""
             : "INSERT INTO content_references (id,tenant_id,site_id,url_original,url_normalized,url_hash,kind,read_status,title,created_at,updated_at) VALUES (UUID_TO_BIN(@reference),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@original,@normalized,@hash,'publication',@read_status,@title,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));";
-        await ExecAsync(connection, transaction, $"INSERT INTO content_articles (id,tenant_id,site_id,created_by,source_kind,status,title,language,monitor_status,current_version_id,created_at,updated_at) VALUES (UUID_TO_BIN(@article),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@user),'published_import','active',@title,'und','active',NULL,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)); INSERT INTO content_monitor_scopes (id,tenant_id,site_id,article_id,mode,filter_snapshot,version,enabled_at,created_at,updated_at) VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@article),'all_brand_observations',JSON_OBJECT('activeWindows',JSON_ARRAY(JSON_OBJECT('from',DATE_FORMAT(UTC_TIMESTAMP(6),'%Y-%m-%d %H:%i:%s.%f'),'to',NULL))),1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)); {versionSql} {referenceSql} INSERT INTO content_publication_links (id,tenant_id,site_id,article_id,article_version_id,reference_id,channel,status,ownership_match,created_by,created_at) VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@article),UUID_TO_BIN(@version),UUID_TO_BIN(@reference),@channel,'active',@ownership,UUID_TO_BIN(@user),UTC_TIMESTAMP(6));", cancellationToken,
+        await ExecAsync(connection, transaction, $"INSERT INTO content_articles (id,tenant_id,site_id,created_by,source_kind,status,title,language,monitor_status,current_version_id,created_at,updated_at) VALUES (UUID_TO_BIN(@article),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@user),'published_import','active',@title,'und','active',NULL,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)); INSERT INTO content_monitor_scopes (id,tenant_id,site_id,article_id,mode,filter_snapshot,version,enabled_at,created_at,updated_at) VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@article),'all_brand_observations',JSON_OBJECT('activeWindows',JSON_ARRAY(JSON_OBJECT('from',DATE_FORMAT(COALESCE(@monitor_from,UTC_TIMESTAMP(6)),'%Y-%m-%d %H:%i:%s.%f'),'to',NULL))),1,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)); {versionSql} {referenceSql} INSERT INTO content_publication_links (id,tenant_id,site_id,article_id,article_version_id,reference_id,channel,published_at,status,ownership_match,created_by,created_at) VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@article),UUID_TO_BIN(@version),UUID_TO_BIN(@reference),@channel,@published,'active',@ownership,UUID_TO_BIN(@user),UTC_TIMESTAMP(6));", cancellationToken,
             ("@article", insert.ArticleId.ToString()), ("@version", versionId?.ToString()), ("@reference", referenceId.ToString()),
             ("@tenant", insert.TenantId.ToString()), ("@site", insert.SiteId.ToString()), ("@user", insert.UserId.ToString()),
             ("@title", insert.Title), ("@body", body), ("@original", insert.UrlOriginal), ("@normalized", insert.UrlNormalized),
-            ("@hash", insert.UrlHash), ("@read_status", insert.ReadStatus), ("@channel", insert.Channel), ("@ownership", insert.Ownership));
+            ("@hash", insert.UrlHash), ("@read_status", insert.ReadStatus), ("@channel", insert.Channel), ("@ownership", insert.Ownership),
+            ("@published", insert.PublishedAt?.UtcDateTime), ("@monitor_from", insert.MonitorFrom?.UtcDateTime));
     }
 }

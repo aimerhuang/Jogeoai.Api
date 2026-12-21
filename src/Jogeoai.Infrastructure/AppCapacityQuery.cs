@@ -49,7 +49,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
 
     /// <summary>
     /// Reads the inputs of every known platform (049 must be applied) and assembles them with <see cref="AppCapacityRules.Inputs"/>.
-    /// Bindings: every binding with its own status and its node's status (the rules count active bindings on active nodes only,
+    /// Bindings: every App binding (channel 'app' from 090; web accounts are counted by <see cref="ReadWebAsync"/>) with its own status and its node's status (the rules count active bindings on active nodes only,
     /// for the rate limit and for the device time); from 075, on a platform whose deep-thinking switch is on, a binding that did
     /// not declare the answer-mode switch counts as not active. Task durations: per accepted App result whose accepted row falls in the last
     /// 14 Asia/Shanghai days including today, the time from the 'leased' row of the same task and lease version to the
@@ -69,19 +69,51 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
                                                            WHERE p.platform_code = b.platform_code), 0) = 0)
               """
             : "";
-        var bindings = (await QueryRowsAsync(c, t, $"""
-                SELECT b.node_id, b.device_id, b.platform_code,
-                       b.status = 'active' AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.BindingOfflineMinutes} MINUTE
-                         AND (b.cooldown_until IS NULL OR b.cooldown_until <= UTC_TIMESTAMP(6)){modeGate}, n.status = 'active'
-                FROM collector_app_bindings b JOIN collector_app_nodes n ON n.node_id = b.node_id;
-                """, ct))
-            .Select(row => new AppPoolBinding(row[0], row[1], row[2], AppPoolRules.DeviceCooldownSeconds, null, Flag(row[3]), Flag(row[4])))
-            .ToArray();
+        // 090: web accounts share the binding table; only App bindings make App capacity (12-21-web-channel-monitoring design 8).
+        var appOnly = await AppBindingChannelSql.AppOnlyAsync(c, t, "b", ct);
         var entries = (await QueryRowsAsync(c, t, """
                 SELECT DISTINCT e.platform_code FROM collector_platform_entries e
                 LEFT JOIN collector_app_platform_states p ON p.platform_code = e.platform_code
                 WHERE e.channel = 'consumer_app' AND e.region = 'cn' AND e.enabled = TRUE AND p.paused_at IS NULL;
                 """, ct)).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
+        return await AssembleAsync(c, t, AppChannelDefinition.Engines, modeGate, appOnly, entries, demands, ct);
+    }
+
+    /// <summary>
+    /// 网页端各平台的容量输入（Trellis 12-21-web-channel-monitoring design 7 / 8）：与 <see cref="ReadAsync"/> 同一套公式
+    /// （<see cref="AppCapacityRules"/>），但只看 channel = 'web' 的绑定（090 之前没有网页绑定，容量为 0），入口看 consumer_web
+    /// （不看 App 的平台暂停与深度思考开关），实测耗时只取网页绑定的成功结果；需求是全部租户（网页不设开放名单）里启用了该平台网页端目标
+    /// （web_collector）的活跃品牌的「通过静态检查、范围覆盖网页端目标键的启用提问数 × 该目标频率的每周次数」之和（App 人工排除不作用于网页）。
+    /// 平台为 <see cref="WebChannelDefinition.Engines"/>（含文心）。只读，不加锁；预估在自己的只读事务里调用，用
+    /// <see cref="Snapshot.ForBrand"/> 换上草稿品牌的需求，用 <see cref="AppCapacityRules.Compute"/> 得到各平台的视图。
+    /// </summary>
+    internal static async Task<Snapshot> ReadWebAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var demands = await WebDemandsAsync(c, t, ct);
+        var webOnly = await AppBindingChannelSql.WebOnlyAsync(c, t, "b", ct);
+        var entries = (await QueryRowsAsync(c, t, $"""
+                SELECT DISTINCT e.platform_code FROM collector_platform_entries e
+                WHERE e.channel = '{WebChannelDefinition.CollectorChannel}' AND e.region = 'cn' AND e.enabled = TRUE;
+                """, ct)).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
+        return await AssembleAsync(c, t, WebChannelDefinition.Engines, "", webOnly, entries, demands, ct);
+    }
+
+    /// <summary>网页端各平台的周容量视图（<see cref="ReadWebAsync"/> + <see cref="AppCapacityRules.Compute"/>），顺序同 <see cref="WebChannelDefinition.Engines"/>。</summary>
+    internal static IReadOnlyList<AppPlatformCapacity> WebCapacities(Snapshot snapshot)
+        => WebChannelDefinition.Engines.Select(engine => AppCapacityRules.Compute(snapshot.Platforms[engine])).ToArray();
+
+    private static async Task<Snapshot> AssembleAsync(MySqlConnection c, MySqlTransaction? t, IReadOnlyList<string> engines, string modeGate,
+        string channelFilter, IReadOnlySet<string> entries, Dictionary<string, List<BrandDemand>> demands, CancellationToken ct)
+    {
+        var bindings = (await QueryRowsAsync(c, t, $"""
+                SELECT b.node_id, b.device_id, b.platform_code,
+                       b.status = 'active' AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.BindingOfflineMinutes} MINUTE
+                         AND (b.cooldown_until IS NULL OR b.cooldown_until <= UTC_TIMESTAMP(6)){modeGate}, n.status = 'active'
+                FROM collector_app_bindings b JOIN collector_app_nodes n ON n.node_id = b.node_id
+                WHERE TRUE{channelFilter};
+                """, ct))
+            .Select(row => new AppPoolBinding(row[0], row[1], row[2], AppPoolRules.DeviceCooldownSeconds, null, Flag(row[3]), Flag(row[4])))
+            .ToArray();
         // Asia/Shanghai days, the same fixed offset as the platform daily cap (CollectorSessionDispatch.ShanghaiDayStartSql).
         // The accepted rows are found through the bindings (ix_collector_attempts_app_binding_quota); the leased row of the same
         // task and lease version through ix_collector_attempts_task_created.
@@ -93,17 +125,61 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
                            a.created_at)
                 FROM collector_app_bindings b
                 JOIN collector_attempts a ON a.app_binding_id = b.id AND a.event_kind = 'accepted'
-                    AND a.created_at >= {CollectorSessionDispatch.ShanghaiDayStartSql} - INTERVAL {AppCapacityRules.MeasurementWindowDays - 1} DAY;
+                    AND a.created_at >= {CollectorSessionDispatch.ShanghaiDayStartSql} - INTERVAL {AppCapacityRules.MeasurementWindowDays - 1} DAY
+                WHERE TRUE{channelFilter};
                 """, ct))
             .Where(row => row[1].Length > 0)
             .GroupBy(row => row[0], StringComparer.Ordinal)
             .ToDictionary(group => group.Key,
                 group => (IReadOnlyList<double>)group.Select(row => long.Parse(row[1], CultureInfo.InvariantCulture) / 1_000_000d).ToArray(),
                 StringComparer.Ordinal);
-        var inputs = AppCapacityRules.Inputs(AppChannelDefinition.Engines, bindings, new Dictionary<string, (int, int?)>(), entries, durations,
+        var inputs = AppCapacityRules.Inputs(engines, bindings, new Dictionary<string, (int, int?)>(), entries, durations,
             demands.ToDictionary(pair => pair.Key, pair => pair.Value.Sum(demand => demand.Demand), StringComparer.Ordinal));
         return new Snapshot(inputs.ToDictionary(input => input.Platform, StringComparer.Ordinal),
             demands.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<BrandDemand>)pair.Value, StringComparer.Ordinal));
+    }
+
+    private static async Task<Dictionary<string, List<BrandDemand>>> WebDemandsAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var result = new Dictionary<string, List<BrandDemand>>(StringComparer.Ordinal);
+        var targets = await QueryRowsAsync(c, t, """
+            SELECT BIN_TO_UUID(st.tenant_id), BIN_TO_UUID(st.site_id), st.engine, st.frequency FROM site_targets st
+            JOIN sites s ON s.id = st.site_id AND s.tenant_id = st.tenant_id
+            WHERE st.provider = @provider AND st.enabled = TRUE AND s.status = 'active'
+            ORDER BY st.tenant_id, st.site_id, st.engine;
+            """, ct, ("@provider", WebChannelDefinition.Provider));
+        foreach (var brand in targets.Where(row => WebChannelDefinition.IsPlatform(row[2]))
+                     .GroupBy(row => (Tenant: Guid.Parse(row[0]), Site: Guid.Parse(row[1]))))
+        {
+            var prompts = await WebBrandPromptsAsync(c, t, brand.Key.Tenant, brand.Key.Site, ct);
+            foreach (var row in brand.DistinctBy(row => row[2], StringComparer.Ordinal))
+            {
+                var engine = row[2];
+                var key = CollectionIdentity.WebTargetKey(engine);
+                var demand = prompts.TooLarge ? 0 : prompts.Prompts.Count(prompt => prompt.Eligible
+                    && (prompt.Scope.TargetKeys is not { } keys || keys.Contains(key, StringComparer.Ordinal)));
+                var frequency = MonitoringFrequencyRules.TryParse(row[3], out var parsed) ? parsed : AppChannelDefinition.DefaultFrequency;
+                if (!result.TryGetValue(engine, out var list)) result[engine] = list = [];
+                list.Add(new BrandDemand(brand.Key.Tenant, brand.Key.Site, AppMonitoringEstimate.WeeklyDemand(demand, frequency)));
+            }
+        }
+        return result;
+    }
+
+    // The brand's enabled prompts (at most 201, as the plan reads them) with the static App prompt check; operator exclusions are
+    // an App decision and do not apply to the web channel.
+    private static async Task<(IReadOnlyList<(MonitoringPromptScope Scope, bool Eligible)> Prompts, bool TooLarge)> WebBrandPromptsAsync(
+        MySqlConnection c, MySqlTransaction? t, Guid tenantId, Guid siteId, CancellationToken ct)
+    {
+        var scopes = await AutomaticMonitoringSelection.Prompts(c, t, tenantId, siteId, ct);
+        var contents = (await QueryRowsAsync(c, t, """
+                SELECT BIN_TO_UUID(p.id), p.content FROM prompts p JOIN sites s ON s.id = p.site_id
+                WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND p.site_id = UUID_TO_BIN(@site) AND p.enabled = TRUE AND p.archived_at IS NULL;
+                """, ct, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString())))
+            .ToDictionary(row => Guid.Parse(row[0]), row => row[1]);
+        return (scopes.Select(scope => (scope, contents.TryGetValue(scope.PromptId, out var content)
+                && AppPromptRules.Eligibility(content, false).Eligible)).ToArray(),
+            scopes.Count > MonitoringMatrix.MaxPrompts);
     }
 
     private static async Task<Dictionary<string, List<BrandDemand>>> DemandsAsync(MySqlConnection c, MySqlTransaction? t,

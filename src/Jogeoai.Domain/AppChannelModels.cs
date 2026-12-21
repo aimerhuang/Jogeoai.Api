@@ -13,7 +13,7 @@ public enum CollectionChannel
     [JsonStringEnumMemberName("app")]
     App,
 
-    /// <summary>自研国内网页采集；只出现在目录里，不参与定时监控。</summary>
+    /// <summary>网页渠道：网页端（web_collector，网页节点采集，参与定时监控）与旧桌面网页采集（domestic_collector，只出现在目录里，不参与定时监控）。</summary>
     [JsonStringEnumMemberName("web")]
     Web,
 }

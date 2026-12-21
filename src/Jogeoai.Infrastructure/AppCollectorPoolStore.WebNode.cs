@@ -8,8 +8,9 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// 网页节点（迁移 090，collector/docs/12-19-web-camoufox-cn/prd.md）：网页节点用 App 节点协议工作，一个浏览器账号 × 平台是一条
-/// channel='web' 的绑定。它只领取管理员发起的 web_node 任务（channel='consumer_web' 且 required_web_executor='web_node'），
-/// 不经过 App 的开放租户范围、积分预留、回答模式闸门、重试预算和设备冷却；App 绑定的行为完全不变。
+/// channel='web' 的绑定。它只领取 web_node 任务（channel='consumer_web' 且 required_web_executor='web_node'）：管理员发起的测试运行，
+/// 以及网页端监控计划的周期任务（12-21-web-channel-monitoring，积分已在时隙展开时整批预留）。不经过 App 的开放租户范围、领取时预留、
+/// 回答模式闸门、重试预算和设备冷却；App 绑定的行为完全不变。
 /// </summary>
 public sealed partial class AppCollectorPoolStore
 {
@@ -73,9 +74,11 @@ public sealed partial class AppCollectorPoolStore
         => new(WebNodeNotMigratedCode, "网页节点所需的迁移 090 尚未执行。", 503);
 
     /// <summary>
-    /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；只领 pending / retryable_failed、
-    /// 到了下次尝试时间、未过截止时间的网页节点任务。租约已过期的任务不会被重新派给别的账号（无法证明它没有发出），
-    /// 留在原状态等待人工处理（PRD 4.5）。不预留积分：网页节点任务由系统管理员手动发起，不计费。
+    /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；平台的 consumer_web 入口必须启用
+    /// （否则返回 platform_unavailable）；只领 pending / retryable_failed、到了下次尝试时间、未过截止时间的网页节点任务，
+    /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。租约已过期的任务不会被重新派给别的账号
+    /// （无法证明它没有发出），到截止时由截止扫尾按未采集收尾（PRD 4.5）。领取时不预留积分：网页端监控任务在时隙展开时已整批预留，
+    /// 管理员测试运行不计费。
     /// </summary>
     private static async Task<Outcome<AppLeaseResult>> WebLeaseAsync(MySqlConnection c, MySqlTransaction t, AppLeaseCommand command,
         BindingRow binding, CancellationToken ct)
@@ -88,13 +91,15 @@ public sealed partial class AppCollectorPoolStore
               AND status IN ('leased', 'collecting') AND lease_until > UTC_TIMESTAMP(6);
             """, ct, id);
         if (busy is not null && ParseDouble(busy[0]) > 0) return Empty(AppLeaseEmptyReason.DeviceBusy, ParseDouble(busy[0]));
+        // The platform's web entry must be enabled (12-21-web-channel-monitoring), as the App lease requires its consumer_app entry.
+        if (!await EntryEnabledAsync(c, t, binding.PlatformCode, ct, WebNodeTaskChannel)) return Empty(AppLeaseEmptyReason.PlatformUnavailable, null);
 
         var pick = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(id) FROM collector_tasks
             WHERE channel = '{WebNodeTaskChannel}' AND required_web_executor = '{WebNodeExecutor}' AND platform_code = @platform
               AND status IN ('pending', 'retryable_failed') AND next_attempt_at <= UTC_TIMESTAMP(6)
               AND (deadline_at IS NULL OR deadline_at > UTC_TIMESTAMP(6))
-            ORDER BY created_at, id
+            ORDER BY fair_rank, created_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED;
             """, ct, ("@platform", binding.PlatformCode));

@@ -96,7 +96,7 @@ public sealed class GlobalBackfillTodaySqlTests
                 Assert.Equal(new string?[] { AdminAuditActions.GlobalBackfillToday, AdminAuditTargetTypes.FeatureFlag, "all", null, "采集端异常", null }, row[..6]);
                 var after = JsonDocument.Parse(row[6]!).RootElement;
                 // The JSON column normalizes key order, so compare the key set only.
-                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "leased", "skipped"],
+                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "leased", "skipped", "webQueued", "webRequeued"],
                     after.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
                 Assert.Equal((4, 1, 2, 1, 1, 2), (after.GetProperty("brandCount").GetInt32(), after.GetProperty("appQueued").GetInt32(),
                     after.GetProperty("appRequeued").GetInt32(), after.GetProperty("leased").GetInt32(), after.GetProperty("creditInsufficient").GetInt32(),

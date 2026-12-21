@@ -76,9 +76,10 @@ public sealed class AdminSiteRulesTests
             var literals = System.Text.RegularExpressions.Regex.Matches(sql, "'([^']*)'").Select(match => match.Groups[1].Value).ToArray();
             Assert.Equal(AdminSiteRules.MonitoringStates.Order(), literals.Order());
             Assert.DoesNotContain("IN ()", sql, StringComparison.Ordinal);
-            // The two plan names are bound as parameters, never concatenated.
+            // The three plan names are bound as parameters, never concatenated.
             Assert.Contains("@mon_main", sql, StringComparison.Ordinal);
             Assert.Contains("@mon_app", sql, StringComparison.Ordinal);
+            Assert.Contains("@mon_web", sql, StringComparison.Ordinal);
         }
         // Nobody is open: the App branch is the constant FALSE and no tenant parameter is referenced.
         Assert.Contains("IF(FALSE,", closed, StringComparison.Ordinal);
@@ -92,11 +93,12 @@ public sealed class AdminSiteRulesTests
         var tenant = Guid.NewGuid();
         AdminSiteDirectoryStore.AddMonitoringStateParameters(parameters, new AppTenantScope(false, [tenant]));
         Assert.Equal(
-            [("@mon_main", "jogeoai:auto-prompt-monitoring:v1"), ("@mon_app", "jogeoai:auto-prompt-monitoring:app:v1"), ("@mon_open0", tenant.ToString())],
+            [("@mon_main", "jogeoai:auto-prompt-monitoring:v1"), ("@mon_app", "jogeoai:auto-prompt-monitoring:app:v1"),
+                ("@mon_web", "jogeoai:auto-prompt-monitoring:web:v1"), ("@mon_open0", tenant.ToString())],
             parameters.Select(parameter => (parameter.Name, (string)parameter.Value!)));
         var allParameters = new List<(string Name, object? Value)>();
         AdminSiteDirectoryStore.AddMonitoringStateParameters(allParameters, AppTenantScope.AllTenants);
-        Assert.Equal(["@mon_main", "@mon_app"], allParameters.Select(parameter => parameter.Name));
+        Assert.Equal(["@mon_main", "@mon_app", "@mon_web"], allParameters.Select(parameter => parameter.Name));
     }
 
     [Fact]

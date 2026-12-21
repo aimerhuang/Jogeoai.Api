@@ -47,8 +47,9 @@ public sealed class AppAnalyticsTests
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-11-17T04:00:00Z");
     private static readonly Guid Tenant = Guid.NewGuid();
     private static readonly Guid Site = Guid.NewGuid();
-    private static readonly string[] EightProviders =
-        ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"];
+    // The nine default sources: the seven API providers, the old desktop web collector and the web channel (web_collector, 12-21).
+    private static readonly string[] DefaultSources =
+        ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", "web_collector"];
 
     private static (string, int) Code(CollectorStoreException exception) => (exception.Code, exception.StatusCode);
 
@@ -83,7 +84,7 @@ public sealed class AppAnalyticsTests
             Providers: ["app"], CaptureModes: ["app"])))));
 
         // The existing combinations are accepted as before.
-        Assert.Equal(["api", "scraped"], Normalize(new AnalyticsFilterRequest(Providers: EightProviders, CaptureModes: ["scraped", "api"])).CaptureModes);
+        Assert.Equal(["api", "scraped"], Normalize(new AnalyticsFilterRequest(Providers: DefaultSources, CaptureModes: ["scraped", "api"])).CaptureModes);
         AnalyticsQueryStore.RequireSingleChannelModes([]);
         AnalyticsQueryStore.RequireSingleChannelModes(["app"]);
         AnalyticsQueryStore.RequireSingleChannelModes(["api", "scraped"]);
@@ -100,12 +101,12 @@ public sealed class AppAnalyticsTests
         Assert.Equal(["observed_surface"], legacy.EvidenceClasses);
 
         // The "all sources" default (monitoring, dashboard, reputation, prompts, MCP).
-        Assert.Equal(EightProviders, AnalyticsSourceDefaults.Providers);
+        Assert.Equal(DefaultSources, AnalyticsSourceDefaults.Providers);
         Assert.Equal(["api", "scraped"], AnalyticsSourceDefaults.CaptureModes);
         Assert.Equal(["api_response", "observed_surface", "unknown"], AnalyticsSourceDefaults.EvidenceClasses);
-        Assert.Equal(EightProviders, AnalyticsQueryStore.DefaultProviders);
+        Assert.Equal(DefaultSources, AnalyticsQueryStore.DefaultProviders);
         var all = AnalyticsQueryStore.AllSourcesRequest(Now.AddDays(-7), Now, null);
-        Assert.Equal(EightProviders, all.Providers);
+        Assert.Equal(DefaultSources, all.Providers);
         Assert.Equal(["api", "scraped"], all.CaptureModes);
         Assert.DoesNotContain(AppChannelDefinition.Provider, AnalyticsSourceDefaults.Providers);
         Assert.DoesNotContain(AppChannelDefinition.CaptureMode, AnalyticsSourceDefaults.CaptureModes);
@@ -288,7 +289,7 @@ public sealed class AppAnalyticsTests
         {
             var api = AnalyticsQueryStore.CitationChannelSources.Parse(value);
             Assert.Equal(CollectionChannel.Api, api.Channel);
-            Assert.Equal(EightProviders, api.Providers);
+            Assert.Equal(DefaultSources, api.Providers);
             Assert.Same(AnalyticsQueryStore.DefaultProviders, api.Providers);
             Assert.Equal(["api", "scraped"], api.CaptureModes);
         }
@@ -602,7 +603,7 @@ public sealed class AppAnalyticsTests
         Assert.Equal(["cloro|chatgpt", "doubao_api|doubao", "domestic_collector|doubao"], targets.Select(target => $"{target.Provider}|{target.Engine}"));
         Assert.DoesNotContain(view.EnabledEngines, target => target.Provider == AppChannelDefinition.Provider);
         // The sources of the metrics are the fixed set, without the App source.
-        Assert.Equal(EightProviders, sent!.Providers);
+        Assert.Equal(DefaultSources, sent!.Providers);
         Assert.Equal(["api", "scraped"], sent.CaptureModes);
 
         // The App provider is still not a provider the team summary can be filtered by.

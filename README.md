@@ -8,10 +8,35 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 采集上层的需求见 [Elmo 级管理与分析接口 PRD](.trellis/tasks/archive/2026-12/09-26-elmo-collection-upper-api/prd.md)。品牌管理、多样本采集、提及证据、Overview/Visibility/Share of Voice、Fan-Out 与引用细分已实现；Opportunities 属第二期。
 
-安卓网页采集（雷电模拟器自带浏览器）已于 2026-12-11 从代码中移除，见下文「安卓网页采集下线」；原安卓虚拟机网页采集 PRD 已于 2026-12-19 删除（见 git 历史）。网页采集正在重做，见 [新版网页采集 PRD](collector/docs/12-19-web-camoufox-cn/prd.md)，旧网页采集文档同日删除。
+安卓网页采集（雷电模拟器自带浏览器）已于 2026-12-11 从代码中移除，见下文「安卓网页采集下线」；原安卓虚拟机网页采集 PRD 已于 2026-12-19 删除（见 git 历史）。网页采集正在重做，见 [新版网页采集 PRD](collector/docs/12-19-web-camoufox-cn/prd.md)，旧网页采集文档同日删除；网页节点接入（T4，090）见[本机状态核对](docx/local-state-verification.md) 2026-12-20 一节，接入每日监控、补采和积分（T5，091）见下一节。
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## 国内模型监控配置增加网页端采集（网页采集重做 T5；迁移 091；2026-12-21，源码、定向单测与隔离库 SQL 测试，前端源码、定向 vitest 与构建；本机 `jogeoai` 已于 14:01 备份后执行 091 并同时重建 API / Worker，即时时隙经真实网页节点采集、结算一次；真实 12:01 轮次与补采未验证；未发布）
+
+Trellis `12-21-web-channel-monitoring`（子任务 `-api` / `-frontend`），对应采集端 PRD 第 6 节 T5；前置 T4（`12-20-web-node-api`，090）。
+
+- **目录与保存**：品牌「大模型监控配置」国内 6 张卡片在「手机 App」行下增加「网页端」行，新增文心（`ernie`）卡片只有网页端。网页端目标 provider `web_collector`（`captureMode=consumer_web`、`CN`、`zh-CN` 固定），由网页节点（`executor=web_node`）领取；只有快速回答（`supportedAnswerModes=[fast]`，写入 deep 400 `ANSWER_MODE_UNSUPPORTED`），基础 10 积分/次，没有深度加价。全部租户开放，不设名单；平台可用性只看 `consumer_web` 入口。网页端行不占 20 个名额；新启用不可用平台 400 `TARGET_NOT_ALLOWED`；只勾网页端（含只有文心）也能保存并开启监控。旧 `domestic_collector`（管理员测试运行）仍不参与监控。
+- **全局开关**：060 的渠道开关新增「网页采集」（`web`，091 写入为关；缺行按关）。关闭时目录不返回网页端行、网页时隙按渠道关闭跳过，保存时隐藏的网页端行原样保留。未执行 091 时 `PUT /api/v1/admin/collection-channels/web` 返回 503 `WEB_CHANNEL_SCHEMA_NOT_MIGRATED`。
+- **默认配置**：新品牌系统基线 = 可用 App + 可用网页端 + Cloro（仍不选国内 API）；团队默认同样包含网页端。091 只在首次写入 `web` 开关行时给已保存的团队默认补网页端单元格（频率取该租户多数频率，`config_version + 1`），不改任何品牌的 `site_targets`。
+- **调度**：每个品牌一个网页计划 `jogeoai:auto-prompt-monitoring:web:v1`，与主计划同一时刻；启停跟随主计划，没有主计划时跟随 App 计划（直接改网页计划启停 409 `WEB_SCHEDULE_FOLLOWS_MAIN`）。品牌取消全部网页端后计划保留（同 App），时隙按没有到期目标跳过。App 周期代码按渠道参数化（`CycleChannel`），网页任务为 `consumer_web` + `required_web_executor=web_node`。网页任务截止 = 下一轮时刻前 30 分钟；覆盖按「本周期已有网页任务」判断；可能已发出（已发 / 状态不明 / 租约过期）的任务从不原地重派；网页时隙排在其他待执行时隙之后，轮前 30 分钟内不插网页即时时隙。
+- **积分**：网页时隙（常规、即时、补采）展开时整批预留「检测数 × 10」；余额单独判断，并先让出同轮主计划与 App 尚未预留的估算，不足时网页部分整批 `CREDIT_INSUFFICIENT`；采到结算，未采到（截止、终态失败）释放。流水说明「网页采集预留 / 网页采集已提交」（`external_reference` 沿用 `monitoring:reserve:` 前缀）。管理员 web_node 测试运行仍不计费。
+- **补采**：按模型「补采今日」与后台「全局补采」覆盖网页端：已采到不动、租约有效跳过、未发出的原地重置；可能已发出但未采到的组合先按未采集收尾，再新建任务重问一次。新组合需全额积分，不够则该品牌网页部分整体跳过。DTO：`ModelBackfillTodayItem.Web`，`GlobalBackfillTodayView.WebQueued` / `WebRequeued`。
+- **预估与展示**：预估新增 `channels.web`（`WebChannelEstimate`，含按网页绑定产能算的预计未采到数），顶层周合计 = API + App + 网页。报表、回答详情、截图与运行读取识别 `web_collector`（`channel=web`）。后台任务监控：provider `web_collector`「网页端采集」、渠道 `web`「网页」、计划类型新增 `web`「网页端计划」（见[后台任务监控说明](docx/admin-monitoring-overview.md)）。
+- **一并修复**：090 之后网页绑定被算进 App 的产能、候选、派单、告警与验证熔断，现在 App 只算 `channel=app` 的绑定；后台设备列表标出 App / 网页。
+- **发布**：091（应用账号、utf8mb4，前置 060 / 062 / 088 / 090）→ **同时**发布 API / Worker（开关为关，行为不变）→ 重新生成前端类型并发布前端 → 网页账号与产能就绪后在后台打开「网页采集」。发布说明须告知：开关打开后新品牌默认带网页端、基础 10 积分/次，团队默认已补网页端；**开关关闭期间开启监控的品牌，网页单元格被略过，打开后不会自动补上**，需要在配置页勾选。
+- **回滚**：关闭「网页采集」→ 回退前端 → 执行 `rollback/091_web_channel_monitoring_pre_rollback.sql`（停用网页计划、待执行网页时隙记为跳过）→ 同时回退 API / Worker → **回退代码后再执行一次 pre_rollback**（新代码懒对账可能已重新启用网页计划）→ 需要时执行 `rollback/091_web_channel_monitoring_rollback.sql`（有在途网页监控任务时拒绝；`web_collector` 站点目标保留，旧代码不读）。
+- **验证（2026-12-21）**：构建；隔离库定向测试（集成复核合并跑 926 项，10 项为已知旧失败）；前端定向 vitest 15 个文件 441 项与构建。本机 `jogeoai` 14:01 备份后执行 091，同时重建 5260 API / Worker；健康检查 200、未登录 401、OpenAPI 327 个路径；3029 真实页面打开「网页采集」，两个品牌勾选网页端后即时时隙展开 15 条网页任务、预留 30 + 120 积分，网页节点 15 次领取 15 次提交全部 accepted、无重复发题、引用入库，两笔预留结算共 150 积分，两次运行 succeeded；回答记录显示「网页」标签与「DeepSeek · 网页 · 快速」。细节、镜像与回滚见[本机状态核对](docx/local-state-verification.md) 2026-12-21 一节。
+- **未验证**：真实 12:01 常规轮次；补采与截止扫尾在真实后端；文心 / 豆包 / Kimi / 智谱网页端（无绑定）；前端夹具全量走查；生产量级执行计划（领取、截止、待执行时隙排序的文件排序）；同平台多账号并发派单。未在任何其他环境发布。
+
+## 信源管理：内容管理只放平台生成文章（迁移 089；2026-12-18，源码、定向单测与隔离库 SQL 测试，前端源码、定向 vitest 与夹具走查；本机 `jogeoai` 已于 18:34 备份后执行 089 并同时重建 API / Worker，真实只读接口与页面已核对，写操作未在本机执行；未发布）
+
+Trellis `12-18-source-management`（子任务 `-api` / `-frontend`）。前端新增「信源管理」（`/sources`，信源清单 + 自有域名），`/content` 只列平台生成的文章。
+
+- 新接口（品牌级）：`GET /sources`（一行一条有效发布链接，全部历史的引用统计）、`source-imports/preview|confirm|template|parse-excel`（文本 / Excel 导入，每次 ≤ 200 行，可带标题与发布日期）、`owned-domains`（主域名 + 附加域名的列表、统计、增删与备注）。口径、错误码与权限见 [内容管理说明](docx/content-management.md)「信源管理」。
+- 增删自有域名就是修改品牌附加域名：配置版本 +1、触发全站分析重算，并在同一事务内重算本站点发布链接的 `ownership_match`；新域名下被引用的链接会被自动发现并开启追踪（每条每天 10 积分）。
+- **发布**：执行 089（应用账号、utf8mb4）→ **同时**发布 API / Worker → 重新生成前端类型并发布前端。发布前在目标库核对 `GET /sources` 的执行计划与 10000 条上限。回滚：前端 → API / Worker → 089 回滚脚本。
+- **验证边界**：见上述说明「验证边界」与[本机状态核对](docx/local-state-verification.md) 2026-12-18 一节（回滚镜像 `pre-089-20261218`，同批带上 12-17 全局补采的未发布 API 代码）。隔离库 `jogeoai_content_test_src1218` 与脚本目录 `.local/source-mgmt-1218/` 已于 2026-12-18 经用户确认删除（含应用账号对该库的授权）。
 ## App 首领优先与失败退避（2026-12-17，服务端源码已验证，未发布）
 
 同一平台先派符合条件的首领任务（含新补采），再按尝试次数从少到多重试。第 4、5、6 次及以后的失败分别等待 15、30、60 分钟再跨设备派发，不提前结算。无需迁移，只发布 API 即可修改派单；更新采集端不会改变服务端队列。见 [App 采集说明](docx/app-channel.md#首领优先与跨设备退避)。

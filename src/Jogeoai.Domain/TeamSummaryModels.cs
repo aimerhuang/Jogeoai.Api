@@ -4,7 +4,7 @@ namespace Jogeoai.Domain;
 /// <param name="From">起点（含）：带时区的 ISO 时间；默认最近 7 个当地自然日的起点。</param>
 /// <param name="To">终点（不含）：带时区的 ISO 时间；默认当前时间。</param>
 /// <param name="TimeZone">IANA 时区；省略时取最早创建的启用品牌时区，没有品牌时为 Asia/Shanghai。</param>
-/// <param name="Provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector）；省略时统计全部。</param>
+/// <param name="Provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；省略时统计全部。</param>
 /// <param name="Engine">可选引擎；省略时统计全部。</param>
 /// <param name="SiteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
 /// <param name="Device">设备筛选，省略为全部；desktop 为网页端，android 为 Cloro 安卓。</param>

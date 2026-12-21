@@ -16,8 +16,15 @@ public sealed partial class ManagementStore
     /// <see cref="Key"/> 为含模式段的目标键，<see cref="Eligible"/> 表示可参与每日监控（已注册的 API 回答 Provider）。
     /// <see cref="App"/> 表示 App 目标（app_collector）：它参与每周的 App 计划，但 <see cref="Eligible"/> 为 false，
     /// 因此不占每轮 20 个目标的名额，也不进入每日监控的预估与主计划。
+    /// <see cref="Web"/> 表示网页端目标（web_collector）：与 App 目标一样参与自己的网页计划、不占 20 个名额（另有上限：网页平台数），
+    /// <see cref="Eligible"/> 与 <see cref="App"/> 都为 false。
     /// </summary>
-    internal sealed record NormalizedSiteTarget(SiteTargetWrite Write, string? StoredMode, string Key, bool Eligible, bool App = false);
+    internal sealed record NormalizedSiteTarget(SiteTargetWrite Write, string? StoredMode, string Key, bool Eligible, bool App = false,
+        bool Web = false)
+    {
+        /// <summary>是否为按平台启用的渠道目标（App 或网页端）：不占 20 个目标名额，scope=monitoring 可以提交。</summary>
+        internal bool PlatformChannel => App || Web;
+    }
 
     /// <summary>Provider 的回答模式能力；未注册 Provider（国内网页采集）没有能力表，按只支持 fast 处理。</summary>
     internal static (IReadOnlyList<AnswerMode> Supported, AnswerMode Default) AnswerModeCapabilities(string provider)
@@ -53,6 +60,7 @@ public sealed partial class ManagementStore
             if (capture != "consumer_web") throw Error("TARGET_NOT_ALLOWED", "国内目标只支持 consumer_web 模式。", 400);
         }
         else if (MonitoringProviders.IsApp(provider)) return NormalizeAppTarget(target, engine, capture, country, locale);
+        else if (MonitoringProviders.IsWeb(provider)) return NormalizeWebTarget(target, engine, capture, country, locale);
         else throw Error("TARGET_NOT_ALLOWED", "Provider 不受支持。", 400);
         if (!Enum.IsDefined(target.Frequency))
             throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 daily、every_three_days 或 weekly。", 400);
@@ -96,6 +104,71 @@ public sealed partial class ManagementStore
     }
 
     /// <summary>
+    /// 网页端目标（web_collector）的校验与规范化：除平台与采集频率外全部取值固定。平台不是已知的网页平台、采集模式不是 consumer_web、
+    /// 国家 / 语言不是 CN / zh-CN → 400 TARGET_NOT_ALLOWED；回答模式只接受省略或 fast，deep 等其他取值 → 400 ANSWER_MODE_UNSUPPORTED
+    /// （网页端不开放深度思考）；频率不是三种已定义的取值 → 400 FREQUENCY_INVALID，省略为 daily。不存储回答模式，目标键恒为
+    /// <see cref="CollectionIdentity.WebTargetKey"/>。平台是否可用需要目录，见 <see cref="EnsureWebTargetsAllowed"/>。
+    /// </summary>
+    private static NormalizedSiteTarget NormalizeWebTarget(SiteTargetWrite target, string engine, string capture, string country, string locale)
+    {
+        if (!WebChannelDefinition.IsPlatform(engine) || capture != WebChannelDefinition.CaptureMode
+            || country != WebChannelDefinition.Country || !string.Equals(locale, WebChannelDefinition.Locale, StringComparison.Ordinal))
+            throw Error("TARGET_NOT_ALLOWED",
+                $"网页端目标只支持 {string.Join(" / ", WebChannelDefinition.Engines)} 平台、{WebChannelDefinition.CaptureMode} 模式与 {WebChannelDefinition.Country}/{WebChannelDefinition.Locale}。", 400);
+        if (target.AnswerMode is { } mode && (!Enum.IsDefined(mode) || !WebChannelDefinition.SupportedAnswerModes.Contains(mode)))
+            throw new CollectorStoreException(AnswerModeRules.AnswerModeUnsupported,
+                $"网页端只支持快速回答，不支持回答模式 {(Enum.IsDefined(mode) ? AnswerModeRules.ToStorage(mode) : mode.ToString())}。", 400);
+        if (!Enum.IsDefined(target.Frequency))
+            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 daily、every_three_days 或 weekly。", 400);
+        var write = new SiteTargetWrite(WebChannelDefinition.Provider, engine, WebChannelDefinition.CaptureMode, country, locale,
+            target.Enabled, null, target.Frequency);
+        return new NormalizedSiteTarget(write, null, CollectionIdentity.WebTargetKey(engine), false, Web: true);
+    }
+
+    /// <summary>
+    /// 网页端目标的目录校验（PUT、团队默认配置共用，纯函数）：平台在目录里没有网页端行 → 400 TARGET_NOT_ALLOWED；启用一个
+    /// consumer_web 入口不可用的平台 → 400 TARGET_NOT_ALLOWED 并附原因。网页端面向全部租户，不看 App 开放名单。
+    /// <paramref name="alreadyEnabled"/> 是保存前已经启用的网页平台：平台后来变为不可用时，这些目标仍被接受并保持启用，只拒绝新启用。
+    /// 不含网页端目标时什么都不做。
+    /// </summary>
+    internal static void EnsureWebTargetsAllowed(IEnumerable<(string Engine, bool Enabled)> webTargets, IReadOnlyList<CollectionTargetView> catalog,
+        IReadOnlySet<string>? alreadyEnabled = null)
+    {
+        foreach (var (engine, enabled) in webTargets)
+        {
+            var row = catalog.FirstOrDefault(c => MonitoringProviders.IsWeb(c.Provider) && c.Engine == engine)
+                ?? throw Error("TARGET_NOT_ALLOWED", "目标不在 Provider 目录中。", 400);
+            if (enabled && row.Availability != "available" && alreadyEnabled?.Contains(engine) != true)
+                throw Error("TARGET_NOT_ALLOWED",
+                    $"{row.DisplayName} 的网页端目标当前不可用，不能启用：{row.UnavailableReason?.Message ?? "平台的网页入口已停用"}。", 400);
+        }
+    }
+
+    /// <summary>请求里要启用、而目录中平台的网页入口不可用的网页平台；非空时调用方才读取保存前已启用的网页端目标。</summary>
+    internal static string[] UnavailableWebEngines(IEnumerable<(string Engine, bool Enabled)> webTargets, IReadOnlyList<CollectionTargetView> catalog)
+        => webTargets.Where(t => t.Enabled && catalog.Any(c => MonitoringProviders.IsWeb(c.Provider) && c.Engine == t.Engine
+                && c.Availability != "available"))
+            .Select(t => t.Engine).ToArray();
+
+    /// <summary>品牌当前已启用的网页端目标的平台代码。</summary>
+    internal static Task<IReadOnlySet<string>> EnabledWebEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, CancellationToken cancellationToken)
+        => EnabledProviderEnginesAsync(connection, transaction, tenantId, siteId, WebChannelDefinition.Provider, cancellationToken);
+
+    /// <summary>
+    /// 请求里有要启用、但平台已不可用的网页端目标时，读取品牌保存前已启用的网页平台；否则返回空（不访问数据库）。
+    /// 读取不加锁：之后的保存有版本校验。
+    /// </summary>
+    internal static async Task<IReadOnlySet<string>?> EnabledWebEnginesIfNeededAsync(MySqlDatabase database, Guid tenantId, Guid siteId,
+        IEnumerable<(string Engine, bool Enabled)> webTargets, IReadOnlyList<CollectionTargetView> catalog, CancellationToken cancellationToken)
+    {
+        if (UnavailableWebEngines(webTargets, catalog).Length == 0) return null;
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        return await EnabledWebEnginesAsync(connection, null, tenantId, siteId, cancellationToken);
+    }
+
+    /// <summary>
     /// App 目标的目录校验（PUT、团队默认配置与预估共用，纯函数）：目录里没有任何 App 行表示迁移 049 未执行 → 503
     /// APP_CHANNEL_SCHEMA_NOT_MIGRATED；平台没有 App 入口 → 400 TARGET_NOT_ALLOWED；启用一个 App 入口不可用的平台 →
     /// 400 TARGET_NOT_ALLOWED 并附原因。不含 App 目标时什么都不做。
@@ -133,12 +206,17 @@ public sealed partial class ManagementStore
             .Select(t => t.Engine).ToArray();
 
     /// <summary>品牌当前已启用的 App 目标的平台代码。</summary>
-    internal static async Task<IReadOnlySet<string>> EnabledAppEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
+    internal static Task<IReadOnlySet<string>> EnabledAppEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
         Guid tenantId, Guid siteId, CancellationToken cancellationToken)
+        => EnabledProviderEnginesAsync(connection, transaction, tenantId, siteId, AppChannelDefinition.Provider, cancellationToken);
+
+    // Engines of the brand's enabled targets of one per-platform provider (App or web).
+    private static async Task<IReadOnlySet<string>> EnabledProviderEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, string provider, CancellationToken cancellationToken)
         => (await Rows(connection, transaction, """
                 SELECT engine FROM site_targets
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND provider = @provider AND enabled = TRUE;
-                """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@provider", AppChannelDefinition.Provider)))
+                """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@provider", provider)))
             .Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
 
     /// <summary>
@@ -223,21 +301,24 @@ public sealed partial class ManagementStore
     /// PUT 的纯函数部分：逐项规范化、按含模式的目标键查重（DUPLICATE_TARGET）、限制启用的每日监控目标数（MONITORING_TOO_LARGE），
     /// scope=monitoring 时拒绝不参与定时监控的目标（TARGET_NOT_ALLOWED）。<paramref name="enforceMonitoringLimit"/> 为 false 时
     /// （目标预估）不因目标数超限抛错，由调用方作为阻断项报告。App 目标不计入 20 个目标的上限，也不计入单次请求 30 个的上限
-    /// （它另有上限：App 平台数）。
+    /// （它另有上限：App 平台数）。网页端目标同样不计入这两个上限，另有上限：网页平台数。
     /// </summary>
     internal static NormalizedSiteTarget[] ValidateSiteTargetsWrite(SiteTargetsWrite request, bool enforceMonitoringLimit = true)
     {
         var targets = request?.Targets;
-        // App targets have their own cap, so a request may carry 30 other targets plus one App target per platform.
+        // App and web targets have their own caps, so a request may carry 30 other targets plus one App and one web target per platform.
         var appCount = targets?.Count(t => MonitoringProviders.IsApp(t?.Provider)) ?? 0;
-        if (targets is null || targets.Count - appCount > 30) throw Error("INVALID_TARGETS", "目标最多 30 个。", 400);
+        var webCount = targets?.Count(t => MonitoringProviders.IsWeb(t?.Provider)) ?? 0;
+        if (targets is null || targets.Count - appCount - webCount > 30) throw Error("INVALID_TARGETS", "目标最多 30 个。", 400);
         if (appCount > AppChannelDefinition.Platforms.Count)
             throw Error("INVALID_TARGETS", $"App 目标最多 {AppChannelDefinition.Platforms.Count} 个（每个平台一个）。", 400);
+        if (webCount > WebChannelDefinition.Engines.Count)
+            throw Error("INVALID_TARGETS", $"网页端目标最多 {WebChannelDefinition.Engines.Count} 个（每个平台一个）。", 400);
         if (!Enum.IsDefined(request!.Scope)) throw Error("INVALID_TARGETS", "scope 只支持 all 或 monitoring。", 400);
         var normalized = targets.Select(NormalizeTarget).ToArray();
         if (normalized.Select(t => t.Key).Distinct(StringComparer.Ordinal).Count() != normalized.Length)
             throw Error("DUPLICATE_TARGET", "同一 Target（含回答模式、设备）不可重复。", 400);
-        if (request.Scope == SiteTargetsScope.Monitoring && normalized.Any(t => !t.Eligible && !t.App))
+        if (request.Scope == SiteTargetsScope.Monitoring && normalized.Any(t => !t.Eligible && !t.PlatformChannel))
             throw Error("TARGET_NOT_ALLOWED", "scope=monitoring 只能提交可参与每日监控的目标。", 400);
         // Both scopes end with exactly the request's eligible targets enabled (monitoring scope disables omitted eligible rows).
         if (enforceMonitoringLimit && normalized.Count(t => t.Eligible && t.Write.Enabled) > MonitoringMatrix.MaxTargets)
@@ -269,8 +350,9 @@ public sealed partial class ManagementStore
         string? storedMode = null, string? device = null)
         => AnswerProviderDefinition.IsRegistered(provider)
             ? CollectionIdentity.TargetKey(new CloroVisibilityTarget(provider, engine, locale, country, null, storedMode, device))
-            // App targets have one fixed key per platform (no region or mode segment of their own).
+            // App and web targets have one fixed key per platform (no region or mode segment of their own).
             : MonitoringProviders.IsApp(provider) ? CollectionIdentity.AppTargetKey(engine)
+            : MonitoringProviders.IsWeb(provider) ? CollectionIdentity.WebTargetKey(engine)
             : CollectionIdentity.TargetKey(provider, engine, captureMode, country, locale, storedMode);
 
     /// <summary>
@@ -289,12 +371,18 @@ public sealed partial class ManagementStore
         "zhipu_qingyan" => "智谱清言",
         "kimi" => "Kimi",
         "tencent_yuanbao" => "腾讯元宝",
+        "ernie" => "文心一言",
         _ => engine,
     };
 
-    // App rows use the App platform names (AppChannelDefinition.Platforms); every other row keeps EngineDisplayName.
+    // App rows use the App platform names (AppChannelDefinition.Platforms), web rows the model catalog names (ModelCatalog,
+    // never collector_platforms.display_name); every other row keeps EngineDisplayName.
     private static string TargetDisplayName(string provider, string engine)
-        => MonitoringProviders.IsApp(provider) ? AppChannelDefinition.TryGetPlatform(engine)?.DisplayName ?? engine : EngineDisplayName(engine);
+        => MonitoringProviders.IsApp(provider) ? AppChannelDefinition.TryGetPlatform(engine)?.DisplayName ?? engine
+            : MonitoringProviders.IsWeb(provider) ? WebDisplayName(engine)
+            : EngineDisplayName(engine);
+
+    private static string WebDisplayName(string engine) => ModelCatalog.TryGet(engine)?.DisplayName ?? EngineDisplayName(engine);
 
     /// <summary>平台的 App 入口状态：<see cref="Enabled"/> 为是否有启用的 consumer_app 入口，<see cref="Reason"/> 为停用时登记的原因码。</summary>
     internal sealed record AppEntryState(bool Enabled, string? Reason);
@@ -303,13 +391,25 @@ public sealed partial class ManagementStore
     /// 读取每个平台的 consumer_app 入口状态（049 已执行时调用）。有任一启用的入口即可用；全部停用时取版本最高那条的原因码。
     /// 不读 collector_platforms.enabled：那是网页渠道的开关。
     /// </summary>
-    internal static async Task<IReadOnlyDictionary<string, AppEntryState>> AppEntryStatesAsync(MySqlConnection connection,
+    internal static Task<IReadOnlyDictionary<string, AppEntryState>> AppEntryStatesAsync(MySqlConnection connection,
         CancellationToken cancellationToken, MySqlTransaction? transaction = null)
+        => EntryStatesAsync(connection, AppChannelDefinition.CollectorChannel, cancellationToken, transaction);
+
+    /// <summary>
+    /// 读取每个平台的 consumer_web 入口状态（网页端目标的可用性，049 已执行时调用）：规则同 <see cref="AppEntryStatesAsync"/>。
+    /// 不读 collector_platforms.enabled：那是旧桌面网页采集的开关。
+    /// </summary>
+    internal static Task<IReadOnlyDictionary<string, AppEntryState>> WebEntryStatesAsync(MySqlConnection connection,
+        CancellationToken cancellationToken, MySqlTransaction? transaction = null)
+        => EntryStatesAsync(connection, WebChannelDefinition.CollectorChannel, cancellationToken, transaction);
+
+    private static async Task<IReadOnlyDictionary<string, AppEntryState>> EntryStatesAsync(MySqlConnection connection, string channel,
+        CancellationToken cancellationToken, MySqlTransaction? transaction)
     {
         var rows = await Rows(connection, transaction, """
             SELECT e.platform_code, e.enabled, e.unavailable_reason FROM collector_platform_entries e
-            WHERE e.channel = 'consumer_app' ORDER BY e.platform_code, e.enabled DESC, e.version DESC;
-            """, cancellationToken);
+            WHERE e.channel = @channel ORDER BY e.platform_code, e.enabled DESC, e.version DESC;
+            """, cancellationToken, ("@channel", channel));
         var states = new Dictionary<string, AppEntryState>(StringComparer.Ordinal);
         foreach (var row in rows)
             states.TryAdd(row[0], new AppEntryState(Bool(row[1]), row[2].Length == 0 ? null : row[2]));
@@ -341,17 +441,54 @@ public sealed partial class ManagementStore
             UnavailableReason: entry.Enabled ? null : AppUnavailableReason(entry.Reason),
             DeepThinkingExtraCredits: deepOffered ? AppChannelPricing.DeepThinkingSurcharge : null);
 
+    /// <summary>网页入口不可用的原因：有登记的原因码时返回原因码与中文说明，没有登记原因时为空。</summary>
+    internal static CollectionTargetUnavailableReason? WebUnavailableReason(string? code)
+        => string.IsNullOrEmpty(code) ? null : new(code, "平台的网页入口已停用");
+
+    /// <summary>
+    /// 目录里的一行网页端目标：每个有 consumer_web 入口的国内平台一行（含文心），固定 CN / zh-CN / consumer_web，只有快速回答、
+    /// 不带深度思考加收积分，频率可选三种（FixedFrequency 为空）。可用性只看 consumer_web 入口是否启用（不看旧桌面网页的
+    /// collector_platforms.enabled），显示名取 <see cref="ModelCatalog"/>。
+    /// </summary>
+    internal static CollectionTargetView WebCatalogRow(string engine, AppEntryState entry) =>
+        new(null, WebChannelDefinition.Provider, engine, WebDisplayName(engine), WebChannelDefinition.CaptureMode,
+            WebChannelDefinition.EvidenceClass, WebChannelDefinition.Country, WebChannelDefinition.Locale, entry.Enabled,
+            entry.Enabled ? "available" : "unavailable", "supported", "conditional", "conditional",
+            CollectionIdentity.WebTargetKey(engine), true, WebChannelDefinition.SupportedAnswerModes, AnswerMode.Fast,
+            Channel: CollectionChannel.Web, FixedFrequency: null,
+            UnavailableReason: entry.Enabled ? null : WebUnavailableReason(entry.Reason));
+
     /// <summary>
     /// 给目录行或站点目标行补上渠道字段。渠道只由 Provider 推导。站点目标里的 App 行另外补上 App 的显示名（固定频率为空）、
     /// 可参与定时监控的标记，以及入口停用时的不可用状态与原因（<paramref name="appEntries"/> 为空表示 049 未执行）。
     /// <paramref name="appDeepPlatforms"/> 为已开放深度思考的 App 平台（平台开关为 1）：站点目标里这些平台的 App 行的回答模式为
     /// [fast, deep] 并带上加收的积分，与目录行一致；为空或不含该平台时这两项不变（只有快速回答，不带加收积分）。行自己的回答模式不在这里改。
-    /// 非 App 行除 <see cref="CollectionTargetView.Channel"/> 外不变。
+    /// 站点目标里的网页端行（web_collector）补上 <see cref="ModelCatalog"/> 显示名、可参与定时监控的标记、只有快速回答（不带加收积分），
+    /// 以及 consumer_web 入口停用时的不可用状态与原因（<paramref name="webEntries"/>）。
+    /// 其他行除 <see cref="CollectionTargetView.Channel"/> 外不变。
     /// </summary>
     internal static CollectionTargetView WithChannel(CollectionTargetView row, IReadOnlyDictionary<string, AppEntryState>? appEntries = null,
-        IReadOnlySet<string>? appDeepPlatforms = null)
+        IReadOnlySet<string>? appDeepPlatforms = null, IReadOnlyDictionary<string, AppEntryState>? webEntries = null)
     {
         var channel = MonitoringProviders.Channel(row.Provider);
+        if (row.TargetId is not null && MonitoringProviders.IsWeb(row.Provider))
+        {
+            var webEntry = webEntries?.GetValueOrDefault(row.Engine);
+            var webUsable = webEntry is { Enabled: true };
+            return row with
+            {
+                DisplayName = WebDisplayName(row.Engine),
+                Availability = !row.Enabled ? row.Availability : webUsable ? "available" : "unavailable",
+                SearchQueryCapability = "conditional",
+                MonitoringEligible = true,
+                Channel = channel,
+                FixedFrequency = null,
+                UnavailableReason = webUsable ? null : WebUnavailableReason(webEntry?.Reason),
+                SupportedAnswerModes = WebChannelDefinition.SupportedAnswerModes,
+                DefaultAnswerMode = AnswerMode.Fast,
+                DeepThinkingExtraCredits = null,
+            };
+        }
         if (channel != CollectionChannel.App) return row with { Channel = channel };
         if (row.TargetId is null) return row with { Channel = channel };
         var entry = appEntries?.GetValueOrDefault(row.Engine);
@@ -465,8 +602,16 @@ public sealed partial class ManagementStore
             result.AddRange(AppChannelDefinition.Platforms.Where(platform => entries.ContainsKey(platform.Code))
                 .Select(platform => AppCatalogRow(platform, entries[platform.Code], deepPlatforms.Contains(platform.Code))));
         }
+        // Web segment (12-21-web-channel-monitoring): one row per known domestic platform (ernie included) that has a consumer_web
+        // entry, for every tenant (no App open list). Needs 091 (which needs 060 / 090): the web switch it seeds (off) decides
+        // visibility below; without 091 the catalog has no web rows.
+        if (await WebChannelSchema.IsMigratedAsync(connection, null, cancellationToken))
+        {
+            var webEntries = await WebEntryStatesAsync(connection, cancellationToken);
+            result.AddRange(WebChannelDefinition.Engines.Where(webEntries.ContainsKey).Select(engine => WebCatalogRow(engine, webEntries[engine])));
+        }
         // 057: a model disabled system-wide is hidden on every channel (API, web, App). 060: a closed channel (domestic API
-        // providers, or App) is hidden as well; 062 adds a switch for mobile Cloro rows.
+        // providers, App or web) is hidden as well; 062 adds a switch for mobile Cloro rows.
         return result.Where(row => !exclusion.IsExcluded(row.Engine, row.Provider, row.Device)).Select(row => WithChannel(row)).ToList();
     }
 
@@ -504,9 +649,13 @@ public sealed partial class ManagementStore
         // 075: platforms whose answer-mode switch is on offer deep thinking on their App rows, as in the catalog.
         var appDeepPlatforms = appEntries is null ? null
             : await AppAnswerModeControl.ControlledPlatformsAsync(connection, null, cancellationToken);
+        // Web rows report whether the platform's consumer_web entry is usable; brands without web rows never run this query.
+        var webEntries = rows.Any(row => MonitoringProviders.IsWeb(row[1])) && await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken)
+            ? await WebEntryStatesAsync(connection, cancellationToken)
+            : null;
         // Evidence class and display name follow the catalog row of the same provider/engine (Cloro rows are unchanged).
-        // App rows are listed after every other row, as in the catalog; the other rows keep their order.
-        return new SiteTargetsView(uint.Parse(config![0]), rows.OrderBy(row => MonitoringProviders.IsApp(row[1])).Select(row =>
+        // App rows are listed after every other row, then web rows, as in the catalog; the other rows keep their order.
+        return new SiteTargetsView(uint.Parse(config![0]), rows.OrderBy(row => MonitoringProviders.IsApp(row[1]) ? 1 : MonitoringProviders.IsWeb(row[1]) ? 2 : 0).Select(row =>
         {
             var (supported, defaultMode) = AnswerModeCapabilities(row[1]);
             var stored = row[7].Length == 0 ? null : row[7];
@@ -520,7 +669,7 @@ public sealed partial class ManagementStore
                 MonitoringFrequencyRules.TryParse(row[8], out var frequency) ? frequency : MonitoringFrequency.Daily,
                 DateOnly.TryParseExact(row[9], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var anchor) ? anchor : null,
                 Device: CloroDeviceRules.ViewDevice(row[1], row[10])),
-                appEntries, appDeepPlatforms);
+                appEntries, appDeepPlatforms, webEntries);
         }).ToArray(), follows);
     }
 
@@ -541,6 +690,11 @@ public sealed partial class ManagementStore
         var appTargets = visible.Where(t => t.App).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
         EnsureAppTargetsAllowed(appTargets, catalog, appOpen,
             appOpen ? await EnabledAppEnginesIfNeededAsync(database, tenantId, siteId, appTargets, catalog, cancellationToken) : null);
+        // Web targets (every tenant): 400 when a web target is newly enabled on a platform whose consumer_web entry is unavailable
+        // (one enabled before this save is kept). Deep thinking was already refused by NormalizeWebTarget.
+        var webTargets = visible.Where(t => t.Web).Select(t => (t.Write.Engine, t.Write.Enabled)).ToArray();
+        EnsureWebTargetsAllowed(webTargets, catalog,
+            await EnabledWebEnginesIfNeededAsync(database, tenantId, siteId, webTargets, catalog, cancellationToken));
         // Deep thinking on App targets: 503 before 075, 400 when it is newly switched on for a platform that does not offer it
         // (a target that was already deep before this save is kept). Requests without a deep App target read nothing here.
         await EnsureAppDeepAllowedAsync(database, DeepAppTargets(visible), catalog,
@@ -588,6 +742,13 @@ public sealed partial class ManagementStore
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             logger?.LogWarning(exception, "站点目标已保存，但停用凌晨监控计划失败，将在下一次监控计划检查时重试。site={SiteId}", siteId);
+        }
+        // The web plan follows web targets for every tenant (never behind the App open list). A save never starts monitoring
+        // (starting: false): no new plan for a brand that does not monitor yet, no instant slot, no reservation.
+        try { await WebMonitoringPlan.ReconcileAsync(database, tenantId, siteId, false, cancellationToken); }
+        catch (Exception exception) when (exception is not OperationCanceledException)
+        {
+            logger?.LogWarning(exception, "站点目标已保存，但网页端采集计划同步失败，将在下一次监控计划检查时重试。site={SiteId}", siteId);
         }
         // The App plan follows App targets the same way (design 4.1): for a brand that already monitors it is created when
         // the brand now has App targets; its snapshot is refreshed and its pause flag follows the main plan. Never creates
@@ -643,7 +804,7 @@ public sealed partial class ManagementStore
                     && AnswerProviderDefinition.IsRegistered(row[1]) && Bool(row[3]))) is { } tooLarge)
             throw tooLarge;
         var keys = normalized.Select(t => t.Key).ToArray();
-        // scope=monitoring replaces API rows and App rows; every other row (domestic web collector) stays untouched.
+        // scope=monitoring replaces API rows, App rows and web-channel rows; every other row (legacy domestic web collector) stays untouched.
         // App rows of a tenant the App channel is not open for are invisible to it and are left exactly as stored.
         // Rows of a model disabled system-wide or of a closed channel are hidden from the user and are left exactly as stored as well.
         foreach (var omitted in existing.Where(row => !keys.Contains(row[0], StringComparer.Ordinal)

@@ -233,13 +233,16 @@ public sealed record TagView(Guid TagId, string Name, string Status, uint Versio
 /// App 目标（provider=app_collector）不同：每个平台只有一个目标，回答模式是它的属性，省略或 fast 为快速回答，deep 为开启深度思考
 /// （目标键不变，同一平台重复提交返回 400 DUPLICATE_TARGET）。只有目录中该平台的 supportedAnswerModes 含 deep 时才能新开启深度思考，
 /// 否则返回 400 ANSWER_MODE_UNSUPPORTED；保存前已经开启深度思考的目标仍被接受，可以随时取消。迁移 075 未部署时，App 目标提交 deep
-/// 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。</param>
+/// 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
+/// 网页端目标（provider=web_collector）只有快速回答：省略或 fast，提交 deep 返回 400 ANSWER_MODE_UNSUPPORTED。</param>
 /// <param name="Frequency">每日监控采集频率（daily / every_three_days / weekly）；省略为 daily（1天1次）。已取消的 twice_daily、every_other_day 与其他未知取值一样返回 400。
 /// 取值无效返回 400 FREQUENCY_INVALID；迁移 055 未部署时，every_three_days（3天1次），以及 App 目标 weekly 以外的频率（含省略时的 daily）
 /// 返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
 /// App 目标（provider=app_collector）同样接受这三种频率，省略同样为 daily；App 周期随频率变化：daily / every_three_days / weekly 分别为 1 / 3 / 7 天
 /// （本地每日监控时刻，默认 12:01，可在后台系统设置修改）。
-/// App 目标的 captureMode 必须为 app，国家 / 语言必须为 CN / zh-CN。</param>
+/// App 目标的 captureMode 必须为 app，国家 / 语言必须为 CN / zh-CN。
+/// 网页端目标（provider=web_collector，engine 为国内平台代码，含 ernie）同样接受这三种频率；captureMode 必须为 consumer_web，国家 / 语言必须为 CN / zh-CN，
+/// 每个平台只有一个网页端目标，不占每日监控 20 个目标的名额。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record SiteTargetWrite(string Provider, string Engine, string CaptureMode = "scraped",
     string Country = "US", string Locale = "en-US", bool Enabled = true,
@@ -288,8 +291,9 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="CitationCapability">引用能力。</param>
 /// <param name="SearchQueryCapability">搜索词能力。</param>
 /// <param name="TargetKey">采集目标键（Provider、引擎、模式、国家与语言的稳定摘要），提问平台范围 targetKeys 使用该值。</param>
-/// <param name="MonitoringEligible">该 Provider 是否可参与定时监控（API 回答 Provider 走每日监控，App 目标按自己的采集频率走 App 计划）；国内网页采集目标为 false。是否启用见 Enabled。</param>
+/// <param name="MonitoringEligible">该 Provider 是否可参与定时监控（API 回答 Provider 走每日监控，App 目标按自己的采集频率走 App 计划，网页端目标 web_collector 走网页计划）；旧桌面网页采集目标（domestic_collector）为 false。是否启用见 Enabled。</param>
 /// <param name="SupportedAnswerModes">该 Provider 支持的回答模式，按界面列顺序排列；不支持的模式在弹窗中显示为「—」。未注册的 Provider（如国内网页采集）为 [fast]。
+/// 网页端目标（web_collector）恒为 [fast]（不开放深度思考，提交 deep 返回 400 ANSWER_MODE_UNSUPPORTED）。
 /// App 目标按平台给出：该平台已开放深度思考时为 [fast, deep]，否则为 [fast]（迁移 075 未部署时全部为 [fast]）。</param>
 /// <param name="DefaultAnswerMode">Provider 默认回答模式（等于引入回答模式前的实际采集行为，例如豆包、元宝为 deep）；写入时省略 answerMode 即为该模式。</param>
 /// <param name="AnswerMode">站点目标的实际回答模式（已按默认模式解析，不为空）；目录项为空。App 目标开启了深度思考时为 deep，
@@ -298,9 +302,9 @@ public sealed record SiteTargetsView(uint ConfigVersion, IReadOnlyList<Collectio
 /// <param name="FrequencyAnchor">只读：3天1次 / 1周1次 的锚点日期（监控计划时区的本地日期，没有监控计划时为品牌时区），
 /// 目标新启用或频率改为这两种之一时写为当天；目录项及未设置时为空。
 /// App 目标新启用时同样写为当天（启用后立即开始第一个周期），无论哪种频率，App 时隙都只在锚点当天及之后到期。</param>
-/// <param name="Channel">采集渠道，由 Provider 推导：Cloro 与各 API Provider 为 api，App 目标（app_collector）为 app，自研国内网页采集（domestic_collector）为 web。</param>
+/// <param name="Channel">采集渠道，由 Provider 推导：Cloro 与各 API Provider 为 api，App 目标（app_collector）为 app，网页端目标（web_collector）与旧桌面网页采集（domestic_collector）为 web。</param>
 /// <param name="FixedFrequency">固定的采集频率，非空时表示该目标的频率不可修改。目前所有目标都为空（App 目标也支持全部三种频率）；保留字段以兼容旧客户端。</param>
-/// <param name="UnavailableReason">不可用且原因已知时的原因：App 目标为平台的 App 入口被停用；国外模型（Cloro）目录项为停用、未配置、额度已用完或凭证失效（CLORO_*）。可用或原因未知时为空。</param>
+/// <param name="UnavailableReason">不可用且原因已知时的原因：App 目标为平台的 App 入口被停用；网页端目标为平台的网页入口（consumer_web）被停用；国外模型（Cloro）目录项为停用、未配置、额度已用完或凭证失效（CLORO_*）。可用或原因未知时为空。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 /// <param name="DeepThinkingExtraCredits">App 目标开启深度思考时，每条回答在基础价格之外加收的积分（目前为 5）。只有该平台已开放深度思考
 /// （supportedAnswerModes 含 deep）的 App 行返回，其余行省略。</param>

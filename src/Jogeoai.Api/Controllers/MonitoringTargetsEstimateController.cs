@@ -10,7 +10,10 @@ public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService
     /// 目标（含回答模式）重复返回 400 DUPLICATE_TARGET；启用单元格超过 20 个不返回 400，而是在 blockers 中报告 MONITORING_TOO_LARGE。
     /// App 目标开启深度思考（answerMode=deep）的校验也与保存相同：平台未开放时新开启返回 400 ANSWER_MODE_UNSUPPORTED，
     /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
-    /// 只有已启用且可参与每日监控的目标计入预估，国内网页采集目标与停用目标被忽略。
+    /// 网页端目标（web_collector，只有快速回答）的校验也与保存相同：平台在目录中没有网页端行、或新启用网页入口不可用的平台返回 400 TARGET_NOT_ALLOWED，
+    /// 开启深度思考返回 400 ANSWER_MODE_UNSUPPORTED；「网页采集」渠道关闭时网页端目标被忽略（与保存时原样保留一致）。
+    /// 草稿含已启用的 App 或网页端目标时响应带 channels（api / app / web 三项），顶层每周数字是三项之和；只有网页端目标的草稿不报告 MONITORING_TARGETS_REQUIRED。
+    /// 只有已启用且可参与每日监控的目标计入预估，旧桌面网页采集目标（domestic_collector）与停用目标被忽略。
     /// 下一轮取品牌时区下一个每日监控时刻（每天只有一轮，默认 12:01，可在后台系统设置修改；nextSlotKind 固定为 main），并按采集频率过滤；余额不足只体现在 shortfall。viewer 返回 403。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>

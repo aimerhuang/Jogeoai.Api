@@ -141,7 +141,7 @@ public sealed class McpReadTools(IManagementStore management, IAnalyticsQuerySto
         [Description("品牌（站点）ID，来自 list_sites。")] Guid siteId,
         [Description("起始日期或时间。")] string? from = null,
         [Description("结束日期或时间。")] string? to = null,
-        [Description("采集来源过滤，例如 cloro、doubao_api、deepseek_api、domestic_collector；省略为全部。")] string? provider = null,
+        [Description("采集来源过滤，例如 cloro、doubao_api、deepseek_api、domestic_collector、web_collector（网页端）；省略为全部。")] string? provider = null,
         [Description("回答平台 / 引擎过滤，例如 chatgpt、doubao、deepseek；省略为全部。")] string? engine = null,
         [Description("只看某个监测提问（list_prompts 返回的 promptId）。")] Guid? promptId = null,
         [Description("按提问文本做子串搜索，最多 200 字符。")] string? search = null,

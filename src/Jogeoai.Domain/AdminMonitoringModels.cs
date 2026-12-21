@@ -117,11 +117,14 @@ public static class AdminMonitoringScheduleKinds
     /// <summary>App 采集：App 计划（每日监控时刻），以及已停用的 App 晚间计划（只出现在历史时隙）。</summary>
     public const string App = "app";
 
+    /// <summary>网页端采集：网页端计划（每日监控时刻，12-21-web-channel-monitoring 起）。</summary>
+    public const string Web = "web";
+
     /// <summary>客户自建的计划。</summary>
     public const string Custom = "custom";
 
     /// <summary>全部取值。</summary>
-    public static IReadOnlyList<string> All { get; } = [Daily, App, Custom];
+    public static IReadOnlyList<string> All { get; } = [Daily, App, Web, Custom];
 }
 
 /// <summary>计划变体（按计划名称判定）。</summary>
@@ -139,6 +142,9 @@ public static class AdminMonitoringScheduleVariants
     /// <summary>App 晚间计划（已停用）：原「1天2次」的 App 第二轮，只出现在停用前的历史时隙；时刻以时隙键为准。</summary>
     public const string AppEvening = "app_evening";
 
+    /// <summary>网页端计划（每日监控时刻，默认 12:01，可在后台系统设置修改）。</summary>
+    public const string Web = "web";
+
     /// <summary>自建计划。</summary>
     public const string Custom = "custom";
 }
@@ -152,7 +158,7 @@ public static class AdminMonitoringChannels
     /// <summary>App 渠道：app_collector。</summary>
     public const string App = "app";
 
-    /// <summary>桌面网页渠道：domestic_collector。</summary>
+    /// <summary>网页渠道（显示为「网页」）：网页端采集 web_collector 与桌面网页采集 domestic_collector。</summary>
     public const string Web = "web";
 
     /// <summary>全部取值，按展示顺序。</summary>
@@ -180,7 +186,7 @@ public sealed record AdminMonitoringOverviewQuery(string? Window = null, bool In
 /// <param name="Status">轮次状态，可多个；与 <paramref name="State"/> 取交集，交集为空时返回空页。</param>
 /// <param name="TenantId">租户精确匹配；传了系统租户时不受 <paramref name="IncludeSystemTenants"/> 影响。</param>
 /// <param name="SiteId">品牌精确匹配。</param>
-/// <param name="Provider">Provider：7 个 API Provider、app_collector 或 domestic_collector 之一；轮次里任意一个目标属于它即命中。</param>
+/// <param name="Provider">Provider：7 个 API Provider、app_collector、web_collector（网页端采集）或 domestic_collector（桌面网页采集）之一；轮次里任意一个目标属于它即命中。</param>
 /// <param name="MinFailureRate">失败率下限（0–1，含边界）：只看已结束且检测总数大于 0 的轮次；失败率 =（检测总数 − 成功）÷ 检测总数。</param>
 /// <param name="StuckMinutes">卡住超过 N 分钟（1–14400）：只看创建时间早于 N 分钟前的进行中轮次。</param>
 /// <param name="From">创建时间下限（含）。</param>
@@ -194,7 +200,7 @@ public sealed record AdminMonitoringRunsQuery(string? State = null, IReadOnlyLis
 
 /// <summary>时隙列表查询参数。省略的条件不过滤；汇总（summary）只受日期和系统租户开关影响。</summary>
 /// <param name="Date">北京时间日期 yyyy-MM-dd，默认今天，最早 30 天前；按时隙的物化时间归日。</param>
-/// <param name="Kind">计划类型：daily、app、custom。</param>
+/// <param name="Kind">计划类型：daily、app、web（网页端计划）、custom。</param>
 /// <param name="Outcome">执行结果，可多个，取值见 <see cref="AdminMonitoringSlotOutcomes"/>。</param>
 /// <param name="SkipCode">跳过原因码（1–64 个字符），只匹配被跳过的时隙。</param>
 /// <param name="ProblemOnly">只看异常时隙。</param>
@@ -208,7 +214,7 @@ public sealed record AdminMonitoringSlotsQuery(string? Date = null, string? Kind
     string? Cursor = null, int? Limit = null);
 
 /// <summary>逾期计划查询参数。三个筛选项都不传时，总条数等于时隙汇总里的逾期计划数。</summary>
-/// <param name="Kind">计划类型：daily、app、custom。</param>
+/// <param name="Kind">计划类型：daily、app、web（网页端计划）、custom。</param>
 /// <param name="TenantId">租户精确匹配；传了系统租户时不受 <paramref name="IncludeSystemTenants"/> 影响。</param>
 /// <param name="SiteId">品牌精确匹配。</param>
 /// <param name="IncludeSystemTenants">是否包含系统租户，默认否。</param>
@@ -271,7 +277,7 @@ public sealed record AdminMonitoringLiveGroup(string Provider, string Engine, st
 /// <param name="Failed">采集失败的检测数（按完成时间归入窗口，没有完成时间的按创建时间）。</param>
 /// <param name="NotCollected">未采集的检测数（同上）。</param>
 /// <param name="SuccessRate">成功率 = 已完成 ÷（已完成 + 失败 + 未采集），0–1；分母为 0 时为空。</param>
-/// <param name="CollectorFailedTasks">桌面网页采集器终态失败的采集任务数；这类失败不回写检测状态，不计入失败和成功率。</param>
+/// <param name="CollectorFailedTasks">桌面网页采集器终态失败的采集任务数；这类失败不回写检测状态，不计入失败和成功率。网页节点任务（网页端采集与网页节点测试运行）终态失败时检测记为未采集，计入未采集，不在这里。</param>
 /// <param name="Groups">按 Provider 与模型的分组，只列出计数不全为 0 的组。</param>
 /// <param name="FailureReasons">失败原因，数量最多的 10 个（原因码与类别的组合）。</param>
 public sealed record AdminMonitoringWindowSummary(string Window, DateTimeOffset From, DateTimeOffset To, DateTimeOffset AsOf,
@@ -287,7 +293,7 @@ public sealed record AdminMonitoringWindowSummary(string Window, DateTimeOffset 
 /// <param name="Failed">采集失败的检测数。</param>
 /// <param name="NotCollected">未采集的检测数。</param>
 /// <param name="SuccessRate">该组成功率，0–1；分母为 0 时为空。</param>
-/// <param name="CollectorFailedTasks">桌面网页采集器终态失败的采集任务数；只有 web 渠道的分组有值，其余为空。</param>
+/// <param name="CollectorFailedTasks">桌面网页采集器终态失败的采集任务数（不含网页节点任务）；只有 web 渠道的分组有值，其余为空。</param>
 public sealed record AdminMonitoringWindowGroup(string Provider, string Engine, string EngineName, string Channel, long Completed,
     long Failed, long NotCollected, double? SuccessRate, long? CollectorFailedTasks);
 
@@ -343,7 +349,7 @@ public sealed record AdminMonitoringSlotPage(string Date, AdminMonitoringSlotSum
     IReadOnlyList<AdminMonitoringSlotItem> Items, string? NextCursor);
 
 /// <summary>某一天的时隙汇总。</summary>
-/// <param name="ByKind">计划类型 × 执行结果，固定三行：daily、app、custom。</param>
+/// <param name="ByKind">计划类型 × 执行结果，固定四行：daily、app、web、custom。</param>
 /// <param name="SkipReasons">当天被跳过的时隙按原因码的分布；原因码为空时为 UNKNOWN。</param>
 /// <param name="ProblemTenants">有异常时隙的租户，按异常时隙数倒序，最多 50 个。</param>
 /// <param name="ProblemTenantCount">有异常时隙的租户总数（不截断）。</param>
@@ -353,7 +359,7 @@ public sealed record AdminMonitoringSlotSummary(IReadOnlyList<AdminMonitoringSlo
     long ProblemTenantCount, long OverdueSchedules);
 
 /// <summary>一种计划类型当天的时隙数。</summary>
-/// <param name="Kind">计划类型：daily、app、custom。</param>
+/// <param name="Kind">计划类型：daily、app、web（网页端计划）、custom。</param>
 /// <param name="Total">时隙总数。</param>
 /// <param name="Problem">异常时隙数。</param>
 /// <param name="Outcomes">按执行结果的时隙数。</param>
@@ -395,7 +401,7 @@ public sealed record AdminMonitoringProblemTenant(AdminMonitoringTenantRef Tenan
 /// <param name="Schedule">所属计划。</param>
 /// <param name="LocalSlotKey">本地时隙键（计划时区）。</param>
 /// <param name="TimeZone">计划时区。</param>
-/// <param name="Instant">是否为 App 即时或补采时隙。</param>
+/// <param name="Instant">是否为 App 或网页端的即时或补采时隙。</param>
 /// <param name="CreatedAt">物化时间（UTC）。</param>
 /// <param name="Status">时隙原始状态：pending、completed、skipped。</param>
 /// <param name="Outcome">执行结果，取值见 <see cref="AdminMonitoringSlotOutcomes"/>。</param>
@@ -414,8 +420,8 @@ public sealed record AdminMonitoringSlotItem(Guid SlotId, AdminMonitoringTenantR
 /// <summary>时隙所属的计划。</summary>
 /// <param name="ScheduleId">计划标识。</param>
 /// <param name="Name">计划名称。</param>
-/// <param name="Kind">计划类型：daily、app、custom。</param>
-/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、custom。</param>
+/// <param name="Kind">计划类型：daily、app、web（网页端计划）、custom。</param>
+/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、web（网页端计划）、custom。</param>
 public sealed record AdminMonitoringScheduleRef(Guid ScheduleId, string Name, string Kind, string Variant);
 
 /// <summary>时隙关联的轮次。</summary>
@@ -438,8 +444,8 @@ public sealed record AdminMonitoringOverduePage(IReadOnlyList<AdminMonitoringOve
 /// <summary>逾期未生成时隙的计划：已启用，下一个时隙时间早于当前时间 15 分钟以上。</summary>
 /// <param name="ScheduleId">计划标识。</param>
 /// <param name="Name">计划名称。</param>
-/// <param name="Kind">计划类型：daily、app、custom。</param>
-/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、custom。</param>
+/// <param name="Kind">计划类型：daily、app、web（网页端计划）、custom。</param>
+/// <param name="Variant">计划变体：main、night（凌晨计划，已停用，只出现在历史时隙）、app、app_evening（App 晚间计划，已停用，只出现在历史时隙）、web（网页端计划）、custom。</param>
 /// <param name="Tenant">所属租户。</param>
 /// <param name="Site">所属品牌。</param>
 /// <param name="NextSlotAt">应执行时间（UTC）。</param>

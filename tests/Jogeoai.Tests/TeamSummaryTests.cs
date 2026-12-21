@@ -150,7 +150,7 @@ public sealed class TeamSummaryTests
         Assert.Equal("Asia/Shanghai", view.Range.TimeZone);
         // 默认筛选与品牌概览一致：三个 Provider、api+scraped、三类证据。
         var filter = Assert.Single(f.Filters.Values.Distinct());
-        Assert.Equal(["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"], filter.Providers);
+        Assert.Equal(["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", "web_collector"], filter.Providers);
         Assert.Equal(["api", "scraped"], filter.CaptureModes);
         Assert.Equal(["api_response", "observed_surface", "unknown"], filter.EvidenceClasses);
         Assert.Null(filter.Engines);

@@ -180,6 +180,12 @@ public sealed record AppBindingAdminView(Guid Id, string NodeId, string DeviceId
 
     /// <summary>运营批准这条绑定的时间；待批准时为空。批准之后再被停用、恢复，这个时间不变。迁移 052 之前登记的绑定取登记时间。</summary>
     public DateTimeOffset? ApprovedAt { get; init; }
+
+    /// <summary>
+    /// 绑定渠道：app（手机 App 账号）或 web（网页节点的浏览器账号，迁移 090）；090 之前恒为 app。
+    /// 列表两种都列；App 的容量、候选、熔断与告警只统计 app。
+    /// </summary>
+    public string Channel { get; init; } = "app";
 }
 
 /// <summary>运营对绑定的一次操作的结果。</summary>

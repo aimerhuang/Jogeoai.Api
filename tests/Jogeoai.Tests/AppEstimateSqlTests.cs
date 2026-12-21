@@ -16,7 +16,7 @@ namespace Jogeoai.Tests;
 /// 未设置 JOGEOAI_APP_CHANNEL_TEST_CONNECTION 时跳过，绝不使用业务库 jogeoai。用例只用自己新建的租户、节点和绑定，结束时全部删除。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
-public sealed class AppEstimateSqlTests
+public sealed partial class AppEstimateSqlTests
 {
     private const string Zone = "Asia/Shanghai";
     private static readonly JsonSerializerOptions Api = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };

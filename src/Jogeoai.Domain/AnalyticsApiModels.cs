@@ -42,8 +42,8 @@ public sealed record AnalyticsFilterRequest(DateTimeOffset? From = null, DateTim
 /// <param name="ExcludedEngines">签发快照时已在全系统停用的模型（引擎代码，按序数排序），由服务端冻结、请求不能指定：所有指标类查询
 /// （概览、可见性、声量、提问表现、搜索词、引用与引用域名、口碑、团队概览、MCP 等）不计这些模型的回答；回答记录列表与回答详情不受影响。
 /// 没有停用的模型时为空且不出现在 JSON 中，快照形状与之前逐字节一致。</param>
-/// <param name="ExcludedChannels">签发快照时已在全系统关闭的采集渠道代码（api、app、cloro_android，按序数排序），由服务端冻结、请求不能指定：所有指标类查询
-/// 不计这些渠道的回答。api 对应国内官方接口，app 对应国内原生 App，cloro_android 对应 Cloro 安卓移动网页。回答记录仍可查看历史回答。
+/// <param name="ExcludedChannels">签发快照时已在全系统关闭的采集渠道代码（api、app、cloro_android、web，按序数排序），由服务端冻结、请求不能指定：所有指标类查询
+/// 不计这些渠道的回答。api 对应国内官方接口，app 对应国内原生 App，cloro_android 对应 Cloro 安卓移动网页，web 对应国内网页端（web_collector）。回答记录仍可查看历史回答。
 /// 没有关闭的渠道时为空且不出现在 JSON 中，快照形状与之前逐字节一致。</param>
 /// <param name="Devices">设备筛选。省略时合并全部，android 只统计 Cloro 安卓，desktop 统计同口径其余回答。</param>
 /// <param name="CollectionScope">全渠道报表口径。all、app、api 或 web；旧快照未设置。</param>

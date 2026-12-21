@@ -1,6 +1,6 @@
 # 采集渠道全局开关
 
-Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](../db/migrations/060_collection_channel_switches.sql) 引入，Cloro 安卓开关由 [062](../db/migrations/062_cloro_device.sql) 引入。部署状态、已验证和未验证的事项见 README「采集渠道全局开关」。
+Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](../db/migrations/060_collection_channel_switches.sql) 引入，Cloro 安卓开关由 [062](../db/migrations/062_cloro_device.sql) 引入，「网页采集」开关由 [091](../db/migrations/091_web_channel_monitoring.sql) 引入（2026-12-21，见下文「网页采集（091）」）。部署状态、已验证和未验证的事项见 README「采集渠道全局开关」。
 
 ## 用户可见行为
 
@@ -9,7 +9,9 @@ Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](.
   - **App 采集**：安卓模拟器采集器在手机 App 里提问，首页免费体检也走这个渠道。
   - **Cloro 手机 App（安卓）**：仅控制 Google AI Overview 与 Google AI Mode 的移动网页。关闭后，从旧口径新签发的指标快照和待执行的采集中剔除安卓，桌面行继续可用。设备口径及 063 回填参见[设备说明](cloro-device.md)。
 
-  国内网页采集没有开关。只有系统管理员能看到和操作这张卡片。关闭前，确认框会显示受影响的品牌数。
+  - **网页采集**（091，2026-12-21）：国内大模型网页端采集（网页节点，provider `web_collector`），091 写入为关闭。
+
+  旧国内桌面网页采集（`domestic_collector`）没有开关。只有系统管理员能看到和操作这张卡片。关闭前，确认框会显示受影响的品牌数。
 
   前端去除网页采集与精简筛选（2026-12-12，只在 `Jogeoai.web` 源码中实现，尚未发布）：卡片只列「国内 API 提问」「App 采集」两行，`cloro_android` 仍可经接口读写但不在界面出现；租户侧没有按渠道筛选的控件。见[源需求](frontend-remove-web-collection-filter-slim-prd.md)。
 - **采集配置与旧版报表**：渠道关闭后，下面这些地方不再出现该渠道：
@@ -21,6 +23,14 @@ Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](.
 - **新版历史数据**：新版 Web 显式传 `collectionScope`，在三个报表渠道均保留关闭前已采到的授权回答，可在概览、洞察、口碑和来源下钻中复查。只读 MCP 工具 `get_collection_analytics` 使用同一规则。见[全渠道统计说明](all-channel-analytics.md)。
 - **旧版报表**：回答记录「全部」列表与详情仍能看到旧回答。关闭后新签发的旧版指标快照剔除该渠道的历史样本，省略 `collectionScope` 的文章监控指标也按此计算。原有快照沿用签发时的范围，重新开启后新签发的快照恢复包含。
 - **品牌配置不变**：关闭渠道不会修改品牌已勾选的目标、团队默认单元格或提问的自定义范围。在关闭期间保存其他改动，服务端会保留这些隐藏行。重新开启后，各品牌按原配置自动恢复采集与扣费。
+
+## 网页采集（091，2026-12-21；本机已执行并打开过，未发布）
+
+- 091 把 `web` 加进开关表约束（`ck_collection_channel_switches_device_channel`）并写入 `web` = 关闭；运行侧缺 `web` 行按关闭。打开后立即对全部租户生效（网页端没有开放名单）。
+- 关闭时：目录不返回网页端行（品牌监控配置、团队默认、系统基线都没有）；网页计划时隙按渠道关闭跳过，不预留积分；保存时隐藏的网页端行原样保留。已在途的网页任务照常结束。打开后，已勾选网页端的品牌按原配置恢复；关闭期间首次开启监控的品牌没有网页端单元格，打开后也不会自动补上。
+- 关闭不影响 App、国内 API 与 Cloro；管理员手动发起的 web_node 测试运行（`domestic_collector`）不受本开关控制。
+- 前端：「采集渠道」卡片顺序 国内 API 提问 → App 采集 → 网页采集。
+- 回滚顺序见 README「国内模型监控配置增加网页端采集」（先关开关，再执行 091 回滚前置脚本）。
 
 ## 叠加规则
 
@@ -50,14 +60,15 @@ Trellis `12-02-channel-collection-toggle`，国内 API 与 App 开关由 [060](.
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/v1/admin/collection-channels` | `{ items }`，`channel`（`api` / `app`，062 后还有 `cloro_android`）、`displayName`、`description`、`enabled`、`updatedAt`、`updatedBy`、`updatedByName`、`affectedBrands`（API 渠道不计 Cloro 目标） |
+| GET | `/api/v1/admin/collection-channels` | `{ items }`，`channel`（`api` / `app`，062 后还有 `cloro_android`，091 后还有 `web`）、`displayName`、`description`、`enabled`、`updatedAt`、`updatedBy`、`updatedByName`、`affectedBrands`（API 渠道不计 Cloro 目标） |
 | PUT | `/api/v1/admin/collection-channels/{channel}` | body `{ enabled, expectedUpdatedAt? }`，返回单行视图 |
 
 只有系统管理员能调用。未登录返回 401，非管理员返回 403 `ADMIN_REQUIRED`。
 
 | 错误码 | 状态码 | 含义 |
 |---|---|---|
-| `CHANNEL_NOT_FOUND` | 404 | 渠道不存在，`web` 也返回这个错误 |
+| `CHANNEL_NOT_FOUND` | 404 | 渠道不存在（091 之前 `web` 也返回这个错误） |
+| `WEB_CHANNEL_SCHEMA_NOT_MIGRATED` | 503 | 未执行 091 时 PUT 写入 `web`；GET 不列「网页采集」 |
 | `COLLECTION_CHANNEL_CONFLICT` | 409 | `expectedUpdatedAt` 已过期 |
 | `COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED` | 503 | 060 未执行 |
 | `DEVICE_SCHEMA_NOT_MIGRATED` | 503 | 已执行 060、尚未执行 062 时，GET 只列国内两个开关，PUT 写入 `cloro_android` 时返回此错误 |

@@ -4,7 +4,7 @@ namespace Jogeoai.Domain;
 
 /// <summary>
 /// 监控轮次时刻（迁移 087 monitoring_round_settings，系统级一行，系统管理员在后台「系统设置」修改）：每天只有一轮监控，
-/// 一个整分钟的本地时刻，按各计划自己的时区解释，同时用于每日监控主计划与 App 计划（同一轮合并判断积分）。
+/// 一个整分钟的本地时刻，按各计划自己的时区解释，同时用于每日监控主计划、App 计划（同一轮合并判断积分）与网页端计划（单独判断积分）。
 /// 未迁移时按 <see cref="Default"/>（12:01）运行。不适用于免费体检、公开品牌榜与用户自建计划。
 /// </summary>
 /// <param name="Main">每日监控时刻：每日监控主计划与 App 计划。</param>
@@ -28,17 +28,17 @@ public sealed record MonitoringRoundTimes(TimeOnly Main)
     /// <summary>第一条不满足的规则（中文说明）；全部满足时为空。规则：时刻是整分钟。</summary>
     public string? Validate() => IsWholeMinute(Main) ? null : "时刻须为整分钟（HH:mm）。";
 
-    /// <summary>系统计划使用的时刻：主计划与 App 计划 → 每日监控时刻；其他计划（已停用的凌晨 / App 晚间计划、用户自建计划等）为空。</summary>
+    /// <summary>系统计划使用的时刻：主计划、App 计划与网页端计划 → 每日监控时刻；其他计划（已停用的凌晨 / App 晚间计划、用户自建计划等）为空。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public TimeOnly? For(string? scheduleName) => scheduleName switch
     {
-        PromptMonitoringIdentity.ScheduleName or PromptMonitoringIdentity.AppScheduleName => Main,
+        PromptMonitoringIdentity.ScheduleName or PromptMonitoringIdentity.AppScheduleName or PromptMonitoringIdentity.WebScheduleName => Main,
         _ => null,
     };
 
-    /// <summary>跟随每日监控时刻的两类系统计划名称：主计划、App 计划。</summary>
+    /// <summary>跟随每日监控时刻的三类系统计划名称：主计划、App 计划、网页端计划。</summary>
     public static IReadOnlyList<string> SystemScheduleNames { get; } =
-        [PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.AppScheduleName];
+        [PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.AppScheduleName, PromptMonitoringIdentity.WebScheduleName];
 
     /// <summary>时刻的 <c>HH:mm</c> 写法。</summary>
     /// <param name="time">时刻。</param>
@@ -62,6 +62,6 @@ public sealed record MonitoringRoundTimesView(MonitoringRoundTimes Times, DateTi
 
 /// <summary>保存监控轮次时刻的结果。</summary>
 /// <param name="View">保存后的设置。</param>
-/// <param name="AlignedPlanCount">本次改了时刻的系统计划数（主计划、App 计划，含停用的）；值没变时为 0。</param>
-/// <param name="AdjustedTaskCount">本次把截止移到新时刻的在途 App 任务数；值没变时为 0。</param>
+/// <param name="AlignedPlanCount">本次改了时刻的系统计划数（主计划、App 计划、网页端计划，含停用的）；值没变时为 0。</param>
+/// <param name="AdjustedTaskCount">本次把截止移到新时刻的在途 App 与网页端任务数（网页端任务的截止为新时刻前 30 分钟）；值没变时为 0。</param>
 public sealed record MonitoringRoundTimesSaveResult(MonitoringRoundTimesView View, int AlignedPlanCount, int AdjustedTaskCount);

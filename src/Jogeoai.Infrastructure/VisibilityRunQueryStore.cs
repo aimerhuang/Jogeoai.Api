@@ -12,8 +12,8 @@ namespace Jogeoai.Infrastructure;
 public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilityRunQueryStore
 {
     private static readonly HashSet<string> Statuses = ["queued", "running", "succeeded", "partial_failed", "failed", "cancelled"];
-    // App 周期 Run 的 Provider 也可以用来筛选；不筛选时列表本来就包含它们。
-    private static readonly HashSet<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", AppChannelDefinition.Provider];
+    // App 与网页端（web_collector）周期 Run 的 Provider 也可以用来筛选；不筛选时列表本来就包含它们。
+    private static readonly HashSet<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", WebChannelDefinition.Provider, AppChannelDefinition.Provider];
     private sealed record RunCursor(DateTimeOffset SnapshotAt, DateTimeOffset LastAt, Guid LastId, string Scope);
 
     /// <inheritdoc />
@@ -133,11 +133,19 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
                 rows.Add((summary, createdAt));
             }
         }
-        // 只有 App 周期 Run 会有未采集的检测：只为它们多读一次，其他 Run 的查询与结果不变。
+        // 只有 App 与网页端周期 Run 会有未采集的检测：只为它们多读一次，其他 Run 的查询与结果不变。
         var appRuns = rows.Where(row => MonitoringProviders.IsApp(row.Summary.Provider)).Select(row => row.Summary.RunId).ToArray();
         if (appRuns.Length > 0)
         {
             var notCollected = await AppCollectionStore.CountNotCollectedAsync(connection, tenantId, appRuns, cancellationToken);
+            for (var i = 0; i < rows.Count; i++)
+                if (notCollected.TryGetValue(rows[i].Summary.RunId, out var cancelled))
+                    rows[i] = (rows[i].Summary with { CancelledChecks = cancelled }, rows[i].CreatedAt);
+        }
+        var webRuns = rows.Where(row => MonitoringProviders.IsWeb(row.Summary.Provider)).Select(row => row.Summary.RunId).ToArray();
+        if (webRuns.Length > 0)
+        {
+            var notCollected = await CountWebNotCollectedAsync(connection, tenantId, webRuns, cancellationToken);
             for (var i = 0; i < rows.Count; i++)
                 if (notCollected.TryGetValue(rows[i].Summary.RunId, out var cancelled))
                     rows[i] = (rows[i].Summary with { CancelledChecks = cancelled }, rows[i].CreatedAt);
@@ -155,6 +163,32 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
                 rows[limit - 1].CreatedAt, rows[limit - 1].Summary.RunId, scope)))
             : null;
         return new CursorPage<VisibilityRunSummary>(rows.Take(limit).Select(row => row.Summary).ToArray(), next);
+    }
+
+    /// <inheritdoc />
+    public async Task<IReadOnlyDictionary<Guid, int>> CountWebNotCollectedAsync(Guid tenantId, IReadOnlyList<Guid> runIds,
+        CancellationToken cancellationToken = default)
+    {
+        if (runIds.Count == 0) return new Dictionary<Guid, int>();
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        return await CountWebNotCollectedAsync(connection, tenantId, runIds, cancellationToken);
+    }
+
+    // Same reading as AppCollectionStore.CountNotCollectedAsync (ix_visibility_checks_run_status), for the web channel's provider.
+    private static async Task<IReadOnlyDictionary<Guid, int>> CountWebNotCollectedAsync(MySqlConnection connection, Guid tenantId,
+        IReadOnlyList<Guid> runIds, CancellationToken ct)
+    {
+        var args = runIds.Select((id, i) => (object)($"@run{i}", id.ToString())).ToList();
+        args.Add(("@tenant", tenantId.ToString()));
+        args.Add(("@provider", WebChannelDefinition.Provider));
+        var rows = await DomesticCollectorStore.QueryRowsAsync(connection, null, $"""
+            SELECT BIN_TO_UUID(c.run_id), COUNT(*) FROM visibility_checks c
+            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.status = 'cancelled' AND c.provider = @provider
+              AND c.run_id IN ({string.Join(",", runIds.Select((_, i) => $"UUID_TO_BIN(@run{i})"))})
+            GROUP BY c.run_id;
+            """, ct, [.. args]);
+        return rows.ToDictionary(row => Guid.Parse(row[0]), row => int.Parse(row[1], CultureInfo.InvariantCulture));
     }
 
     internal static VisibilityRunSummary ApplyAndroidAnalysis(VisibilityRunSummary run, (int Completed, int Failed) work)

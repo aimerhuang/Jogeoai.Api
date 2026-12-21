@@ -73,10 +73,11 @@ public sealed class AdminMonitoringRulesTests
     [InlineData(PromptMonitoringIdentity.NightScheduleName, "daily", "night")]
     [InlineData(PromptMonitoringIdentity.AppScheduleName, "app", "app")]
     [InlineData(PromptMonitoringIdentity.AppEveningScheduleName, "app", "app_evening")]
+    [InlineData(PromptMonitoringIdentity.WebScheduleName, "web", "web")]
     [InlineData("每周竞品对比", "custom", "custom")]
     [InlineData("", "custom", "custom")]
     [InlineData(null, "custom", "custom")]
-    public void TheKindAndVariantComeOnlyFromTheFourReservedNames(string? name, string kind, string variant)
+    public void TheKindAndVariantComeOnlyFromTheFiveReservedNames(string? name, string kind, string variant)
     {
         Assert.Equal(kind, AdminMonitoringRules.ScheduleKind(name));
         Assert.Equal(variant, AdminMonitoringRules.ScheduleVariant(name));
@@ -87,6 +88,7 @@ public sealed class AdminMonitoringRulesTests
     [InlineData("Jogeoai:auto-prompt-monitoring:night:v1")]
     [InlineData("jogeoai:auto-prompt-monitoring:APP:v1")]
     [InlineData("jogeoai:auto-prompt-monitoring:app-evening:V1")]
+    [InlineData("jogeoai:auto-prompt-monitoring:WEB:v1")]
     [InlineData(" jogeoai:auto-prompt-monitoring:v1")]
     public void AReservedNameInAnotherCaseOrWithSpacesIsCustom(string name)
     {
@@ -334,14 +336,15 @@ public sealed class AdminMonitoringRulesTests
     [InlineData("packy_yuanbao", "packy_yuanbao")]
     [InlineData("app_collector", "app_collector")]
     [InlineData("domestic_collector", "domestic_collector")]
+    [InlineData("web_collector", "web_collector")]
     [InlineData("", null)]
     public void ProviderMustBeAKnownProviderAndIsNormalized(string provider, string? expected)
         => Assert.Equal(expected, AdminMonitoringRules.NormalizeRunQuery(new AdminMonitoringRunsQuery(Provider: provider), Now).Provider);
 
     [Fact]
-    public void TheProviderWhitelistIsTheSevenApiProvidersPlusAppAndDesktopWeb()
+    public void TheProviderWhitelistIsTheSevenApiProvidersPlusAppWebAndDesktopWeb()
         => Assert.Equal(
-            ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "app_collector", "domestic_collector"],
+            ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "app_collector", "web_collector", "domestic_collector"],
             AdminMonitoringRules.RunProviders);
 
     [Fact]
@@ -467,6 +470,7 @@ public sealed class AdminMonitoringRulesTests
     [InlineData("unknown", "api")]
     [InlineData("app_collector", "app")]
     [InlineData("domestic_collector", "web")]
+    [InlineData("web_collector", "web")]
     public void ChannelLabelsFollowMonitoringProviders(string provider, string channel)
         => Assert.Equal(channel, AdminMonitoringRules.Channel(provider));
 

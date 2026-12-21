@@ -89,6 +89,38 @@ public sealed class ArticleLinkMonitoringSqlTests
     }
 
     [ContentMySqlFact]
+    public async Task TitleReadingAlsoCoversUntitledSourceImportsWithinTheSameCap()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            var first = "https://news.example.org/untitled-1";
+            var second = "https://news.example.org/untitled-2";
+            var removedUrl = "https://news.example.org/untitled-removed";
+            SourceImportRow[] rows = [new(first), new(second), new("https://news.example.org/titled", "已填标题"), new(removedUrl)];
+            var preview = await f.Store.PreviewSourceImportAsync(f.Tenant, f.Site, rows);
+            var result = await f.Store.ConfirmSourceImportAsync(f.Tenant, f.Site, f.User,
+                new SourceImportConfirmRequest(rows, preview.RequestHash), $"titles-{Guid.NewGuid():N}");
+            Assert.Equal(4, result.CreatedCount);
+            // A removed source is no longer read.
+            await f.Store.UnmarkOwnedUrlAsync(f.Tenant, f.Site, f.User, result.Items[3].UrlHash!);
+            f.Reader.Results[first] = new ArticleSourceReadResult(first, first, "", "ready", "网页标题一", "body", null, [], null, null);
+            f.Reader.Results[second] = new ArticleSourceReadResult(second, second, "", "ready", "网页标题二", "body", null, [], null, null);
+            Assert.Equal(1, await f.Monitoring.ReadPendingTitlesAsync(f.Tenant, f.Site, 1)); // the per-round cap still applies
+            Assert.Equal(1, await f.Monitoring.ReadPendingTitlesAsync(f.Tenant, f.Site, 20)); // titled and removed rows are not read
+            Assert.Equal(0, await f.Monitoring.ReadPendingTitlesAsync(f.Tenant, f.Site, 20));
+            var titles = await f.Store.ListSourcesAsync(f.Tenant, f.Site, new SourceListFilter(Sort: "published_desc"), true);
+            var byUrl = titles.Items.ToDictionary(item => item.Url, item => item.Title);
+            Assert.Equal(("网页标题一", "网页标题二", "已填标题"), (byUrl[first], byUrl[second], byUrl["https://news.example.org/titled"]));
+            Assert.Equal(3, byUrl.Count);
+            var read = await f.RowAsync($"SELECT read_status, title FROM content_references WHERE tenant_id=UUID_TO_BIN(@tenant) AND url_normalized='{first}';");
+            Assert.Equal(["ready", "网页标题一"], read!);
+            Assert.Equal(1L, await f.CountAsync($"SELECT COUNT(*) FROM content_references WHERE tenant_id=UUID_TO_BIN(@tenant) AND url_normalized='{removedUrl}' AND read_status='pending';"));
+        }
+        finally { await f.CleanupAsync(); }
+    }
+
+    [ContentMySqlFact]
     public async Task DailyRoundReservesTenPerBillableLinkSettlesAfterLocalMidnightAndSkipsWhenInsufficient()
     {
         var f = await Fixture.CreateAsync();
@@ -305,6 +337,7 @@ public sealed class ArticleLinkMonitoringSqlTests
                          "DELETE FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM article_monitoring_rounds WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM content_citation_discovery_state WHERE tenant_id=UUID_TO_BIN(@tenant);",
+                         "DELETE FROM article_import_previews WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM content_publication_links WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM content_references WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM content_monitor_scopes WHERE tenant_id=UUID_TO_BIN(@tenant);",

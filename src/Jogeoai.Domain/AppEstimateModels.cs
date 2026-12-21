@@ -8,7 +8,7 @@ public sealed record AppReasonCount(string ReasonCode, int Count);
 
 /// <summary>预估中 API 渠道的部分（每日监控）。</summary>
 /// <param name="Targets">已启用的 API 单元格数。</param>
-/// <param name="WeeklyChecks">API 渠道每周检测次数（与没有 App 单元格时顶层的 weeklyChecks 相同）。</param>
+/// <param name="WeeklyChecks">API 渠道每周检测次数（与没有 App、网页端单元格时顶层的 weeklyChecks 相同）。</param>
 /// <param name="WeeklyCredits">API 渠道每周积分。</param>
 public sealed record ApiChannelEstimate(int Targets, decimal WeeklyChecks, decimal WeeklyCredits);
 
@@ -33,10 +33,31 @@ public sealed record AppPlatformEstimate(string Engine, long WeeklyCapacity, lon
 public sealed record AppChannelEstimate(int Targets, decimal WeeklyChecks, decimal WeeklyCredits, IReadOnlyList<AppReasonCount> ExcludedPrompts,
     IReadOnlyList<AppPlatformEstimate> Platforms, DateTimeOffset? FirstResultAt);
 
-/// <summary>预估的渠道分项。只在草稿含已启用的 App 单元格时出现；没有 App 单元格时响应里没有这个字段，与引入 App 渠道之前完全相同。</summary>
+/// <summary>预估中一个网页端平台的容量。是估算，不阻止保存。</summary>
+/// <param name="Engine">平台代码（网页端目标的引擎，含文心 ernie）。</param>
+/// <param name="WeeklyCapacity">该平台网页端的周容量（全部租户共用，只按网页节点的网页账号绑定 channel = web 计算）；平台的网页入口不可用或没有可用的网页账号时为 0。</param>
+/// <param name="WeeklyDemand">该平台网页端的周需求：全部租户里启用了该平台网页端目标的品牌的“通过检查的启用提问数 × 该目标频率的每周次数”之和
+/// （每周次数不是整数时向上取整），本品牌按草稿计算。</param>
+/// <param name="ExpectedUncollected">该平台网页端预计排不到的检测数：max(0, 周需求 − 周容量)。排不到的检测不扣积分。</param>
+public sealed record WebPlatformEstimate(string Engine, long WeeklyCapacity, long WeeklyDemand, long ExpectedUncollected);
+
+/// <summary>预估中网页端渠道的部分（国内大模型网页版，由网页节点采集；按各单元格的采集频率，以每周为单位，按次计费；只有快速回答）。</summary>
+/// <param name="Targets">草稿中已启用的网页端单元格数；草稿没有网页端单元格时为 0。</param>
+/// <param name="WeeklyChecks">网页端每周检测次数：通过检查的提问数 × 单元格频率的每周次数（3天1次按 7/3，合计保留 2 位小数；按配置的全部需求计算，不受平台容量限制）。
+/// 网页端提问检查与 App 的静态检查相同（过长、过短等），但运营人员对 App 的人工排除不作用于网页端。容量不足时排不到的部分见 Platforms 的 ExpectedUncollected。</param>
+/// <param name="WeeklyCredits">网页端每周积分：WeeklyChecks × 10（网页端只有快速回答，没有深度思考加价）。网页端按实际采到的检测扣费，
+/// 排不到或未采到的检测释放预留，实际扣费可能低于此值。</param>
+/// <param name="Platforms">草稿中每个已启用网页端单元格所在平台的容量，按目录顺序排列；没有网页端单元格时为空列表。</param>
+public sealed record WebChannelEstimate(int Targets, decimal WeeklyChecks, decimal WeeklyCredits, IReadOnlyList<WebPlatformEstimate> Platforms);
+
+/// <summary>
+/// 预估的渠道分项。只在草稿含已启用的 App 或网页端单元格时出现，此时 Api、App、Web 三项都返回（草稿没有某个渠道的单元格时，该项各数值为 0、列表为空）；
+/// 两种单元格都没有时响应里没有这个字段，与引入 App 渠道之前完全相同。
+/// </summary>
 /// <param name="Api">API 渠道（每日监控）的部分。</param>
-/// <param name="App">App 渠道（按单元格的采集频率）的部分。</param>
-public sealed record MonitoringEstimateChannels(ApiChannelEstimate Api, AppChannelEstimate App);
+/// <param name="App">App 渠道（按单元格的采集频率）的部分；草稿没有 App 单元格时 Targets 为 0。</param>
+/// <param name="Web">网页端渠道（按单元格的采集频率）的部分；草稿没有网页端单元格时 Targets 为 0。</param>
+public sealed record MonitoringEstimateChannels(ApiChannelEstimate Api, AppChannelEstimate App, WebChannelEstimate Web);
 
 /// <summary>
 /// App 周期的日历（design 3.5 / 4.1 / 4.2）：App 目标从锚点日开始，按采集频率在计划时区的到期时隙（每日监控时刻，

@@ -40,6 +40,12 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
           ORDER BY cs.created_at, cs.id LIMIT 1)
         """;
 
+    private const string WebPlanEnabledSql = """
+        (SELECT cs.enabled FROM collection_schedules cs
+          WHERE cs.tenant_id = s.tenant_id AND cs.site_id = s.id AND cs.name = @mon_web
+          ORDER BY cs.created_at, cs.id LIMIT 1)
+        """;
+
     /// <summary>
     /// 最近 24 小时内落位的失败（failed）或未采集（cancelled）。外层查询必须把 <c>sites</c> 命名为 <c>s</c>；
     /// 参数 @fail_run_from / @fail_run_to（Run 创建时间的放宽区间）与 @fail_from / @fail_to（落位区间）。
@@ -73,7 +79,8 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
 
     /// <summary>
     /// 每日监控状态表达式（design §4.5），取值见 <see cref="AdminSiteRules"/>：有主计划时按主计划的 enabled；
-    /// 没有主计划、租户在 App 开放范围里且有 App 计划时按 App 计划的 enabled；其余为 none。凌晨计划和 App 晚间计划不参与。
+    /// 没有主计划、租户在 App 开放范围里且有 App 计划时按 App 计划的 enabled；再没有时有网页端计划（全部租户）则按网页端计划的 enabled；
+    /// 其余为 none。凌晨计划和 App 晚间计划不参与。
     /// 外层查询必须把 <c>sites</c> 命名为 <c>s</c>；参数由 <see cref="AddMonitoringStateParameters"/> 绑定。
     /// </summary>
     /// <param name="openTenants">App 渠道开放范围；为空时 App 分支写成 FALSE，不生成空的 IN ()；对全部租户开放时写成 TRUE。</param>
@@ -81,17 +88,18 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
     {
         var open = openTenants.IsEmpty ? "FALSE" : openTenants.Filter("s.tenant_id", "mon_open");
         return $"""
-            CASE COALESCE({MainPlanEnabledSql}, IF({open}, {AppPlanEnabledSql}, NULL))
+            CASE COALESCE({MainPlanEnabledSql}, IF({open}, {AppPlanEnabledSql}, NULL), {WebPlanEnabledSql})
               WHEN 1 THEN '{AdminSiteRules.MonitoringEnabled}' WHEN 0 THEN '{AdminSiteRules.MonitoringPaused}'
               ELSE '{AdminSiteRules.MonitoringNone}' END
             """;
     }
 
-    /// <summary>绑定 <see cref="MonitoringStateSql"/> 用到的参数（两个计划名与开放名单）。</summary>
+    /// <summary>绑定 <see cref="MonitoringStateSql"/> 用到的参数（三个计划名与开放名单）。</summary>
     internal static void AddMonitoringStateParameters(List<(string Name, object? Value)> parameters, AppTenantScope openTenants)
     {
         parameters.Add(("@mon_main", PromptMonitoringIdentity.ScheduleName));
         parameters.Add(("@mon_app", PromptMonitoringIdentity.AppScheduleName));
+        parameters.Add(("@mon_web", PromptMonitoringIdentity.WebScheduleName));
         parameters.AddRange(openTenants.Parameters("mon_open"));
     }
 

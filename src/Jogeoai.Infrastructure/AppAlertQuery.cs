@@ -45,10 +45,13 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
         // approval (migration 052) is stored as stopped / disabled_by_operator; it is listed in its own category (8) and
         // not here, so it is not counted twice. Before 052 there is no approval and every stopped binding is listed.
         var approval = await AppChannelSchema.HasBindingApprovalAsync(c, null, ct);
+        // 090: the web accounts in the same table are not App bindings; every binding list below is App only (design 8).
+        var appOnly = await AppBindingChannelSql.AppOnlyAsync(c, null, "", ct);
+        var appOnlyB = await AppBindingChannelSql.AppOnlyAsync(c, null, "b", ct);
         var stopped = (await QueryRowsAsync(c, null, $"""
                 SELECT BIN_TO_UUID(id), node_id, device_id, platform_code, account_label, stop_reason, {Iso("stopped_at")},
                        GREATEST(0, TIMESTAMPDIFF(SECOND, stopped_at, {Now}))
-                FROM collector_app_bindings WHERE status = 'stopped'{(approval ? " AND approved_at IS NOT NULL" : "")}
+                FROM collector_app_bindings WHERE status = 'stopped'{(approval ? " AND approved_at IS NOT NULL" : "")}{appOnly}
                 ORDER BY platform_code, node_id, device_id;
                 """, ct, now))
             .Select(row => AppContractNames.TryParse<AppBindingStopReason>(row[5], out var reason)
@@ -99,6 +102,7 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
                 FROM collector_app_bindings b
                 JOIN collector_attempts a ON a.app_binding_id = b.id AND a.event_kind IN ('leased', 'accepted', 'failed')
                     AND a.created_at > {Now} - INTERVAL 24 HOUR AND a.created_at <= {Now}
+                WHERE TRUE{appOnlyB}
                 GROUP BY b.platform_code, a.event_kind;
                 """, ct, now)).ToDictionary(row => (row[0], row[1]), row => Long(row[2]));
         var expired = (await QueryRowsAsync(c, null, $"""
@@ -128,7 +132,7 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
                       WHERE leased_at > {Now} - INTERVAL 24 HOUR AND leased_at <= {Now}
                         AND (failed_at IS NOT NULL OR sent_at IS NOT NULL OR lease_until <= {Now})) recent
                 JOIN collector_app_bindings b ON b.id = recent.binding_id
-                WHERE recent.position <= {AppDailyReportRules.PreSendFailureStreak}
+                WHERE recent.position <= {AppDailyReportRules.PreSendFailureStreak}{appOnlyB}
                 GROUP BY b.id, b.node_id, b.device_id, b.platform_code, b.account_label
                 HAVING COUNT(*) = {AppDailyReportRules.PreSendFailureStreak}
                    AND COALESCE(SUM(recent.send_state = 'not_sent' AND recent.failed_at IS NOT NULL), 0) = {AppDailyReportRules.PreSendFailureStreak}
@@ -142,7 +146,7 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
         // the number of platforms; an unknown one may mean a leaked node token.
         var pending = !approval ? [] : (await QueryRowsAsync(c, null, $"""
                 SELECT BIN_TO_UUID(id), node_id, device_id, platform_code, account_label, {Iso("created_at")}
-                FROM collector_app_bindings WHERE approved_at IS NULL
+                FROM collector_app_bindings WHERE approved_at IS NULL{appOnly}
                 ORDER BY node_id, device_id, platform_code;
                 """, ct))
             .Select(row => new AppPendingApprovalBindingAlert(Guid.Parse(row[0]), row[1], row[2], row[3], row[4], ParseIso(row[5])))

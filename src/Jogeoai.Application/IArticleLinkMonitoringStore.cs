@@ -12,7 +12,7 @@ public interface IArticleLinkMonitoringStore
     Task<ArticleDiscoveryPassResult> DiscoverAsync(Guid tenantId, Guid siteId, DateTimeOffset utcNow,
         CancellationToken cancellationToken = default);
 
-    /// <summary>为尚未读取标题的自动发现链接读取页面标题；返回处理条数。</summary>
+    /// <summary>为尚未读取标题的自动发现链接，以及导入时未填写标题（仍以链接占位）的手动导入信源读取页面标题；两者共用每轮上限，返回处理条数。</summary>
     Task<int> ReadPendingTitlesAsync(Guid tenantId, Guid siteId, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>为当天尚未开轮且存在可计费链接的品牌开轮并预占积分；余额不足写跳过轮次。返回新开轮次数。siteId 非空时只处理该品牌。

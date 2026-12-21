@@ -7,12 +7,12 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// 隔离库（已执行 001–060、库名 jogeoai_collection_channel_*）上的采集渠道开关写路径：关闭「国内 API 提问」期间保存品牌目标时
 /// 隐藏的 API 行原样保留、Cloro 目标照常可见、新启用 API 目标被拒（400 CHANNEL_DISABLED），重新开启后原配置恢复；管理接口的 404 / 409；
-/// 缺 api 行按关闭（运行侧排除、管理视图、写入审计的当前有效值，2026-12-15 D5）。
+/// 缺 api 行按关闭（运行侧排除、管理视图、写入审计的当前有效值，2026-12-15 D5）；091 的「网页采集」开关与迁移本身见 WebMigration 分部。
 /// collection_channel_switches 是全局表：本类的用例顺序执行，每个用例结束时把渠道恢复为开启。新建隔离库执行 060 后 api 为关闭，
 /// 需要国内 API 目标的用例在准备阶段显式打开 api。每个用例使用新的租户与品牌，
 /// 不触碰共享 jogeoai 业务库；未配置 JOGEOAI_COLLECTION_CHANNEL_TEST_CONNECTION 时跳过。用例保留其测试行。
 /// </summary>
-public sealed class CollectionChannelSqlTests
+public sealed partial class CollectionChannelSqlTests
 {
     private const string Zone = "Asia/Shanghai";
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
@@ -381,12 +381,14 @@ public sealed class CollectionChannelSqlTests
             await using (var connection = database.CreateConnection())
             {
                 await connection.OpenAsync();
-                Assert.Equal([CollectionChannelSwitch.Api], await CollectionChannelStore.ReadDisabledChannelsAsync(connection, null, default));
+                // The web channel (091) is closed by its seed row and is not part of this case.
+                Assert.Equal([CollectionChannelSwitch.Api], (await CollectionChannelStore.ReadDisabledChannelsAsync(connection, null, default))
+                    .Where(c => c != CollectionChannelSwitch.Web));
                 var direct = await ModelVisibilityStore.ReadExclusionAsync(connection, null, default);
                 Assert.True(direct.IsTargetChannelDisabled("deepseek_api", "deepseek", null));
                 Assert.False(direct.IsTargetChannelDisabled("cloro", "chatgpt", null));
             }
-            Assert.Equal(CollectionChannelSwitch.Api, Assert.Single((await visibility.GetExclusionAsync()).DisabledChannels));
+            Assert.Equal(CollectionChannelSwitch.Api, Assert.Single((await visibility.GetExclusionAsync()).DisabledChannels.Where(c => c != CollectionChannelSwitch.Web)));
             view = await store.GetSiteTargetsAsync(tenant, site);
             Assert.DoesNotContain(view.Items, i => i.Provider == "deepseek_api");
             Assert.Contains(view.Items, i => i.Provider == "cloro");
@@ -420,7 +422,7 @@ public sealed class CollectionChannelSqlTests
     public async Task AdminWritesRefuseUnknownChannelsAndStaleVersions()
     {
         var channels = new CollectionChannelStore(new MySqlDatabase(ConnectionString()), TestAudit.Writer);
-        var notFound = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("web", false, null, TestAudit.Actor(Guid.NewGuid()), null));
+        var notFound = await Assert.ThrowsAsync<CollectorStoreException>(() => channels.SetAsync("domestic_collector", false, null, TestAudit.Actor(Guid.NewGuid()), null));
         Assert.Equal((CollectionChannelRules.ChannelNotFoundCode, 404), (notFound.Code, notFound.StatusCode));
         var list = await channels.ListAsync();
         Assert.Equal([CollectionChannelSwitch.Api, CollectionChannelSwitch.App], list.Items.Take(2).Select(i => i.Channel));

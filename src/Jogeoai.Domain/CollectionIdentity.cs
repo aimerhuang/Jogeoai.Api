@@ -17,6 +17,8 @@ public static class CollectionIdentity
     {
         // App targets are not in the registry; without this branch they would take the "scraped" / "US" fallback below.
         if (MonitoringProviders.IsApp(target.Provider)) return AppTargetKey(target.Engine);
+        // Web-channel targets are fixed per platform as well (fast only, CN / zh-CN).
+        if (MonitoringProviders.IsWeb(target.Provider)) return WebTargetKey(target.Engine);
         // Cloro keys must stay byte-identical to the historical "cloro|engine|scraped|country|locale" form.
         // Unknown providers fall back to the Cloro defaults so legacy callers keep their key shape.
         var definition = AnswerProviderDefinition.TryGet(target.Provider);
@@ -32,6 +34,15 @@ public static class CollectionIdentity
     public static string AppTargetKey(string engine)
         => TargetKey(AppChannelDefinition.Provider, engine, AppChannelDefinition.CaptureMode,
             AppChannelDefinition.Country, AppChannelDefinition.Locale);
+
+    /// <summary>
+    /// 计算网页端目标的目标键：<c>TargetKey("web_collector", engine, "consumer_web", "CN", "zh-CN")</c>，不带模式段（网页端只有快速回答）。
+    /// 与旧桌面网页（domestic_collector）、App 目标的 Provider 不同，键必然不同。
+    /// </summary>
+    /// <param name="engine">平台代码（引擎标识），调用方负责先规范化为小写。</param>
+    public static string WebTargetKey(string engine)
+        => TargetKey(WebChannelDefinition.Provider, engine, WebChannelDefinition.CaptureMode,
+            WebChannelDefinition.Country, WebChannelDefinition.Locale);
 
     /// <summary>计算任意 Provider 的目标键（默认回答模式，不含模式段）。</summary>
     public static string TargetKey(string provider, string engine, string captureMode, string country, string? locale)

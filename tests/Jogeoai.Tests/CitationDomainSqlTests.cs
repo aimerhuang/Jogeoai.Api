@@ -828,7 +828,7 @@ public sealed class CitationDomainSqlTests(ITestOutputHelper output)
 
         public AnalyticsFilterRequest AllSourcesFilter => Filter with
         {
-            Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"], CaptureModes = ["api", "scraped"],
+            Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", "web_collector"], CaptureModes = ["api", "scraped"],
             EvidenceClasses = ["api_response", "observed_surface", "unknown"]
         };
 

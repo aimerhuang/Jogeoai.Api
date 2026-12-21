@@ -66,8 +66,36 @@ public sealed partial class ContentStore
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         await AssertSiteAsync(connection, tenantId, siteId, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var (outcome, articleId) = await UpsertOwnedUrlAsync(connection, transaction, new OwnedUrlUpsert(tenantId, siteId, userId,
+            original, normalized, hash, title, OwnedUrlReadStatus, ownership, null, null), cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return new(hash, normalized, true, articleId, outcome);
+    }
+
+    /// <summary>自有标记与信源导入共用的一条 URL 写入值。</summary>
+    /// <param name="TenantId">租户。</param>
+    /// <param name="SiteId">品牌。</param>
+    /// <param name="UserId">操作人。</param>
+    /// <param name="Original">原始 URL。</param>
+    /// <param name="Normalized">规范化 URL。</param>
+    /// <param name="Hash">规范化 URL 摘要。</param>
+    /// <param name="Title">新建文章的标题（已截断）。</param>
+    /// <param name="ReadStatus">新建发布引用的读取状态（pending 表示交给 Worker 读取网页标题）。</param>
+    /// <param name="Ownership">按品牌域名计算的归属。</param>
+    /// <param name="PublishedAt">发布时间；新建时写入链接，恢复时非空才覆盖。</param>
+    /// <param name="MonitorFrom">新建文章追踪窗口的起点；null 为现在。</param>
+    private sealed record OwnedUrlUpsert(Guid TenantId, Guid SiteId, Guid UserId, string Original, string Normalized, string Hash,
+        string Title, string ReadStatus, bool? Ownership, DateTimeOffset? PublishedAt, DateTimeOffset? MonitorFrom);
+
+    /// <summary>
+    /// 在调用方事务内登记一条自有 URL：已有有效链接时不变（unchanged）；只有已停用链接时原地恢复、已归档文章一并恢复（reactivated）；
+    /// 都没有时新建 published_import 文章与有效链接（created）。
+    /// </summary>
+    private static async Task<(OwnedUrlMarkOutcome Outcome, Guid ArticleId)> UpsertOwnedUrlAsync(MySqlConnection connection,
+        MySqlTransaction transaction, OwnedUrlUpsert upsert, CancellationToken cancellationToken)
+    {
         (string Name, object? Value)[] scope =
-            [("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@hash", hash)];
+            [("@tenant", upsert.TenantId.ToString()), ("@site", upsert.SiteId.ToString()), ("@hash", upsert.Hash)];
         // Active first, then the most recently disabled; at most one link per reference per site (uq_content_publication_url).
         var links = await RowsAsync(connection, transaction, """
             SELECT BIN_TO_UUID(p.id),BIN_TO_UUID(p.article_id),p.status
@@ -78,11 +106,7 @@ public sealed partial class ContentStore
             FOR UPDATE;
             """, cancellationToken, scope);
         var active = links.FirstOrDefault(link => link[2].Equals("active", StringComparison.OrdinalIgnoreCase));
-        if (active is not null)
-        {
-            await transaction.CommitAsync(cancellationToken);
-            return new(hash, normalized, true, Guid.Parse(active[1]), OwnedUrlMarkOutcome.Unchanged);
-        }
+        if (active is not null) return (OwnedUrlMarkOutcome.Unchanged, Guid.Parse(active[1]));
         if (links.FirstOrDefault() is { } disabled)
         {
             // The unique (tenant, site, reference) key allows only one link row, so it is reactivated in
@@ -90,12 +114,13 @@ public sealed partial class ContentStore
             await ExecAsync(connection, transaction, """
                 UPDATE content_articles SET status='active',archived_at=NULL,updated_at=UTC_TIMESTAMP(6)
                 WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND id=UUID_TO_BIN(@article) AND status='archived';
-                UPDATE content_publication_links SET status='active',disabled_at=NULL,ownership_match=COALESCE(ownership_match,@ownership)
+                UPDATE content_publication_links SET status='active',disabled_at=NULL,ownership_match=COALESCE(ownership_match,@ownership),
+                    published_at=COALESCE(@published,published_at)
                 WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND id=UUID_TO_BIN(@link);
-                """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
-                ("@article", disabled[1]), ("@link", disabled[0]), ("@ownership", ownership));
-            await transaction.CommitAsync(cancellationToken);
-            return new(hash, normalized, true, Guid.Parse(disabled[1]), OwnedUrlMarkOutcome.Reactivated);
+                """, cancellationToken, ("@tenant", upsert.TenantId.ToString()), ("@site", upsert.SiteId.ToString()),
+                ("@article", disabled[1]), ("@link", disabled[0]), ("@ownership", upsert.Ownership),
+                ("@published", upsert.PublishedAt?.UtcDateTime));
+            return (OwnedUrlMarkOutcome.Reactivated, Guid.Parse(disabled[1]));
         }
         // A publication reference without a link (never written by current code) is reused instead of
         // violating uq_content_references_site_kind_hash.
@@ -103,11 +128,10 @@ public sealed partial class ContentStore
             "SELECT BIN_TO_UUID(id) FROM content_references WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND kind='publication' AND url_hash=@hash FOR UPDATE;",
             cancellationToken, scope);
         var articleId = Guid.NewGuid();
-        await InsertImportedArticleAsync(connection, transaction, new ImportedArticleInsert(tenantId, siteId, userId, articleId,
-            title, null, original, normalized, hash, OwnedUrlReadStatus, null, ownership,
-            reference is null ? null : Guid.Parse(reference[0])), cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        return new(hash, normalized, true, articleId, OwnedUrlMarkOutcome.Created);
+        await InsertImportedArticleAsync(connection, transaction, new ImportedArticleInsert(upsert.TenantId, upsert.SiteId, upsert.UserId,
+            articleId, upsert.Title, null, upsert.Original, upsert.Normalized, upsert.Hash, upsert.ReadStatus, null, upsert.Ownership,
+            reference is null ? null : Guid.Parse(reference[0]), upsert.PublishedAt, upsert.MonitorFrom), cancellationToken);
+        return (OwnedUrlMarkOutcome.Created, articleId);
     }
 
     /// <inheritdoc />

@@ -285,6 +285,36 @@ public sealed class MonitoringRoundSettingsSqlTests
         Assert.False(await CoveredAsync(At(13, 0)));
     });
 
+    // The web plan (12-21-web-channel-monitoring) runs at the round time too, and its in-flight tasks, which end 30 minutes before the
+    // round, keep that lead when the round moves; a deadline that is not "round − 30 minutes" stays.
+    [AppChannelMySqlFact]
+    public Task TheWebPlanAndItsInFlightDeadlinesFollowTheRound() => RoundTimesAsync(async (cs, seedTenant, store) =>
+    {
+        var restore = await Cycle.OpenWebChannelAsync(cs);
+        try { await WebDeadlinesFollowAsync(cs, seedTenant, store); }
+        finally { await restore(); }
+    });
+
+    private static async Task WebDeadlinesFollowAsync(string cs, Func<Task<Guid>> seedTenant, MonitoringRoundSettingsStore store)
+    {
+        var rig = Cycle.Build(cs, await seedTenant());
+        var (site, plan, _) = await Cycle.WebBrandAsync(rig, "网页轮次", 2, "deepseek");
+        var run = (await Cycle.RunSlotAsync(rig, plan, 3)).RunId!.Value;
+        var day = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(DateTimeOffset.UtcNow, Shanghai).DateTime).AddDays(3);
+        DateTimeOffset At(int hour, int minute) => CollectionScheduleCalendar.Resolve(day, new TimeOnly(hour, minute), Shanghai);
+        var tasks = (await RowsAsync(cs, "SELECT BIN_TO_UUID(id) FROM collector_tasks WHERE run_id = UUID_TO_BIN(@run) ORDER BY fair_rank, id;",
+            ("@run", run.ToString()))).Select(row => row[0]!).ToArray();
+        await ExecAsync(cs, "UPDATE collector_tasks SET deadline_at = @at WHERE id = UUID_TO_BIN(@id);", ("@id", tasks[0]), ("@at", Sql(At(11, 31))));
+        await ExecAsync(cs, "UPDATE collector_tasks SET deadline_at = @at WHERE id = UUID_TO_BIN(@id);", ("@id", tasks[1]), ("@at", Sql(At(15, 42))));
+
+        var saved = await store.SaveAsync(Times(10, 30), null, Actor, null);
+        Assert.Equal(1, saved.AdjustedTaskCount);
+        Assert.Equal("10:30", (await PlansAsync(cs, site))[PromptMonitoringIdentity.WebScheduleName].LocalTime);
+        Assert.Equal($"{Sql(At(10, 0))},{Sql(At(15, 42))}", string.Join(",", (await RowsAsync(cs, """
+            SELECT DATE_FORMAT(deadline_at, '%Y-%m-%d %H:%i:%s') FROM collector_tasks WHERE run_id = UUID_TO_BIN(@run) ORDER BY fair_rank, id;
+            """, ("@run", run.ToString()))).Select(row => row[0])));
+    }
+
     // A save waits for a slot transaction of the retired App evening plan (which holds its plan row FOR SHARE from before it reads the
     // round time until it commits): a leftover evening slot expanded on the release day links tasks whose deadline is the former round,
     // and they are moved, never left behind with a stale deadline. The slot transaction is modelled by linking a detached run to an

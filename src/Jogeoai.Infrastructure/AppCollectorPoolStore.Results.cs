@@ -114,7 +114,7 @@ public sealed partial class AppCollectorPoolStore
         // The node must hold the current lease: its own node, a binding of that node, the same version, not expired; and
         // the check must still be open (every App writer of a check holds its task lock, so this read is stable).
         var check = await QuerySingleAsync(c, t, """
-            SELECT status, COALESCE(OCTET_LENGTH(result_metadata), 0) FROM visibility_checks
+            SELECT status, COALESCE(OCTET_LENGTH(result_metadata), 0), provider FROM visibility_checks
             WHERE id = UUID_TO_BIN(@check) AND tenant_id = UUID_TO_BIN(@tenant);
             """, ct, ("@check", checkId.ToString()), ("@tenant", tenantId.ToString()));
         var live = !moved && binding is not null && string.Equals(binding.NodeId, command.NodeId, StringComparison.Ordinal)
@@ -167,8 +167,12 @@ public sealed partial class AppCollectorPoolStore
         // Credits first (the account row), then the check, the analysis state and the run. A check without a held
         // reservation (it should not exist) is still a valid sample: it is recorded and nothing is charged.
         var lease = binding!;
-        // Web node tasks are created by a system administrator and are not charged (090): nothing is held, nothing is captured.
-        if (!webTask && !await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct))
+        // Web node test runs are created by a system administrator and are not charged (090, check provider domestic_collector):
+        // nothing is held, nothing is captured. Web monitoring checks (web_collector, 12-21-web-channel-monitoring) were reserved when
+        // their slot was expanded and are captured here like App checks, under the web ledger reason.
+        var webMonitoring = webTask && MonitoringProviders.IsWeb(check![2]);
+        if ((!webTask || webMonitoring) && !await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct,
+                webMonitoring ? AppCreditReservations.WebCaptureReason : AppCreditReservations.CaptureReason))
             await InsertEventAsync(c, t, new AppEvent("result_without_reservation", NodeActor(command.NodeId), command.NodeId, lease.Id,
                 TaskId: command.TaskId, Detail: new { checkId, leaseVersion = command.LeaseVersion }), ct);
 

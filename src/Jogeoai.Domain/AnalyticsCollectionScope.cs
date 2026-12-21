@@ -21,7 +21,7 @@ public static class AnalyticsCollectionScope
         "api" => "api",
         "scraped" => "web",
         _ when MonitoringProviders.IsApp(provider) => "app",
-        _ when provider is "cloro" or "domestic_collector" => "web",
+        _ when provider is "cloro" or "domestic_collector" or WebChannelDefinition.Provider => "web",
         _ when AnswerProviderDefinition.TryGet(provider) is not null => "api",
         _ => "unknown"
     };

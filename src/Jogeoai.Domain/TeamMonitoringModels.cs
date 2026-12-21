@@ -1,7 +1,7 @@
 namespace Jogeoai.Domain;
 
 /// <summary>团队默认监控配置中要保存的一个单元格（模型 × 回答模式 × 采集频率）；不含国家 / 语言，同步到品牌时按品牌取地区。</summary>
-/// <param name="Provider">API 回答 Provider（如 cloro、deepseek_api）；只能是可参与每日监控的 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
+/// <param name="Provider">可参与定时监控的 Provider：API 回答 Provider（如 cloro、deepseek_api）、App 渠道 app_collector 或网页端 web_collector；其他返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="Engine">模型（引擎）标识，必须属于该 Provider，否则返回 400 TARGET_NOT_ALLOWED。</param>
 /// <param name="AnswerMode">回答模式；省略为该 Provider 的默认模式（见目录 defaultAnswerMode）。不受支持返回 400 ANSWER_MODE_UNSUPPORTED。</param>
 /// <param name="Frequency">采集频率（daily / every_three_days / weekly）；省略为 daily（1天1次）。取值无效（含已取消的 twice_daily、every_other_day）返回 400；
@@ -10,7 +10,9 @@ namespace Jogeoai.Domain;
 /// App 单元格的 answerMode 省略或为 fast 表示快速回答，deep 表示开启深度思考：每个平台仍只有一个 App 单元格，只有目录中该平台的
 /// supportedAnswerModes 含 deep 时才能新开启，否则返回 400 ANSWER_MODE_UNSUPPORTED（已保存为 deep 的单元格仍被接受，可以取消）；
 /// 迁移 075 未部署时提交 deep 返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。同步到跟随品牌时带上回答模式；平台不再开放深度思考期间，
-/// 尚未开启深度思考的品牌按快速回答同步。</param>
+/// 尚未开启深度思考的品牌按快速回答同步。
+/// 网页端单元格（provider=web_collector，engine 为国内平台代码，含 ernie）只有快速回答：省略或 fast，deep 返回 400 ANSWER_MODE_UNSUPPORTED；
+/// 同样接受三种频率，同步到品牌时固定为 CN / zh-CN / consumer_web。每个平台最多一个网页端单元格，不计入 20 个单元格的上限。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record TeamMonitoringCellWrite(string Provider, string Engine, AnswerMode? AnswerMode = null,
     MonitoringFrequency Frequency = MonitoringFrequency.Daily,
@@ -31,7 +33,8 @@ public sealed record TeamMonitoringCellView(string Provider, string Engine, stri
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="FollowsTeamDefault">是否跟随团队默认监控配置：true = 跟随，false = 单独配置。</param>
-/// <param name="MonitoringStarted">品牌监控是否已开启：每日监控主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启。</param>
+/// <param name="MonitoringStarted">品牌监控是否已开启：每日监控主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启；
+/// 只有网页端采集计划（存在且启用）的品牌也算已开启（全部团队）。</param>
 /// <param name="TargetConfigVersion">品牌目标配置版本；恢复跟随（follow-default）与保存品牌目标时作为 expectedVersion。</param>
 /// <param name="Cells">品牌当前启用的可监控单元格（同一模型多个地区时去重），按目录顺序排列。</param>
 public sealed record TeamMonitoringBrandView(Guid SiteId, string DisplayName, bool FollowsTeamDefault, bool MonitoringStarted,
@@ -48,14 +51,14 @@ public enum TeamMonitoringDefaultSource
     [System.Text.Json.Serialization.JsonStringEnumMemberName("main_brand")]
     MainBrand,
 
-    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空）。</summary>
+    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（团队目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 与网页端国内平台；没有可用模型时为空）。</summary>
     [System.Text.Json.Serialization.JsonStringEnumMemberName("baseline")]
     Baseline,
 }
 
 /// <summary>团队默认监控配置及团队内各启用品牌的跟随状态。</summary>
 /// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 cells 为主品牌（团队内最早创建的启用品牌）当前启用的监控单元格，
-/// 主品牌不存在或没有启用的监控单元格时为系统基线（团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空），见 defaultSource；保存时 expectedVersion 传 0。</param>
+/// 主品牌不存在或没有启用的监控单元格时为系统基线（团队目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 与网页端国内平台；没有可用模型时为空），见 defaultSource；保存时 expectedVersion 传 0。</param>
 /// <param name="CanEdit">当前用户能否修改团队默认配置（团队所有者或管理员）。</param>
 /// <param name="Cells">团队默认配置的单元格，按目录顺序排列。从未保存过时与恢复跟随、新品牌首次开启监控使用的单元格相同。</param>
 /// <param name="Brands">团队内的启用品牌，按创建时间排序。</param>
@@ -69,8 +72,8 @@ public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, 
 /// <summary>保存团队默认监控配置的请求；保存后在同一事务内同步到所有跟随的启用品牌。</summary>
 /// <param name="ExpectedVersion">当前团队默认配置版本（从未保存过时为 0）；不一致返回 409 CONFIG_VERSION_CONFLICT。</param>
 /// <param name="Cells">新的完整单元格集合，1–20 个：为空返回 400 MONITORING_TARGETS_REQUIRED，超过 20 个返回 400 MONITORING_TOO_LARGE，
-/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 单元格不计入这 20 个（每个平台最多一个 App 单元格，
-/// 同一平台的 fast 与 deep 同时提交也是 DUPLICATE_TARGET）。
+/// 同一 provider + engine + 回答模式重复返回 400 DUPLICATE_TARGET。App 与网页端单元格不计入这 20 个（每个平台最多一个 App 单元格与一个网页端单元格，
+/// 同一平台的 App fast 与 deep 同时提交也是 DUPLICATE_TARGET）。
 /// 已保存的、属于全系统停用模型的单元格保存时原样保留，也计入这 20 个：合计超过时返回 400 MONITORING_TOO_LARGE，文案说明保留的隐藏单元格数。</param>
 public sealed record TeamMonitoringConfigWrite(uint ExpectedVersion, IReadOnlyList<TeamMonitoringCellWrite> Cells);
 
@@ -87,8 +90,8 @@ public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<TeamMonitoringC
 /// <param name="NextSlotChecks">下一轮时隙按采集频率过滤后的检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
 /// <param name="Blockers">阻止该品牌采集的原因码（MONITORING_TOO_LARGE、MONITORING_TARGETS_REQUIRED、ANSWER_MODE_UNSUPPORTED），见品牌目标预估。</param>
-/// <param name="Channels">该品牌的渠道分项（API 与 App），与品牌目标预估的 channels 相同；只在该品牌的草稿含已启用的 App 单元格时出现，
-/// 此时 WeeklyChecks / WeeklyCredits 是 API 与 App 可执行部分之和。没有 App 单元格时不出现，响应与引入 App 渠道之前完全相同。</param>
+/// <param name="Channels">该品牌的渠道分项（API、App 与网页端），与品牌目标预估的 channels 相同；只在该品牌的草稿含已启用的 App 或网页端单元格时出现，
+/// 此时 WeeklyChecks / WeeklyCredits 是 API、App 与网页端三部分之和。两种单元格都没有时不出现，响应与引入 App 渠道之前完全相同。</param>
 public sealed record TeamMonitoringBrandEstimate(Guid SiteId, string DisplayName, int PromptCount, decimal WeeklyChecks,
     decimal WeeklyCredits, long NextSlotChecks, decimal NextSlotCredits, IReadOnlyList<string> Blockers,
     [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
@@ -97,8 +100,8 @@ public sealed record TeamMonitoringBrandEstimate(Guid SiteId, string DisplayName
 /// <summary>团队默认监控配置草稿对所有跟随品牌的合计影响；余额不足只体现在 Shortfall，不阻止保存。</summary>
 /// <param name="UnitPrice">每次检测的积分单价。</param>
 /// <param name="Balance">团队当前可用积分。</param>
-/// <param name="WeeklyChecks">跟随品牌合计每周检测次数（品牌有 App 单元格时含其 App 可执行部分）。</param>
-/// <param name="WeeklyCredits">跟随品牌合计每周积分（品牌有 App 单元格时含其 App 可执行部分）。</param>
+/// <param name="WeeklyChecks">跟随品牌合计每周检测次数（品牌有 App 或网页端单元格时含这些渠道的部分）。</param>
+/// <param name="WeeklyCredits">跟随品牌合计每周积分（品牌有 App 或网页端单元格时含这些渠道的部分）。</param>
 /// <param name="NextSlotCredits">跟随品牌各自下一轮积分之和。</param>
 /// <param name="Shortfall">max(0, NextSlotCredits − Balance)；只提示，不阻止保存。</param>
 /// <param name="Brands">参与预估的跟随品牌（启用且跟随团队默认配置），按创建时间排序。</param>
@@ -126,18 +129,19 @@ public static class TeamMonitoringRules
 
     /// <summary>
     /// 系统基线（团队从未保存默认配置、且主品牌没有启用的监控单元格时的虚拟默认配置），按租户目录生成：目录中启用且可用
-    /// （availability = available）的全部 App 国内平台行与全部 Cloro 行（安卓设备行只在其渠道开启、出现在目录中时纳入），
-    /// 永不包含国内 API Provider 与国内网页采集（domestic_collector）行。每个单元格为默认回答模式（App 为快速回答）、1次/天，按目录顺序排列。
-    /// 体验版的目录已剔除国外模型，因此只得到 App 国内平台；目录为空或没有可用行时为空列表。
+    /// （availability = available）的全部 App 国内平台行、全部网页端（web_collector）国内平台行与全部 Cloro 行（安卓设备行只在其渠道开启、
+    /// 出现在目录中时纳入；网页端行只在「网页采集」渠道开启时出现在目录中），永不包含国内 API Provider 与旧桌面网页采集（domestic_collector）行。
+    /// 每个单元格为默认回答模式（App 与网页端为快速回答）、1次/天，按目录顺序排列。
+    /// 体验版的目录已剔除国外模型，因此只得到 App 与网页端国内平台；目录为空或没有可用行时为空列表。
     /// 首次开启监控（<see cref="PromptMonitoringDefaults.Targets"/>）与团队默认配置的 baseline 来源都用这一个函数。
     /// </summary>
     /// <param name="catalog">租户的 Provider 目标目录。</param>
     public static IReadOnlyList<TeamMonitoringCellWrite> BaselineCells(IReadOnlyList<CollectionTargetView> catalog)
         => catalog
             .Where(row => row.Enabled && row.Availability == "available"
-                && (MonitoringProviders.IsApp(row.Provider) || row.Provider == AnswerProviderDefinition.Cloro.Provider))
+                && (MonitoringProviders.IsPlatformChannel(row.Provider) || row.Provider == AnswerProviderDefinition.Cloro.Provider))
             .Select(row => new TeamMonitoringCellWrite(row.Provider, row.Engine, null, MonitoringFrequency.Daily,
-                !MonitoringProviders.IsApp(row.Provider) && CloroDeviceRules.IsAndroid(row.Device) ? CloroDeviceRules.Android : null))
+                !MonitoringProviders.IsPlatformChannel(row.Provider) && CloroDeviceRules.IsAndroid(row.Device) ? CloroDeviceRules.Android : null))
             .DistinctBy(cell => (cell.Provider, cell.Engine, cell.Device))
             .OrderBy(cell => CatalogOrder(cell.Provider, cell.Engine, AnswerMode.Fast, cell.Device))
             .ToArray();
@@ -156,7 +160,8 @@ public static class TeamMonitoringRules
             + (CloroDeviceRules.IsAndroid(device) ? "|device=android" : "");
 
     /// <summary>目录顺序的排序键：Provider 注册顺序、引擎在 Provider 中的顺序、回答模式（fast 在前）。
-    /// App 单元格排在全部 API Provider 之后，App 平台之间按 <see cref="AppChannelDefinition.Platforms"/> 的顺序。</summary>
+    /// App 单元格排在全部 API Provider 之后，App 平台之间按 <see cref="AppChannelDefinition.Platforms"/> 的顺序；网页端单元格排在 App 之后，
+    /// 平台之间按 <see cref="WebChannelDefinition.Engines"/> 的顺序。</summary>
     /// <param name="provider">Provider 标识。</param>
     /// <param name="engine">引擎标识。</param>
     /// <param name="mode">已解析的回答模式。</param>
@@ -166,6 +171,8 @@ public static class TeamMonitoringRules
         // The App segment follows every registered API provider; App platforms keep the AppChannelDefinition.Platforms order.
         if (MonitoringProviders.IsApp(provider))
             return (AnswerProviderDefinition.All.Count, IndexOf(AppChannelDefinition.Engines, engine), (int)mode, 0);
+        if (MonitoringProviders.IsWeb(provider))
+            return (AnswerProviderDefinition.All.Count + 1, IndexOf(WebChannelDefinition.Engines, engine), (int)mode, 0);
         var definition = AnswerProviderDefinition.TryGet(provider);
         var providerIndex = definition is null ? int.MaxValue : IndexOf(AnswerProviderDefinition.All, definition);
         var engineIndex = definition is null ? int.MaxValue : IndexOf(definition.Engines, engine);

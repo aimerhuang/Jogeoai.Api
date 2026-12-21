@@ -35,6 +35,7 @@ internal static class PromptMonitoringScale
     /// 不满足时抛 400 PROMPT_TARGET_INVALID。空列表视为无效（恢复 all 由调用方单独处理）。
     /// <paramref name="appOpen"/> 为 true（租户已开放 App 渠道）时，范围还可以包含该品牌已启用的 App 目标键（总 PRD FR-C2）；
     /// App 目标键只被存下来，每日监控的计划、预估和计费按目标键取交集时不会用到它们。
+    /// 范围还可以包含该品牌已启用的网页端目标键（全部租户，不看 App 开放范围），规则同 App 目标键。
     /// </summary>
     internal static async Task<IReadOnlyList<string>> ValidateTargetKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
         Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen = false,
@@ -82,34 +83,44 @@ internal static class PromptMonitoringScale
     {
         var eligible = (await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct))
             .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
-        // App target keys are only read when a key is not an API target, so a scope made of API keys runs no extra query.
+        // App and web target keys are only read when a key is not an API target, so a scope made of API keys runs no extra query.
+        // EligibleTargetsAsync stays API-only: it also feeds the API estimate and the 20-target limit.
         if (appOpen && keys.Any(key => !eligible.Contains(key)))
-            eligible.UnionWith(await EnabledAppTargetKeysAsync(connection, transaction, tenantId, siteId, ct));
+            eligible.UnionWith(await EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, AppChannelDefinition.Provider, "target_key", ct));
+        if (keys.Any(key => !eligible.Contains(key)))
+            eligible.UnionWith(await EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, WebChannelDefinition.Provider, "target_key", ct));
         return ValidateTargetKeys(keys, eligible);
     }
 
-    // Stored keys of the brand's enabled App targets (site_targets.target_key = CollectionIdentity.AppTargetKey(engine)).
-    private static async Task<IReadOnlyList<string>> EnabledAppTargetKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
+    /// <summary>品牌已启用的网页端目标的平台代码（site_targets.provider = web_collector）。</summary>
+    internal static Task<IReadOnlyList<string>> EnabledWebEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
         Guid tenantId, Guid siteId, CancellationToken ct)
+        => EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, WebChannelDefinition.Provider, "engine", ct);
+
+    // One column (target_key or engine, fixed literals) of the brand's enabled targets of one per-platform provider. The stored key
+    // is CollectionIdentity.AppTargetKey / WebTargetKey(engine).
+    private static async Task<IReadOnlyList<string>> EnabledTargetColumnAsync(MySqlConnection connection, MySqlTransaction? transaction,
+        Guid tenantId, Guid siteId, string provider, string column, CancellationToken ct)
     {
-        await using var query = new MySqlCommand("""
-            SELECT target_key FROM site_targets
+        await using var query = new MySqlCommand($"""
+            SELECT {column} FROM site_targets
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND provider = @provider AND enabled = TRUE;
             """, connection, transaction);
         query.Parameters.AddWithValue("@tenant", tenantId.ToString());
         query.Parameters.AddWithValue("@site", siteId.ToString());
-        query.Parameters.AddWithValue("@provider", AppChannelDefinition.Provider);
-        var keys = new List<string>();
+        query.Parameters.AddWithValue("@provider", provider);
+        var values = new List<string>();
         await using var reader = await query.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) keys.Add(reader.GetString(0));
-        return keys;
+        while (await reader.ReadAsync(ct)) values.Add(reader.GetString(0));
+        return values;
     }
 
-    /// <summary>创建弹窗的全选必须包含全部可用键，也可以带上已启用、但入口暂不可用的 App 键。</summary>
+    /// <summary>创建弹窗的全选必须包含全部可用键，也可以带上已启用、但入口暂不可用的 App 键与网页端键。</summary>
     internal static bool IsFullScope(IReadOnlyCollection<string> selected, IReadOnlySet<string> required, IReadOnlySet<string> optional)
         => required.Count > 0 && required.IsSubsetOf(selected) && selected.All(key => required.Contains(key) || optional.Contains(key));
 
-    /// <summary>读取批量创建时当前租户可选择的平台；沿用站点目标视图的可见性、App 开放范围及入口可用状态。</summary>
+    /// <summary>读取批量创建时当前租户可选择的平台；沿用站点目标视图的可见性、App 开放范围及入口可用状态。
+    /// 网页端目标对全部租户计入：consumer_web 入口可用的为必选，入口不可用的为可选。</summary>
     internal static async Task<(IReadOnlySet<string> Required, IReadOnlySet<string> Optional)> FullScopeKeysAsync(
         MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId, bool appOpen, CancellationToken ct)
     {
@@ -131,6 +142,19 @@ internal static class PromptMonitoringScale
                 }
             }
         }
+        if (await AppChannelSchema.IsMigratedAsync(connection, transaction, ct))
+        {
+            var engines = await EnabledWebEnginesAsync(connection, transaction, tenantId, siteId, ct);
+            if (engines.Count > 0)
+            {
+                var entries = await ManagementStore.WebEntryStatesAsync(connection, ct, transaction);
+                foreach (var engine in engines.Where(engine => !exclusion.IsExcluded(engine, WebChannelDefinition.Provider)))
+                {
+                    var keys = entries.GetValueOrDefault(engine) is { Enabled: true } ? required : optional;
+                    keys.Add(CollectionIdentity.WebTargetKey(engine));
+                }
+            }
+        }
         return (required, optional);
     }
 
@@ -143,8 +167,8 @@ internal static class PromptMonitoringScale
         return keys.Order(StringComparer.Ordinal).ToArray();
     }
 
-    // A scope may name up to 20 API targets plus one App target per platform (App targets do not take any of the 20).
-    internal static int MaxScopeTargetKeys => MonitoringMatrix.MaxTargets + AppChannelDefinition.Platforms.Count;
+    // A scope may name up to 20 API targets plus one App and one web target per platform (neither takes any of the 20).
+    internal static int MaxScopeTargetKeys => MonitoringMatrix.MaxTargets + AppChannelDefinition.Platforms.Count + WebChannelDefinition.Engines.Count;
 
     private static void CheckShape(IReadOnlyList<string> keys)
     {

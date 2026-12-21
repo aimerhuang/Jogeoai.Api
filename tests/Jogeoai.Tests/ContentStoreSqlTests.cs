@@ -15,7 +15,7 @@ public sealed class ContentMySqlFactAttribute : FactAttribute
     }
 }
 
-public sealed class ContentStoreSqlTests
+public sealed partial class ContentStoreSqlTests
 {
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
 
@@ -595,7 +595,7 @@ public sealed class ContentStoreSqlTests
         }
     }
 
-    private sealed class Fixture
+    private sealed partial class Fixture
     {
         private readonly string connectionString;
         private readonly Guid run = Guid.NewGuid();
@@ -868,6 +868,7 @@ public sealed class ContentStoreSqlTests
                          "DELETE FROM check_analysis WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE e FROM analysis_events e JOIN analysis_check_work w ON w.release_id=e.release_id AND w.check_id=e.check_id WHERE w.tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM analysis_check_work WHERE tenant_id=UUID_TO_BIN(@tenant);",
+                         "DELETE FROM site_analysis_state WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM analysis_releases WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM analytics_check_arrivals WHERE tenant_id=UUID_TO_BIN(@tenant);",
                          "DELETE FROM visibility_checks WHERE tenant_id=UUID_TO_BIN(@tenant);",

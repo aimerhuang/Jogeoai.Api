@@ -2,6 +2,54 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-21 16:4x 按 PR #2 同步后同时重建 API / Worker，关闭「网页采集」
+
+- **授权**：用户 2026-12-21 要求「重建 5260 并关闭网页采集开关」。
+- **重建前**：没有租约中的任务；排队中的 App 任务 87 条、旧桌面网页（`domestic_collector`，2026-10）任务 14 条，没有在途的网页端（`web_collector`）任务。
+- **部署**：回滚镜像 `jogeoai-api:pre-590sync-20261221`（`5f224e7db300`）、`jogeoai-worker:pre-590sync-20261221`（`2c7b0d19a669`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `dd857b486fa9`、Worker `97e6fddb5b0b`，两者同时启动。代码为本地按公开仓库 PR #2（`88129bc`）同步后的工作树，含远端 `590aa83`（App 首领优先与失败退避），无新迁移。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `/api/v1/admin/collection-channels` 401；OpenAPI 327 个路径；启动日志只有既有的「078 未执行」警告。
+- **关闭开关**：3029（`jogeoai-web-real-3029`，新前端代码）系统管理员会话在「模型配置 → 总控」关闭「网页采集」，确认框显示「当前有 2 个品牌启用了该渠道」与「已勾选的网页端配置保留」。之后接口返回 `web` 为关闭，品牌目标接口不再返回网页端行；库里 `collection_channel_switches.web=0`，两个品牌的 4 个网页端目标仍为启用（保留），在途网页端任务 0 条。
+- **回滚**：把两个 `pre-590sync-20261221` 镜像重新打成 `:local` 后 `up -d --no-build api worker`；重新打开开关在后台「总控」操作。
+
+## 2026-12-21 14:01 执行 091，同时重建 API / Worker（国内模型监控配置增加网页端采集，T5），即时时隙真实采集通过
+
+- **授权**：用户 2026-12-21 同意备份并执行 091、重建 5260，打开「网页采集」开关，狮心格斗俱乐部勾网页端并采集（Trellis `12-21-web-channel-monitoring`）；优联科技勾 DeepSeek 网页端由用户另行指定；网页节点由用户要求启动、之后要求停止。
+- **备份**：14:01 全库备份到 `.backups/jogeoai-db-pre-091-20261221-140148.sql.gz`。
+- **迁移**：应用账号、utf8mb4 执行 091（开关表约束加 `web`、写入 `web` = 关闭、给已保存的团队默认补网页端单元格，不改 `site_targets`）。
+- **部署**：回滚镜像 `jogeoai-api:pre-091-20261221`（`c4946779e0ef`）、`jogeoai-worker:pre-091-20261221`（`93d16a1fcdcc`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `5f224e7db300`、Worker `2c7b0d19a669`，两者同时启动。
+- **核对**：`/health/live`、`/health/ready` 200；未登录 401；OpenAPI 327 个路径。
+- **真实页面与采集**（3029 `jogeoai-web-real-3029` → 5260，新前端代码）：后台打开「网页采集」；狮心格斗俱乐部勾 DeepSeek / 元宝 / 千问网页端，预估约 30 积分/天、明细三行；优联科技勾 DeepSeek 网页端（12 题）。即时时隙展开 15 条 `consumer_web` + `web_node` 任务，两笔预留 30 + 120 积分。启动网页节点（终端 `t-krvc98f0c2`，账号 deepseek-01 / tencent_yuanbao-01 / qwen-01）后 15 次领取、15 次提交全部 accepted，没有重复发题；引用 150 / 13 / 9 / 4 条入库；两笔预留 captured 共 150 积分，两次运行 succeeded。回答记录页显示「网页」标签与「DeepSeek · 网页 · 快速」。
+- **当前状态**：网页节点已停止；「网页采集」开关仍为开启，两个品牌的网页端仍勾选。按设计，之后的 12:01 轮次会为这两个品牌生成网页时隙并预留积分；网页节点不运行时，这些任务到截止（下一轮前 30 分钟）按未采集收尾、退回积分——这一点尚未在真实轮次上观察到。
+- **未验证**：真实 12:01 常规轮次；补采与截止扫尾在真实后端；文心 / 豆包 / Kimi / 智谱网页端（无绑定）；前端夹具全量走查；生产量级执行计划（领取、截止、待执行时隙排序的文件排序）；同平台多账号并发派单；App 终端在新代码上的领取。
+- **回滚**：后台关闭「网页采集」→ 执行 `db/migrations/rollback/091_web_channel_monitoring_pre_rollback.sql` → 把两个 `pre-091-20261221` 镜像重新打成 `:local` 后 `up -d --no-build api worker` → 再执行一次 pre_rollback → 需要时执行 `rollback/091_web_channel_monitoring_rollback.sql`（有在途网页监控任务时拒绝）。
+- **清理**（用户 2026-12-21 确认）：本任务经用户同意建的 12 个隔离库 `jogeoai_admin_monitoring_test`、`jogeoai_admin_tenants_test`、`jogeoai_admin_tenants_test_wc1221a`、`jogeoai_admin_tenants_test_wc1221old`、`jogeoai_answer_mode_test_wc1221f`、`jogeoai_app_channel_test_wc1221a` / `c` / `d` / `e`、`jogeoai_collection_channel_wc1221b`、`jogeoai_prompt_scope_wc1221a`、`jogeoai_team_monitoring_test_wc1221a`（各 162 张表）已撤销应用账号授权后删除；Compose MySQL 现有 `jogeoai` 与 `jogeoai_schema_probe_test`。网页节点已停止；「网页采集」开关已于 16:4x 关闭（见上一节），两个品牌的网页端配置保留。
+- **后续同步**：公开仓库 PR #2（分支 `web-channel-monitoring-t5`，提交 `88129bc`）在本任务与 089 信源管理之外三方合并了远端 `590aa83`（App 首领优先与失败退避）；本地后端已于同日按该提交同步 21 个文件（原文件备份 `.backups/sync-88129bc-20261221/`），构建与 App 定向测试 163 项通过。本机 5260 已于 16:4x 按同步后的代码重建（见上一节），本地采集端仍比公开仓库旧（37 个文件，未同步）。
+
+## 2026-12-20 22:11 执行 090，同时重建 API / Worker（网页节点接入 API），端到端通过
+
+- **授权**：用户 2026-12-20 同意备份后在本机执行 090、同时重建 API / Worker 并做端到端（Trellis `12-20-web-node-api`）。
+- **备份**：22:11 用 root 全库备份到 `.backups/jogeoai-db-pre-090-20261220-221139.sql.gz`（76 MB，权限 600，dump 完整）。
+- **迁移**：应用账号、utf8mb4 执行 090：`ck_android_web_executor` 已含 web_node，`collector_app_bindings.channel` 已加（现有 13 条绑定全部为 app），账号唯一键为 (channel, platform_code, account_label)。
+- **部署**：回滚镜像 `jogeoai-api:pre-090-20261220`（`5813a44f652c`）、`jogeoai-worker:pre-090-20261220`（`3cc4dcbe245a`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `2df4cf205551`、Worker `881afe1d6010`，两者同时启动。12-18 部署之后工作树里只有本任务的改动。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `/api/v1/admin/collector-app/nodes` 401；OpenAPI 含 `requiredWebExecutor` 与绑定 `channel` 的中文说明；两个容器启动日志无错误。
+- **端到端**（用户放行临时系统管理员会话后执行，会话行与本地令牌用后已删除，旧令牌 401）：为网页节点发激活码（终端 `t-krvc98f0c2`，设备上限 9），采集端 `collector:web:activate` / `serve`（账号 deepseek-01、tencent_yuanbao-01、qwen-01）。
+  - 第一次运行 `485d71b4-…`（ulinktek 1 题 × DeepSeek / 元宝 / 千问）暴露两个缺陷：采集端每轮清理本地暂存时把仍在进行的任务当成中断，发出 post_send 失败；后端把网页任务的发后失败重新排队。三条结果因此被判 stale、任务被重派，**元宝第二次发出同一问题**。处理：停节点；修采集端（不碰进行中的任务）与后端（网页任务发后失败直接结束，只有未发失败才重排），补测试；同时重建 API `c4946779e0ef` / Worker `93d16a1fcdcc`；元宝任务按 id 窄更新为 retryable_failed 后，三条任务都经网页节点领取并上报 unknown，由系统按未采集关闭（terminal_failed，检测 cancelled / APP_NOT_COLLECTED_FAILED，运行 cancelled），未再发题、不计费。
+  - 第二次运行 `db60e3f8-…`：三个账号各领 1 次、各发 1 次，全部 accepted；任务与检测 succeeded，capture_mode=scraped、provider=domestic_collector，引用 15 / 11 / 14 条全部入库，积分记录 0，运行 succeeded；回答详情接口返回 channel=web、captureMode=scraped、引用数一致。
+- **未验证**：长截图（采集端未生成）、断网与重启恢复、多账号同平台并发派单、深度思考模式。
+- **回滚**：把两个 `pre-090-20261220` 镜像重新打成 `:local` 后 `up -d --no-build api worker`；090 的列与约束对旧代码无影响可保留，需要回滚时按 `db/migrations/rollback/090_web_node_channel_rollback.sql`（存在网页绑定或 web_node 任务时拒绝）。
+- **清理**（用户 2026-12-21 确认）：删除隔离库 `jogeoai_app_channel_test_web1220`（161 张表，按旧编号建，未用）与 `jogeoai_app_channel_test_web1220b`（162 张表），两者都没有额外授权；临时管理员会话行与本地令牌已在端到端后删除。2026-12-21 为公开仓库提交（分支 `web-node-t4`，PR #1）另建并跑定向测试的隔离库 `jogeoai_app_channel_test_pub1221`（161 张表，001–088、090，无额外授权）也经用户确认删除。Compose MySQL 现有 `jogeoai` 与 `jogeoai_schema_probe_test`。
+
+## 2026-12-18 18:34 执行 089，同时重建 API / Worker（信源管理）
+
+- **授权**：用户 2026-12-18 同意在本机执行 089 并同时重建 API / Worker 做真实验证（Trellis `12-18-source-management`）。
+- **备份**：18:33 用 root 全库备份到 `.backups/jogeoai-db-pre-089-20261218-183349.sql.gz`（76 MB，权限 600，dump 完整）。
+- **迁移**：应用账号、utf8mb4 执行 089，表数 155 → 156，新增 `site_owned_domain_notes`（结构与 CHECK、外键已核对）。
+- **部署**：回滚镜像 `jogeoai-api:pre-089-20261218`（`9b78ccd3e318`）、`jogeoai-worker:pre-089-20261218`（`0f8e2210dd4f`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `5813a44f652c`、Worker `3cc4dcbe245a`，两者同时启动。构建取整个工作树，同批带上 12-17「全局补采 / 补采不受采集端状态影响」的未发布 API 代码（无迁移，最后修改 12-17 11:23）。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `/sources`、`/owned-domains`、`/source-imports/template` 401；OpenAPI 327 个路径，含 7 个新路径；两个容器启动后日志无错误。用户在 3029（`jogeoai-web-real-3029` → 5260）登录 owner 账号后只读核对品牌「优联科技（ulinktek）」：`/sources` 99 条（自动发现 90、导入 9，平台生成文章 8 篇均无有效链接），已被引用 69，耗时约 150 ms，与 SQL 统计的有效链接数和来源分布一致；按 chatgpt 筛选 27 条且未被引用为 0；`ownership=external` 8 条抖音导入链接；非法排序 400 `INVALID_FILTER`；模板下载（`信源导入模板.xlsx`）再上传解析得到示例行；导入预览逐行返回 already_tracked / invalid_url / ok / duplicate_in_batch / invalid_date，未写库。页面：信源清单统计「共 99 条 · 已被 AI 引用 69 条 · 命中率 69.7%」，首行「数据详情」列出 7 条回答与行内 7 次一致；自有域名 szulink.com.cn（主域名）68 篇 / 784 次；`/content` 只剩 8 篇平台生成文章且无「导入链接」。
+- **未验证**：真实写操作（导入确认、添加 / 删除域名及其后的全站重算与自动发现计费、备注保存、移除信源）均未在本机执行；viewer 真实会话、执行计划与生产量级未核对；前端未发布。
+- **回滚**：把两个 `pre-089-20261218` 镜像重新打成 `:local` 后 `up -d --no-build api worker`；089 的表可保留（旧代码不读写），需要删表时先备份再执行 `db/migrations/rollback/089_site_owned_domain_notes_rollback.sql`。
+- **清理**（用户确认）：撤销应用账号对隔离库 `jogeoai_content_test_src1218` 的授权并删除该库（162 张表），删除脚本目录 `.local/source-mgmt-1218/`；Compose MySQL 现有 `jogeoai` 与 `jogeoai_schema_probe_test`。
+
 ## 2026-12-16 15:56 单轮三档切换：旧版 087 回滚 → 同时重建 API / Worker → 新版 087 → 088
 
 - **授权**：用户在得知「重建会带上当前源码里全部未发布代码」后同意按切换顺序在本机部署（Trellis `12-16-monitoring-three-rounds`）。起因：3000 开发前端（新源码）保存「每日监控时刻」时，旧 5260 API 返回「三个时刻都必须是 HH:mm 格式」。

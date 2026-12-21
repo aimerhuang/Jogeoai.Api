@@ -121,6 +121,31 @@ public sealed class AppScreenshotSqlTests
         Assert.Equal(middle, await FootprintAsync(pool, rig.Tenant));
     });
 
+    // 12-21-web-channel-monitoring: a web-channel answer (web_collector, a web node through the App protocol) has the same screenshot
+    // evidence as an App answer and is read by the same route; another provider's check is not.
+    [AppChannelMySqlFact]
+    public Task AWebChannelAnswersScreenshotIsReadLikeAnAppAnswers() => PoolAsync(async (pool, seedTenant) =>
+    {
+        var rig = Build(pool.Cs, await seedTenant());
+        var store = pool.Store(rig.Tenant);
+        var cycle = await CycleAsync(rig, "网页截图", 1, "doubao");
+        var (node, _) = await pool.NodeAsync("shot-web");
+        var binding = await pool.BindAsync(node, "AI_Apps_4KB", "doubao");
+        var png = Images.Png(1080, 4000, "web");
+        var task = await AcceptedAsync(pool, store, node, binding, Images.Sha(png));
+        Assert.Equal(AppScreenshotUploadDisposition.Stored, (await store.StoreScreenshotAsync(Upload(node, task, png), new MemoryObjectStorage())).Disposition);
+        var analytics = new AnalyticsQueryStore(pool.Database, new AnalysisStore(pool.Database));
+        Task ProviderAsync(string provider, string capture) => pool.ExecAsync(
+            "UPDATE visibility_checks SET provider = @provider, capture_mode = @capture WHERE id = UUID_TO_BIN(@check);",
+            ("@provider", provider), ("@capture", capture), ("@check", task.CheckId.ToString()));
+
+        Assert.NotNull(await analytics.AppScreenshotAsync(rig.Tenant, cycle.Site, task.CheckId));
+        await ProviderAsync(WebChannelDefinition.Provider, WebChannelDefinition.ResultCaptureMode);
+        Assert.Equal(task.CheckId, (await analytics.AppScreenshotAsync(rig.Tenant, cycle.Site, task.CheckId))?.CheckId);
+        await ProviderAsync("cloro", "scraped");
+        Assert.Null(await analytics.AppScreenshotAsync(rig.Tenant, cycle.Site, task.CheckId));
+    });
+
     [AppChannelMySqlFact]
     public Task EveryRefusedUploadWritesNoObjectAndNoRow() => PoolAsync(async (pool, seedTenant) =>
     {

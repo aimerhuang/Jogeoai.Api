@@ -49,7 +49,7 @@ public sealed class AdminMonitoringController(IAdminMonitoringStore store, IRese
     /// <param name="status">轮次状态，可重复传多个：queued、running、succeeded、partial_failed、failed、cancelled；与 state 取交集。</param>
     /// <param name="tenantId">租户精确匹配；传了系统租户时不受 includeSystemTenants 影响。</param>
     /// <param name="siteId">品牌精确匹配。</param>
-    /// <param name="provider">Provider：7 个 API Provider、app_collector 或 domestic_collector 之一；轮次里任意一个目标属于它即命中。</param>
+    /// <param name="provider">Provider：7 个 API Provider、app_collector、web_collector（网页端采集）或 domestic_collector（桌面网页采集）之一；轮次里任意一个目标属于它即命中。</param>
     /// <param name="minFailureRate">失败率下限（0–1，含边界），只看已结束且检测总数大于 0 的轮次；失败率 =（检测总数 − 成功）÷ 检测总数，未采集也算失败。</param>
     /// <param name="stuckMinutes">卡住超过 N 分钟（1–14400 的整数）：只看创建时间早于 N 分钟前的进行中轮次。</param>
     /// <param name="from">创建时间下限（含），ISO 8601。</param>
@@ -80,7 +80,7 @@ public sealed class AdminMonitoringController(IAdminMonitoringStore store, IRese
     /// 参数错误（date 格式不对、早于 30 天前或晚于今天，kind / outcome 取值非法，skipCode 超过 64 个字符）返回 400 INVALID_QUERY。
     /// </summary>
     /// <param name="date">北京时间日期 yyyy-MM-dd，默认今天，最早 30 天前。</param>
-    /// <param name="kind">计划类型：daily（每日监控）、app（App 渠道）、custom（自定义计划）。</param>
+    /// <param name="kind">计划类型：daily（每日监控）、app（App 渠道）、web（网页端计划）、custom（自定义计划）。</param>
     /// <param name="outcome">执行结果，可重复传多个：pending、overdue、skipped、running、succeeded、partial_failed、failed、not_collected、completed。</param>
     /// <param name="skipCode">跳过原因码（1–64 个字符，区分大小写），只匹配被跳过的时隙。</param>
     /// <param name="problemOnly">只看异常时隙，默认 false。</param>
@@ -106,7 +106,7 @@ public sealed class AdminMonitoringController(IAdminMonitoringStore store, IRese
     /// 逾期未生成时隙的计划：已启用且下一个时隙时间早于当前时间 15 分钟以上，逾期最久的在前（同一时间按计划标识），游标分页。
     /// kind、tenantId、siteId 都不传时，总条数等于时隙汇总里的逾期计划数。kind 取值非法返回 400 INVALID_QUERY。
     /// </summary>
-    /// <param name="kind">计划类型：daily（每日监控）、app（App 渠道）、custom（自定义计划）。</param>
+    /// <param name="kind">计划类型：daily（每日监控）、app（App 渠道）、web（网页端计划）、custom（自定义计划）。</param>
     /// <param name="tenantId">租户精确匹配；传了系统租户时不受 includeSystemTenants 影响。</param>
     /// <param name="siteId">品牌精确匹配。</param>
     /// <param name="includeSystemTenants">是否包含系统租户，默认 false。</param>
@@ -125,12 +125,14 @@ public sealed class AdminMonitoringController(IAdminMonitoringStore store, IRese
     }
 
     /// <summary>
-    /// 全局补采：一次查遍全部活动品牌（活动或冻结团队下、有任一启用的 API 或 App 监控目标，排除内部系统租户）的全部启用平台，
+    /// 全局补采：一次查遍全部活动品牌（活动或冻结团队下、有任一启用的 API、App 或网页端监控目标，排除内部系统租户）的全部启用平台，
     /// 当前周期没有采到结果的组合都重新下发，不受采集端状态影响。逐品牌顺序处理、同步返回：API 渠道补今天失败或未生成的组合
     /// （整轮积分够才建运行，按每日监控口径扣费）；App 渠道把本周期还开着的任务（排队未领取、失败等待重试、重试预算暂停、租约已过期）
     /// 原地重新下发为立即可领取（不新建任务、不新增积分预留），为已作废或没有任务的组合排入补采（余额须覆盖这批组合的预计积分，领取时逐条预留），
     /// 设备正在采的组合跳过并计入「正在采集中」，暂停的平台照常下发并在结果里提示。App 渠道按平台当前频率的周期判断（3天1次、1周1次的平台
-    /// 本周期已采到就不补，本周期还没开始的不补）。余额不足、团队冻结、监控暂停或未开启、渠道未开放、定时采集进行中等按原因码跳过，
+    /// 本周期已采到就不补，本周期还没开始的不补）。网页端渠道（对全部租户开放，「网页采集」开关关闭时不适用）同一口径，但只把从未发出的任务
+    /// 原地重新下发；可能已发出但没采到的（租约过期未提交、已发送或发送状态未知）先按未采集收尾并退回积分，再新建任务重问一次；新组合的余额须覆盖
+    /// 「组合数 × 10」，不足时只跳过该品牌的网页端部分（WebQueued / WebRequeued 单独计数）。余额不足、团队冻结、监控暂停或未开启、渠道未开放、定时采集进行中等按原因码跳过，
     /// 不影响其他品牌。不限次数：每次按当时状态重新检查；请求头 Idempotency-Key 必填，超时后用同一个键重试不会重复下发。
     /// 实际发起、排队或重新下发了补采时写一条后台审计记录（collection.global_backfill_today，摘要只含计数）。
     /// 未登录 401、非系统管理员 403，权限校验先于其他校验；缺少幂等键 400 IDEMPOTENCY_KEY_REQUIRED，长度不符 400 INVALID_IDEMPOTENCY_KEY，

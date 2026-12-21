@@ -65,10 +65,11 @@ public sealed partial class AppSiteTargetsTests
     [Fact]
     public void PromptScopesMayNameTwentyApiTargetsPlusOneAppTargetPerPlatform()
     {
-        Assert.Equal(27, PromptMonitoringScale.MaxScopeTargetKeys);
-        var keys = Enumerable.Range(0, 28).Select(i => CollectionIdentity.TargetKey("cloro", "chatgpt", "scraped", "US", $"x-{i:00}")).ToArray();
+        // 20 API targets + one App and one web target per platform (12-21-web-channel-monitoring).
+        Assert.Equal(34, PromptMonitoringScale.MaxScopeTargetKeys);
+        var keys = Enumerable.Range(0, 35).Select(i => CollectionIdentity.TargetKey("cloro", "chatgpt", "scraped", "US", $"x-{i:00}")).ToArray();
         var eligible = keys.ToHashSet(StringComparer.Ordinal);
-        Assert.Equal(27, PromptMonitoringScale.ValidateTargetKeys(keys[..27], eligible).Count);
+        Assert.Equal(34, PromptMonitoringScale.ValidateTargetKeys(keys[..34], eligible).Count);
         Assert.Equal(21, PromptMonitoringScale.ValidateTargetKeys(keys[..21], eligible).Count);
         foreach (var invalid in new[] { keys, [], [keys[0], keys[0]] })
         {

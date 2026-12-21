@@ -288,10 +288,13 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             ? await cloroStore.GetRunAsync(tenantId, runId, cancellationToken)
             : await store.GetRunAsync(tenantId, runId, cancellationToken);
         if (result is null) return NotFound();
-        // Only an App cycle run can have checks that were not collected (cancelled); they count as finished collection.
+        // Only an App or web-channel cycle run can have checks that were not collected (cancelled); they count as finished
+        // collection. A web-channel cycle run (web_collector) is read like a web node run by the second branch above.
         var cancelled = MonitoringProviders.IsApp(provider)
             ? (await appStore.CountNotCollectedAsync(tenantId, [runId], cancellationToken)).GetValueOrDefault(runId)
-            : 0;
+            : MonitoringProviders.IsWeb(provider)
+                ? (await runQueryStore.CountWebNotCollectedAsync(tenantId, [runId], cancellationToken)).GetValueOrDefault(runId)
+                : 0;
         return Ok(result with { Provider = provider, CancelledChecks = cancelled });
     }
 
@@ -318,9 +321,9 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     /// <param name="runId">运行标识。</param>
     /// <param name="cursor">上页返回的不透明游标。</param>
     /// <param name="limit">每页数量，范围 1 到 100。</param>
-    /// <param name="provider">可选的 Provider 过滤；API 回答 Provider 运行只接受其自身 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi 或 packy_yuanbao），App 周期运行只接受 app_collector。</param>
-    /// <param name="status">可选的检查状态；App 周期运行中未采集的检查为 cancelled，错误码是未采集原因码。</param>
-    /// <param name="engine">可选的引擎（Cloro 引擎、doubao、deepseek、qwen、zhipu_qingyan、kimi 或 tencent_yuanbao）；App 周期运行按平台代码筛选。</param>
+    /// <param name="provider">可选的 Provider 过滤；API 回答 Provider 运行只接受其自身 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi 或 packy_yuanbao），App 周期运行只接受 app_collector，网页端周期运行只接受 web_collector，网页节点测试运行只接受 domestic_collector。</param>
+    /// <param name="status">可选的检查状态；App 与网页端周期运行中未采集的检查为 cancelled，错误码是未采集原因码。</param>
+    /// <param name="engine">可选的引擎（Cloro 引擎、doubao、deepseek、qwen、zhipu_qingyan、kimi、tencent_yuanbao 或 ernie）；App 与网页端周期运行按平台代码筛选（ernie 只有网页端），网页节点测试运行不支持。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}/checks"), ProducesResponseType<CursorPage<VisibilityCheckView>>(200)]
     [AdminViewReadable(AdminViewArea.Monitoring)]
@@ -336,10 +339,11 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
                 return !string.IsNullOrWhiteSpace(provider) && !string.Equals(provider.Trim(), runProvider, StringComparison.OrdinalIgnoreCase)
                     ? Ok(new CursorPage<CloroVisibilityCheckView>([], null))
                     : Ok(await cloroStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
-            // An App cycle run is neither an API run nor a domestic web run: same check view as an API run, read by the
-            // App store (no collector node, binding or account details).
-            if (MonitoringProviders.IsApp(runProvider))
-                return !string.IsNullOrWhiteSpace(provider) && !MonitoringProviders.IsApp(provider)
+            // An App cycle run or a web-channel cycle run (web_collector, 12-21-web-channel-monitoring) is neither an API run nor a
+            // web node test run: same check view as an API run, read by the App store (no collector node, binding or account details).
+            // Its own provider is the only filter it accepts.
+            if (MonitoringProviders.IsApp(runProvider) || MonitoringProviders.IsWeb(runProvider))
+                return !string.IsNullOrWhiteSpace(provider) && !string.Equals(provider.Trim(), runProvider, StringComparison.OrdinalIgnoreCase)
                     ? Ok(new CursorPage<CloroVisibilityCheckView>([], null))
                     : Ok(await appStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
             // Resolve existence before applying a provider filter. Otherwise a
@@ -347,7 +351,8 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             // like an empty, successful page instead of a tenant-scoped 404.
             if (await store.GetRunAsync(tenantId, runId, cancellationToken) is null)
                 return NotFound();
-            if (provider is not null && !string.Equals(provider, "domestic_collector", StringComparison.OrdinalIgnoreCase))
+            // A web node test run (domestic_collector) keeps the domestic web check view.
+            if (provider is not null && !string.Equals(provider.Trim(), MonitoringProviders.DomesticWebProvider, StringComparison.OrdinalIgnoreCase))
                 return Ok(new CursorPage<VisibilityCheckView>([], null));
             if (engine is not null)
                 return Invalid("ENGINE_FILTER_NOT_SUPPORTED", "engine filter is only available for Cloro runs.");

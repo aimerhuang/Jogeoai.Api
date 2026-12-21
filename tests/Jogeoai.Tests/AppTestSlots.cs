@@ -15,8 +15,12 @@ internal static class AppTestSlots
     public static IReadOnlyList<PendingCollectionSlot> Regular(this IEnumerable<PendingCollectionSlot> slots)
         => slots.Where(slot => !IsAppInstant(slot)).ToArray();
 
-    /// <summary>An instant slot of an App plan: its key has 15 characters and its frozen selection holds App targets only.</summary>
+    /// <summary>
+    /// An instant slot of an App plan or of a web plan (12-21-web-channel-monitoring): its key has 15 characters and its frozen
+    /// selection holds App targets only, or web targets only.
+    /// </summary>
     public static bool IsAppInstant(PendingCollectionSlot slot)
         => AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey) && slot.Selection.Targets.Count > 0
-            && slot.Selection.Targets.All(target => MonitoringProviders.IsApp(target.Provider));
+            && (slot.Selection.Targets.All(target => MonitoringProviders.IsApp(target.Provider))
+                || slot.Selection.Targets.All(target => MonitoringProviders.IsWeb(target.Provider)));
 }

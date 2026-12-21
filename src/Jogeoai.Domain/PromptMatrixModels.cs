@@ -28,7 +28,7 @@ public sealed record PromptMatrixSummary(MetricRatio BrandMentionRate, MetricRat
 /// <param name="Configured">是否为品牌当前启用的监控目标；为 false 时只是范围内有历史回答。</param>
 public sealed record PromptMatrixPlatform(string Key, string Provider, string Engine, string CaptureMode, bool Configured)
 {
-    /// <summary>采集渠道，由 Provider 推导：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
+    /// <summary>采集渠道，由 Provider 推导：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 

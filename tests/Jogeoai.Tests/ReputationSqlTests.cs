@@ -282,7 +282,7 @@ public sealed partial class ReputationSqlTests
 
     // 与 AnalyticsController.AllSourcesFilter 相同的默认来源全集（Store 自身省略时只看 cloro / scraped）。
     private static AnalyticsFilterRequest AllSources() => new(
-        Providers: ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector"],
+        Providers: ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", "web_collector"],
         CaptureModes: ["api", "scraped"], EvidenceClasses: ["api_response", "observed_surface", "unknown"]);
 
     private sealed class StaticSettings : IReputationClassifierSettings

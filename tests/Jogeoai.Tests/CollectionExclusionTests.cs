@@ -28,7 +28,9 @@ public sealed class CollectionExclusionTests
         Assert.False(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.Api));
         Assert.True(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.App));
         Assert.True(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.CloroAndroid));
-        Assert.Equal([CollectionChannelSwitch.Api],
+        // 2026-12-21: the web channel (091) also reads as closed without its row, so a database before 091 never shows web rows.
+        Assert.False(CollectionChannelRules.EnabledWhenMissing(CollectionChannelSwitch.Web));
+        Assert.Equal([CollectionChannelSwitch.Api, CollectionChannelSwitch.Web],
             CollectionChannelRules.Switchable.Where(c => !CollectionChannelRules.EnabledWhenMissing(c)));
         Assert.Throws<ArgumentOutOfRangeException>(() => CollectionChannelRules.EnabledWhenMissing((CollectionChannelSwitch)999));
     }
@@ -45,6 +47,11 @@ public sealed class CollectionExclusionTests
         Assert.Null(CollectionChannelRules.SwitchChannel("unknown"));
         Assert.Null(CollectionChannelRules.SwitchChannel(null));
         Assert.Equal(CollectionChannelSwitch.App, CollectionChannelRules.SwitchChannel(" App_Collector "));
+        Assert.Equal(CollectionChannelSwitch.Web, CollectionChannelRules.SwitchChannel(" Web_Collector "));
+        Assert.Equal(CollectionChannelSwitch.Web, CollectionChannelRules.SwitchChannel(WebChannelDefinition.Provider, "android"));
+        Assert.Equal([WebChannelDefinition.Provider], CollectionChannelRules.ProvidersOf(CollectionChannelSwitch.Web));
+        Assert.Equal("网页采集", CollectionChannelRules.DisplayName(CollectionChannelSwitch.Web));
+        Assert.Contains("网页", CollectionChannelRules.Description(CollectionChannelSwitch.Web));
         Assert.Equal(["doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao"],
             CollectionChannelRules.ProvidersOf(CollectionChannelSwitch.Api));
         Assert.Equal([AppChannelDefinition.Provider], CollectionChannelRules.ProvidersOf(CollectionChannelSwitch.App));
@@ -54,20 +61,22 @@ public sealed class CollectionExclusionTests
     }
 
     [Fact]
-    public void OnlyApiAndAppParseAsSwitchableChannels()
+    public void RegisteredSwitchCodesParseAndUnknownOnesDoNot()
     {
         Assert.True(CollectionChannelRules.TryParseSwitchable(" API ", out var api));
         Assert.Equal(CollectionChannelSwitch.Api, api);
         Assert.True(CollectionChannelRules.TryParseSwitchable("app", out var app));
         Assert.Equal(CollectionChannelSwitch.App, app);
-        Assert.False(CollectionChannelRules.TryParseSwitchable("web", out _));
+        Assert.True(CollectionChannelRules.TryParseSwitchable(" WEB ", out var web));
+        Assert.Equal(CollectionChannelSwitch.Web, web);
+        Assert.False(CollectionChannelRules.TryParseSwitchable("domestic_collector", out _));
         Assert.False(CollectionChannelRules.TryParseSwitchable("", out _));
         Assert.False(CollectionChannelRules.TryParseSwitchable(null, out _));
-        Assert.Equal(["api", "app", "cloro_android"], CollectionChannelRules.Switchable.Select(CollectionChannelRules.Code));
+        Assert.Equal(["api", "app", "cloro_android", "web"], CollectionChannelRules.Switchable.Select(CollectionChannelRules.Code));
     }
 
     [Fact]
-    public void NothingDisabledIsTheSharedNoneInstanceAndWebIsIgnored()
+    public void NothingDisabledIsTheSharedNoneInstanceAndUnknownSwitchesAreIgnored()
     {
         Assert.Same(CollectionExclusion.None, CollectionExclusion.Create(null, null));
         Assert.Same(CollectionExclusion.None, CollectionExclusion.Create(ModelVisibilityRules.NoneDisabled, []));
@@ -94,6 +103,18 @@ public sealed class CollectionExclusionTests
         Assert.False(AppClosed.IsExcluded(DoubaoApi));
         Assert.False(AppClosed.IsExcluded(ChatGpt));
         Assert.Equal([AppChannelDefinition.Provider], AppClosed.DisabledProviders);
+        Assert.False(AppClosed.IsExcluded("doubao", WebChannelDefinition.Provider));
+        Assert.False(ApiClosed.IsExcluded("ernie", WebChannelDefinition.Provider));
+        // Web closed: the web channel (web_collector) only; App, API, Cloro and the admin web_node test runs (domestic_collector) stay.
+        var webClosed = CollectionExclusion.Create(null, [CollectionChannelSwitch.Web]);
+        Assert.True(webClosed.IsExcluded("doubao", WebChannelDefinition.Provider));
+        Assert.True(webClosed.IsChannelDisabled(" WEB_COLLECTOR "));
+        Assert.False(webClosed.IsExcluded(DoubaoApp));
+        Assert.False(webClosed.IsExcluded(DoubaoApi));
+        Assert.False(webClosed.IsExcluded(ChatGpt));
+        Assert.False(webClosed.IsExcluded("doubao", MonitoringProviders.DomesticWebProvider));
+        Assert.False(webClosed.CloroAndroidDisabled);
+        Assert.Equal([WebChannelDefinition.Provider], webClosed.DisabledProviders);
         // A disabled model is excluded on every channel; both switches together.
         var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["chatgpt"]), [CollectionChannelSwitch.Api, (CollectionChannelSwitch)999]);
         Assert.True(both.IsExcluded(ChatGpt));

@@ -16,7 +16,7 @@ using Microsoft.OpenApi;
 
 namespace Jogeoai.Tests;
 
-/// <summary>采集渠道开关管理接口（060）：系统管理员校验先于任何存储调用；未知渠道（含 web）404；存储错误按稳定错误码返回；Swagger 中文说明。</summary>
+/// <summary>采集渠道开关管理接口（060 / 062 / 091）：系统管理员校验先于任何存储调用；未知渠道 404，web 交给存储；存储错误按稳定错误码返回；Swagger 中文说明。</summary>
 public sealed class CollectionChannelApiTests
 {
     [Theory]
@@ -33,10 +33,10 @@ public sealed class CollectionChannelApiTests
     }
 
     [Theory]
-    [InlineData("web")]
+    [InlineData("domestic_collector")]
     [InlineData("cloro")]
     [InlineData("unknown")]
-    public async Task UnknownOrWebChannelIsNotFoundWithoutAStoreCall(string channel)
+    public async Task UnknownChannelIsNotFoundWithoutAStoreCall(string channel)
     {
         var f = new Fixture();
         AssertError((await f.Controller.Update(channel, new CollectionChannelUpdateRequest(false), default)).Result!, 404,
@@ -49,7 +49,7 @@ public sealed class CollectionChannelApiTests
     {
         var f = new Fixture();
         var list = Assert.IsType<OkObjectResult>((await f.Controller.List(default)).Result);
-        Assert.Equal([CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid],
+        Assert.Equal([CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid, CollectionChannelSwitch.Web],
             Assert.IsType<CollectionChannelListView>(list.Value).Items.Select(i => i.Channel));
         var expected = DateTimeOffset.Parse("2026-12-02T01:02:03.456789Z", System.Globalization.CultureInfo.InvariantCulture);
         var updated = Assert.IsType<OkObjectResult>((await f.Controller.Update("API", new CollectionChannelUpdateRequest(false, expected), default)).Result);
@@ -68,11 +68,20 @@ public sealed class CollectionChannelApiTests
         var mobileView = Assert.IsType<CollectionChannelView>(mobile.Value);
         Assert.Equal((CollectionChannelSwitch.CloroAndroid, false, "Cloro 手机 App（安卓）"),
             (mobileView.Channel, mobileView.Enabled, mobileView.DisplayName));
+        // The web channel (091) is switchable like the others; its JSON code is "web".
+        var web = Assert.IsType<OkObjectResult>((await f.Controller.Update(" Web ", new(true), default)).Result);
+        var webView = Assert.IsType<CollectionChannelView>(web.Value);
+        Assert.Equal((CollectionChannelSwitch.Web, true, "网页采集"), (webView.Channel, webView.Enabled, webView.DisplayName));
+        Assert.Contains("\"channel\":\"web\"", JsonSerializer.Serialize(webView, new JsonSerializerOptions(JsonSerializerDefaults.Web)
+        {
+            Converters = { new JsonStringEnumConverter() },
+        }));
     }
 
     [Theory]
     [InlineData(CollectionChannelRules.SchemaNotMigratedCode, 503)]
     [InlineData(CollectionChannelRules.VersionConflictCode, 409)]
+    [InlineData(CollectionChannelRules.WebSchemaNotMigratedCode, 503)]
     public async Task StoreErrorsKeepTheirStableCode(string code, int status)
     {
         var f = new Fixture();
@@ -134,7 +143,7 @@ public sealed class CollectionChannelApiTests
             }
             Assert.Equal(["api", "app", "web"],
                 schemas.GetProperty("CollectionChannel").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
-            Assert.Equal(["api", "app", "cloro_android"],
+            Assert.Equal(["api", "app", "cloro_android", "web"],
                 schemas.GetProperty("CollectionChannelSwitch").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
             Assert.True(HasChinese(schemas.GetProperty("CollectionChannel").GetProperty("description").GetString()));
         }

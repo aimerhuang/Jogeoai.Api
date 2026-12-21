@@ -91,7 +91,10 @@ internal static class AppDispatchSql
                   AND ({LastPossibleSendOf("cool")}) + INTERVAL {AppPoolRules.DeviceCooldownSeconds} SECOND > UTC_TIMESTAMP(6))
         """;
 
-    /// <summary>这台设备的某个绑定此刻持有未过期的租约（一台设备一次一单）。</summary>
+    /// <summary>
+    /// 这台设备的某个绑定此刻持有未过期的 App 租约（一台设备一次一单）。只看 consumer_app 任务，而网页绑定（090，channel='web'）只能领网页节点任务
+    /// （<see cref="AppCollectorPoolStore.TaskMatchesBinding"/>），所以这里天然只算 App 绑定，不需要再按绑定渠道过滤（090 之前也能执行）。
+    /// </summary>
     internal static string DeviceBusy(string node, string device) => $"""
         EXISTS (SELECT 1 FROM collector_app_bindings held_b
                 JOIN collector_tasks held_t ON held_t.channel = '{Channel}' AND held_t.platform_code = held_b.platform_code

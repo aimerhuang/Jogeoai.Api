@@ -134,9 +134,9 @@ public sealed class ArticleStudioService(
             frozenCompetitors = performance.Competitors.Items.Select(item => new ArticleStudioFrozenCompetitor(item.SubjectId, item.Name,
                 item.Mentions, configured.FirstOrDefault(competitor => competitor.CompetitorId == item.SubjectId)?.Domains ?? [])).ToArray();
         }
-        // 文章工作台不提供 App 口径：冻结的目标快照不含已启用的 App 目标（否则它们会挤占前几个名额）。
+        // 文章工作台不提供 App 与网页端口径：冻结的目标快照不含已启用的 App 与网页端目标（否则它们会挤占前几个名额）。
         var targets = (await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken)).Items
-            .Where(target => target.Enabled && target.TargetId is not null && !MonitoringProviders.IsApp(target.Provider))
+            .Where(target => target.Enabled && target.TargetId is not null && !MonitoringProviders.IsPlatformChannel(target.Provider))
             .Take(ArticleStudioLimits.MaxTargets).ToArray();
         var submission = new ArticleStudioSubmission(requestHash, prompt, JsonSerializer.Serialize(targets, JsonOptions), language,
             ArticleStudioRules.StrategyFor(performance.Goal), "medium", "professional", requirements, material.WithoutRag,

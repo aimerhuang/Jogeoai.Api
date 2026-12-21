@@ -292,7 +292,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         => Found(async () => await queries.LeaderboardAsync(Tenant(), siteId, Filter("cursor", "limit"),
             Snapshot(), One("cursor"), Limit(), cancellationToken));
 
-    /// <summary>稳定分页查询 Prompt 的提及率和自有引用率；默认覆盖 cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector 全部来源，每行对应一个 Prompt 版本与来源（provider|captureMode|evidenceClass）。</summary>
+    /// <summary>稳定分页查询 Prompt 的提及率和自有引用率；默认覆盖 cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector 全部来源，每行对应一个 Prompt 版本与来源（provider|captureMode|evidenceClass）。</summary>
     [HttpGet("analytics/prompts"), ProducesResponseType<AnalyticsPage<PromptPerformanceView>>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Prompts(Guid siteId, CancellationToken cancellationToken)

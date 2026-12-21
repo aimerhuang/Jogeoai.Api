@@ -41,10 +41,14 @@ public sealed record InstantCollectionView(InstantCollectionStatus Status, Guid?
 /// <param name="Billing">当前轮次的服务端费用估算与结算摘要（只含 API 渠道的每日监控，不含 App 检测）。</param>
 /// <param name="AppSchedule">App 渠道的采集计划（每天每日监控时刻检查按各自采集频率到期的 App 目标，默认 12:01，可在后台系统设置修改）；品牌没有 App 采集计划、
 /// 或团队未开放 App 渠道时为空。只启用了 App 目标的品牌 Schedule 为空而本字段有值，表示监控已开启。
-/// 暂停与恢复：品牌有 Schedule 时操作 Schedule，App 计划随之暂停或恢复；只有 AppSchedule 时操作 AppSchedule。</param>
+/// 暂停与恢复：品牌有 Schedule 时操作 Schedule，App 计划与网页端计划随之暂停或恢复；没有 Schedule 而有 AppSchedule 时操作 AppSchedule，网页端计划随之暂停或恢复；
+/// 两者都没有、只有 WebSchedule 时操作 WebSchedule。</param>
+/// <param name="WebSchedule">网页端的采集计划（国内大模型网页版，由网页节点采集；每天每日监控时刻检查按各自采集频率到期的网页端目标）；品牌没有网页端采集计划时为空。
+/// 网页端面向全部租户，不受 App 开放名单影响。只启用了网页端目标（例如只有文心网页端）的品牌 Schedule 与 AppSchedule 都为空而本字段有值，表示监控已开启。
+/// 启停状态跟随 Schedule（没有 Schedule 时跟随 AppSchedule）。</param>
 public sealed record PromptMonitoringView(IReadOnlyList<Guid> PromptIds,
     CollectionScheduleView? Schedule, VisibilityRunSummary? Run,
-    PromptMonitoringBillingView? Billing = null, CollectionScheduleView? AppSchedule = null);
+    PromptMonitoringBillingView? Billing = null, CollectionScheduleView? AppSchedule = null, CollectionScheduleView? WebSchedule = null);
 
 /// <summary>每日监控积分摘要。每个问题、目标模型和采样占用 10 积分。</summary>
 /// <param name="ActivePromptCount">本轮有效问题数。</param>
@@ -101,8 +105,9 @@ public sealed record MonitoringTargetsEstimateRequest(IReadOnlyList<SiteTargetWr
 /// <param name="AnswerMode">实际回答模式（省略时为 Provider 默认模式）。</param>
 /// <param name="Frequency">采集频率。</param>
 /// <param name="WeeklyRuns">每周采集轮数：1天1次 7、3天1次 7/3（约 2.33）、1周1次 1。</param>
-/// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。App 单元格只数通过进入 App 渠道检查的提问。</param>
-/// <param name="Channel">单元格所属渠道：api 或 app。只在草稿含已启用的 App 单元格时出现（此时每个单元格都带）；没有 App 单元格时不出现，
+/// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。App 单元格只数通过进入 App 渠道检查的提问；
+/// 网页端单元格只数通过同一静态检查的提问（App 的人工排除不作用于网页端）。</param>
+/// <param name="Channel">单元格所属渠道：api、app 或 web（网页端）。只在草稿含已启用的 App 或网页端单元格时出现（此时每个单元格都带）；两种都没有时不出现，
 /// 响应与引入 App 渠道之前完全相同。</param>
 /// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
 public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engine, AnswerMode AnswerMode,
@@ -117,22 +122,22 @@ public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engin
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
 /// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
 /// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价；草稿含开启深度思考的 App 单元格时，这些单元格的检测按每次 15 积分计
-/// （见 Channels 中 App 的 weeklyCredits）。</param>
+/// （见 Channels 中 App 的 weeklyCredits）。网页端单元格每次 10 积分。</param>
 /// <param name="NextSlotChecks">下一轮时隙（下一个每日监控时刻，品牌时区；默认 12:01，可在后台系统设置修改）按采集频率过滤后的实际检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
 /// <param name="Cells">已启用且可参与每日监控的单元格明细，按目标键排序。</param>
 /// <param name="Balance">团队当前可用积分。</param>
 /// <param name="Shortfall">下一轮的积分差额 max(0, NextSlotCredits − Balance)；只提示，不阻止保存。</param>
 /// <param name="Blockers">阻止保存或采集的原因码：MONITORING_TOO_LARGE（启用单元格超过 20 个、提问超过 200 个或一轮全部单元格到期时超过 1000 次检测）、
-/// MONITORING_TARGETS_REQUIRED（没有启用可监控的单元格，或提问平台范围与启用单元格没有交集；草稿启用了 App 目标且 App 渠道会采集到提问时不报告）、
+/// MONITORING_TARGETS_REQUIRED（没有启用可监控的单元格，或提问平台范围与启用单元格没有交集；草稿启用了 App 或网页端目标且这些渠道会采集到提问时不报告）、
 /// ANSWER_MODE_UNSUPPORTED（Provider 当前全局配置无法按该回答模式采集，例如豆包非 messages 模式下的快速回答）。</param>
 /// <param name="UnitPrice">每次检测的基础积分单价（10）；App 开启深度思考的检测每次另加 5，不体现在这个字段。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="NextSlotAt">下一轮时隙的 UTC 时间。</param>
 /// <param name="NextSlotKind">下一轮时隙种类：每天只有一轮，固定为 main（每日监控时刻）。</param>
-/// <param name="Channels">渠道分项（API 与 App）。只在草稿含已启用的 App 单元格时出现，此时顶层 WeeklyChecks / WeeklyCredits 是 API 与 App
-/// 可执行部分之和，Cells 在 API 单元格之后按目录顺序列出 App 单元格；NextSlot*、Shortfall、Blockers 仍只指 API 的每日监控。
-/// 没有 App 单元格时不出现，响应与引入 App 渠道之前完全相同。</param>
+/// <param name="Channels">渠道分项（API、App 与网页端）。只在草稿含已启用的 App 或网页端单元格时出现，此时顶层 WeeklyChecks / WeeklyCredits 是 API、App
+/// 与网页端三部分之和，Cells 在 API 单元格之后按目录顺序依次列出 App 单元格与网页端单元格；NextSlot*、Shortfall、Blockers 仍只指 API 的每日监控
+/// （App 与网页端的积分在各自时隙展开时单独判断）。两种单元格都没有时不出现，响应与引入 App 渠道之前完全相同。</param>
 public sealed record MonitoringTargetsEstimateView(int PromptCount, decimal WeeklyChecks, decimal WeeklyCredits,
     long NextSlotChecks, decimal NextSlotCredits, IReadOnlyList<MonitoringTargetCellEstimate> Cells,
     decimal Balance, decimal Shortfall, IReadOnlyList<string> Blockers,
@@ -177,14 +182,24 @@ public static class PromptMonitoringIdentity
     /// </summary>
     public const string AppEveningScheduleName = "jogeoai:auto-prompt-monitoring:app-evening:v1";
 
+    /// <summary>
+    /// 保留给网页端计划（只包含网页端目标 web_collector，每天每日监控时刻一个时隙，目标按各自频率到期）的计划名称。
+    /// 与 App 计划平行、互不影响：时隙、覆盖、积分判断（单独判断并让位于同轮主计划与 App）、补采都按网页端渠道处理。
+    /// </summary>
+    public const string WebScheduleName = "jogeoai:auto-prompt-monitoring:web:v1";
+
     /// <summary>已停用的系统计划名称（凌晨计划、App 晚间计划）。</summary>
     public static IReadOnlyList<string> RetiredScheduleNames { get; } = [NightScheduleName, AppEveningScheduleName];
 
     /// <summary>
-    /// 全部系统保留的计划名称（主计划、凌晨计划、App 计划、App 晚间计划，含已停用的两个）。按名称识别自定义计划、拒绝租户占用保留名称的 SQL
+    /// 全部系统保留的计划名称（主计划、凌晨计划、App 计划、App 晚间计划、网页端计划，含已停用的两个）。按名称识别自定义计划、拒绝租户占用保留名称的 SQL
     /// 都从这里取参数，不再各自写死。
     /// </summary>
-    public static IReadOnlyList<string> ReservedScheduleNames { get; } = [ScheduleName, NightScheduleName, AppScheduleName, AppEveningScheduleName];
+    public static IReadOnlyList<string> ReservedScheduleNames { get; } = [ScheduleName, NightScheduleName, AppScheduleName, AppEveningScheduleName, WebScheduleName];
+
+    /// <summary>是否为网页端计划。网页端计划有自己的时隙处理路径，主计划与 App 计划的分支都不会把它当作自己的时隙。</summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static bool IsWebSchedule(string? scheduleName) => scheduleName == WebScheduleName;
 
     /// <summary>是否为已停用的系统计划（凌晨计划或 App 晚间计划）：不能再启用或修改，到期时由 Worker 停用并跳过。</summary>
     /// <param name="scheduleName">计划名称。</param>
@@ -308,7 +323,7 @@ public static class PromptMonitoringIdentity
 }
 
 /// <summary>
-/// 首次自动监控的默认目标（系统基线）：租户目录中全部可用的 App 国内平台与 Cloro 模型，地区来自服务目录而非品牌所在地区。
+/// 首次自动监控的默认目标（系统基线）：租户目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型，地区来自服务目录而非品牌所在地区。
 /// 与团队默认配置在 baseline 来源下的单元格（<see cref="TeamMonitoringRules.BaselineCells"/>）是同一规则。
 /// </summary>
 public static class PromptMonitoringDefaults
@@ -316,10 +331,12 @@ public static class PromptMonitoringDefaults
     /// <summary>
     /// 按租户目录生成默认目标：<see cref="TeamMonitoringRules.BaselineCells"/> 选出的每个单元格写成站点目标。
     /// Cloro 行使用目录明确支持的采集地区（避免向 ChatGPT 等发送不支持的 CN）并保留提问语言，Provider 默认模式、1次/天，安卓行带设备；
-    /// App 行固定为 CN / zh-CN / app、快速回答、1次/天。永不包含国内 API Provider 与国内网页采集行。
+    /// App 行固定为 CN / zh-CN / app、快速回答、1次/天；网页端行固定为 CN / zh-CN / consumer_web、快速回答、1次/天。
+    /// 永不包含国内 API Provider 与旧桌面网页采集（domestic_collector）行。
     /// 没有任何可用行时抛出 503 MONITORING_PROVIDER_UNAVAILABLE。
     /// </summary>
-    /// <param name="catalog">租户的 Provider 目标目录（已按套餐、全系统模型开关与渠道开关剔除；只有已开放 App 渠道的租户含 App 行）。</param>
+    /// <param name="catalog">租户的 Provider 目标目录（已按套餐、全系统模型开关与渠道开关剔除；只有已开放 App 渠道的租户含 App 行；
+    /// 「网页采集」渠道开启时全部租户都含网页端行）。</param>
     /// <param name="locale">品牌的提问语言（Cloro 行使用）。</param>
     public static IReadOnlyList<SiteTargetWrite> Targets(IReadOnlyList<CollectionTargetView> catalog, string locale)
     {
@@ -335,6 +352,10 @@ public static class PromptMonitoringDefaults
         if (MonitoringProviders.IsApp(cell.Provider))
             return new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode, AppChannelDefinition.Country,
                 AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency);
+        // The web surface is fixed as well (fast only).
+        if (MonitoringProviders.IsWeb(cell.Provider))
+            return new SiteTargetWrite(WebChannelDefinition.Provider, cell.Engine, WebChannelDefinition.CaptureMode, WebChannelDefinition.Country,
+                WebChannelDefinition.Locale, true, null, cell.Frequency);
         // Every cell comes from a catalog row of the same provider, engine and device.
         var row = catalog.First(t => t.Provider == cell.Provider && t.Engine == cell.Engine
             && CloroDeviceRules.IsAndroid(t.Device) == CloroDeviceRules.IsAndroid(cell.Device));

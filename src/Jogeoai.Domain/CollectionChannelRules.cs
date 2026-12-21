@@ -1,14 +1,14 @@
 namespace Jogeoai.Domain;
 
 /// <summary>
-/// 国内官方接口、国内原生 App 和 Cloro 安卓移动网页的全局开关。与模型可见性叠加，控制新采集、配置可见性及指标统计。
+/// 国内官方接口、国内原生 App、Cloro 安卓移动网页和国内大模型网页端（迁移 091）的全局开关。与模型可见性叠加，控制新采集、配置可见性及指标统计。
 /// </summary>
 public static class CollectionChannelRules
 {
     /// <summary>写入试图新启用已关闭渠道的目标（站点目标、提问平台范围、团队默认单元格、手动运行只选了该渠道）：400。</summary>
     public const string DisabledCode = "CHANNEL_DISABLED";
 
-    /// <summary>管理接口里的渠道不存在或不可开关（包括 web）：404。</summary>
+    /// <summary>管理接口里的渠道不存在或不可开关：404。</summary>
     public const string ChannelNotFoundCode = "CHANNEL_NOT_FOUND";
 
     /// <summary>管理接口带的 expectedUpdatedAt 与当前最后修改时间不一致：409。</summary>
@@ -17,14 +17,19 @@ public static class CollectionChannelRules
     /// <summary>迁移 060 未执行时管理接口返回的错误码（503）；其余读取视同所有渠道都开启。</summary>
     public const string SchemaNotMigratedCode = "COLLECTION_CHANNEL_SCHEMA_NOT_MIGRATED";
 
+    /// <summary>迁移 091 未执行（开关表的渠道约束还不允许 web）时写入「网页采集」开关返回的错误码（503）；列表不返回该开关，读取按关闭。</summary>
+    public const string WebSchemaNotMigratedCode = "WEB_CHANNEL_SCHEMA_NOT_MIGRATED";
+
     /// <summary>时隙说明码（非错误）：已关闭渠道的目标被剔除，其余目标照常采集，时隙状态为 completed。</summary>
     public const string TargetsSkippedCode = "CHANNEL_TARGETS_SKIPPED";
 
     /// <summary>可开关的渠道，按后台展示顺序。</summary>
-    public static IReadOnlyList<CollectionChannelSwitch> Switchable { get; } = [CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid];
+    public static IReadOnlyList<CollectionChannelSwitch> Switchable { get; } =
+        [CollectionChannelSwitch.Api, CollectionChannelSwitch.App, CollectionChannelSwitch.CloroAndroid, CollectionChannelSwitch.Web];
 
     /// <summary>
     /// 开关表（迁移 060）已存在但缺少该渠道的行时的有效状态：「国内 API 提问」按关闭（2026-12-15 决定，新环境默认不可用），
+    /// 「网页采集」按关闭（2026-12-21 决定，091 写入关闭行；未执行 091 时也没有该行，所以网页端不显示、不排程），
     /// 「App 采集」与「Cloro 手机 App（安卓）」按开启。表不存在（未执行 060 或已回滚）时不适用本规则，所有渠道视同开启。
     /// </summary>
     /// <param name="channel">渠道。</param>
@@ -33,6 +38,7 @@ public static class CollectionChannelRules
         CollectionChannelSwitch.Api => false,
         CollectionChannelSwitch.App => true,
         CollectionChannelSwitch.CloroAndroid => true,
+        CollectionChannelSwitch.Web => false,
         _ => throw new ArgumentOutOfRangeException(nameof(channel)),
     };
 
@@ -40,17 +46,18 @@ public static class CollectionChannelRules
     /// <param name="channel">渠道。</param>
     public static bool IsSwitchable(CollectionChannelSwitch channel) => Switchable.Contains(channel);
 
-    /// <summary>渠道的存储代码（collection_channel_switches.channel）：api、app、cloro_android。</summary>
+    /// <summary>渠道的存储代码（collection_channel_switches.channel）：api、app、cloro_android、web。</summary>
     /// <param name="channel">渠道。</param>
     public static string Code(CollectionChannelSwitch channel) => channel switch
     {
         CollectionChannelSwitch.Api => "api",
         CollectionChannelSwitch.App => "app",
         CollectionChannelSwitch.CloroAndroid => "cloro_android",
+        CollectionChannelSwitch.Web => "web",
         _ => throw new ArgumentOutOfRangeException(nameof(channel)),
     };
 
-    /// <summary>按代码解析可开关的渠道（忽略首尾空白与大小写）；web 或未知代码返回 false。</summary>
+    /// <summary>按代码解析可开关的渠道（忽略首尾空白与大小写）：api、app、cloro_android、web；未知代码返回 false。</summary>
     /// <param name="code">渠道代码。</param>
     /// <param name="channel">解析出的渠道。</param>
     public static bool TryParseSwitchable(string? code, out CollectionChannelSwitch channel)
@@ -60,6 +67,7 @@ public static class CollectionChannelRules
             case "api": channel = CollectionChannelSwitch.Api; return true;
             case "app": channel = CollectionChannelSwitch.App; return true;
             case "cloro_android": channel = CollectionChannelSwitch.CloroAndroid; return true;
+            case "web": channel = CollectionChannelSwitch.Web; return true;
             default: channel = default; return false;
         }
     }
@@ -71,6 +79,7 @@ public static class CollectionChannelRules
         CollectionChannelSwitch.Api => "国内 API 提问",
         CollectionChannelSwitch.App => "App 采集",
         CollectionChannelSwitch.CloroAndroid => "Cloro 手机 App（安卓）",
+        CollectionChannelSwitch.Web => WebChannelDefinition.DisplayName,
         _ => throw new ArgumentOutOfRangeException(nameof(channel)),
     };
 
@@ -81,12 +90,13 @@ public static class CollectionChannelRules
         CollectionChannelSwitch.Api => "豆包、DeepSeek、千问、智谱清言、Kimi、元宝的官方接口提问；不含经 Cloro 接入的国际模型。",
         CollectionChannelSwitch.App => "在手机 App 中提问采集。",
         CollectionChannelSwitch.CloroAndroid => "经 Cloro 在安卓手机上访问 Google AI Overview、Google AI Mode 的移动版页面采集。",
+        CollectionChannelSwitch.Web => "国内大模型网页端采集（网页节点）：豆包、DeepSeek、千问、智谱清言、Kimi、元宝、文心的网页版提问；打开后对全部租户生效。",
         _ => throw new ArgumentOutOfRangeException(nameof(channel)),
     };
 
     /// <summary>
-    /// Provider 受哪个渠道开关控制：app_collector 为 App；已注册的国内官方接口 Provider（不含 Cloro）为 API；
-    /// Cloro 移动网页单独受 CloroAndroid 控制；桌面网页、国内网页与未注册的 Provider 返回空。
+    /// Provider 受哪个渠道开关控制：app_collector 为 App；web_collector（国内大模型网页端）为 Web；已注册的国内官方接口 Provider（不含 Cloro）为 API；
+    /// Cloro 移动网页单独受 CloroAndroid 控制；Cloro 桌面网页、旧桌面网页采集（domestic_collector，含管理员发起的网页节点测试运行）与未注册的 Provider 返回空。
     /// </summary>
     /// <param name="provider">Provider 标识（忽略首尾空白与大小写）。</param>
     /// <param name="device">Cloro 设备；桌面为默认。</param>
@@ -95,6 +105,7 @@ public static class CollectionChannelRules
         if (CloroDeviceRules.IsAndroid(device) && string.Equals(provider?.Trim(), "cloro", StringComparison.OrdinalIgnoreCase))
             return CollectionChannelSwitch.CloroAndroid;
         if (MonitoringProviders.IsApp(provider)) return CollectionChannelSwitch.App;
+        if (MonitoringProviders.IsWeb(provider)) return CollectionChannelSwitch.Web;
         return AnswerProviderDefinition.TryGet(provider) is { } definition && definition != AnswerProviderDefinition.Cloro
             ? CollectionChannelSwitch.Api
             : null;
@@ -106,6 +117,7 @@ public static class CollectionChannelRules
     {
         CollectionChannelSwitch.Api => AnswerProviderDefinition.All.Where(d => d != AnswerProviderDefinition.Cloro).Select(d => d.Provider).ToArray(),
         CollectionChannelSwitch.App => [AppChannelDefinition.Provider],
+        CollectionChannelSwitch.Web => [WebChannelDefinition.Provider],
         _ => [],
     };
 

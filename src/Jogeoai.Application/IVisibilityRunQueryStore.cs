@@ -13,4 +13,11 @@ public interface IVisibilityRunQueryStore
     Task<CursorPage<VisibilityRunSummary>> ListSiteRunsAsync(Guid tenantId, Guid siteId, string? status,
         string? provider, DateTimeOffset? from, DateTimeOffset? to, string? cursor, int limit,
         string? requiredWebExecutor = null, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 按 Run 统计网页端周期 Run（检测 Provider 为 web_collector）中未采集（cancelled）的检测数；只读。没有未采集检测的 Run 不在结果里。
+    /// App 周期 Run 的未采集数由 <see cref="IAppCollectionStore.CountNotCollectedAsync"/> 读取。
+    /// </summary>
+    Task<IReadOnlyDictionary<Guid, int>> CountWebNotCollectedAsync(Guid tenantId, IReadOnlyList<Guid> runIds,
+        CancellationToken cancellationToken = default);
 }

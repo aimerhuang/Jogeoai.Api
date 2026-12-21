@@ -110,10 +110,13 @@ public static class AdminMonitoringRules
         AdminMonitoringSlotOutcomes.NotCollected,
     ];
 
-    /// <summary>轮次列表 provider 参数接受的取值：全部已注册的 API Provider、app_collector、domestic_collector。</summary>
+    /// <summary>
+    /// 轮次列表 provider 参数接受的取值：全部已注册的 API Provider、app_collector、web_collector（网页端采集）、
+    /// domestic_collector（桌面网页采集，含管理员发起的网页节点测试运行）。
+    /// </summary>
     public static IReadOnlyList<string> RunProviders { get; } =
         [.. AnswerProviderDefinition.All.Select(definition => definition.Provider), AppChannelDefinition.Provider,
-            MonitoringProviders.DomesticWebProvider];
+            WebChannelDefinition.Provider, MonitoringProviders.DomesticWebProvider];
 
     // ---- 窗口 ----
 
@@ -203,16 +206,17 @@ public static class AdminMonitoringRules
 
     // ---- 计划类型 ----
 
-    /// <summary>计划类型：主计划、（已停用的）凌晨计划为 daily，App 计划、（已停用的）App 晚间计划为 app，其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划类型：主计划、（已停用的）凌晨计划为 daily，App 计划、（已停用的）App 晚间计划为 app，网页端计划为 web，其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleKind(string? scheduleName) => scheduleName switch
     {
         PromptMonitoringIdentity.ScheduleName or PromptMonitoringIdentity.NightScheduleName => AdminMonitoringScheduleKinds.Daily,
         PromptMonitoringIdentity.AppScheduleName or PromptMonitoringIdentity.AppEveningScheduleName => AdminMonitoringScheduleKinds.App,
+        PromptMonitoringIdentity.WebScheduleName => AdminMonitoringScheduleKinds.Web,
         _ => AdminMonitoringScheduleKinds.Custom,
     };
 
-    /// <summary>计划变体：main、night（已停用，历史时隙）、app、app_evening（已停用，历史时隙），其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划变体：main、night（已停用，历史时隙）、app、app_evening（已停用，历史时隙）、web，其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleVariant(string? scheduleName) => scheduleName switch
     {
@@ -220,6 +224,7 @@ public static class AdminMonitoringRules
         PromptMonitoringIdentity.NightScheduleName => AdminMonitoringScheduleVariants.Night,
         PromptMonitoringIdentity.AppScheduleName => AdminMonitoringScheduleVariants.App,
         PromptMonitoringIdentity.AppEveningScheduleName => AdminMonitoringScheduleVariants.AppEvening,
+        PromptMonitoringIdentity.WebScheduleName => AdminMonitoringScheduleVariants.Web,
         _ => AdminMonitoringScheduleVariants.Custom,
     };
 
@@ -444,11 +449,11 @@ public static class AdminMonitoringRules
         return new(day, from, to);
     }
 
-    /// <summary>计划类型参数：缺省不筛选；只能是 daily、app、custom，否则抛出 400 INVALID_QUERY。</summary>
+    /// <summary>计划类型参数：缺省不筛选；只能是 daily、app、web、custom，否则抛出 400 INVALID_QUERY。</summary>
     /// <param name="kind">计划类型参数。</param>
     public static string? NormalizeKind(string? kind)
         => string.IsNullOrWhiteSpace(kind) ? null
-            : Choose(kind, AdminMonitoringScheduleKinds.All, AdminMonitoringScheduleKinds.Daily, "kind 只能是 daily、app 或 custom。");
+            : Choose(kind, AdminMonitoringScheduleKinds.All, AdminMonitoringScheduleKinds.Daily, "kind 只能是 daily、app、web 或 custom。");
 
     /// <summary>执行结果参数（可多个）：去重，空白项忽略；出现 9 种以外的值抛出 400 INVALID_QUERY。</summary>
     /// <param name="outcomes">执行结果参数。</param>

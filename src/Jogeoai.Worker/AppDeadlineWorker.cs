@@ -7,6 +7,8 @@ namespace Jogeoai.Worker;
 /// 与创建 App 周期任务的 <see cref="CollectionScheduleWorker"/> 注册在同一处，所以完整模式和 MonitoringOnly 模式都会运行；
 /// 不能放在只在完整模式注册的网页租约回收循环里，否则 MonitoringOnly 模式下 App 任务能被创建却永远不会被判为未采集。
 /// 处理按任务加锁并跳过已被锁住的任务（SKIP LOCKED），每个过期任务只处理一次；049 未执行时什么都不做。
+/// 同一遍还处理网页节点任务（consumer_web + web_node，12-21-web-channel-monitoring）：过了截止、未在有效租约中的按未采集收尾并释放积分，
+/// 从不重新派发；090 未执行时跳过这一步。
 /// </summary>
 public sealed class AppDeadlineWorker(ILogger<AppDeadlineWorker> logger, IAppCollectionStore appCollectionStore) : BackgroundService
 {
@@ -20,7 +22,7 @@ public sealed class AppDeadlineWorker(ILogger<AppDeadlineWorker> logger, IAppCol
             try
             {
                 var expired = await appCollectionStore.ExpireOverdueTasksAsync(stoppingToken);
-                if (expired > 0) logger.LogInformation("Marked {Count} overdue App checks as not collected.", expired);
+                if (expired > 0) logger.LogInformation("Marked {Count} overdue App and web node checks as not collected.", expired);
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {

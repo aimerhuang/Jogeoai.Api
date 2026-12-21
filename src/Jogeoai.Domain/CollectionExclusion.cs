@@ -1,7 +1,7 @@
 namespace Jogeoai.Domain;
 
 /// <summary>
-/// 全系统模型可见性和采集开关的联合判定。国内官方接口和 App 开关按 Provider 匹配，Cloro 安卓开关按 Provider 与设备匹配。
+/// 全系统模型可见性和采集开关的联合判定。国内官方接口、App 与网页采集开关按 Provider 匹配，Cloro 安卓开关按 Provider 与设备匹配。
 /// 实例不可变；什么都没停用时为 <see cref="None"/>。
 /// </summary>
 public sealed class CollectionExclusion
@@ -46,7 +46,7 @@ public sealed class CollectionExclusion
     /// <param name="disabledEngines">已停用的引擎代码集合。</param>
     public static CollectionExclusion FromEngines(IReadOnlySet<string>? disabledEngines) => Create(disabledEngines, null);
 
-    /// <summary>只保留模型维度的判定（国内网页采集等不受渠道开关控制的入口使用）；保留套餐限制。</summary>
+    /// <summary>只保留模型维度的判定（不受渠道开关控制的入口使用）；保留套餐限制。</summary>
     public CollectionExclusion ModelsOnly => DisabledChannels.Count == 0 ? this
         : DisabledEngines.Count == 0 ? None : new(DisabledEngines, NoChannels, PlanExcludedEngines);
 
@@ -93,7 +93,7 @@ public sealed class CollectionExclusion
     /// <param name="engine">引擎代码（忽略首尾空白与大小写）。</param>
     public bool IsModelDisabled(string? engine) => ModelVisibilityRules.IsDisabled(DisabledEngines, engine);
 
-    /// <summary>Provider 所属的可开关渠道是否已关闭；Cloro、国内网页采集与未注册的 Provider 永远为 false。</summary>
+    /// <summary>Provider 所属的可开关渠道是否已关闭；Cloro、旧桌面网页采集（domestic_collector）与未注册的 Provider 永远为 false，网页端（web_collector）受「网页采集」开关控制。</summary>
     /// <param name="provider">Provider 标识（忽略首尾空白与大小写）。</param>
     public bool IsChannelDisabled(string? provider)
         => DisabledChannels.Count > 0 && CollectionChannelRules.SwitchChannel(provider) is { } channel && DisabledChannels.Contains(channel);

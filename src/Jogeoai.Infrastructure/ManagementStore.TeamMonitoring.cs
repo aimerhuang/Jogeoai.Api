@@ -32,18 +32,23 @@ public sealed partial class ManagementStore
     /// App 单元格（app_collector，三种频率任一）不计入 20 个与 30 个的上限，另有上限：App 平台数。App 单元格的回答模式是它的属性
     /// （fast 或 deep，deep 表示开启深度思考），每个平台仍然只能有一个 App 单元格：同一平台的 fast 与 deep 同时提交是 DUPLICATE_TARGET。
     /// 平台是否开放深度思考需要目录，见 <see cref="EnsureAppDeepAllowed"/>。
+    /// 网页端单元格（web_collector，三种频率任一、只有快速回答，deep 返回 400 ANSWER_MODE_UNSUPPORTED）同样不计入 20 个与 30 个的上限，
+    /// 另有上限：网页平台数，每个平台只能有一个网页端单元格。
     /// </summary>
     internal static NormalizedTeamCell[] ValidateTeamCells(IReadOnlyList<TeamMonitoringCellWrite>? cells, bool enforceMonitoringLimit = true)
     {
         if (cells is null || cells.Count == 0)
             throw Error("MONITORING_TARGETS_REQUIRED", "团队默认监控配置至少需要 1 个单元格。", 400);
-        // App cells do not take any of the 20 daily-monitoring cells; they are capped by the number of App platforms instead.
+        // App and web cells do not take any of the 20 daily-monitoring cells; they are capped by the number of platforms instead.
         var appCount = cells.Count(c => MonitoringProviders.IsApp(c?.Provider));
-        if (enforceMonitoringLimit && cells.Count - appCount > MonitoringMatrix.MaxTargets)
+        var webCount = cells.Count(c => MonitoringProviders.IsWeb(c?.Provider));
+        if (enforceMonitoringLimit && cells.Count - appCount - webCount > MonitoringMatrix.MaxTargets)
             throw Error("MONITORING_TOO_LARGE", $"团队默认监控配置最多 {MonitoringMatrix.MaxTargets} 个单元格（同一模型的两种回答模式计为 2 个）。", 400);
-        if (cells.Count - appCount > 30) throw Error("INVALID_TARGETS", "单元格最多 30 个。", 400);
+        if (cells.Count - appCount - webCount > 30) throw Error("INVALID_TARGETS", "单元格最多 30 个。", 400);
         if (appCount > AppChannelDefinition.Platforms.Count)
             throw Error("INVALID_TARGETS", $"App 单元格最多 {AppChannelDefinition.Platforms.Count} 个（每个平台一个）。", 400);
+        if (webCount > WebChannelDefinition.Engines.Count)
+            throw Error("INVALID_TARGETS", $"网页端单元格最多 {WebChannelDefinition.Engines.Count} 个（每个平台一个）。", 400);
         var result = new List<NormalizedTeamCell>(cells.Count);
         foreach (var cell in cells)
         {
@@ -58,6 +63,14 @@ public sealed partial class ManagementStore
                     app.Write.AnswerMode ?? AppChannelDefinition.DefaultAnswerMode, app.Write.Frequency));
                 continue;
             }
+            if (MonitoringProviders.IsWeb(cell.Provider))
+            {
+                // A web cell is the web target on its fixed surface (CN / zh-CN / consumer_web): any of the three frequencies, fast only.
+                var web = NormalizeTarget(new SiteTargetWrite(WebChannelDefinition.Provider, cell.Engine, WebChannelDefinition.CaptureMode,
+                    WebChannelDefinition.Country, WebChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency, cell.Device));
+                result.Add(new(web.Write.Provider, web.Write.Engine, null, AnswerMode.Fast, web.Write.Frequency));
+                continue;
+            }
             var definition = AnswerProviderDefinition.TryGet(cell.Provider)
                 ?? throw Error("TARGET_NOT_ALLOWED", "团队默认监控配置只能包含可参与每日监控的模型。", 400);
             // The same normalization as a site target on the provider's default surface: engine, mode and frequency rules.
@@ -66,9 +79,9 @@ public sealed partial class ManagementStore
             result.Add(new(normalized.Write.Provider, normalized.Write.Engine, normalized.StoredMode,
                 AnswerModeSchema.ParseStored(normalized.StoredMode) ?? definition.DefaultAnswerMode, normalized.Write.Frequency, normalized.Write.Device));
         }
-        // One App cell per platform: its mode is an attribute of the cell, so fast and deep of one platform are the same cell.
-        if (result.Select(c => (c.Provider, c.Engine, MonitoringProviders.IsApp(c.Provider) ? null : c.StoredMode, c.Device)).Distinct().Count() != result.Count)
-            throw Error("DUPLICATE_TARGET", "同一模型、设备和回答模式不可重复（App 每个平台只能有一个单元格）。", 400);
+        // One App / web cell per platform: an App cell's mode is an attribute of the cell, so fast and deep of one platform are the same cell.
+        if (result.Select(c => (c.Provider, c.Engine, MonitoringProviders.IsPlatformChannel(c.Provider) ? null : c.StoredMode, c.Device)).Distinct().Count() != result.Count)
+            throw Error("DUPLICATE_TARGET", "同一模型、设备和回答模式不可重复（App 与网页端每个平台只能有一个单元格）。", 400);
         return result.ToArray();
     }
 
@@ -81,10 +94,12 @@ public sealed partial class ManagementStore
     /// App 单元格带着自己的回答模式下发。深度的单元格遇到目录里未开放深度思考的平台（单元格保存之后平台开关被关闭）时，
     /// 只有已经启用且为深度的品牌（<paramref name="deepAppEngines"/>）保持深度，其他品牌按快速回答下发：
     /// 与品牌保存同一条规则——未开放的平台从不新开启深度，已经是深度的保留。
+    /// 网页端单元格固定为 CN / zh-CN / consumer_web、快速回答；目录里该平台的网页入口不可用时跳过，除非品牌已经启用了它
+    /// （<paramref name="enabledWebEngines"/>）。网页端面向全部租户，不经过 App 开放过滤。
     /// </summary>
     internal static SiteTargetWrite[] MaterializeCells(IReadOnlyList<NormalizedTeamCell> cells, IReadOnlyList<ExistingTargetRow> existing,
         string brandLocale, IReadOnlyList<CollectionTargetView>? catalog, IReadOnlySet<string>? enabledAppEngines = null,
-        IReadOnlySet<string>? deepAppEngines = null)
+        IReadOnlySet<string>? deepAppEngines = null, IReadOnlySet<string>? enabledWebEngines = null)
     {
         var result = new SiteTargetWrite[cells.Count];
         var skipped = false;
@@ -111,6 +126,19 @@ public sealed partial class ManagementStore
                     AppChannelDefinition.Country, AppChannelDefinition.Locale, true, mode, cell.Frequency, cell.Device);
                 continue;
             }
+            if (MonitoringProviders.IsWeb(cell.Provider))
+            {
+                // Same rule as App: an unavailable platform is never newly handed out; a brand that already has it keeps it.
+                var webRow = catalog?.FirstOrDefault(c => MonitoringProviders.IsWeb(c.Provider) && c.Engine == cell.Engine);
+                if (webRow is { Availability: not "available" } && enabledWebEngines?.Contains(cell.Engine) != true)
+                {
+                    skipped = true;
+                    continue;
+                }
+                result[i] = new SiteTargetWrite(WebChannelDefinition.Provider, cell.Engine, WebChannelDefinition.CaptureMode,
+                    WebChannelDefinition.Country, WebChannelDefinition.Locale, true, null, cell.Frequency);
+                continue;
+            }
             var definition = AnswerProviderDefinition.TryGet(cell.Provider)!;
             var current = existing.Where(r => r.Provider == cell.Provider && r.Engine == cell.Engine)
                 .OrderByDescending(r => r.Device == cell.Device).ThenByDescending(r => r.Enabled)
@@ -133,14 +161,15 @@ public sealed partial class ManagementStore
     /// 团队默认配置的 20 个单元格上限（含保留的隐藏单元格）：团队保存时已存的、属于全系统停用模型的单元格原样保留
     /// （<paramref name="keptHidden"/>），它们与请求中可见的单元格（<paramref name="visible"/>）合计超过 20 个时返回 400 MONITORING_TOO_LARGE，
     /// 文案说明保留了几个隐藏单元格；没有保留的隐藏单元格时为空（请求本身超限由 <see cref="ValidateTeamCells"/> 报告）。
-    /// App 单元格两边都不计入。团队保存与团队影响预估用同一规则，预估把它报告为各跟随品牌的 MONITORING_TOO_LARGE 阻断项。
+    /// 两边都只统计已注册的 API 回答 Provider 单元格：App 与网页端单元格（含渠道关闭时隐藏、保留的网页端单元格）不计入。
+    /// 团队保存与团队影响预估用同一规则，预估把它报告为各跟随品牌的 MONITORING_TOO_LARGE 阻断项。
     /// </summary>
     internal static CollectorStoreException? TeamHiddenLimitError(IEnumerable<NormalizedTeamCell> visible,
         IEnumerable<NormalizedTeamCell> keptHidden)
     {
-        var hidden = keptHidden.Count(c => !MonitoringProviders.IsApp(c.Provider));
+        var hidden = keptHidden.Count(c => AnswerProviderDefinition.IsRegistered(c.Provider));
         if (hidden == 0) return null;
-        return visible.Count(c => !MonitoringProviders.IsApp(c.Provider)) + hidden > MonitoringMatrix.MaxTargets
+        return visible.Count(c => AnswerProviderDefinition.IsRegistered(c.Provider)) + hidden > MonitoringMatrix.MaxTargets
             ? Error("MONITORING_TOO_LARGE",
                 $"团队默认监控配置最多 {MonitoringMatrix.MaxTargets} 个单元格（含 {hidden} 个因模型停用或渠道关闭而暂时隐藏、仍保留的单元格）。", 400)
             : null;
@@ -165,7 +194,7 @@ public sealed partial class ManagementStore
 
     /// <summary>
     /// 系统基线单元格（<see cref="TeamMonitoringRules.BaselineCells"/>，与首次开启监控的 <see cref="PromptMonitoringDefaults.Targets"/> 同一规则）：
-    /// 按租户目录生成，目录中没有可用的 App 国内平台与 Cloro 行时为空。
+    /// 按租户目录生成，目录中没有可用的 App 国内平台、网页端平台与 Cloro 行时为空。
     /// </summary>
     internal static NormalizedTeamCell[] BaselineCells(IReadOnlyList<CollectionTargetView> catalog)
         => TeamMonitoringRules.BaselineCells(catalog) is { Count: > 0 } cells
@@ -189,6 +218,10 @@ public sealed partial class ManagementStore
             return new(provider, engine, deep ? AnswerModeRules.Deep : null, deep ? AnswerMode.Deep : AppChannelDefinition.DefaultAnswerMode,
                 MonitoringFrequencyRules.TryParse(frequency, out var appFrequency) ? appFrequency : AppChannelDefinition.DefaultFrequency);
         }
+        // Web cells and web target rows are fast only; an unreadable frequency reads as daily.
+        if (MonitoringProviders.IsWeb(provider))
+            return new(WebChannelDefinition.Provider, engine, null, AnswerMode.Fast,
+                MonitoringFrequencyRules.TryParse(frequency, out var webFrequency) ? webFrequency : MonitoringFrequency.Daily);
         if (AnswerProviderDefinition.TryGet(provider) is not { } definition) return null;
         var stored = string.IsNullOrEmpty(storedMode) ? null : storedMode;
         return new(provider, engine, stored, AnswerModeSchema.ParseStored(stored) ?? definition.DefaultAnswerMode,
@@ -207,7 +240,7 @@ public sealed partial class ManagementStore
 
     /// <summary>
     /// 主品牌（未保存团队默认配置时的来源）启用的站点目标行 → 团队单元格：与团队视图的品牌行同一口径（<see cref="StoredCell"/> 规范化、
-    /// 丢弃未注册的 Provider 与国内网页采集、按签名去重、目录顺序），<paramref name="appOpen"/> 为 false 时不含 App 单元格。
+    /// 保留 App 与网页端单元格、丢弃未注册的 Provider 与旧桌面网页采集、按签名去重、目录顺序），<paramref name="appOpen"/> 为 false 时不含 App 单元格。
     /// 同一 provider + engine + 模式只保留一个频率（团队单元格每个只有一个频率，多个地区频率不同时取目录顺序中的第一个），
     /// 保证结果能原样保存、下发与物化。没有可用行时为空。
     /// </summary>
@@ -276,12 +309,15 @@ public sealed partial class ManagementStore
             .Select(r => new ExistingTargetRow(r[0], r[1], r[2], r[3], Bool(r[4]), CloroDeviceRules.Normalize(r[5]))).ToArray();
 
     private static void EnsureInCatalog(IEnumerable<NormalizedTeamCell> cells, IReadOnlyList<CollectionTargetView> catalog, bool appOpen,
-        IReadOnlySet<string>? savedAppEngines)
+        IReadOnlySet<string>? savedAppEngines, IReadOnlySet<string>? savedWebEngines = null)
     {
         // App cells first (same rule as PUT /targets): 400 for a tenant the App channel is not open for, 503 before 049,
         // 400 with the reason for a new cell on an unavailable platform (a cell already in the saved default is kept).
         EnsureAppTargetsAllowed(cells.Where(c => MonitoringProviders.IsApp(c.Provider)).Select(c => (c.Engine, true)), catalog, appOpen,
             savedAppEngines);
+        // Web cells (every tenant): 400 with the reason for a new cell on a platform whose web entry is unavailable.
+        EnsureWebTargetsAllowed(cells.Where(c => MonitoringProviders.IsWeb(c.Provider)).Select(c => (c.Engine, true)), catalog,
+            savedWebEngines);
         foreach (var cell in cells)
             if (!catalog.Any(c => c.Provider == cell.Provider && c.Engine == cell.Engine))
                 throw Error("TARGET_NOT_ALLOWED", "目标不在 Provider 目录中。", 400);
@@ -300,6 +336,21 @@ public sealed partial class ManagementStore
         return (await Rows(connection, null,
                 "SELECT engine FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant) AND provider = @provider;",
                 cancellationToken, ("@tenant", tenantId.ToString()), ("@provider", AppChannelDefinition.Provider)))
+            .Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
+    }
+
+    // Web platforms of the cells in the saved team default. Only read when the request has a web cell on an unavailable platform.
+    private async Task<IReadOnlySet<string>?> SavedWebCellEnginesAsync(Guid tenantId, IReadOnlyList<NormalizedTeamCell> cells,
+        IReadOnlyList<CollectionTargetView> catalog, CancellationToken cancellationToken)
+    {
+        if (UnavailableWebEngines(cells.Where(c => MonitoringProviders.IsWeb(c.Provider)).Select(c => (c.Engine, true)), catalog).Length == 0)
+            return null;
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        if (!await TeamMonitoringSchema.IsMigratedAsync(connection, null, cancellationToken)) return null;
+        return (await Rows(connection, null,
+                "SELECT engine FROM tenant_monitoring_default_cells WHERE tenant_id = UUID_TO_BIN(@tenant) AND provider = @provider;",
+                cancellationToken, ("@tenant", tenantId.ToString()), ("@provider", WebChannelDefinition.Provider)))
             .Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
     }
 
@@ -348,13 +399,14 @@ public sealed partial class ManagementStore
             WHERE s.tenant_id = UUID_TO_BIN(@tenant) AND s.status = 'active'
             ORDER BY s.created_at, s.id;
             """, cancellationToken, ("@tenant", tenantId.ToString()));
-        // Started = the main plan, or (KD-24) the App plan of a brand that only uses the App channel. The App plan is not
-        // read for a tenant the channel is not open for, so its answer is unchanged.
+        // Started = the main plan, or (KD-24) the App plan of a brand that only uses the App channel, or the web plan of a
+        // brand that only uses the web channel (every tenant). The App plan is not read for a tenant the channel is not open for.
         var started = (await Rows(connection, null, """
                 SELECT BIN_TO_UUID(site_id) FROM collection_schedules
-                WHERE tenant_id = UUID_TO_BIN(@tenant) AND name IN (@name, @app) AND enabled = TRUE;
+                WHERE tenant_id = UUID_TO_BIN(@tenant) AND name IN (@name, @app, @web) AND enabled = TRUE;
                 """, cancellationToken, ("@tenant", tenantId.ToString()), ("@name", PromptMonitoringIdentity.ScheduleName),
-                ("@app", appOpen ? PromptMonitoringIdentity.AppScheduleName : PromptMonitoringIdentity.ScheduleName)))
+                ("@app", appOpen ? PromptMonitoringIdentity.AppScheduleName : PromptMonitoringIdentity.ScheduleName),
+                ("@web", PromptMonitoringIdentity.WebScheduleName)))
             .Select(r => Guid.Parse(r[0])).ToHashSet();
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, null, cancellationToken);
         var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, null, cancellationToken);
@@ -389,7 +441,8 @@ public sealed partial class ManagementStore
         var exclusion = await CurrentExclusionAsync(tenantId, cancellationToken);
         var cells = requested.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
-        EnsureInCatalog(cells, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, cells, catalog, cancellationToken) : null);
+        EnsureInCatalog(cells, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, cells, catalog, cancellationToken) : null,
+            await SavedWebCellEnginesAsync(tenantId, cells, catalog, cancellationToken));
         await EnsureTeamDeepAllowedAsync(tenantId, cells, catalog, cancellationToken);
         var affected = new List<Guid>();
         await using (var connection = database.CreateConnection())
@@ -535,7 +588,10 @@ public sealed partial class ManagementStore
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken) : null;
         var deepApps = await BrandDeepAppEnginesIfNeededAsync(connection, transaction, tenantId, siteId, cells, catalog, cancellationToken);
-        var normalized = MaterializeCells(cells, existing, site[4], catalog, enabledApps, deepApps).Select(NormalizeTarget).ToArray();
+        // Same for web cells: a brand's already-enabled web targets survive their platform becoming unavailable.
+        var enabledWebs = cells.Any(c => MonitoringProviders.IsWeb(c.Provider))
+            ? await EnabledWebEnginesAsync(connection, transaction, tenantId, siteId, cancellationToken) : null;
+        var normalized = MaterializeCells(cells, existing, site[4], catalog, enabledApps, deepApps, enabledWebs).Select(NormalizeTarget).ToArray();
         await ApplySiteTargetsAsync(connection, transaction, tenantId, siteId, normalized, SiteTargetsScope.Monitoring, today, migrated,
             appOpen, exclusion, rejectNewlyEnabledHidden: false, cancellationToken);
     }
@@ -563,11 +619,14 @@ public sealed partial class ManagementStore
         var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, AppOpen(tenantId), Catalog, cancellationToken);
         var cells = teamDefault.Cells.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var existing = await ExistingTargetsAsync(connection, null, tenantId, siteId, false, cancellationToken);
-        if (existing.Any(r => r.Enabled)) return null;
+        // A brand that already has enabled web targets (a following brand with web-only cells, e.g. only ERNIE) is not without
+        // targets either; otherwise every start would rewrite it.
+        var enabledWebs = await EnabledWebEnginesAsync(connection, null, tenantId, siteId, cancellationToken);
+        if (existing.Any(r => r.Enabled) || enabledWebs.Count > 0) return null;
         var enabledApps = cells.Any(c => MonitoringProviders.IsApp(c.Provider))
             ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
         return MaterializeCells(cells, existing, brand[2], await Catalog(), enabledApps,
-            await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, cells, await Catalog(), cancellationToken));
+            await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, cells, await Catalog(), cancellationToken), enabledWebs);
     }
 
     /// <inheritdoc />
@@ -580,7 +639,8 @@ public sealed partial class ManagementStore
         var normalized = InCatalogOrder(ValidateTeamCells(cells, enforceMonitoringLimit: false))
             .Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
         var catalog = await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
-        EnsureInCatalog(normalized, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, normalized, catalog, cancellationToken) : null);
+        EnsureInCatalog(normalized, catalog, appOpen, appOpen ? await SavedAppCellEnginesAsync(tenantId, normalized, catalog, cancellationToken) : null,
+            await SavedWebCellEnginesAsync(tenantId, normalized, catalog, cancellationToken));
         await EnsureTeamDeepAllowedAsync(tenantId, normalized, catalog, cancellationToken);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -604,7 +664,9 @@ public sealed partial class ManagementStore
             var enabledApps = normalized.Any(c => MonitoringProviders.IsApp(c.Provider))
                 ? await EnabledAppEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
             var deepApps = await BrandDeepAppEnginesIfNeededAsync(connection, null, tenantId, siteId, normalized, catalog, cancellationToken);
-            result.Add(new(siteId, row[1], MaterializeCells(normalized, existing, row[2], catalog, enabledApps, deepApps), teamTooLarge));
+            var enabledWebs = normalized.Any(c => MonitoringProviders.IsWeb(c.Provider))
+                ? await EnabledWebEnginesAsync(connection, null, tenantId, siteId, cancellationToken) : null;
+            result.Add(new(siteId, row[1], MaterializeCells(normalized, existing, row[2], catalog, enabledApps, deepApps, enabledWebs), teamTooLarge));
         }
         return result;
     }

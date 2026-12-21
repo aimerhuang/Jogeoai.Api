@@ -15,7 +15,7 @@ namespace Jogeoai.Tests;
 /// 时刻按今天的真实日期驱动（即时时隙的晚展开会丢弃截止已过的组合）。未设置 JOGEOAI_APP_CHANNEL_TEST_CONNECTION 时跳过。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
-public sealed class CollectionBackfillAppSqlTests
+public sealed partial class CollectionBackfillAppSqlTests
 {
     private static CollectionCoverageService Coverage(Rig rig) => new(rig.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant));
 

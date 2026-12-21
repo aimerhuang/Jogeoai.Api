@@ -136,8 +136,13 @@ public sealed class ArticleLinkMonitoringStore(
             SELECT BIN_TO_UUID(r.id), r.url_normalized, BIN_TO_UUID(p.article_id), r.title
             FROM content_publication_links p
             JOIN content_references r ON r.tenant_id=p.tenant_id AND r.id=p.reference_id
+            JOIN content_articles a ON a.tenant_id=p.tenant_id AND a.site_id=p.site_id AND a.id=p.article_id
             WHERE p.tenant_id=UUID_TO_BIN(@tenant) AND p.site_id=UUID_TO_BIN(@site)
-              AND p.discovered_check_id IS NOT NULL AND r.read_status='pending' AND r.last_checked_at IS NULL
+              AND r.read_status='pending' AND r.last_checked_at IS NULL
+              AND (p.discovered_check_id IS NOT NULL
+                   -- 信源导入时未填写标题：文章标题仍是规范化链接占位（建文时截断到 500 字）。
+                   OR (a.source_kind='published_import' AND p.status='active' AND a.status='active'
+                       AND a.title=LEFT(r.url_normalized,500)))
             ORDER BY p.created_at, p.id LIMIT @limit;
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@limit", Math.Clamp(limit, 1, 100)));
         var processed = 0;
@@ -175,7 +180,7 @@ public sealed class ArticleLinkMonitoringStore(
                     UPDATE content_articles a
                     SET a.title=@title, a.updated_at=UTC_TIMESTAMP(6)
                     WHERE a.tenant_id=UUID_TO_BIN(@tenant) AND a.site_id=UUID_TO_BIN(@site) AND a.id=UUID_TO_BIN(@article)
-                      AND a.source_kind='citation_discovered'
+                      AND a.source_kind IN ('citation_discovered','published_import')
                       AND (a.title=@url OR (@placeholder IS NOT NULL AND a.title=@placeholder));
                     """, cancellationToken, ("@title", title), ("@url", row[1]), ("@placeholder", placeholder),
                     ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@article", row[2]));
