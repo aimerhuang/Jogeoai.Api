@@ -166,8 +166,14 @@ public sealed record AppNodeCredential(string NodeId, string Token);
 /// 每次上报都以本次取值为准（之后一次不带它的上报会把能力置回 false）。只有能力为 true 的绑定才会在平台开关已打开的平台上领到带
 /// answerMode 的任务（迁移 075；未迁移时忽略）。
 /// </param>
+/// <param name="Channel">
+/// 绑定所属渠道：app（默认，安卓模拟器上的 App）或 web（网页节点上的一个浏览器账号，迁移 090）。可省略，省略按 app 处理。
+/// web 绑定的 DeviceId 是浏览器账号目录的标识，AppPackage 填浏览器内核（如 camoufox），版本号填内核版本；
+/// 只领取管理员发起的网页节点任务（web_node），不占 App 的积分与配额。绑定一经登记，渠道不能改变。
+/// </param>
 public sealed record AppBindingReport(string? DeviceId, string? PlatformCode, string? AccountLabel, string? AppPackage,
-    string? ReviewedAppVersion, string? InstalledAppVersion, string? AndroidVersion, string? Health, bool? AnswerModeControl = null);
+    string? ReviewedAppVersion, string? InstalledAppVersion, string? AndroidVersion, string? Health, bool? AnswerModeControl = null,
+    string? Channel = null);
 
 /// <summary>一个节点的绑定上报。</summary>
 /// <param name="NodeId">令牌对应的节点。</param>

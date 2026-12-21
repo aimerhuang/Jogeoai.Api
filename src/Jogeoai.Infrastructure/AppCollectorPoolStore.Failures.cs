@@ -57,12 +57,12 @@ public sealed partial class AppCollectorPoolStore
                 var row = await QuerySingleAsync(c, t, """
                     SELECT BIN_TO_UUID(id), BIN_TO_UUID(tenant_id), BIN_TO_UUID(run_id), BIN_TO_UUID(check_id), status, lease_version,
                            lease_owner, BIN_TO_UUID(lease_app_binding_id), failure_count, last_block_reason, channel, platform_code,
-                           lease_until > UTC_TIMESTAMP(6)
+                           lease_until > UTC_TIMESTAMP(6), required_web_executor
                     FROM collector_tasks WHERE id = UUID_TO_BIN(@id) FOR UPDATE;
                     """, ct, ("@id", reported.TaskId.ToString()))
                     ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
-                // A web task, or a task of another platform, is never touched by an App binding.
-                if (row[10] != AppChannel || row[11] != binding.PlatformCode)
+                // A task of another channel (App vs web node, 090) or of another platform is never touched by this binding.
+                if (!TaskMatchesBinding(binding.Channel, row[10], row[13].Length == 0 ? null : row[13]) || row[11] != binding.PlatformCode)
                 {
                     await InsertEventAsync(c, t, new AppEvent("binding_forbidden", NodeActor(command.NodeId), command.NodeId, binding.Id,
                         binding.PlatformCode, reported.TaskId, new { route = "failures", reason = "task_not_for_binding" }), ct);
@@ -132,7 +132,10 @@ public sealed partial class AppCollectorPoolStore
                     ("@detail", command.Detail is { } detail ? AppContractNames.ToStorage(detail) : null));
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
                 var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
-                    or AppFailureCode.RateLimited;
+                    or AppFailureCode.RateLimited
+                    // 090: a web node task that may have been sent (sent / unknown) is never queued again: another account would ask
+                    // the question a second time, and nothing proves it was not answered (PRD 4.5). Only a not-sent failure is requeued.
+                    || binding.Channel == WebBindingChannel && state != "not_sent";
                 await ExecuteAsync(c, t, $"""
                     UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL,
                         next_attempt_at = IF(@status = 'retryable_failed', UTC_TIMESTAMP(6) + INTERVAL ({AppDispatchSql.RetryMinutes}) MINUTE, UTC_TIMESTAMP(6)),

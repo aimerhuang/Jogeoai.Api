@@ -208,6 +208,24 @@ public sealed class VisibilityRunPermissionTests
     }
 
     [Fact]
+    public async Task WebNodeExecutorIsSystemAdministratorOnlyAndPlatformsOnlyInEveryEnvironment()
+    {
+        // 网页节点测试运行（090）：开发环境也只限系统管理员；只能与 platforms 一起使用；被接受时执行器原样交给运行仓库。
+        var member = new Fixture("owner", Environments.Development);
+        AssertError((await member.Controller.Create(PlatformsRequest(member.Site) with { RequiredWebExecutor = "web_node" }, default)).Result!,
+            403, "ADMIN_REQUIRED");
+        Assert.Null(member.DomesticCommand);
+
+        var admin = new Fixture("owner") { SystemAdministrator = true };
+        AssertError((await admin.Controller.Create(Request(admin.Site) with { RequiredWebExecutor = "web_node" }, default)).Result!,
+            400, "INVALID_WEB_EXECUTOR");
+        Assert.Null(admin.DomesticCommand);
+        Assert.IsType<AcceptedAtActionResult>((await admin.Controller.Create(
+            PlatformsRequest(admin.Site) with { RequiredWebExecutor = "web_node" }, default)).Result);
+        Assert.Equal("web_node", admin.DomesticCommand!.RequiredWebExecutor);
+    }
+
+    [Fact]
     public async Task ProductionAdministratorLookupFailureIsReturnedWithoutCallingARunStore()
     {
         var f = new Fixture("owner") { AdministratorFailure = new CollectorStoreException("SCHEMA_NOT_MIGRATED", "需要先执行迁移。", 503) };

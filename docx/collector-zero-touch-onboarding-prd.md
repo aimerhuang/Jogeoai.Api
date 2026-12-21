@@ -241,7 +241,7 @@
 ## 11. 依据
 
 - 后端：`src/Jogeoai.Infrastructure/AppCollectorPoolStore.Bindings.cs`、`AppCollectorPoolStore.Devices.cs`、`AndroidWebAdminStore.cs`、`AndroidWebNodeStore.cs`、`AndroidWebRouting.cs`，`src/Jogeoai.Application/AppChannelOptions.cs`，`src/Jogeoai.Api/Controllers/AndroidWebAdminController.cs`、`AndroidWebNodeController.cs`、`AppCollectorController.cs`。
-- 文档：[App 渠道说明](app-channel.md) 第 2、4 节，[安卓虚拟机接入国内网页采集](android-browser-collector-prd.md) 第 3.2、4.1 节，[账号池说明](collector-account-pool.md)。
+- 文档：[App 渠道说明](app-channel.md) 第 2、4 节，安卓虚拟机接入国内网页采集（文档已于 2026-12-19 删除，见 git 历史） 第 3.2、4.1 节，账号池说明（文档已于 2026-12-19 删除，见 git 历史）。
 - 采集端：`apps/collector/src/app-channel/node.ts`、`apps/collector/src/android-web/node.ts`、`docs/runbooks/android-web-node.md`。
 - 前端：`Jogeoai.web/src/views/Admin/Devices/`。
 - 本机库只读查询（2026-12-09）：只有 `mac-local` 和 `t-d4sqysy53a` 两个终端，没有截图里的终端；没有网页绑定和路由行。

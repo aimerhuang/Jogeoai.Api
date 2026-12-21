@@ -263,7 +263,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker
 | 通道 | 运行位置 | 采集端操作手册 |
 |---|---|---|
 | **App 通道**（安卓模拟器，主力） | 每台采集电脑上原生运行 | 本节步骤及 `docs/runbooks/app-channel-node.md`、`docs/runbooks/app-channel-local.md` |
-| 网页通道（Playwright 浏览器） | 需要有人登录浏览器的电脑 | `docs/runbooks/account-pool.md` 与各平台 runbook |
+| 网页节点（Camoufox 浏览器，测试中） | 需要有人登录浏览器账号的 Mac | `docs/12-19-web-camoufox-cn/`：PRD、[测试结果与环境配置汇总](../collector/docs/12-19-web-camoufox-cn/results-and-environment.md) |
 
 > 为什么采集端不放进服务器的 Docker：安卓模拟器不能在 Mac 的 Docker 里运行，App 通道需要宿主机上的 adb 和模拟器；网页通道需要有人在浏览器里登录、处理验证码。`deploy/compose.yml` 里的 `collector` 服务（profile `collector`，默认不启动）以公开导出布局的 `collector/` 为构建上下文。双仓布局直接使用相邻采集端工作区。该镜像只包含 Node 工作区，真实采集需要原生运行的浏览器或 adb。
 
@@ -360,7 +360,7 @@ launchctl bootout gui/$(id -u)/com.aivc.app-node   # 停止
 
 ### 3.2 网页通道
 
-网页通道用专用浏览器 profile 访问各平台网站，向 `/internal/collector/*` 领取任务（令牌是 `COLLECTOR_CHINA_SERVICE_TOKEN`）。它需要有人登录 profile、处理验证码，按采集端的 `docs/runbooks/account-pool.md` 和各平台 runbook 在采集电脑上原生运行。采集端根目录的 `compose.yaml` 是 **Mock** 演示环境（API 4311），不是生产部署方式，生产采集不能指向 4311 / 4312。
+网页采集于 2026-12-19 重做：网页节点在采集 Mac 上用 Camoufox 为每个账号固定一套设备身份，经 **App 节点协议**（`/internal/collector/app/*`，终端凭证，绑定 `channel=web`）领取系统管理员发起的 `web_node` 任务，结果与 App 同结构、按网页渠道入库、不计费。依赖迁移 090；发布顺序：090 → 同时发布 API / Worker → 后台发授权码、设备上限 ≥ 账号数 → 采集端 `collector:web:activate` / `serve`。登录与验证码由人在浏览器窗口里处理。环境参数与本机测试结论见采集端 `docs/12-19-web-camoufox-cn/results-and-environment.md`；生产环境尚未验证。旧的共享令牌网页通道（`/internal/collector/*`、`COLLECTOR_CHINA_SERVICE_TOKEN`）代码仍在但已不使用，它的运行手册已删除。采集端根目录的 `compose.yaml` 是 **Mock** 演示环境（API 4311），不是生产部署方式，生产采集不能指向 4311 / 4312。
 
 ## 4. 上线前必须完成
 

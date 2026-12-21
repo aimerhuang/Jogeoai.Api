@@ -18,7 +18,7 @@ public sealed partial class AppCollectorPoolStore
     internal const string AccountAlreadyBoundCode = "APP_ACCOUNT_ALREADY_BOUND";
 
     private sealed record ValidBinding(string DeviceId, string PlatformCode, string AccountLabel, string AppPackage, string? Reviewed,
-        string? Installed, string? Android, AppBindingStopReason? Health, bool AnswerModeControl = false);
+        string? Installed, string? Android, AppBindingStopReason? Health, bool AnswerModeControl = false, string Channel = AppBindingChannel);
 
     /// <inheritdoc />
     public async Task<AppBindingReportResult> ReportBindingsAsync(AppBindingReportCommand command, CancellationToken cancellationToken = default)
@@ -75,6 +75,8 @@ public sealed partial class AppCollectorPoolStore
             // 075: every report records the binding's declared answer-mode capability (absent = false, so a later report without
             // it puts it back to 0). Without the column the report is unchanged and the field is ignored.
             var answerModeColumn = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
+            // 090: the binding channel column (app / web). Before 090 a web binding is refused per item and App reports are unchanged.
+            var webColumn = await HasWebNodeAsync(c, t, ct);
             // One node lock orders whole snapshots, including their omissions. Expected binding rejections remain per item.
             var accepted = new List<AppBindingState>();
             var rejected = new List<AppBindingRejection>();
@@ -82,8 +84,13 @@ public sealed partial class AppCollectorPoolStore
             foreach (var reported in command.Bindings)
             {
                 if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
+                if (binding!.Channel == WebBindingChannel && !webColumn)
+                {
+                    rejected.Add(new AppBindingRejection(reported.DeviceId, reported.PlatformCode, WebNodeNotMigratedCode, "网页节点所需的迁移 090 尚未执行。"));
+                    continue;
+                }
                 observations.Add(binding!);
-                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, contractReview, ct);
+                var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, contractReview, ct, webColumn);
                 if (state is not null) accepted.Add(state);
                 else rejected.Add(rejection!);
             }
@@ -136,6 +143,8 @@ public sealed partial class AppCollectorPoolStore
             return Bad("INVALID_BINDING", "deviceId、accountLabel 必须为 1–128 个字符，appPackage 为 1–255 个字符，版本号最多 64 个字符，androidVersion 最多 32 个字符。");
         var platform = AppChannelDefinition.TryGetPlatform(reported.PlatformCode?.Trim() ?? "");
         if (platform is null) return Bad("INVALID_PLATFORM", "platformCode 不是 App 渠道的平台。");
+        var channel = string.IsNullOrWhiteSpace(reported.Channel) ? AppBindingChannel : reported.Channel.Trim().ToLowerInvariant();
+        if (channel is not (AppBindingChannel or WebBindingChannel)) return Bad("INVALID_BINDING_CHANNEL", "channel 只能是 app 或 web。");
         AppBindingStopReason? health = null;
         var value = reported.Health?.Trim();
         if (!string.Equals(value, AppContractNames.HealthOk, StringComparison.OrdinalIgnoreCase))
@@ -145,22 +154,27 @@ public sealed partial class AppCollectorPoolStore
             health = reason;
         }
         binding = new ValidBinding(device, platform.Code, label, package, Optional(reported.ReviewedAppVersion),
-            Optional(reported.InstalledAppVersion), Optional(reported.AndroidVersion), health, reported.AnswerModeControl == true);
+            Optional(reported.InstalledAppVersion), Optional(reported.AndroidVersion), health, reported.AnswerModeControl == true, channel);
         return null;
     }
 
     // contractReview: AppChannel:RetryPolicy is in force (from 079). A binding the retry policy stopped for a contract review
     // (contract_review_required since it was stopped) is not released by an ok report; only an operator resumes it.
     private async Task<(AppBindingState? State, AppBindingRejection? Rejection)> UpsertBindingAsync(MySqlConnection c, MySqlTransaction t,
-        string nodeId, int maxDevices, ValidBinding binding, bool answerModeColumn, bool contractReview, CancellationToken ct)
+        string nodeId, int maxDevices, ValidBinding binding, bool answerModeColumn, bool contractReview, CancellationToken ct, bool webColumn = false)
     {
+        var channelColumn = webColumn ? "channel" : $"'{AppBindingChannel}'";
         var (modeColumn, modeValue) = answerModeColumn ? (", answer_mode_control", ", @answer_mode") : ("", "");
         var modeSet = answerModeColumn ? ", answer_mode_control = @answer_mode" : "";
         var actor = NodeActor(nodeId);
-        var existing = await QuerySingleAsync(c, t, """
-            SELECT BIN_TO_UUID(id), account_label, stop_reason, approved_at IS NOT NULL FROM collector_app_bindings
+        var existing = await QuerySingleAsync(c, t, $"""
+            SELECT BIN_TO_UUID(id), account_label, stop_reason, approved_at IS NOT NULL, {channelColumn} FROM collector_app_bindings
             WHERE node_id = @node AND device_id = @device AND platform_code = @platform FOR UPDATE;
             """, ct, ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode));
+        // 090: a registered binding keeps its channel; a report that names the other channel for the same slot is refused.
+        if (existing is not null && existing[4] != binding.Channel)
+            return (null, new AppBindingRejection(binding.DeviceId, binding.PlatformCode, "BINDING_CHANNEL_MISMATCH",
+                $"该设备与平台的绑定已登记为 {existing[4]} 渠道，渠道不能改变。"));
         Guid? existingId = existing is null ? null : Guid.Parse(existing[0]);
         var approved = existing is not null && Flag(existing[3]);
 
@@ -172,9 +186,11 @@ public sealed partial class AppCollectorPoolStore
 
         async Task<AppBindingRejection?> AccountTakenAsync()
         {
-            var owner = await QuerySingleAsync(c, t, """
-                SELECT BIN_TO_UUID(id), node_id FROM collector_app_bindings WHERE platform_code = @platform AND account_label = @label;
-                """, ct, ("@platform", binding.PlatformCode), ("@label", binding.AccountLabel));
+            // 090: account labels are unique per channel (uq_collector_app_bindings_account includes channel).
+            var owner = await QuerySingleAsync(c, t, $"""
+                SELECT BIN_TO_UUID(id), node_id FROM collector_app_bindings WHERE platform_code = @platform AND account_label = @label
+                {(webColumn ? "AND channel = @channel" : "")};
+                """, ct, ("@platform", binding.PlatformCode), ("@label", binding.AccountLabel), ("@channel", binding.Channel));
             if (owner is null || Guid.Parse(owner[0]) == existingId) return null;
             await InsertEventAsync(c, t, new AppEvent("binding_rejected", actor, nodeId, Guid.Parse(owner[0]), binding.PlatformCode,
                 Detail: new { reason = "account_already_bound", deviceId = binding.DeviceId, accountLabel = binding.AccountLabel, ownerNodeId = owner[1] }), ct);
@@ -213,10 +229,11 @@ public sealed partial class AppCollectorPoolStore
                 await ExecuteAsync(c, t, $"""
                     INSERT INTO collector_app_bindings (id, node_id, device_id, platform_code, account_label, app_package,
                         reviewed_app_version, installed_app_version, android_version, status, stop_reason, stopped_at, approved_at,
-                        last_seen_at, created_at, updated_at{modeColumn})
+                        last_seen_at, created_at, updated_at{modeColumn}{(webColumn ? ", channel" : "")})
                     VALUES (UUID_TO_BIN(@id), @node, @device, @platform, @label, @package, @reviewed, @installed, @android, @status, @reason,
-                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6){modeValue});
-                    """, ct, [.. columns, ("@auto", autoApprove), ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode)]);
+                        CASE WHEN @reason IS NULL THEN NULL ELSE UTC_TIMESTAMP(6) END, IF(@auto, UTC_TIMESTAMP(6), NULL), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6){modeValue}{(webColumn ? ", @channel" : "")});
+                    """, ct, [.. columns, ("@auto", autoApprove), ("@node", nodeId), ("@device", binding.DeviceId), ("@platform", binding.PlatformCode),
+                        ("@channel", binding.Channel)]);
             }
             // A concurrent report took the account label or the same device slot between the checks and the insert.
             catch (MySqlException exception) when (exception.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)

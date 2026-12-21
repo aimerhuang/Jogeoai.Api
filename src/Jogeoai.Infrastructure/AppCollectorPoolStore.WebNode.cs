@@ -1,0 +1,130 @@
+using System.Collections.Concurrent;
+using Jogeoai.Domain;
+using MySqlConnector;
+using static Jogeoai.Infrastructure.CollectorSessionDispatch;
+using static Jogeoai.Infrastructure.DomesticCollectorStore;
+
+namespace Jogeoai.Infrastructure;
+
+/// <summary>
+/// 网页节点（迁移 090，collector/docs/12-19-web-camoufox-cn/prd.md）：网页节点用 App 节点协议工作，一个浏览器账号 × 平台是一条
+/// channel='web' 的绑定。它只领取管理员发起的 web_node 任务（channel='consumer_web' 且 required_web_executor='web_node'），
+/// 不经过 App 的开放租户范围、积分预留、回答模式闸门、重试预算和设备冷却；App 绑定的行为完全不变。
+/// </summary>
+public sealed partial class AppCollectorPoolStore
+{
+    /// <summary>网页节点任务的渠道（与旧桌面网页相同，靠执行器区分）。</summary>
+    internal const string WebNodeTaskChannel = "consumer_web";
+
+    /// <summary>网页节点任务的执行器标记（collector_tasks.required_web_executor）。</summary>
+    internal const string WebNodeExecutor = "web_node";
+
+    /// <summary>网页节点回答的采集方式：与旧桌面网页相同记为 scraped，统计口径归「网页」（AnalyticsCollectionScope）。</summary>
+    internal const string WebNodeCaptureMode = "scraped";
+
+    /// <summary>绑定渠道：网页。</summary>
+    internal const string WebBindingChannel = "web";
+
+    /// <summary>绑定渠道：App（默认）。</summary>
+    internal const string AppBindingChannel = "app";
+
+    /// <summary>090 未执行时，网页绑定上报与网页领取返回的错误码。</summary>
+    internal const string WebNodeNotMigratedCode = "WEB_NODE_SCHEMA_NOT_MIGRATED";
+
+    /// <summary>节点协议可以处理的任务（App 任务，或网页节点任务）；<paramref name="alias"/> 为表别名，可为空。</summary>
+    internal static string NodeTaskSql(string alias = "")
+    {
+        var p = alias.Length == 0 ? "" : alias + ".";
+        return $"({p}channel = '{AppChannel}' OR ({p}channel = '{WebNodeTaskChannel}' AND {p}required_web_executor = '{WebNodeExecutor}'))";
+    }
+
+    /// <summary>任务是否属于这条绑定的渠道：App 绑定只碰 App 任务，网页绑定只碰网页节点任务。</summary>
+    internal static bool TaskMatchesBinding(string bindingChannel, string taskChannel, string? executor)
+        => bindingChannel == WebBindingChannel
+            ? taskChannel == WebNodeTaskChannel && executor == WebNodeExecutor
+            : taskChannel == AppChannel;
+
+    /// <summary>任务是否是网页节点任务。</summary>
+    internal static bool IsWebNodeTask(string taskChannel, string? executor)
+        => taskChannel == WebNodeTaskChannel && executor == WebNodeExecutor;
+
+    private static readonly ConcurrentDictionary<string, bool> WebNodeMigrated = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 090 是否已执行：collector_app_bindings.channel 存在，并且 ck_android_web_executor 已放宽到 web_node（090 的第一步）。
+    /// 肯定的结果按「数据源 / 库名」缓存，否定的结果每次重新探测。
+    /// </summary>
+    internal static async Task<bool> HasWebNodeAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    {
+        var key = $"{c.DataSource}/{c.Database}";
+        if (WebNodeMigrated.ContainsKey(key)) return true;
+        await using var query = new MySqlCommand("""
+            SELECT (SELECT COUNT(*) FROM information_schema.columns WHERE table_schema = DATABASE()
+                      AND table_name = 'collector_app_bindings' AND column_name = 'channel')
+                 + (SELECT COUNT(*) FROM information_schema.check_constraints WHERE constraint_schema = DATABASE()
+                      AND constraint_name = 'ck_android_web_executor' AND check_clause LIKE '%web\_node%');
+            """, c, t);
+        if (Convert.ToInt32(await query.ExecuteScalarAsync(ct)) != 2) return false;
+        WebNodeMigrated.TryAdd(key, true);
+        return true;
+    }
+
+    internal static CollectorStoreException WebNodeMissing()
+        => new(WebNodeNotMigratedCode, "网页节点所需的迁移 090 尚未执行。", 503);
+
+    /// <summary>
+    /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；只领 pending / retryable_failed、
+    /// 到了下次尝试时间、未过截止时间的网页节点任务。租约已过期的任务不会被重新派给别的账号（无法证明它没有发出），
+    /// 留在原状态等待人工处理（PRD 4.5）。不预留积分：网页节点任务由系统管理员手动发起，不计费。
+    /// </summary>
+    private static async Task<Outcome<AppLeaseResult>> WebLeaseAsync(MySqlConnection c, MySqlTransaction t, AppLeaseCommand command,
+        BindingRow binding, CancellationToken ct)
+    {
+        var id = ("@id", (object)binding.Id.ToString());
+        var busy = await QuerySingleAsync(c, t, $"""
+            SELECT COALESCE(MAX(TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), lease_until)) / 1000000, 0)
+            FROM collector_tasks
+            WHERE lease_app_binding_id = UUID_TO_BIN(@id) AND {NodeTaskSql()}
+              AND status IN ('leased', 'collecting') AND lease_until > UTC_TIMESTAMP(6);
+            """, ct, id);
+        if (busy is not null && ParseDouble(busy[0]) > 0) return Empty(AppLeaseEmptyReason.DeviceBusy, ParseDouble(busy[0]));
+
+        var pick = await QuerySingleAsync(c, t, $"""
+            SELECT BIN_TO_UUID(id) FROM collector_tasks
+            WHERE channel = '{WebNodeTaskChannel}' AND required_web_executor = '{WebNodeExecutor}' AND platform_code = @platform
+              AND status IN ('pending', 'retryable_failed') AND next_attempt_at <= UTC_TIMESTAMP(6)
+              AND (deadline_at IS NULL OR deadline_at > UTC_TIMESTAMP(6))
+            ORDER BY created_at, id
+            LIMIT 1
+            FOR UPDATE SKIP LOCKED;
+            """, ct, ("@platform", binding.PlatformCode));
+        if (pick is null) return Empty(AppLeaseEmptyReason.NoTask, AppPoolRules.NoTaskRetrySeconds);
+
+        var task = ("@task", (object)pick[0]);
+        await ExecuteAsync(c, t, """
+            UPDATE collector_tasks
+            SET status = 'leased', lease_version = lease_version + 1, lease_owner = @owner,
+                lease_until = UTC_TIMESTAMP(6) + INTERVAL @seconds SECOND, lease_app_binding_id = UUID_TO_BIN(@id),
+                attempt_count = attempt_count + 1, started_at = COALESCE(started_at, UTC_TIMESTAMP(6)),
+                last_block_reason = NULL, updated_at = UTC_TIMESTAMP(6)
+            WHERE id = UUID_TO_BIN(@task);
+            """, ct, task, id, ("@owner", command.NodeId), ("@seconds", command.LeaseSeconds));
+        await ExecuteAsync(c, t, """
+            INSERT INTO collector_attempts (id, tenant_id, collector_task_id, lease_version, node_id, region, event_kind, app_binding_id, created_at)
+            SELECT UUID_TO_BIN(@attempt), tenant_id, id, lease_version, @node, region, 'leased', lease_app_binding_id, UTC_TIMESTAMP(6)
+            FROM collector_tasks WHERE id = UUID_TO_BIN(@task);
+            """, ct, task, ("@attempt", Guid.NewGuid().ToString()), ("@node", command.NodeId));
+        await ExecuteAsync(c, t, """
+            UPDATE collector_app_bindings SET last_leased_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id);
+            """, ct, id);
+        // The device attempt row is what the sent and failure reports verify (one per lease), exactly as for App bindings.
+        await ExecuteAsync(c, t, """
+            INSERT INTO collector_app_device_attempts(task_id, lease_version, binding_id, node_id, device_id, leased_at, lease_until)
+            SELECT id, lease_version, lease_app_binding_id, lease_owner, @device, UTC_TIMESTAMP(6), lease_until
+            FROM collector_tasks WHERE id = UUID_TO_BIN(@task);
+            """, ct, task, ("@device", binding.DeviceId));
+        var leased = await ReadLeasedTaskAsync(c, t, Guid.Parse(pick[0]), binding.Id, await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct), ct);
+        await AppCollectionStore.UpdateRunStatusAsync(c, t, leased.RunId, ct);
+        return Done(new AppLeaseResult(leased, null, null));
+    }
+}
