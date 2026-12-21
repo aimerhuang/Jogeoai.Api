@@ -22,6 +22,7 @@ import {
   appTaskWaitResponseSchema,
   appTerminalHeartbeatRequestSchema,
   appTerminalHeartbeatResponseSchema,
+  webLeaseResponseSchema,
   type AppFailureRequest,
   type AppFailureResponse,
   type AppLeaseResponse,
@@ -122,6 +123,17 @@ export class AppControlPlaneClient implements AppControlPlane {
       signal,
     );
     return data.task ? { ...data, deadlineMs: deadline(data.task.leaseExpiresAt) } : data;
+  }
+  // A web node's lease (Jogeoai migration 090): same route, but only a web_node task is accepted.
+  async leaseWeb(body: LeaseRequest, signal: AbortSignal) {
+    const { data } = await this.exchange(
+      "leases",
+      appLeaseRequestSchema,
+      body,
+      webLeaseResponseSchema,
+      signal,
+    );
+    return data;
   }
   async heartbeat(body: HeartbeatRequest, signal: AbortSignal) {
     const { data, deadline } = await this.exchange(

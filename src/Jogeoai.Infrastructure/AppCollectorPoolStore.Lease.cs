@@ -12,7 +12,7 @@ public sealed partial class AppCollectorPoolStore
     private const string AppChannel = AppChannelDefinition.CollectorChannel;
 
     private sealed record BindingRow(Guid Id, string NodeId, string DeviceId, string PlatformCode, string Status, string? StopReason,
-        bool CooldownDue, double CooldownRemaining, bool Approved);
+        bool CooldownDue, double CooldownRemaining, bool Approved, string Channel = AppBindingChannel);
 
     private sealed record PlatformRow(bool Paused);
 
@@ -35,12 +35,14 @@ public sealed partial class AppCollectorPoolStore
         var owner = await QuerySingleAsync(c, t, "SELECT node_id, device_id FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id);", ct,
             ("@id", bindingId.ToString()));
         if (owner is null || !string.Equals(owner[0], nodeId, StringComparison.Ordinal)) return null;
+        // 090: the binding's channel (app / web); before 090 every binding is an App binding.
+        var channel = await HasWebNodeAsync(c, t, ct) ? "channel" : $"'{AppBindingChannel}'";
         var rows = await QueryRowsAsync(c, t, $"""
-            SELECT {BindingColumns} FROM collector_app_bindings
+            SELECT {BindingColumns}, {channel} FROM collector_app_bindings
             WHERE {(wholeDevice ? "node_id = @node AND device_id = @device" : "id = UUID_TO_BIN(@id)")} FOR UPDATE;
             """, ct, ("@id", bindingId.ToString()), ("@node", owner[0]), ("@device", owner[1]));
         return rows.Select(row => new BindingRow(Guid.Parse(row[0]), row[1], row[2], row[3], row[4], row[5].Length == 0 ? null : row[5],
-            Flag(row[6]), ParseDouble(row[7]), Flag(row[8]))).FirstOrDefault(row => row.Id == bindingId);
+            Flag(row[6]), ParseDouble(row[7]), Flag(row[8]), row[9])).FirstOrDefault(row => row.Id == bindingId);
     }
 
     /// <summary>绑定不存在、属于别的节点，或者传入的其实是网页账号的标识：写审计事件，返回同一个 403。</summary>
@@ -123,6 +125,9 @@ public sealed partial class AppCollectorPoolStore
                 return Empty(AppLeaseEmptyReason.BindingStopped, null);
             }
             if (!binding.CooldownDue && binding.CooldownRemaining > 0) return Empty(AppLeaseEmptyReason.BindingCooldown, binding.CooldownRemaining);
+
+            // 090: a web binding (a browser account on a web node) takes only web_node tasks, through its own path.
+            if (binding.Channel == WebBindingChannel) return await WebLeaseAsync(c, t, command, binding, ct);
 
             // 设备行锁：同一台模拟器上不同绑定的领题在这里串行，下面「一台设备一次一单」的无锁读才成立。
             // 安卓网页采集下线（2026-12-11）后不再检查浏览器占用，但这把锁必须保留。设备表由 053 建立（067 依赖它），
@@ -407,7 +412,7 @@ public sealed partial class AppCollectorPoolStore
             // order the optimizer picks for the update below (the failure and send reports take them in that order too).
             var current = await QuerySingleAsync(c, t, $"""
                 SELECT 1 FROM collector_tasks
-                WHERE id = UUID_TO_BIN(@task) AND channel = '{AppChannel}' AND lease_owner = @owner AND lease_version = @version
+                WHERE id = UUID_TO_BIN(@task) AND {NodeTaskSql()} AND lease_owner = @owner AND lease_version = @version
                   AND status IN ('leased', 'collecting') AND lease_until > UTC_TIMESTAMP(6)
                 FOR UPDATE;
                 """, ct, task, ("@owner", command.NodeId), ("@version", command.LeaseVersion));

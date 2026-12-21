@@ -89,6 +89,9 @@ export const appBindingReportItemSchema = z
     // put the App in a named answer mode and confirm it. Left out otherwise, which the control
     // plane reads as false.
     answerModeControl: z.boolean().optional(),
+    // The binding's channel (Jogeoai migration 090): "app" (default when left out) for an App on
+    // an emulator, "web" for one browser account on a web node. A registered binding keeps its channel.
+    channel: z.enum(["app", "web"]).optional(),
   })
   .strict();
 export const appDeviceDetailStateSchema = z.enum([
@@ -296,6 +299,23 @@ export const appLeaseResponseSchema = z
     message: "exactly one of task and reason",
     path: ["reason"],
   });
+// A web node's lease (Jogeoai migration 090): the same route and shape, but the task is a web_node
+// task. An App node keeps rejecting consumer_web tasks and a web node rejects App tasks.
+export const webLeasedTaskSchema = appLeasedTaskSchema.extend({
+  channel: z.literal("consumer_web"),
+});
+export type WebLeasedTask = z.infer<typeof webLeasedTaskSchema>;
+export const webLeaseResponseSchema = z
+  .object({
+    task: webLeasedTaskSchema.nullable(),
+    reason: appLeaseEmptyReasonSchema.nullable(),
+    retryAfterSeconds: z.number().int().nonnegative().nullable(),
+  })
+  .refine((value) => (value.task === null) === (value.reason !== null), {
+    message: "exactly one of task and reason",
+    path: ["reason"],
+  });
+export type WebLeaseResponse = z.infer<typeof webLeaseResponseSchema>;
 export type AppLeaseResponse = z.infer<typeof appLeaseResponseSchema>;
 
 // ---- §9.4 POST heartbeats

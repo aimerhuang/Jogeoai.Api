@@ -51,10 +51,10 @@ public sealed partial class AppCollectorPoolStore
         await AppScreenshotSchema.RequireAsync(c, t, ct);
         var task = ("@task", (object)command.TaskId.ToString());
         var owner = await QuerySingleAsync(c, t, """
-            SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(check_id), channel FROM collector_tasks WHERE id = UUID_TO_BIN(@task);
+            SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(check_id), channel, required_web_executor FROM collector_tasks WHERE id = UUID_TO_BIN(@task);
             """, ct, task);
-        // A web task is not an App task: the App route does not say whether it exists.
-        if (owner is null || owner[2] != AppChannel || owner[1].Length == 0)
+        // A task of the old desktop web path is not a node task: the node route does not say whether it exists (web_node tasks are, 090).
+        if (owner is null || (owner[2] != AppChannel && !IsWebNodeTask(owner[2], owner[3].Length == 0 ? null : owner[3])) || owner[1].Length == 0)
             throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
         var (tenantId, checkId) = (Guid.Parse(owner[0]), Guid.Parse(owner[1]));
 

@@ -2,11 +2,11 @@
 
 This repository runs a control plane and regional collectors for monitoring questions across consumer AI platforms.
 
-| Mode        | How it runs                                                                                                                                                                                                                                                                      |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Mock Web    | The default Compose stack schedules synthetic questions across ten platforms. Two regional collectors exercise leases, recovery and idempotent submission without opening a browser.                                                                                             |
-| Real Web    | An operator uses a dedicated browser profile and a reviewed page contract. The task guard admits eight platforms. Gemini supports login and readiness probes only. Claude has no native Web adapter. The optional account pool manages several authorized profiles per platform. |
-| Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                |
+| Mode        | How it runs                                                                                                                                                                                                                                                                                                                     |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Mock Web    | The default Compose stack schedules synthetic questions across ten platforms. Two regional collectors exercise leases, recovery and idempotent submission without opening a browser.                                                                                                                                            |
+| Real Web    | Being rebuilt (2026-12-19): Camoufox, several accounts with one fixed identity each, the seven domestic platforms from a CN egress, results shaped like the App channel. See [the new Web PRD](docs/12-19-web-camoufox-cn/prd.md). The old adapters and their runbooks are withdrawn; the code stays only until it is replaced. |
+| Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                                                               |
 
 The App node [counts first leases separately from retries](docs/runbooks/app-channel-node.md#logs).
 A new backfill task counts once as new work, even if an earlier task for that question failed.
@@ -46,7 +46,7 @@ Real accounts require an explicitly authorized run. A login, CAPTCHA or device-v
 - Docker 29+ with Compose
 - PostgreSQL 18 (provided by Compose)
 
-Playwright is pinned to 1.62.1; no browser is launched by the Mock Collector. See [real Doubao smoke setup](docs/runbooks/real-doubao-smoke.md) for the isolated API 4314 path. Do not point a real Collector at the 4311 Mock queue or the 4312 development fixture queue.
+Playwright is pinned to 1.62.1; no browser is launched by the Mock Collector. Do not point a real Collector at the 4311 Mock queue or the 4312 development fixture queue.
 
 ## Browser question prefix
 
@@ -63,8 +63,7 @@ when inspecting those conversations. Retrieve the exact historical text with
 ## Runbooks
 
 - [Local development](docs/runbooks/local-development.md): regions and service tokens, resetting fixture data, the collector spool.
-- Native Web setup and page review: [Doubao](docs/runbooks/real-doubao-smoke.md), [Ernie](docs/runbooks/real-ernie-smoke.md), [Qingyan](docs/runbooks/real-qingyan-smoke.md), [Qwen](docs/runbooks/real-qwen-smoke.md), [DeepSeek](docs/runbooks/real-deepseek-smoke.md), [Tencent Yuanbao](docs/runbooks/real-yuanbao-smoke.md), [ChatGPT](docs/runbooks/real-chatgpt-smoke.md), [Gemini](docs/runbooks/real-gemini-smoke.md). Kimi uses the shared Web flow and has no separate runbook.
-- [Account pool and challenge cooldown](docs/runbooks/account-pool.md): several accounts per platform, quotas, breaker, the pool supervisor.
+- Web channel: the per-platform smoke runbooks and the account-pool runbook were withdrawn on 2026-12-19. The [new Web PRD](docs/12-19-web-camoufox-cn/prd.md) holds the plan and test stages; new runbooks follow the implementation.
 - [App channel on local emulators](docs/runbooks/app-channel-local.md): the `collector:app:*` commands, limits, contracts, failure classes.
 - [App channel node (control-plane mode)](docs/runbooks/app-channel-node.md): `collector:app:activate` enrolls a terminal with an administrator code. `collector:app:serve` starts the resident node that leases App tasks from Jogeoai and submits answers. By default `serve` requests [wait mode](docs/runbooks/app-channel-node.md#wait-mode). After one startup scan a negotiated node waits without touching devices. If the API does not advertise both required capabilities the node logs `capability_missing` and uses legacy polling. See [LDPlayer host setup](docs/runbooks/app-channel-node.md#ldplayer-host-setup) before replacing a customized build.
 

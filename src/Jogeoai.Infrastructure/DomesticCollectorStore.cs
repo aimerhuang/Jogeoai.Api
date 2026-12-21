@@ -13,10 +13,12 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
     // The immutable run target snapshot works on both sides of the executor migration.
     // All desktop entry points, including old heartbeats and failure reports, exclude Android runs.
     // 安卓网页采集已于 2026-12-11 下线，不再产生这类运行；这道排除条件保留，确保历史安卓任务永远不会被桌面采集器领走。
+    // 2026-12-20 起同样排除网页节点任务（web_node，090）：它们由 App 节点协议领取，旧的共享令牌链路不得领取、重排或提交。
     internal const string AndroidRunTask = """
-        EXISTS (SELECT 1 FROM run_engines web_engine WHERE web_engine.run_id = collector_tasks.run_id
+        (collector_tasks.required_web_executor IS NOT NULL
+         OR EXISTS (SELECT 1 FROM run_engines web_engine WHERE web_engine.run_id = collector_tasks.run_id
             AND web_engine.provider = 'domestic_collector'
-            AND JSON_UNQUOTE(JSON_EXTRACT(web_engine.request_options, '$.requiredWebExecutor')) = 'android_browser')
+            AND JSON_UNQUOTE(JSON_EXTRACT(web_engine.request_options, '$.requiredWebExecutor')) IN ('android_browser', 'web_node')))
         """;
 
     private const int MaxAnswerBytes = 1_048_576;
@@ -49,8 +51,13 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
     public async Task<VisibilityRunCreated> CreateRunAsync(CreateVisibilityRunCommand command, CancellationToken cancellationToken = default)
     {
         ValidateCreateCommand(command);
+        var webNode = command.RequiredWebExecutor == AppCollectorPoolStore.WebNodeExecutor;
+        if (command.RequiredWebExecutor is not null && !webNode)
+            throw new CollectorStoreException("INVALID_WEB_EXECUTOR", "requiredWebExecutor 只能省略或为 web_node。", 400);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        if (webNode && !await AppCollectorPoolStore.HasWebNodeAsync(connection, null, cancellationToken))
+            throw AppCollectorPoolStore.WebNodeMissing();
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
 
         // Serialize tenant-scoped idempotency across domestic and Cloro Run
@@ -126,11 +133,11 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                 WHERE e.entry_code = @entry_code
                   AND e.platform_code = @platform_code
                   AND e.region = 'cn' AND e.channel = 'consumer_web'
-                  AND e.enabled = TRUE AND p.enabled = TRUE
+                  AND e.enabled = TRUE AND (p.enabled = TRUE OR @web_node)
                 ORDER BY e.version DESC
                 LIMIT 1;
                 """, cancellationToken,
-                ("@entry_code", platform.EntryCode), ("@platform_code", platform.PlatformCode));
+                ("@entry_code", platform.EntryCode), ("@platform_code", platform.PlatformCode), ("@web_node", webNode));
             if (row is null)
                 throw new CollectorStoreException("PLATFORM_NOT_AVAILABLE", $"Platform entry '{platform.EntryCode}' is unavailable.", 409);
             platformRows[platform.EntryCode] = (row[0], Guid.Parse(row[1]), int.Parse(row[2]));
@@ -160,12 +167,13 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             await ExecuteAsync(connection, transaction, """
                 INSERT INTO run_engines (id, run_id, engine, provider, request_options, sort_order, target_key,
                     capture_mode, country, locale, created_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run_id), @engine, 'domestic_collector', JSON_OBJECT(), @sort_order,
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@run_id), @engine, 'domestic_collector',
+                    IF(@web_node, JSON_OBJECT('requiredWebExecutor', 'web_node'), JSON_OBJECT()), @sort_order,
                     @target_key, @capture_mode, 'CN', @locale, UTC_TIMESTAMP(6));
                 """, cancellationToken,
                 ("@id", targetId.ToString()), ("@run_id", runId.ToString()), ("@engine", platform.PlatformCode),
                 ("@sort_order", runTargets.Count), ("@target_key", targetKey),
-                ("@capture_mode", platform.Channel), ("@locale", platform.Language));
+                ("@capture_mode", platform.Channel), ("@locale", platform.Language), ("@web_node", webNode));
             runTargets[platform.EntryCode] = targetId;
         }
 
@@ -197,14 +205,16 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                     ("@target_id", runTargets[platform.EntryCode].ToString()), ("@version_id", prompt[2]),
                     ("@branded", prompt[3]), ("@source", prompt[4]), ("@tags", prompt[5]),
                     ("@config_version", int.Parse(prompt[6])));
-                await ExecuteAsync(connection, transaction, """
+                await ExecuteAsync(connection, transaction, $"""
                     INSERT INTO collector_tasks
                         (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region,
-                         language, channel, question_snapshot, status, next_attempt_at, created_at, updated_at)
+                         language, channel, question_snapshot, status, next_attempt_at, created_at, updated_at
+                         {(webNode ? ", required_web_executor, deadline_at" : "")})
                     VALUES
                         (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant_id), UUID_TO_BIN(@run_id), UUID_TO_BIN(@check_id),
                          UUID_TO_BIN(@entry_id), @platform_code, 'cn', @language, @channel, @question,
-                         'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+                         'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
+                         {(webNode ? ", 'web_node', UTC_TIMESTAMP(6) + INTERVAL 24 HOUR" : "")});
                     """, cancellationToken,
                     ("@id", taskId.ToString()), ("@tenant_id", command.TenantId.ToString()),
                     ("@run_id", runId.ToString()), ("@check_id", checkId.ToString()),
@@ -738,13 +748,11 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
 
     private static string ComputeRunRequestHash(CreateVisibilityRunCommand command)
     {
-        var payload = JsonSerializer.Serialize(new
-        {
-            command.SiteId,
-            PromptIds = command.PromptIds,
-            Platforms = command.Platforms,
-            command.RequestedBy,
-        });
+        // Runs without an executor keep the hash they always had; a web_node run hashes the executor as well.
+        var payload = command.RequiredWebExecutor is null
+            ? JsonSerializer.Serialize(new { command.SiteId, PromptIds = command.PromptIds, Platforms = command.Platforms, command.RequestedBy })
+            : JsonSerializer.Serialize(new { command.SiteId, PromptIds = command.PromptIds, Platforms = command.Platforms, command.RequestedBy,
+                command.RequiredWebExecutor });
         return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(payload))).ToLowerInvariant();
     }
 

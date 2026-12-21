@@ -15,15 +15,18 @@ public sealed partial class AnalyticsQueryStore
         await AppScreenshotSchema.RequireAsync(connection, null, cancellationToken);
         try
         {
-            // The check must belong to this tenant and brand and be an App answer; the row's own tenant is checked as well.
+            // The check must belong to this tenant and brand and be an App answer or a web node answer (090, provider
+            // domestic_collector; old desktop web answers never have a screenshot row); the row's own tenant is checked as well.
             await using var owned = new MySqlCommand("""
                 SELECT 1 FROM visibility_checks
-                WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND id = UUID_TO_BIN(@check) AND provider = @provider;
+                WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND id = UUID_TO_BIN(@check)
+                  AND provider IN (@provider, @web_provider);
                 """, connection);
             owned.Parameters.AddWithValue("@tenant", tenantId.ToString());
             owned.Parameters.AddWithValue("@site", siteId.ToString());
             owned.Parameters.AddWithValue("@check", checkId.ToString());
             owned.Parameters.AddWithValue("@provider", AppChannelDefinition.Provider);
+            owned.Parameters.AddWithValue("@web_provider", MonitoringProviders.DomesticWebProvider);
             if (await owned.ExecuteScalarAsync(cancellationToken) is null) return null;
             var row = await AppScreenshotSchema.ReadAsync(connection, null, tenantId, checkId, cancellationToken);
             return row is not null && AppScreenshotKeys.IsValid(row.StorageKey) ? row : null;
@@ -41,7 +44,8 @@ public sealed partial class AnalyticsQueryStore
     private async Task<AppScreenshotView?> DetailScreenshotAsync(Guid tenantId, Guid siteId, Guid checkId, string provider, AppAnswerView? app,
         CancellationToken cancellationToken)
     {
-        if (app is null || !MonitoringProviders.IsApp(provider)) return null;
+        // Web node answers (090) carry the same app metadata block; old desktop web answers have none, so app is null for them.
+        if (app is null || !(MonitoringProviders.IsApp(provider) || provider == MonitoringProviders.DomesticWebProvider)) return null;
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         if (!await AppScreenshotSchema.IsMigratedAsync(connection, null, cancellationToken)) return null;

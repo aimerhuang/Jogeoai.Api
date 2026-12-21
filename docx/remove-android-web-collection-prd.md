@@ -193,6 +193,7 @@
   - `docx/android-browser-collector-exception-fix-prd.md`
   - `docx/android-browser-collector-validation.md`
   - `docx/web-collector-managed-browser-prd.md`（标明作为后续独立重构的参考草案）
+- 注（2026-12-19）：以上 5 份文档已按用户决定删除，网页采集按 `collector/docs/12-19-web-camoufox-cn/prd.md` 重做。
 
 ---
 

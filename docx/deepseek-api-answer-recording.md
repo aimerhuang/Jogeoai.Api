@@ -1,6 +1,6 @@
 # DeepSeek 官方 API 回答采集说明
 
-Trellis 任务：`10-23-deepseek-api-provider`。网页采集通道见 [DeepSeek 网页采集说明](deepseek-answer-recording.md)。
+Trellis 任务：`10-23-deepseek-api-provider`。网页采集通道见 DeepSeek 网页采集说明（文档已于 2026-12-19 删除，见 git 历史）。
 
 ## 1. 通道概览
 

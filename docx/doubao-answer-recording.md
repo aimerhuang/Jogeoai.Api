@@ -1,6 +1,6 @@
 # 豆包回答接入说明（doubao_api）
 
-本文记录豆包作为 API 回答 Provider 的配置入口、链路行为、错误与质量语义、积分口径、实测证据和升级路径。方案评审见 [豆包回答接入方案评审](doubao-answer-acquisition-review.md)；规划与研究记录在 `.trellis/tasks/10-20-doubao-api-provider/`。
+本文记录豆包作为 API 回答 Provider 的配置入口、链路行为、错误与质量语义、积分口径、实测证据和升级路径。方案评审见豆包回答接入方案评审（文档已于 2026-12-19 删除，见 git 历史）；规划与研究记录在 `.trellis/tasks/10-20-doubao-api-provider/`。
 
 ## 1. 现状（2026-10-20）
 
@@ -286,4 +286,4 @@ Run 聚合 `succeeded 4/0`；分析工作项 4 条 `completed`；`GET /api/v1/si
 
 本轮尚未采集到回答，保留同一 Run 等待继续，未重新创建轮次。未修改业务代码、未运行代码测试、未执行数据库迁移或删除历史数据。
 
-**后续（10:10）**：经用户授权，备份 `jogeoai` 后在 035 的尝试记录失败码白名单中加入 `operator_archived`，把上述审计行回填为 `operator_archived`（未删除任何行），再用 root 执行 035；租约路径依赖的表和列已就绪，详情见 [账号池说明](collector-account-pool.md)。Run 54f34364-4591-4e60-8497-f7743b307d27 尚未续跑。
+**后续（10:10）**：经用户授权，备份 `jogeoai` 后在 035 的尝试记录失败码白名单中加入 `operator_archived`，把上述审计行回填为 `operator_archived`（未删除任何行），再用 root 执行 035；租约路径依赖的表和列已就绪，详情见账号池说明（文档已于 2026-12-19 删除，见 git 历史）。Run 54f34364-4591-4e60-8497-f7743b307d27 尚未续跑。

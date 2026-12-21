@@ -56,16 +56,21 @@ public sealed partial class AppCollectorPoolStore
     {
         await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
         var task = ("@task", (object)command.TaskId.ToString());
-        var glance = await QuerySingleAsync(c, t, "SELECT BIN_TO_UUID(lease_app_binding_id), channel FROM collector_tasks WHERE id = UUID_TO_BIN(@task);", ct, task);
-        // A web task is not an App task: the App route does not say whether it exists.
-        if (glance is null || glance[1] != AppChannel) throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
+        var glance = await QuerySingleAsync(c, t,
+            "SELECT BIN_TO_UUID(lease_app_binding_id), channel, required_web_executor FROM collector_tasks WHERE id = UUID_TO_BIN(@task);", ct, task);
+        // A task of the old desktop web path is not a node task: the node route does not say whether it exists.
+        // 090: web_node tasks are node tasks too; they are accepted only from the web binding that holds the lease (checked below).
+        var webTask = glance is not null && IsWebNodeTask(glance[1], glance[2].Length == 0 ? null : glance[2]);
+        if (glance is null || (glance[1] != AppChannel && !webTask)) throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
         LeaseBinding? binding = null;
         if (glance[0].Length > 0)
         {
-            var owner = await QuerySingleAsync(c, t, """
-                SELECT node_id, device_id, account_label FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id) FOR UPDATE;
+            var bindingChannel = await HasWebNodeAsync(c, t, ct) ? "channel" : $"'{AppBindingChannel}'";
+            var owner = await QuerySingleAsync(c, t, $"""
+                SELECT node_id, device_id, account_label, {bindingChannel} FROM collector_app_bindings WHERE id = UUID_TO_BIN(@id) FOR UPDATE;
                 """, ct, ("@id", glance[0]));
-            if (owner is not null) binding = new LeaseBinding(Guid.Parse(glance[0]), owner[0], owner[1], owner[2]);
+            if (owner is not null && TaskMatchesBinding(owner[3], glance[1], glance[2].Length == 0 ? null : glance[2]))
+                binding = new LeaseBinding(Guid.Parse(glance[0]), owner[0], owner[1], owner[2]);
         }
         // From 075 the task's required answer mode is read as well (before it no task has one and the column is not referenced).
         var answerModes = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
@@ -141,7 +146,7 @@ public sealed partial class AppCollectorPoolStore
             ("@answer", command.AnswerText), ("@citations", citations), ("@revision", command.CollectorBuildRevision),
             ("@metadata", JsonSerializer.Serialize(new
             {
-                channel = AppChannel, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
+                channel = webTask ? WebNodeTaskChannel : AppChannel, executor = webTask ? WebNodeExecutor : null, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
                 reportedCompletedAt = command.CompletedAt.UtcDateTime, citationsStatus = AppContractNames.ToStorage(command.CitationsStatus),
                 citationsIssue = command.CitationsIssue, citationsPartial = command.CitationsPartial,
                 searchState = new
@@ -162,7 +167,8 @@ public sealed partial class AppCollectorPoolStore
         // Credits first (the account row), then the check, the analysis state and the run. A check without a held
         // reservation (it should not exist) is still a valid sample: it is recorded and nothing is charged.
         var lease = binding!;
-        if (!await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct))
+        // Web node tasks are created by a system administrator and are not charged (090): nothing is held, nothing is captured.
+        if (!webTask && !await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct))
             await InsertEventAsync(c, t, new AppEvent("result_without_reservation", NodeActor(command.NodeId), command.NodeId, lease.Id,
                 TaskId: command.TaskId, Detail: new { checkId, leaseVersion = command.LeaseVersion }), ct);
 
@@ -179,7 +185,7 @@ public sealed partial class AppCollectorPoolStore
                 result_metadata = JSON_SET(COALESCE(result_metadata, JSON_OBJECT()), '$.app', CAST(@app AS JSON)),
                 error_code = NULL, error_message = NULL, updated_at = UTC_TIMESTAMP(6)
             WHERE id = UUID_TO_BIN(@check) AND tenant_id = UUID_TO_BIN(@tenant);
-            """, ct, task, ("@answer", command.AnswerText), ("@capture", AppChannelDefinition.CaptureMode),
+            """, ct, task, ("@answer", command.AnswerText), ("@capture", webTask ? WebNodeCaptureMode : AppChannelDefinition.CaptureMode),
             ("@evidence", AppChannelDefinition.EvidenceClass), ("@queries", queries),
             ("@availability", command.QueryAvailability == "unreadable" ? "unknown"
                 : command.QueryAvailability ?? (command.SearchQueries is null ? null : command.SearchQueries.Count > 0 ? "available" : "empty")),

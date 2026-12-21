@@ -45,9 +45,17 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         catch (CollectorStoreException exception) { return Error(exception); }
         // The legacy web-collector shape spends shared collector accounts and is not charged: outside Development only a
         // system administrator may use it. Checked before the replay lookup and before either run store is called.
-        // 安卓网页采集已于 2026-12-11 下线：字段保留，任何值都拒收，避免旧前端的安卓建单被静默当成桌面网页单。
+        // 安卓网页采集已于 2026-12-11 下线：android_browser 等其他值一律拒收，避免旧前端的安卓建单被静默当成桌面网页单。
+        // 2026-12-20 起只接受 web_node（网页节点测试运行，迁移 090）：只用于 platforms 形态，任何环境都只限系统管理员，不计费。
         if (request.RequiredWebExecutor is not null)
-            return Invalid("INVALID_WEB_EXECUTOR", "安卓网页采集已下线，不再接受 requiredWebExecutor。");
+        {
+            if (request.RequiredWebExecutor != WebNodeExecutor)
+                return Invalid("INVALID_WEB_EXECUTOR", "requiredWebExecutor 只能省略或为 web_node。");
+            if (!IsPlatformsShape(request) || request.Platforms is not { Count: > 0 })
+                return Invalid("INVALID_WEB_EXECUTOR", "web_node 只能与 platforms 一起使用。");
+            if (await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } webAdminFailure)
+                return webAdminFailure;
+        }
         if (IsPlatformsShape(request) && !environment.IsDevelopment()
             && await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is { } adminFailure)
             return adminFailure;
@@ -111,7 +119,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             if ((request.SampleCount ?? 1) != 1)
                 return Invalid("SAMPLE_COUNT_UNSUPPORTED", "国内 Collector 兼容请求仅支持单样本。");
             return AcceptedRun(await store.CreateRunAsync(new CreateVisibilityRunCommand(tenantId, request.SiteId, request.PromptIds ?? [],
-                Platforms(request), key, requestedBy, httpRequestHash), cancellationToken));
+                Platforms(request), key, requestedBy, httpRequestHash, request.RequiredWebExecutor), cancellationToken));
         }
         catch (CollectorStoreException exception)
         {
@@ -128,6 +136,8 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     private BadRequestObjectResult Invalid(string code, string message) => BadRequest(new { error = new { code, message } });
 
     private AcceptedAtActionResult AcceptedRun(VisibilityRunCreated run) => AcceptedAtAction(nameof(Get), new { runId = run.RunId }, run);
+
+    private const string WebNodeExecutor = "web_node";
 
     private static CollectorPlatformSelection[] Platforms(CreateVisibilityRunRequest request) => (request.Platforms ?? [])
         .Select(p => new CollectorPlatformSelection(p.PlatformCode, p.EntryCode, p.Language, p.Channel)).ToArray();
@@ -415,7 +425,11 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
 /// <param name="TargetIds">站点已启用 Target 标识。</param>
 /// <param name="SampleCount">每个 Prompt 和 Target 的回答样本数，范围 1–10。</param>
 /// <param name="PreviewId">可选的固定采集预览标识。</param>
-/// <param name="RequiredWebExecutor">已下线（2026-12-11）：仅为兼容旧客户端保留，必须省略；给出任何值都返回 400 INVALID_WEB_EXECUTOR。</param>
+/// <param name="RequiredWebExecutor">
+/// 网页执行器：省略时是旧桌面网页任务；web_node 时创建网页节点测试运行（迁移 090）：只能与 platforms 一起使用，任何环境都只限系统管理员，
+/// 不计费，任务由网页节点（collector:web:serve）领取，截止时间为创建后 24 小时；未执行 090 时返回 503 WEB_NODE_SCHEMA_NOT_MIGRATED。
+/// 其他值（包括已下线的 android_browser）返回 400 INVALID_WEB_EXECUTOR。
+/// </param>
 public sealed record CreateVisibilityRunRequest(Guid SiteId, IReadOnlyList<Guid>? PromptIds,
     IReadOnlyList<PlatformSelectionRequest>? Platforms, string? RequestedBy = null, IReadOnlyList<CloroTargetRequest>? Targets = null,
     IReadOnlyList<Guid>? TagIds = null, IReadOnlyList<Guid>? TargetIds = null, int? SampleCount = null, Guid? PreviewId = null,

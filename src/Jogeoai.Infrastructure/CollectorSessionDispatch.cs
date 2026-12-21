@@ -199,7 +199,8 @@ internal static class CollectorSessionDispatch
                    (SELECT COUNT(*) FROM collector_attempts a
                     JOIN collector_tasks task ON task.id = a.collector_task_id
                     WHERE a.tenant_id = UUID_TO_BIN(@tenant_id) AND a.region = @region AND a.event_kind = 'leased'
-                      AND task.platform_code = @platform AND task.channel = 'consumer_web' AND a.created_at >= {ShanghaiDayStartSql}),
+                      AND task.platform_code = @platform AND task.channel = 'consumer_web' AND task.required_web_executor IS NULL
+                      AND a.created_at >= {ShanghaiDayStartSql}),
                    TIMESTAMPDIFF(MICROSECOND, UTC_TIMESTAMP(6), {ShanghaiDayStartSql} + INTERVAL 1 DAY) / 1000000;
             """, ct, ("@tenant_id", tenantId.ToString()), ("@region", region), ("@platform", platformCode),
             ("@min_interval", platform.MinIntervalSeconds))

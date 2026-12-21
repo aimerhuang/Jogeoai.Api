@@ -69,6 +69,7 @@ public sealed record CollectorPlatformSelection(
 /// <param name="IdempotencyKey">租户范围内的幂等键。</param>
 /// <param name="RequestedBy">发起人标识。</param>
 /// <param name="HttpRequestHash">HTTP 规范化请求的身份摘要；内部调用为空。</param>
+/// <param name="RequiredWebExecutor">执行器：为空时是旧桌面网页任务；web_node 时由网页节点（App 节点协议，迁移 090）领取，任务带截止时间。</param>
 public sealed record CreateVisibilityRunCommand(
     Guid TenantId,
     Guid SiteId,
@@ -76,7 +77,8 @@ public sealed record CreateVisibilityRunCommand(
     IReadOnlyList<CollectorPlatformSelection> Platforms,
     string IdempotencyKey,
     string? RequestedBy = null,
-    string? HttpRequestHash = null);
+    string? HttpRequestHash = null,
+    string? RequiredWebExecutor = null);
 
 /// <summary>创建运行后的安全响应。</summary>
 /// <param name="RunId">运行标识。</param>
