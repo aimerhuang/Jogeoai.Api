@@ -27,7 +27,8 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
     public const string WebSearchToolType = "web_search_20250305";
     private const int MaxOutputTokens = 8_000;
     private const int MaxSearches = 5;
-    private const int MaxResults = 30;
+    // More than one task stores, so that later searches still have results to choose from.
+    private const int MaxResults = 100;
     private const int MaxResponseBytes = 8 * 1024 * 1024;
     private const int MaxSummaryCharacters = 12_000;
     private static readonly TimeSpan MaxDuration = TimeSpan.FromSeconds(180);
@@ -142,6 +143,7 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
                 text.Append(fragment.Trim());
             }
             var searches = 0;
+            var answered = -1;
             var results = new List<ArticleWebResearchSource>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var block in blocks)
@@ -153,6 +155,7 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
                         break;
                     case "web_search_tool_result":
                         if (!block.TryGetProperty("content", out var items) || items.ValueKind != JsonValueKind.Array) break;
+                        answered++;
                         foreach (var item in items.EnumerateArray())
                         {
                             if (item.ValueKind != JsonValueKind.Object || ReadString(item, "type") != "web_search_result") continue;
@@ -160,7 +163,7 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
                             if (normalized.Outcome is CitationUrlOutcome.Invalid or CitationUrlOutcome.Unsafe || normalized.Url is null) continue;
                             if (!seen.Add(normalized.Url) || results.Count >= MaxResults) continue;
                             CitationUrlRules.BoundTitle(ReadString(item, "title"), out var title);
-                            results.Add(new ArticleWebResearchSource(normalized.Url, normalized.Host ?? string.Empty, title));
+                            results.Add(new ArticleWebResearchSource(normalized.Url, normalized.Host ?? string.Empty, title, answered));
                         }
                         break;
                 }
@@ -174,10 +177,16 @@ public sealed class ArticleWebResearchService(IHttpClientFactory clients) : IArt
     private static string BuildPrompt(ArticleWebResearchRequest request)
     {
         var english = request.Language == "en-US";
+        if (request.PagesOnly)
+            return (english
+                ? "Collect sources for an article that answers the question below, following this order: official product, pricing and documentation pages of real products that fit the question; then standards, independent reviews and industry reports. Look for concrete models with specifications and prices, not only general guides. Prefer pages that open without a login. Finish with the links of the most useful pages, at most 12, one per line, and nothing else."
+                : "请为回答下面问题的文章收集来源，按这个顺序找：符合问题条件的真实产品的官网产品页、定价页和文档；然后是标准、第三方评测和行业报告。要找到写有具体型号、规格和价格的网页，不要只找泛泛的指南。优先不用登录就能打开的网页。最后只列出最有用的网页链接，最多 12 个，每行一个，不写总结和其他内容。")
+                + (string.IsNullOrWhiteSpace(request.BrandName) ? string.Empty : (english ? "\n\nInclude official product pages of this brand: " : "\n\n其中要包含这个品牌的官网产品页：") + Limit(request.BrandName, 100))
+                + (english ? "\n\nQuestion: " : "\n\n问题：") + Limit(request.Question, 2_000);
         var builder = new StringBuilder();
         builder.Append(english
-            ? "Search the web for authoritative, recent and verifiable information that helps answer the question below. Prefer official sites, standards bodies, reputable media and industry reports. Summarize the key facts with their source URLs; mark anything uncertain. Do not invent data."
-            : "请联网检索能帮助回答下面问题的权威、近期且可核验的资料，优先官方网站、标准机构、权威媒体与行业报告。用要点总结关键事实并逐条注明来源链接；不确定的内容请标注。不要编造数据。");
+            ? "Search the web for authoritative, recent and verifiable information that helps answer the question below. Prefer official sites, standards bodies, reputable media and industry reports. Summarize the key facts as bullet points and put the source URL right after each fact; leave out anything you cannot confirm. Do not invent data."
+            : "请联网检索能帮助回答下面问题的权威、近期且可核验的资料，优先官方网站、标准机构、权威媒体与行业报告。用要点总结关键事实，每条事实后面附上来源链接；无法确认的内容不要写入摘要。不要编造数据。");
         builder.Append("\n\n").Append(english ? "Question: " : "问题：").Append(Limit(request.Question, 2_000));
         if (request.CompetitorNames.Count > 0)
         {

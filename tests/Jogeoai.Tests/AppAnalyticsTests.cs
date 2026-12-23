@@ -620,6 +620,7 @@ public sealed class AppAnalyticsTests
         var management = StudioFakes.Of<IManagementStore>((method, _) => method switch
         {
             nameof(IManagementStore.GetPromptAsync) => Task.FromResult<PromptView?>(StudioFakes.Prompt(prompt)),
+            nameof(IManagementStore.GetBrandAsync) => Task.FromResult<BrandView?>(null),
             nameof(IManagementStore.ListCompetitorsAsync) => Task.FromResult(new CursorPage<CompetitorView>([], null)),
             nameof(IManagementStore.GetSiteTargetsAsync) => Task.FromResult(new SiteTargetsView(1, MixedTargets)),
             _ => throw new InvalidOperationException(method),

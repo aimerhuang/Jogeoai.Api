@@ -41,6 +41,13 @@ internal static class ArticleWritingMaterialsSnapshot
         return new(1, brand is null ? null : new BrandContext(Limit(brand.Name, 200)!, Limit(brand.Description, 2000), brand.UpdatedAt), selected);
     }
 
+    /// <summary>
+    /// 不使用知识库时只冻结品牌名称，不带介绍：文章创作的三种类型据此知道自家品牌叫什么，名称本身不能支撑任何品牌事实。
+    /// 旧策略不读取它（见 <see cref="ArticleGenerationProvider"/>）。
+    /// </summary>
+    internal static Materials? BrandNameOnly(BrandView? brand)
+        => Limit(brand?.Name, 200) is { } name ? new(1, new BrandContext(name, null, brand!.UpdatedAt), null) : null;
+
     internal static string Attach(string? selectionSnapshot, Materials materials)
     {
         JsonObject root;

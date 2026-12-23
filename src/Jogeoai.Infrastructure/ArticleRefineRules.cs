@@ -15,7 +15,7 @@ public static class ArticleRefineRules
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     // Same shapes as the generation-side output checks (ArticleGenerationProvider): leaked credentials and role tags.
-    private static readonly Regex SecretShape = new("(?:sk|rk)-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._~+/=-]{12,}",
+    private static readonly Regex SecretShape = new("(?<![A-Za-z0-9])(?:sk|rk)-[A-Za-z0-9_-]{12,}|Bearer\\s+[A-Za-z0-9._~+/=-]{12,}",
         RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);
     private static readonly Regex RoleTag = new("<\\s*/?\\s*(system|user|assistant)\\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled | RegexOptions.CultureInvariant, RegexTimeouts.MatchTimeout);

@@ -334,6 +334,13 @@ public sealed record ArticleTargetSummary(Guid? TargetId, string Provider, strin
 /// <param name="Title">读取到的标题；未读取到时为空。</param>
 public sealed record ArticleReferenceSummary(string Url, string ReadStatus, string? Title);
 
+/// <summary>文章版本用到的一条来源；标题与域名取自本次写作的来源记录，不采用模型返回的内容。</summary>
+/// <param name="Url">来源网址。</param>
+/// <param name="Title">网页标题；未知时为空。</param>
+/// <param name="Domain">来源域名。</param>
+/// <param name="Kind">来源类型：citation 该提问的引用页、web_search 联网搜索结果。</param>
+public sealed record ArticleVersionSourceView(string Url, string? Title, string Domain, ArticleStudioSourceKind Kind);
+
 /// <summary>文章版本视图。</summary>
 /// <param name="VersionId">接口字段。</param>
 /// <param name="ArticleId">接口字段。</param>
@@ -360,13 +367,15 @@ public sealed record ArticleReferenceSummary(string Url, string ReadStatus, stri
 /// <param name="Uncertainties">接口字段。</param>
 /// <param name="Disclosure">接口字段。</param>
 /// <param name="EditRevision">草稿修订号：人工编辑版本被自动保存原地覆盖的次数，作为自动保存的乐观锁；其他版本为 0，迁移 041 之前恒为 0。</param>
+/// <param name="Sources">本文用到的来源，只随按文章类型生成的版本保存；旧版本、人工编辑或优化产生的版本，以及迁移 092 之前为空。</param>
 public sealed record ArticleVersionView(Guid VersionId, Guid ArticleId, int VersionNo,
     ArticleVersionKind VersionKind, string Title, string? Summary, string BodyMarkdown,
     string? SeoTitle, string? SeoDescription, IReadOnlyList<string> Keywords, int ContentLength,
     string Language, Guid? GenerationBatchId, Guid? KnowledgeContextId, string? Provider,
     string? Model, string? StrategyKey, string? StrategyVersion, Guid CreatedBy,
     DateTimeOffset CreatedAt, bool WithoutRag = false, IReadOnlyList<string>? EvidenceIds = null,
-    IReadOnlyList<string>? Uncertainties = null, string? Disclosure = null, int EditRevision = 0);
+    IReadOnlyList<string>? Uncertainties = null, string? Disclosure = null, int EditRevision = 0,
+    IReadOnlyList<ArticleVersionSourceView>? Sources = null);
 
 /// <summary>文章发布链接。</summary>
 /// <param name="LinkId">接口字段。</param>
@@ -700,11 +709,13 @@ public sealed record ArticleGenerationWorkItem(Guid TaskId, Guid BatchId, Guid A
 /// <param name="ResponseHash">接口字段。</param>
 /// <param name="PromptCharacterCount">接口字段。</param>
 /// <param name="ResponseCharacterCount">接口字段。</param>
+/// <param name="Sources">本文用到的来源网址，只含本次提示词实际提供过的网址；旧四种策略为空。</param>
 public sealed record ArticleGenerationResult(string Title, string? Summary, string BodyMarkdown,
     string? SeoTitle, string? SeoDescription, IReadOnlyList<string> Keywords,
     bool AnsweredQuestion, IReadOnlyList<string> EvidenceIds, IReadOnlyList<string> Uncertainties,
     string Disclosure, string Provider, string Model, string StrategyVersion,
-    string ResponseHash, int PromptCharacterCount, int ResponseCharacterCount);
+    string ResponseHash, int PromptCharacterCount, int ResponseCharacterCount,
+    IReadOnlyList<string>? Sources = null);
 
 /// <summary>租户积分账户视图。</summary>
 /// <param name="AvailableCredits">接口字段。</param>

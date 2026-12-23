@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
@@ -19,13 +22,17 @@ public sealed class ArticleStudioPrepareTests
         => Assert.Equal((goal, basis), ArticleStudioRules.DeriveGoal(eligible, brand, topCompetitor));
 
     [Fact]
-    public void GoalMapsToExistingWritingStrategiesAndLocaleToSupportedLanguage()
+    public void ArticleTypeMapsToStudioOnlyStrategiesAndLocaleToSupportedLanguage()
     {
-        Assert.Equal("answer_guide", ArticleStudioRules.StrategyFor(ArticleOptimizationGoal.Mention));
-        Assert.Equal("product_selection", ArticleStudioRules.StrategyFor(ArticleOptimizationGoal.Ranking));
-        Assert.Equal("pain_comparison", ArticleStudioRules.StrategyFor(ArticleOptimizationGoal.Defend));
-        Assert.All(new[] { ArticleOptimizationGoal.Mention, ArticleOptimizationGoal.Ranking, ArticleOptimizationGoal.Defend },
-            goal => Assert.True(ArticleWritingRules.IsSupportedStrategy(ArticleStudioRules.StrategyFor(goal))));
+        Assert.Equal("ranking_review", ArticleStudioRules.StrategyFor(ArticleStudioArticleType.Ranking));
+        Assert.Equal("brand_comparison", ArticleStudioRules.StrategyFor(ArticleStudioArticleType.Comparison));
+        Assert.Equal("explainer_guide", ArticleStudioRules.StrategyFor(ArticleStudioArticleType.Explainer));
+        Assert.All(Enum.GetValues<ArticleStudioArticleType>(), type =>
+        {
+            Assert.True(ArticleWritingRules.IsStudioStrategy(ArticleStudioRules.StrategyFor(type)));
+            // The legacy wizard must keep rejecting these keys.
+            Assert.False(ArticleWritingRules.IsSupportedStrategy(ArticleStudioRules.StrategyFor(type)));
+        });
         Assert.Equal("en-US", ArticleStudioRules.LanguageFor("en-GB"));
         Assert.Equal("zh-CN", ArticleStudioRules.LanguageFor("zh-TW"));
         Assert.Equal("zh-CN", ArticleStudioRules.LanguageFor(null));
@@ -181,6 +188,198 @@ public sealed class ArticleStudioPrepareTests
         Assert.Same(accepted, await service.SubmitAsync(Guid.NewGuid(), site, Guid.NewGuid(), request, "same-key"));
         Assert.Equal("IDEMPOTENCY_CONFLICT", (await Assert.ThrowsAsync<CollectorStoreException>(() => service.SubmitAsync(Guid.NewGuid(), site,
             Guid.NewGuid(), request with { IncludeCompetitors = true }, "same-key"))).Code);
+    }
+
+    [Theory]
+    [InlineData("巡检平板推荐哪些品牌？", 2, ArticleStudioArticleType.Ranking, ArticleStudioArticleType.Ranking)]
+    [InlineData("巡检平板推荐哪些品牌？", 1, ArticleStudioArticleType.Ranking, ArticleStudioArticleType.Explainer)]
+    [InlineData("本品牌和竞品1怎么选？", 1, ArticleStudioArticleType.Comparison, ArticleStudioArticleType.Comparison)]
+    [InlineData("本品牌和别的平板哪个好？", 0, ArticleStudioArticleType.Comparison, ArticleStudioArticleType.Explainer)]
+    [InlineData("巡检平板如何选型？", 2, ArticleStudioArticleType.Explainer, ArticleStudioArticleType.Explainer)]
+    public async Task PrepareReturnsDetectedAndRecommendedTypeWithAvailability(string question, int usable,
+        ArticleStudioArticleType detected, ArticleStudioArticleType recommended)
+    {
+        var flow = new SubmitFlow(question, usable);
+        var type = (await flow.Service.PrepareAsync(Guid.NewGuid(), flow.Site, Guid.NewGuid(), canWrite: true, flow.Prompt)).Selected!.ArticleType!;
+
+        Assert.Equal((detected, recommended), (type.Detected, type.Recommended));
+        Assert.Equal([ArticleStudioArticleType.Ranking, ArticleStudioArticleType.Comparison, ArticleStudioArticleType.Explainer],
+            type.Options.Select(option => option.Type));
+        Assert.Equal([usable >= 2, usable >= 1, true], type.Options.Select(option => option.Available));
+        Assert.Equal([true, true, false], type.Options.Select(option => option.RequiresCompetitors));
+        Assert.All(type.Options, option =>
+        {
+            Assert.Equal(option.Available, option.UnavailableReason is null);
+            Assert.Equal(option.Available, option.UnavailableReasonLabel is null);
+        });
+        if (usable < 2)
+            Assert.Equal(usable == 0 ? ArticleStudioArticleTypeUnavailableReason.NoCompetitors : ArticleStudioArticleTypeUnavailableReason.CompetitorsInsufficient,
+                type.Options[0].UnavailableReason);
+    }
+
+    [Theory]
+    [InlineData(ArticleStudioArticleType.Ranking, "ranking_review")]
+    [InlineData(ArticleStudioArticleType.Comparison, "brand_comparison")]
+    [InlineData(ArticleStudioArticleType.Explainer, "explainer_guide")]
+    public async Task SubmitFreezesTheChosenTypeAsStrategyAndItsCompetitors(ArticleStudioArticleType type, string strategy)
+    {
+        var flow = new SubmitFlow("巡检平板如何选型？", 2);
+        await flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt, IncludeCompetitors: true, ArticleType: type));
+        Assert.Equal(strategy, flow.Submitted!.Strategy);
+        Assert.True(flow.Submitted.IncludeCompetitors);
+        Assert.Equal(["竞品2", "竞品1"], flow.Submitted.Competitors.Select(competitor => competitor.Name));
+        Assert.Equal(["竞品2.example"], flow.Submitted.Competitors[0].Domains);
+    }
+
+    [Theory]
+    [InlineData("巡检平板推荐哪些品牌？", 2, true, "ranking_review")]
+    [InlineData("巡检平板推荐哪些品牌？", 2, false, "explainer_guide")]
+    [InlineData("巡检平板推荐哪些品牌？", 1, true, "explainer_guide")]
+    [InlineData("巡检平板如何选型？", 0, false, "explainer_guide")]
+    public async Task OmittedTypeUsesTheRecommendationAndNeverAddsCompetitorsTheUserTurnedOff(string question, int usable, bool include, string strategy)
+    {
+        var flow = new SubmitFlow(question, usable);
+        await flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt, IncludeCompetitors: include));
+        Assert.Equal(strategy, flow.Submitted!.Strategy);
+        Assert.Equal(include && usable > 0, flow.Submitted.IncludeCompetitors);
+    }
+
+    [Theory]
+    [InlineData(ArticleStudioArticleType.Ranking, 1)]
+    [InlineData(ArticleStudioArticleType.Ranking, 0)]
+    [InlineData(ArticleStudioArticleType.Comparison, 0)]
+    public async Task UnavailableTypeIsRejectedBeforeAnyPreviewOrReservation(ArticleStudioArticleType type, int usable)
+    {
+        var flow = new SubmitFlow("巡检平板如何选型？", usable);
+        var error = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+            flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt, IncludeCompetitors: true, ArticleType: type)));
+        Assert.Equal(("ARTICLE_TYPE_UNAVAILABLE", 409), (error.Code, error.StatusCode));
+        Assert.Equal(0, flow.Previews);
+        Assert.Null(flow.Submitted);
+    }
+
+    [Fact]
+    public async Task InvalidTypeCombinationsAreRejectedBeforeAnyStoreCall()
+    {
+        var flow = new SubmitFlow("巡检平板如何选型？", 2);
+        foreach (var type in new[] { ArticleStudioArticleType.Ranking, ArticleStudioArticleType.Comparison })
+        {
+            var error = await Assert.ThrowsAsync<CollectorStoreException>(() => flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt, ArticleType: type)));
+            Assert.Equal(("ARTICLE_TYPE_REQUIRES_COMPETITORS", 400), (error.Code, error.StatusCode));
+        }
+        var undefined = await Assert.ThrowsAsync<CollectorStoreException>(() =>
+            flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt, IncludeCompetitors: true, ArticleType: (ArticleStudioArticleType)9)));
+        Assert.Equal(("INVALID_ARTICLE_TYPE", 400), (undefined.Code, undefined.StatusCode));
+        Assert.Equal(0, flow.StudioCalls);
+    }
+
+    [Fact]
+    public async Task WithoutKnowledgeOnlyTheBrandNameIsFrozen()
+    {
+        var flow = new SubmitFlow("巡检平板如何选型？", 0);
+        await flow.SubmitAsync(new ArticleStudioGenerationRequest(flow.Prompt));
+        Assert.True(flow.Submitted!.WithoutRag);
+        var materials = ArticleWritingMaterialsSnapshot.Read(flow.Submitted.KnowledgeSelectionSnapshot)!;
+        Assert.Equal("本品牌", materials.Brand!.Name);
+        Assert.Null(materials.Brand.Description);
+        Assert.Null(materials.Product);
+        Assert.DoesNotContain("不应进入快照的介绍", flow.Submitted.KnowledgeSelectionSnapshot);
+    }
+
+    [Fact]
+    public void RequestHashIsUnchangedWithoutTypeAndDiffersPerType()
+    {
+        var site = Guid.NewGuid(); var prompt = Guid.NewGuid(); var article = Guid.NewGuid();
+        var request = new ArticleStudioGenerationRequest(prompt, IncludeCompetitors: true, Requirements: "keep it short", ArticleId: article);
+        // The exact JSON hashed before articleType existed; accepted requests from before the release must still replay.
+        var before = $"{{\"siteId\":\"{site}\",\"promptId\":\"{prompt}\",\"materialPreviewId\":null,\"includeCompetitors\":true,\"requirements\":\"keep it short\",\"articleId\":\"{article}\"}}";
+        Assert.Equal(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(before))).ToLowerInvariant(), ArticleStudioService.RequestHash(site, request));
+        var hashes = Enum.GetValues<ArticleStudioArticleType>().Select(type => ArticleStudioService.RequestHash(site, request with { ArticleType = type }))
+            .Append(ArticleStudioService.RequestHash(site, request)).ToArray();
+        Assert.Equal(4, hashes.Distinct().Count());
+    }
+
+    [Fact]
+    public async Task ReplayIsDecidedBeforeMutableInputAndAnotherTypeWithTheSameKeyConflicts()
+    {
+        var site = Guid.NewGuid();
+        var request = new ArticleStudioGenerationRequest(Guid.NewGuid(), IncludeCompetitors: true, ArticleType: ArticleStudioArticleType.Ranking);
+        var accepted = new ArticleStudioGenerationAccepted(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 100m, true,
+            ArticleOptimizationGoal.Mention, true, true, "/poll");
+        var store = StudioFakes.Of<IArticleStudioStore>((method, _) => method == nameof(IArticleStudioStore.FindStudioSubmissionAsync)
+            ? Task.FromResult<(ArticleStudioGenerationAccepted, string)?>((accepted, ArticleStudioService.RequestHash(site, request)))
+            : throw new InvalidOperationException(method));
+        var service = new ArticleStudioService(StudioFakes.Unused<IManagementStore>(), StudioFakes.Unused<ICreditStore>(),
+            StudioFakes.Unused<IResearchStore>(), StudioFakes.Unused<IArticleMaterialSelectionService>(), StudioFakes.Unused<IContentStore>(),
+            store, StudioFakes.Unused<IAnalyticsQueryStore>(), StudioFakes.Unused<IKnowledgeRetrievalService>());
+        Assert.Same(accepted, await service.SubmitAsync(Guid.NewGuid(), site, Guid.NewGuid(), request, "same-key"));
+        foreach (var type in new ArticleStudioArticleType?[] { ArticleStudioArticleType.Comparison, ArticleStudioArticleType.Explainer, null })
+            Assert.Equal("IDEMPOTENCY_CONFLICT", (await Assert.ThrowsAsync<CollectorStoreException>(() => service.SubmitAsync(Guid.NewGuid(), site,
+                Guid.NewGuid(), request with { ArticleType = type }, "same-key"))).Code);
+    }
+
+    /// <summary>准备与提交共用的替身：可用竞品数可调，不使用知识库，捕获冻结的提交内容。</summary>
+    private sealed class SubmitFlow
+    {
+        internal Guid Site { get; } = Guid.NewGuid();
+        internal Guid Prompt { get; } = Guid.NewGuid();
+        internal ArticleStudioService Service { get; }
+        internal ArticleStudioSubmission? Submitted { get; private set; }
+        internal int Previews { get; private set; }
+        internal int StudioCalls { get; private set; }
+
+        internal SubmitFlow(string question, int usableCompetitors)
+        {
+            var group = Guid.NewGuid();
+            var competitors = Enumerable.Range(1, usableCompetitors).Select(index => Competitor(Guid.NewGuid(), $"竞品{index}")).ToArray();
+            var prompt = StudioFakes.Prompt(Prompt, question, groupId: group);
+            var management = StudioFakes.Of<IManagementStore>((method, _) => method switch
+            {
+                nameof(IManagementStore.GetBrandAsync) => Task.FromResult<BrandView?>(new BrandView(Site, "本品牌", null, [], [], "CN", "zh-CN",
+                    "Asia/Shanghai", "active", 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, Description: "不应进入快照的介绍")),
+                nameof(IManagementStore.ListPromptsAsync) => Task.FromResult(new CursorPage<PromptView>([prompt], null)),
+                nameof(IManagementStore.ListPromptGroupsAsync) => Task.FromResult(new PromptGroupPage(
+                    [new PromptGroupView(group, "分组甲", 1, 1, 1, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow)], null, new PromptGroupCounts(0, 0))),
+                nameof(IManagementStore.GetPromptAsync) => Task.FromResult<PromptView?>(prompt),
+                nameof(IManagementStore.ListCompetitorsAsync) => Task.FromResult(new CursorPage<CompetitorView>(competitors, null)),
+                nameof(IManagementStore.GetSiteTargetsAsync) => Task.FromResult(new SiteTargetsView(1, [])),
+                _ => throw new InvalidOperationException(method)
+            });
+            var research = StudioFakes.Of<IResearchStore>((method, _) => method == nameof(IResearchStore.GetProviderConfigurationAsync)
+                ? Task.FromResult<ResearchProviderConfiguration?>(new ResearchProviderConfiguration(ArticleGenerationProvider.ProviderName, "model",
+                    "https://api.example.test/chat", "credential", false, 600, 100))
+                : Task.FromResult<IReadOnlyList<ResearchProviderSettingsView>>([]));
+            var materials = StudioFakes.Of<IArticleMaterialSelectionService>((_, _) =>
+            {
+                Previews++;
+                return Task.FromResult(new ArticleMaterialPreviewView(Guid.NewGuid(), null, "hash", new ArticleKnowledgeSelection(), [], [], [], 0, 0,
+                    DateTimeOffset.UtcNow.AddMinutes(15), true, null, [Prompt], "zh-CN"));
+            });
+            var studio = StudioFakes.Of<IArticleStudioStore>((method, args) =>
+            {
+                StudioCalls++;
+                switch (method)
+                {
+                    case nameof(IArticleStudioStore.GetLatestStudioArticleAsync): return Task.FromResult<ArticleStudioExistingArticleView?>(null);
+                    case nameof(IArticleStudioStore.FindStudioSubmissionAsync): return Task.FromResult<(ArticleStudioGenerationAccepted, string)?>(null);
+                    case nameof(IArticleStudioStore.SubmitStudioGenerationAsync):
+                        Submitted = (ArticleStudioSubmission)args![3]!;
+                        return Task.FromResult(new ArticleStudioGenerationAccepted(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 100m, false,
+                            ArticleOptimizationGoal.Mention, false, true, "/poll"));
+                    default: throw new InvalidOperationException(method);
+                }
+            });
+            var analytics = StudioFakes.Of<IAnalyticsQueryStore>((method, _) => method == nameof(IAnalyticsQueryStore.ShareOfVoiceAsync)
+                ? Task.FromResult(StudioFakes.Sov(StudioFakes.Group(9, competitors.Select((item, index) => (item.CompetitorId, item.Name, false, index + 1L)).ToArray())))
+                : Task.FromResult(new PromptCitedSourcesView(0, 0, [])));
+            Service = new ArticleStudioService(management,
+                StudioFakes.Of<ICreditStore>((_, _) => Task.FromResult(new CreditAccountView(250, 0, 250, 0, 1, DateTimeOffset.UtcNow))),
+                research, materials, StudioFakes.Unused<IContentStore>(), studio, analytics, StudioFakes.Unused<IKnowledgeRetrievalService>(),
+                clock: new SteppingClock(new DateTimeOffset(2026, 12, 22, 0, 0, 0, TimeSpan.Zero)));
+        }
+
+        internal Task<ArticleStudioGenerationAccepted> SubmitAsync(ArticleStudioGenerationRequest request)
+            => Service.SubmitAsync(Guid.NewGuid(), Site, Guid.NewGuid(), request, "studio-key");
     }
 
     private static CompetitorView Competitor(Guid id, string name)

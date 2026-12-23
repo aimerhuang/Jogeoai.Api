@@ -72,6 +72,25 @@ public interface IArticleStudioStore
     /// <summary>在租约仍属于当前 Worker 时整体替换某类来源；租约丢失返回 false。</summary>
     Task<bool> ReplaceSourcesAsync(ArticleGenerationWorkItem workItem, ArticleStudioSourceKind kind,
         IReadOnlyList<ArticleStudioSourceRecord> sources, CancellationToken cancellationToken = default);
+
+    /// <summary>读取品牌与竞品的叫法，并判断给定网页里哪些是品牌自己发布的（自有域名，或已登记的发布链接 / 导入信源）。只读。</summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="siteId">品牌工作区标识。</param>
+    /// <param name="urls">要判断的网页链接。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    Task<ArticleStudioBrandIdentity> GetBrandIdentityAsync(Guid tenantId, Guid siteId, IReadOnlyCollection<string> urls,
+        CancellationToken cancellationToken = default);
+}
+
+/// <summary>品牌与竞品的叫法，以及自家发布的网页。</summary>
+/// <param name="Names">品牌名称与别名。</param>
+/// <param name="OwnUrls">传入链接中由品牌自己发布的，保持传入时的写法。</param>
+/// <param name="CompetitorAliases">全部已配置竞品的叫法，按竞品标识；正式名称在第一个，后面是别名。</param>
+public sealed record ArticleStudioBrandIdentity(IReadOnlyList<string> Names, IReadOnlyList<string> OwnUrls,
+    IReadOnlyDictionary<Guid, IReadOnlyList<string>> CompetitorAliases)
+{
+    /// <summary>没有品牌资料或读取失败时使用：不把任何网页当作自家发布。</summary>
+    public static ArticleStudioBrandIdentity Empty { get; } = new([], [], new Dictionary<Guid, IReadOnlyList<string>>());
 }
 
 /// <summary>服务端补齐并冻结后的文章创作提交。</summary>
@@ -177,8 +196,10 @@ public interface IArticleWebResearchService
 /// <param name="Language">生成语言。</param>
 /// <param name="Goal">优化目标。</param>
 /// <param name="CompetitorNames">需要核验公开信息的竞品名称。</param>
+/// <param name="PagesOnly">只找值得参考的网页，不写事实摘要；三种文章类型使用，正文随后由程序读取。</param>
+/// <param name="BrandName">自家品牌名称，只在 <paramref name="PagesOnly"/> 时用来找它的官网产品页。</param>
 public sealed record ArticleWebResearchRequest(string Question, string Language, ArticleOptimizationGoal Goal,
-    IReadOnlyList<string> CompetitorNames);
+    IReadOnlyList<string> CompetitorNames, bool PagesOnly = false, string? BrandName = null);
 
 /// <summary>联网搜索结果。</summary>
 /// <param name="Skipped">是否跳过（未启用、未配置或不支持）。</param>
@@ -198,7 +219,8 @@ public sealed record ArticleWebResearchResult(bool Skipped, string? SkipReason, 
 /// <param name="Url">规范化链接。</param>
 /// <param name="Domain">域名。</param>
 /// <param name="Title">标题。</param>
-public sealed record ArticleWebResearchSource(string Url, string Domain, string? Title);
+/// <param name="Search">来自第几次搜索，从 0 开始。</param>
+public sealed record ArticleWebResearchSource(string Url, string Domain, string? Title, int Search = 0);
 
 /// <summary>单个提问近 N 天全来源被引 URL 汇总。</summary>
 /// <param name="EngineCount">有引用数据的引擎数。</param>

@@ -2,6 +2,113 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-23 11:05 同时重建 API / Worker（删除文章 v4–v9 的旧核查代码）
+
+- **内容**：经用户同意删除参数卡与事实核查的源码 19 个文件、单测 11 个文件，备份在 `.local/typed-legacy-check-20261223/before-delete.tgz`。文章写法不变；只有一个写作模型时改由 480 秒总上限结束，见[定稿方案](../.trellis/tasks/12-22-article-typed-generation-p1-api/fix-design-9.md)。没有迁移。
+- **部署**：重建前没有在途文章任务。镜像 API `b4207d55e0f8`、Worker `6218e43c49e8`；回滚镜像 `pre-legacy-removal-20261223`（即 10:33 的 v11）。`/health/live`、`/health/ready` 200，两个容器启动后没有错误日志。
+- **测试**：构建 0 错误；定向测试 1249 项通过，1 项失败为已知无关的 `TenantFreezeEndpointTests.ExemptWriteEndpointsMatchTheReviewedList`；隔离库 `jogeoai_content_test_typed1222` 上 `ArticleStudioSubmitSqlTests` 4 项通过。
+- **真实生成（11:12）**：对比型一篇，由 gpt-6.3-astra 一次写成，处理 183 秒，可用积分 10,350 → 10,250，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v11-skill-only-20261223.md)。11:46 从本机前端页面（3029）提交榜单型一篇，163 秒写成，可用积分 10,250 → 10,150。
+
+## 2026-12-23 09:52 同时重建 API / Worker（文章生成 v11：只用 skill 原文，用户已确认采用）
+
+- **部署**：没有新迁移。回滚镜像 `pre-typedv11-20261223`（即 v10）；当前镜像 API `163f469cdffd`、Worker `3757c4bbfe36`。`/health/ready` 200。
+- **真实生成**：三种类型各成功一篇（科普选购型由 gpt-6.3-astra 写成，另两篇由备用的 deepseek-flash 写成），可用积分 10,950 → 10,650，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v11-skill-only-20261223.md)。
+- **10:13 再次同时重建**（镜像 API `7e056f321d4b`、Worker `f3d6a655367f`）：整篇上限改为 480 秒，提问只用来识别关键词；后台把 gpt-6.3-astra 的单次超时改为 360 秒、思考开启。三种类型各成功一篇，都由 astra 写成，每篇 159–172 秒，可用积分 10,650 → 10,350。
+
+- **10:33 定稿后再次同时重建**（镜像 API `4794813fdaf9`、Worker `2eaeb62585bd`）：带上独立复核确认的修复，健康检查 200。这次重建后没有再真实生成文章。
+- **回滚到 v10**：文章任务跑完后，把两个 `pre-typedv11-20261223` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-23 00:14 同时重建 API / Worker（文章生成简化 v10）
+
+用户同意后重建，没有新迁移。重建前没有待执行或执行中的文章任务；源码与上一次重建相比只有文章生成的改动。
+
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv10-20261223`（`685e965db466`）、`jogeoai-worker:pre-typedv10-20261223`（`986c1412eb63`）；新镜像 API `684e0085752d`、Worker `1e8cafcec802`，同时启动。
+- **核对**：`/health/live`、`/health/ready` 200；两个容器里的程序集都含 `article-writing-v10`，不含 v9。
+- **真实生成**：三种类型各一篇，都一次成功，每篇 87–93 秒（v9 为 263–284 秒）；可用积分 11,550 → 11,250，预留不变。两处产品名写错，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v10-20261223.md)。
+- **换模型再测（08:57 起）**：用户在后台改为只启用 `grok-4.7`（思考开启），停用 gpt-6.2-sol 与 deepseek-flash；同样三个问题都成功，每篇 190–221 秒，榜单型超长约 1.8 倍，一处产品名写错；可用积分 11,250 → 10,950。见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v10-grok-20261223.md)。
+- **未验证**：每种类型只生成一篇；超时、重启后续写没有真实触发；前端未接入，没有发布到其他环境。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv10-20261223` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 22:07 同时重建 API / Worker（文章第六轮修复 v9）
+
+用户同意后重建，没有新迁移。重建前核对没有生效中的租约；源码与上一次重建相比只有文章生成的改动。
+
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv9-20261222`（`1d4a9adf208f`）、`jogeoai-worker:pre-typedv9-20261222`（`31dd5ce82388`）；新镜像 API `685e965db466`、Worker `986c1412eb63`，22:07:16 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v9`，不含 v8。
+- **真实生成**：三种类型各一篇，都一次成功，由 gpt-6.2-sol 写成，可用积分 12,850 → 12,550，预留不变。没有数值抄错；官网两页数值不同没有指出，要先修改再用，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v9-20261222.md)。
+- **未验证**：每种类型只生成一篇；前端未接入，没有发布到其他环境。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv9-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 17:36 同时重建 API / Worker（文章第五轮修复 v8）
+
+- **授权**：用户 2026-12-22 同意复核完成后重建本机 API / Worker，并真实生成 3 篇文章。没有迁移，未备份数据库。
+- **重建前**：10 张带租约的任务表都没有有效租约，文章任务没有在途。
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv8-20261222`（`5fb559b9c98d`）、`jogeoai-worker:pre-typedv8-20261222`（`dd843d2e4682`）；新镜像 API `1d4a9adf208f`、Worker `31dd5ce82388`，17:36:30 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v8`，不含 v7。
+- **真实生成**：三种类型各一篇，都一次成功，由 gpt-6.2-sol 写成，可用积分 13,150 → 12,850，预留不变。数值和型号没有发现写错；对比型有一项参数名写错、误说资料有差异，部分内部用语写进正文，要先修改再用，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v8-20261222.md)。
+- **未验证**：新代码上的下一轮每日监控（本机主轮 00:01）。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv8-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 16:08 同时重建 API / Worker（文章第四轮修复 v7）
+
+- **授权**：用户 2026-12-22 同意重建本机 API / Worker，并真实生成 1 篇文章。没有迁移，未备份数据库。
+- **重建前**：10 张带租约的任务表都没有有效租约，文章任务没有在途；14:54 之后 `src` 只有第四轮修复的 6 个文件有改动。
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv7-20261222`（`c53b4daf9ed1`）、`jogeoai-worker:pre-typedv7-20261222`（`48461846fecd`）；新镜像 API `5fb559b9c98d`、Worker `dd843d2e4682`，16:08:28 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v7`，不含 v6。
+- **真实生成**：对比型一篇成功，由 gpt-6.2-sol 写成，可用积分 13,250 → 13,150，预留不变。竞品都写到了，但两处竞品参数写错，质量未通过，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v7-20261222.md)。
+- **未验证**：榜单型和科普选购型在 v7 上的真实生成；新代码上的下一轮每日监控（本机主轮 00:01）。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv7-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 14:55 同时重建 API / Worker（文章第三轮修复 v6）
+
+- **授权**：用户 2026-12-22 同意重建本机 API / Worker，并真实生成 3 篇文章。没有迁移，未备份数据库。
+- **重建前**：10 张带租约的任务表都没有有效租约，文章任务没有在途；13:18 之后 `src` 只有第三轮修复的 9 个文件有改动。
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv6-20261222`（`99cd7d0fc939`）、`jogeoai-worker:pre-typedv6-20261222`（`0f73e4778c9f`）；新镜像 API `c53b4daf9ed1`、Worker `48461846fecd`，14:55:05 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v6`，不含 v5。
+- **真实生成**：三种类型都成功，都由 gpt-6.2-sol 写成，可用积分 13,550 → 13,250，预留不变。三篇可作初稿，见[复验记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v6-20261222.md)。
+- **未验证**：新代码上的下一轮每日监控（本机主轮 00:01）。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv6-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 13:19 同时重建 API / Worker（文章第二轮修复 v5）
+
+- **授权**：用户 2026-12-22 同意重建本机 API / Worker，并真实生成 3 篇文章。没有迁移，未备份数据库。
+- **重建前**：10 张带租约的任务表都没有有效租约，文章任务没有在途；11:28 之后 `src` 只有第二轮修复的 16 个文件有改动。
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv5-20261222`（`a5da1a5363ef`）、`jogeoai-worker:pre-typedv5-20261222`（`cea0aed21c86`）；新镜像 API `99cd7d0fc939`、Worker `0f73e4778c9f`，13:18:59 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v5`，不含 v4。
+- **真实生成**：三种类型都成功，可用积分 14,150 → 13,850，预留不变。对比型写错一家竞品的名字，质量未全部通过，见[复验记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v5-20261222.md)。
+- **监控轮次**：本机主轮时刻是 00:01，当天的轮次在两次重建之前已完成；新代码上的下一轮未验证。
+- **gpt-6.2-sol**：用户重新配置地址后，13:41 起真实生成三篇，都成功，可用积分 13,850 → 13,550；对比型和榜单型由 sol 写成，科普选购型退回 deepseek-flash。质量见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v5-sol-20261222.md)。没有重建，仍是 v5。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv5-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 10:21 真实生成三种类型文章各一篇（ulinktek）
+
+- **授权**：用户 2026-12-22 同意生成 3 篇、消耗 300 积分，并在 3029 浏览器面板登录；提交走该登录会话。
+- **结果**：榜单型（文章 `136d95ab…`）、对比型（`4e586885…`，自动判为榜单型后手动改）、科普选购型（`24ad4006…`）都一次成功，10:24 前全部完成；可用积分 14,650 → 14,350，预留不变。
+- **模型**：首选 gpt-6.2-sol 的网关 TLS 握手失败，从宿主机直接连接同样失败，原因未查明；三篇都自动回退到 deepseek-flash。
+- **质量**：没有「待补充」「待核」类占位；但有参数写错、26 处「未披露」、自家软文被当成第三方等问题，未通过。明细见 [核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-20261222.md)。
+- **保留**：三篇文章留在该品牌的文章列表里，没有对外发布。
+
+## 2026-12-22 11:28 同时重建 API / Worker（文章质量修复 v4）
+
+- **授权**：用户 2026-12-22 同意重建本机 API / Worker，并真实生成 3 篇文章。没有迁移，未备份数据库。
+- **重建前**：10 张带租约的任务表都没有有效租约，文章任务没有在途；09:57 之后 `src` 只有本次修复的 10 个文件有改动。
+- **部署**：回滚镜像 `jogeoai-api:pre-typedv4-20261222`（`914daf06fda5`）、`jogeoai-worker:pre-typedv4-20261222`（`391e2c070803`）；新镜像 API `a5da1a5363ef`、Worker `cea0aed21c86`，11:28:16 同时启动。
+- **核对**：`/health/live`、`/health/ready` 200，未登录 401；两个容器里的程序集都含 `article-writing-v4`，不含 v3。
+- **真实生成**：榜单型、科普选购型成功，对比型失败并退回积分，可用积分 14,350 → 14,150。质量未通过，见[复验记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v4-20261222.md)。
+- **未验证**：gpt-6.2-sol 的写作质量（仍连不上）。
+- **回滚**：文章任务跑完后，把两个 `pre-typedv4-20261222` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-22 09:58 执行 092，同时重建 API / Worker（文章按类型生成一期后端）
+
+- **授权**：用户 2026-12-22 同意备份本机 `jogeoai`、执行 092，并同时重建 5260 的 API 和 Worker（Trellis `12-22-article-typed-generation-p1-api`）。真实生成文章未授权，未执行。
+- **备份**：09:56 用 root 全库备份到 `.backups/jogeoai-db-pre-092-20261222-095619.sql.gz`（77 MB，权限 600，gzip 校验通过，dump 完整）。
+- **迁移**：应用账号、utf8mb4 执行 092：`content_article_versions.sources_json` 已加、JSON 体积约束已含该列、临时过程无残留；既有 12 个版本的行数与内容校验和不变，来源列表均为空。
+- **部署**：回滚镜像 `jogeoai-api:pre-092-20261222`（`dd857b486fa9`）、`jogeoai-worker:pre-092-20261222`（`97e6fddb5b0b`）；`docker compose -f .local/docker/compose.local.yml --env-file .env up -d --build api worker`，新镜像 API `914daf06fda5`、Worker `391e2c070803`，两者 09:58:02 同时启动。上次构建之后，`src` 与 `db` 里只有本任务的改动。
+- **在途任务**：重建前确认文章任务没有在途（成功 7、失败 4）。采集任务的租约检查因 SQL 列名写错，重建前没有查成，重建后补查：采集、分析、口碑、研究与知识库等任务表都没有残留租约，`provider_tasks` 在 09:40 之后没有更新，也没有非终态的可执行任务。
+- **核对**：`/health/live`、`/health/ready` 200；未登录访问 `collection-channels` 与 `article-studio/prepare` 401；OpenAPI 327 个路径，含 `articleType`、三种类型的可用性与版本 `sources` 的中文说明；启动日志只有既有的「078 未执行」和端口绑定两条警告。
+- **未验证**（重建当时）：真实模型生成与登录会话下的真实返回（已于 10:21 补验，见上一节）；重建后的 12:01 监控轮次；前端未接入。
+- **回滚**：等新类型的在途文章任务跑完，把两个 `pre-092-20261222` 镜像重新打成 `:local` 后 `up -d --no-build api worker`；需要时再执行 `rollback/092_article_version_sources_rollback.sql`（会丢失已保存的来源列表）。
+
 ## 2026-12-21 16:4x 按 PR #2 同步后同时重建 API / Worker，关闭「网页采集」
 
 - **授权**：用户 2026-12-21 要求「重建 5260 并关闭网页采集开关」。

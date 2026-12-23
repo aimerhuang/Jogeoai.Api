@@ -489,6 +489,8 @@ public sealed partial class ContentStore
     {
         var versionId = Guid.NewGuid();
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
+        // sources_json exists only after migration 092; before it the version is saved without its source list.
+        var saveSources = result.Sources is not null && await ArticleVersionSourcesSchema.ExistsAsync(connection, cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var task = await RowAsync(connection, transaction, "SELECT BIN_TO_UUID(reservation_id),status FROM article_generation_tasks WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@task) AND lease_owner=@owner AND lease_until>UTC_TIMESTAMP(6) FOR UPDATE;", cancellationToken,
             ("@tenant", workItem.TenantId.ToString()), ("@task", workItem.TaskId.ToString()), ("@owner", workItem.LeaseOwner));
@@ -542,8 +544,38 @@ public sealed partial class ContentStore
             -- in failed_tasks by CancelGenerationAsync so the counters still add up.
             UPDATE article_generation_batches SET completed_at=CASE WHEN succeeded_tasks+failed_tasks+1>=total_tasks THEN UTC_TIMESTAMP(6) ELSE NULL END,status=CASE WHEN succeeded_tasks+failed_tasks+1>=total_tasks THEN CASE WHEN failed_tasks>0 THEN 'partial' ELSE 'succeeded' END ELSE 'running' END,succeeded_tasks=succeeded_tasks+1,reserved_credits=GREATEST(0,reserved_credits-@amount),captured_credits=captured_credits+@amount WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@batch);
             """, cancellationToken, ("@version", versionId.ToString()), ("@tenant", workItem.TenantId.ToString()), ("@site", workItem.SiteId.ToString()), ("@article", workItem.ArticleId.ToString()), ("@number", int.Parse(next, CultureInfo.InvariantCulture)), ("@title", result.Title), ("@summary", result.Summary), ("@body", result.BodyMarkdown), ("@seo_title", result.SeoTitle), ("@seo_description", result.SeoDescription), ("@keywords", JsonSerializer.Serialize(result.Keywords)), ("@language", workItem.Language), ("@batch", workItem.BatchId.ToString()), ("@context", workItem.ContextId?.ToString()), ("@provider", result.Provider), ("@model", result.Model), ("@strategy", workItem.Strategy), ("@strategy_version", result.StrategyVersion), ("@without_rag", workItem.WithoutRag), ("@evidence", JsonSerializer.Serialize(result.EvidenceIds)), ("@uncertainties", JsonSerializer.Serialize(result.Uncertainties)), ("@disclosure", result.Disclosure), ("@hash", result.ResponseHash), ("@user", workItem.UserId.ToString()), ("@task", workItem.TaskId.ToString()), ("@owner", workItem.LeaseOwner), ("@reservation", reservationId.ToString()), ("@amount", amount));
+        if (saveSources)
+            await ExecAsync(connection, transaction,
+                "UPDATE content_article_versions SET sources_json=@sources WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@version);",
+                cancellationToken, ("@sources", await VersionSourcesJsonAsync(connection, transaction, workItem, result.Sources!, cancellationToken)),
+                ("@tenant", workItem.TenantId.ToString()), ("@version", versionId.ToString()));
 
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// 按模型给出的顺序生成来源列表：标题、域名和种类只取自本任务的来源表，不在表里的网址丢弃；同一网址既是引用页又是搜索结果时按引用页记。
+    /// 超出 092 约束的字节上限时从末尾截断。
+    /// </summary>
+    private static async Task<string> VersionSourcesJsonAsync(MySqlConnection connection, MySqlTransaction transaction,
+        ArticleGenerationWorkItem workItem, IReadOnlyList<string> urls, CancellationToken cancellationToken)
+    {
+        var known = new Dictionary<string, ArticleVersionSourceView>(StringComparer.Ordinal);
+        if (urls.Count > 0)
+            foreach (var row in await RowsAsync(connection, transaction, """
+                SELECT normalized_url,title,domain,source_kind FROM article_generation_task_sources
+                WHERE tenant_id=UUID_TO_BIN(@tenant) AND task_id=UUID_TO_BIN(@task) ORDER BY source_kind='citation' DESC,position;
+                """, cancellationToken, ("@tenant", workItem.TenantId.ToString()), ("@task", workItem.TaskId.ToString())))
+                known.TryAdd(row[0], new ArticleVersionSourceView(row[0], Null(row[1]), row[2],
+                    row[3] == "web_search" ? ArticleStudioSourceKind.WebSearch : ArticleStudioSourceKind.Citation));
+        var sources = urls.Distinct(StringComparer.Ordinal).Select(url => known.GetValueOrDefault(url)).OfType<ArticleVersionSourceView>().ToList();
+        var json = JsonSerializer.Serialize(sources, VersionSourcesJson);
+        while (Encoding.UTF8.GetByteCount(json) > VersionSourcesMaxBytes)
+        {
+            sources.RemoveAt(sources.Count - 1);
+            json = JsonSerializer.Serialize(sources, VersionSourcesJson);
+        }
+        return json;
     }
 
     /// <inheritdoc />

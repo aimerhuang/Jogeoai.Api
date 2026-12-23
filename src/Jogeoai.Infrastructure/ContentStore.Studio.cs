@@ -251,7 +251,9 @@ public sealed partial class ContentStore : IArticleStudioStore
         return new ArticleStudioGenerationView(Guid.Parse(task[0]), Guid.Parse(task[1]), Guid.Parse(task[2]), ParseGuid(task[3]),
             ParseTaskStatus(task[4]), ArticleStudioRules.ParseGoal(Null(task[5])), ParseBool(task[6]),
             int.Parse(task[7], CultureInfo.InvariantCulture), stageViews, sources,
-            citations.Count(source => source.FetchStatus == ArticleStudioFetchStatus.Fetched), citations.Length,
+            // The article types delete unreadable pages, so the number found comes from stage 1 itself.
+            citations.Count(source => source.FetchStatus == ArticleStudioFetchStatus.Fetched),
+            stages.FirstOrDefault(stage => stage.Key == ArticleStudioStageKey.Citations)?.Detail?.ItemCount ?? citations.Length,
             ParseGuid(task[11]), Null(task[8]), Null(task[9]),
             Enum.TryParse<CreditReservationStatus>(task[10], true, out var reservation) ? reservation : CreditReservationStatus.Held,
             ParseDate(task[12]), ParseDate(task[13]));
@@ -370,6 +372,22 @@ public sealed partial class ContentStore : IArticleStudioStore
         }
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    /// <inheritdoc />
+    public async Task<ArticleStudioBrandIdentity> GetBrandIdentityAsync(Guid tenantId, Guid siteId, IReadOnlyCollection<string> urls,
+        CancellationToken cancellationToken = default)
+    {
+        if (await management.GetBrandAsync(tenantId, siteId, cancellationToken) is not { } brand) return ArticleStudioBrandIdentity.Empty;
+        var competitors = (await management.ListCompetitorsAsync(tenantId, siteId, null, 100, cancellationToken)).Items;
+        await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
+        var published = (await LoadActiveSourceLinksAsync(connection, tenantId, siteId, cancellationToken))
+            .Select(link => link.UrlNormalized).ToHashSet(StringComparer.Ordinal);
+        // Publication links are stored in the url-v2 form, so the page address is compared in that form too.
+        var own = urls.Where(url => DetailedAnalyticsRules.NormalizeUrl(url) is { } normalized
+            && (ComputeOwnership(normalized, brand) == true || published.Contains(normalized))).ToArray();
+        return new([brand.Name, .. brand.Aliases ?? []], own,
+            competitors.ToDictionary(competitor => competitor.CompetitorId, competitor => (IReadOnlyList<string>)[competitor.Name, .. competitor.Aliases ?? []]));
     }
 
     private static string StudioSourceKindValue(ArticleStudioSourceKind kind) => kind == ArticleStudioSourceKind.WebSearch ? "web_search" : "citation";

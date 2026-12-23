@@ -137,13 +137,18 @@ public sealed class ArticleSourceReader(IHttpClientFactory clients, ArticleSourc
                 var deadline = new TextProcessingDeadline(TextProcessingBudget);
                 var title = ExtractTitle(text, deadline);
                 var body = CleanText(contentType == "text/plain" ? text : RegexGuard.Replace(Script, text, " ", deadline), deadline);
-                if (body.Length == 0) return Failed(url, current, redirects, "SOURCE_EMPTY", "网页没有可读取的正文。");
+                var layout = ArticlePageLayout.Read(text, contentType == "text/plain", ArticleStudioLimits.SourceContentMaxLength);
+                // A page that sits in one form as a whole has no body text. A page that only asks for a login still counts as empty.
+                if (body.Length == 0) return Failed(url, current, redirects, "SOURCE_EMPTY", "网页没有可读取的正文。") with
+                {
+                    LayoutText = layout.Length == 0 || LooksLikeLoginOrScriptChallenge(title, layout) ? null : layout
+                };
                 if (LooksLikeLoginOrScriptChallenge(title, body))
                     return Failed(url, current, redirects, "SOURCE_LOGIN_REQUIRED", "网页需要登录或启用脚本才能读取正文。");
                 var normalized = DetailedAnalyticsRules.NormalizeUrl(current) ?? current;
                 return new ArticleSourceReadResult(url, normalized,
                     Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(normalized))).ToLowerInvariant(),
-                    "ready", title, body, null, redirects, null, null);
+                    "ready", title, body, null, redirects, null, null, layout.Length == 0 ? null : layout);
             }
             return Failed(url, current, redirects, "SOURCE_UNREADABLE", "网页暂时无法读取。");
         }

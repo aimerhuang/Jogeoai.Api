@@ -29,9 +29,20 @@ public interface IArticleSourceReader
 }
 
 /// <summary>网页读取结果。</summary>
+/// <param name="UrlOriginal">请求的网址。</param>
+/// <param name="UrlNormalized">规范化后的最终网址。</param>
+/// <param name="UrlHash">规范化网址的哈希。</param>
+/// <param name="ReadStatus">读取状态。</param>
+/// <param name="Title">网页标题。</param>
+/// <param name="BodyMarkdown">压成一行的正文，不含表单里的内容。</param>
+/// <param name="PublishedAt">发布时间。</param>
+/// <param name="RedirectChain">重定向经过的网址。</param>
+/// <param name="ErrorCode">失败原因码。</param>
+/// <param name="ErrorMessage">失败说明。</param>
+/// <param name="LayoutText">保留换行和表格行的正文，含表单里的文字；只供文章创作的三种文章类型使用。整页都在表单里时，读取失败（SOURCE_EMPTY）的结果也可能带有它。</param>
 public sealed record ArticleSourceReadResult(string UrlOriginal, string UrlNormalized, string UrlHash,
     string ReadStatus, string? Title, string? BodyMarkdown, DateTimeOffset? PublishedAt,
-    IReadOnlyList<string> RedirectChain, string? ErrorCode, string? ErrorMessage);
+    IReadOnlyList<string> RedirectChain, string? ErrorCode, string? ErrorMessage, string? LayoutText = null);
 
 /// <summary>文章监控查询边界。</summary>
 public interface IArticleMonitoringQuery

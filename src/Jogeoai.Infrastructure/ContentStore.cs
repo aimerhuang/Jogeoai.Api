@@ -269,9 +269,11 @@ public sealed partial class ContentStore(
             article = article with { CitationSummary = citationSummary };
         // edit_revision exists only after migration 041; older databases keep serving details with revision 0.
         var revisionColumn = await ArticleEditorSchema.ExistsAsync(connection, cancellationToken) ? "edit_revision" : "0";
+        // sources_json exists only after migration 092; before it every version is read without a source list.
+        var sourcesColumn = await ArticleVersionSourcesSchema.ExistsAsync(connection, cancellationToken) ? "sources_json" : "NULL";
         var versions = await RowsAsync(connection, null, $"""
             SELECT BIN_TO_UUID(id),BIN_TO_UUID(article_id),version_no,version_kind,title,summary,body_markdown,seo_title,seo_description,keywords_json,content_length,language,
-                   BIN_TO_UUID(generation_batch_id),BIN_TO_UUID(knowledge_context_id),provider,model,strategy_key,strategy_version,BIN_TO_UUID(created_by),created_at,without_rag,evidence_ids_json,uncertainties_json,disclosure,{revisionColumn}
+                   BIN_TO_UUID(generation_batch_id),BIN_TO_UUID(knowledge_context_id),provider,model,strategy_key,strategy_version,BIN_TO_UUID(created_by),created_at,without_rag,evidence_ids_json,uncertainties_json,disclosure,{revisionColumn},{sourcesColumn}
             FROM content_article_versions WHERE tenant_id=UUID_TO_BIN(@tenant) AND article_id=UUID_TO_BIN(@article) ORDER BY version_no DESC;
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@article", articleId.ToString()));
         var links = await RowsAsync(connection, null, """

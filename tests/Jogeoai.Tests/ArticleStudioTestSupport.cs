@@ -1,5 +1,7 @@
 using System.Reflection;
+using Jogeoai.Application;
 using Jogeoai.Domain;
+using Jogeoai.Infrastructure;
 
 namespace Jogeoai.Tests;
 

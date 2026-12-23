@@ -197,6 +197,88 @@ public sealed class ArticleWritingTemplateTests
         Assert.Empty(factory.Requests);
     }
 
+    [Theory]
+    [InlineData("ranking_review", "zh-CN", "medium", 2000, 3000)]
+    [InlineData("brand_comparison", "zh-CN", "medium", 1800, 2600)]
+    [InlineData("explainer_guide", "zh-CN", "medium", 1500, 2500)]
+    [InlineData("ranking_review", "zh-CN", "short", 800, 1200)]
+    [InlineData("brand_comparison", "zh-CN", "long", 2500, 3500)]
+    [InlineData("explainer_guide", "en-US", "short", 600, 900)]
+    [InlineData("ranking_review", "en-US", "medium", 1000, 1400)]
+    [InlineData("brand_comparison", "en-US", "long", 1600, 2200)]
+    public void TypedStrategiesCarryTheirOwnLengthRangeAndVersion(string strategy, string language, string length, int min, int max)
+    {
+        var work = Work() with { Strategy = strategy, Language = language, LengthProfile = length };
+        Assert.Equal((min, max), ArticleWritingRules.LengthRange(language, length, strategy));
+        var body = language == "en-US" ? string.Join(' ', Enumerable.Repeat("word", min)) : new string('字', min);
+        Assert.Equal("article-writing-v11", ArticleGenerationProvider.Validate(Payload(body), work, new HashSet<string>(), "{}").StrategyVersion);
+        Assert.Equal("article-writing-v2", ArticleGenerationProvider.Validate(Payload(body), work with { Strategy = "answer_guide" },
+            new HashSet<string>(), "{}").StrategyVersion);
+    }
+
+    [Theory]
+    [InlineData("ranking_review", "yao-geo-ranking-article-builder", "GEO-RANK-SC", 7)]
+    [InlineData("brand_comparison", "yao-geo-comparison-builder", "Key Differences", 9)]
+    [InlineData("explainer_guide", "yao-geo-explainer-builder", "Key Facts", 7)]
+    public void TheSystemMessageIsTheWholeSkillPlusEnvironmentAndFormat(string strategy, string name, string term, int files)
+    {
+        var system = StudioSystem(Work() with { Strategy = strategy });
+        Assert.Contains(ArticleSkills.For(strategy), system);
+        Assert.Contains($"name: {name}", system);
+        Assert.Contains(term, system);
+        Assert.True(system.IndexOf("===== SKILL.md =====", StringComparison.Ordinal) < system.IndexOf("===== quality-gates.md =====", StringComparison.Ordinal));
+        Assert.Equal(files, ArticleSkills.For(strategy).Split(".md =====\n").Length - 1);
+        // What is added outside the skill says how to run it here, not how to write.
+        var added = system.Replace(ArticleSkills.For(strategy), string.Empty, StringComparison.Ordinal);
+        Assert.InRange(added.Length, 300, 1_600);
+        Assert.Contains("只用来识别关键词", added);
+        Assert.Contains("标题和结构由你决定", added);
+        foreach (var rule in new[] { "字数", "首段", "表格", "竞品", "第一", "小标题", "characters" }) Assert.DoesNotContain(rule, added);
+        Assert.DoesNotContain("yao-geo", StudioSystem(Work() with { Strategy = "answer_guide" }));
+    }
+
+    [Fact]
+    public void TheBriefCarriesBrandMaterialDateAndOnlyReadablePages()
+    {
+        var work = Work() with { Strategy = "ranking_review", ExtraRequirements = "突出续航", Audience = "采购" };
+        var product = Product(work);
+        var evidence = Evidence(product);
+        work = WithMaterials(work, product, evidence);
+        var studio = new ArticleStudioComposeInput(ArticleOptimizationGoal.Mention, null, [new("竞品甲", [])],
+            [new(ArticleStudioSourceKind.Citation, "https://a.example/p", "产品页", "甲的网页原文", true), new(ArticleStudioSourceKind.Citation, "https://dead.example/p", "打不开的网页", null),
+                .. Enumerable.Range(0, 11).Select(index => new ArticleStudioUntrustedSource(ArticleStudioSourceKind.WebSearch, $"https://long{index}.example/p", "长文", new string('文', 20_000)))], null);
+
+        var user = ArticleGenerationProvider.BuildStudioPrompt(work, [evidence], studio).User;
+        Assert.Contains("甲的网页原文", user);
+        using var data = JsonDocument.Parse(user);
+        var brief = data.RootElement;
+        Assert.Equal(("指定问题", "品牌", "品牌已保存介绍", "突出续航", "采购", "domestic"), (Text("目标提问"), Text("目标品牌"), Text("品牌介绍"), Text("作者要求"), Text("目标读者"), Text("市场模式")));
+        Assert.Matches("^20\\d\\d-\\d\\d-\\d\\d$", Text("核验日期"));
+        Assert.Equal("已核验续航4小时", brief.GetProperty("品牌资料")[0].GetProperty("内容").GetString());
+        Assert.DoesNotContain("product-evidence-1", user);
+        Assert.Equal(["竞品甲"], brief.GetProperty("竞品库").EnumerateArray().Select(name => name.GetString()));
+        var pages = brief.GetProperty("可访问来源").EnumerateArray().ToArray();
+        Assert.Equal((12, "https://a.example/p", true), (pages.Length, pages[0].GetProperty("网址").GetString(), pages[0].GetProperty("目标品牌自己发布").GetBoolean()));
+        Assert.All(pages.Skip(1), page => Assert.Equal(5_000, page.GetProperty("正文").GetString()!.Length));
+        Assert.DoesNotContain("dead.example", user);
+
+        // Without knowledge only the name of the brand is left.
+        var bare = ArticleGenerationProvider.BuildStudioPrompt(work with { WithoutRag = true }, [evidence], studio).User;
+        Assert.Contains("\"目标品牌\":\"品牌\"", bare);
+        foreach (var hidden in new[] { "品牌已保存介绍", "已核验续航4小时", "Model-X" }) Assert.DoesNotContain(hidden, bare);
+
+        string? Text(string name) => brief.GetProperty(name).GetString();
+    }
+
+    private static IEnumerable<string> Strings(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.String => [value.GetString()!],
+        JsonValueKind.Object => value.EnumerateObject().SelectMany(property => Strings(property.Value)),
+        JsonValueKind.Array => value.EnumerateArray().SelectMany(Strings),
+        _ => [],
+    };
+    private static string StudioSystem(ArticleGenerationWorkItem work)
+        => ArticleGenerationProvider.BuildStudioPrompt(work, [], new ArticleStudioComposeInput(ArticleOptimizationGoal.Mention, null, [], [], null)).System;
     private static ArticleGenerationWorkItem Work() => new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
         "指定问题", "[]", null, null, null, "选型重点", "zh-CN", "product_selection", "medium", "professional", null, [], null, null, null, false, 1, "test", 100);
     private static BrandView Brand(ArticleGenerationWorkItem work) => new(work.SiteId, "品牌", null, [], [], "CN", "zh-CN", "Asia/Shanghai", "active", 1,

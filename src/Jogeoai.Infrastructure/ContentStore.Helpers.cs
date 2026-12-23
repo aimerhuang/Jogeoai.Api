@@ -599,7 +599,24 @@ public sealed partial class ContentStore
         var kind = row[3] switch { "manual_edit" => ArticleVersionKind.ManualEdit, "imported" => ArticleVersionKind.Imported, "refined" => ArticleVersionKind.Refined, _ => ArticleVersionKind.Generated };
         // Column 24 (edit_revision) is selected as a literal 0 until migration 041 is applied.
         var revision = row.Length > 24 && int.TryParse(row[24], NumberStyles.Integer, CultureInfo.InvariantCulture, out var parsedRevision) ? parsedRevision : 0;
-        return new ArticleVersionView(Guid.Parse(row[0]), Guid.Parse(row[1]), int.Parse(row[2], CultureInfo.InvariantCulture), kind, row[4], Null(row[5]), row[6], Null(row[7]), Null(row[8]), DeserializeStrings(row[9]), int.Parse(row[10], CultureInfo.InvariantCulture), row[11], ParseGuid(row[12]), ParseGuid(row[13]), Null(row[14]), Null(row[15]), Null(row[16]), Null(row[17]), Guid.Parse(row[18]), ParseDate(row[19]), ParseBool(row[20]), DeserializeStrings(row[21]), DeserializeStrings(row[22]), Null(row[23]), revision);
+        return new ArticleVersionView(Guid.Parse(row[0]), Guid.Parse(row[1]), int.Parse(row[2], CultureInfo.InvariantCulture), kind, row[4], Null(row[5]), row[6], Null(row[7]), Null(row[8]), DeserializeStrings(row[9]), int.Parse(row[10], CultureInfo.InvariantCulture), row[11], ParseGuid(row[12]), ParseGuid(row[13]), Null(row[14]), Null(row[15]), Null(row[16]), Null(row[17]), Guid.Parse(row[18]), ParseDate(row[19]), ParseBool(row[20]), DeserializeStrings(row[21]), DeserializeStrings(row[22]), Null(row[23]), revision,
+            row.Length > 25 ? ReadVersionSources(row[25]) : null);
+    }
+
+    // The CHECK of migration 092 allows 65536 bytes of MySQL's own JSON text, which adds a space after every ":" and ",".
+    private const int VersionSourcesMaxBytes = 64_000;
+    private static readonly JsonSerializerOptions VersionSourcesJson = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() },
+    };
+
+    /// <summary>读取版本的来源列表；未保存过来源（旧文章、手工或微调版本、未迁移 092）时为空。</summary>
+    private static IReadOnlyList<ArticleVersionSourceView>? ReadVersionSources(string value)
+    {
+        if (string.IsNullOrEmpty(value)) return null;
+        try { return JsonSerializer.Deserialize<ArticleVersionSourceView[]>(value, VersionSourcesJson); }
+        catch (JsonException) { return null; }
     }
 
     private static ArticlePublicationLinkView ToLink(string[] row)

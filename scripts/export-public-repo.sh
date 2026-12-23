@@ -11,7 +11,8 @@
 #
 # The exclusion lists below are the publication boundary: secrets, database backups,
 # local data, development records (.trellis holds real collected data and the security
-# audit), agent tooling, third-party references and build output never leave this machine.
+# audit), agent tooling, third-party references, generated article samples (artifacts/) and
+# build output never leave this machine.
 set -euo pipefail
 
 api_dir="$(cd "$(dirname "$0")/.." && pwd)"
@@ -83,6 +84,7 @@ rsync -a --delete --delete-excluded \
     --exclude=.data/ \
     --exclude=.local/ \
     --exclude=/references/ \
+    --exclude=/artifacts/ \
     --exclude=/collector/ \
     "$api_dir/" "$target_dir/"
 

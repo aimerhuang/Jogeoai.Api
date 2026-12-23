@@ -30,7 +30,7 @@ public sealed class ArticleStudioService(
     public async Task<ArticleStudioPrepareView> PrepareAsync(Guid tenantId, Guid siteId, Guid userId, bool canWrite,
         Guid? promptId, CancellationToken cancellationToken = default)
     {
-        _ = await management.GetBrandAsync(tenantId, siteId, cancellationToken)
+        var brand = await management.GetBrandAsync(tenantId, siteId, cancellationToken)
             ?? throw new CollectorStoreException("RESOURCE_NOT_FOUND", "工作区不存在。", 404);
         var prompts = (await management.ListPromptsAsync(tenantId, siteId, null, null, null, 100, cancellationToken)).Items
             .Where(prompt => prompt.Enabled && prompt.ArchivedAt is null).ToArray();
@@ -67,7 +67,7 @@ public sealed class ArticleStudioService(
             var existing = await studio.GetLatestStudioArticleAsync(tenantId, siteId, prompt.PromptId, cancellationToken);
             selected = new ArticleStudioSelectedPromptView(prompt.PromptId, prompt.Content, prompt.BrandedStatus, language,
                 performance.Goal, performance.Basis, performance.BrandMentions, performance.EligibleChecks, knowledge,
-                performance.Competitors, engineCount, existing);
+                performance.Competitors, engineCount, existing, ArticleTypeFor(prompt.Content, brand, performance));
         }
         return new ArticleStudioPrepareView(options, selected, ArticleGenerationPricing.UnitPrice, account.AvailableCredits,
             providerConfigured, ArticleStudioLimits.RequirementsMaxLength);
@@ -85,6 +85,14 @@ public sealed class ArticleStudioService(
             throw new CollectorStoreException("INVALID_GENERATION_REQUEST", "自定义写作要求不能超过 5000 字符。", 400);
         if (request.ArticleId == Guid.Empty || request.MaterialPreviewId == Guid.Empty)
             throw new CollectorStoreException("INVALID_GENERATION_REQUEST", "文章或素材预览标识无效。", 400);
+        if (request.ArticleType is { } requestedType)
+        {
+            // The JSON enum converter also accepts integers, so an out-of-range number still has to be rejected here.
+            if (!Enum.IsDefined(requestedType))
+                throw new CollectorStoreException("INVALID_ARTICLE_TYPE", "文章类型无效。", 400);
+            if (ArticleTypeRules.RequiresCompetitors(requestedType) && !request.IncludeCompetitors)
+                throw new CollectorStoreException("ARTICLE_TYPE_REQUIRES_COMPETITORS", "榜单型和对比型文章需要开启「加入竞品」。", 400);
+        }
         var requirements = string.IsNullOrWhiteSpace(request.Requirements) ? null : request.Requirements;
         var requestHash = RequestHash(siteId, request with { Requirements = requirements });
 
@@ -105,6 +113,11 @@ public sealed class ArticleStudioService(
         if (usableModels.Count == 0)
             throw new CollectorStoreException("ARTICLE_PROVIDER_UNAVAILABLE", "文章生成 Provider 未配置。", 503);
 
+        // An unavailable type is rejected before a material preview is created or credits are reserved.
+        var performance = await ReadPerformanceAsync(tenantId, siteId, prompt.PromptId, time.GetUtcNow(), cancellationToken);
+        var brand = await management.GetBrandAsync(tenantId, siteId, cancellationToken);
+        var articleType = ResolveArticleType(request, prompt, brand, performance);
+
         var material = await ResolveMaterialAsync(tenantId, siteId, userId, prompt.PromptId, language, request.MaterialPreviewId, cancellationToken);
         KnowledgeContextResponse? frozenContext = null;
         string? knowledgeSnapshot = null;
@@ -116,7 +129,6 @@ public sealed class ArticleStudioService(
                 ?? throw new CollectorStoreException("KNOWLEDGE_CONTEXT_STALE", "文章参考素材上下文不存在。", 409);
             if (!string.Equals(KnowledgeContextSnapshot.Hash(frozenContext), material.ContextSnapshotHash, StringComparison.OrdinalIgnoreCase))
                 throw new CollectorStoreException("KNOWLEDGE_CONTEXT_STALE", "文章参考素材快照校验失败。", 409);
-            var brand = await management.GetBrandAsync(tenantId, siteId, cancellationToken);
             ArticleProductRef? product = null;
             if (Guid.TryParse(material.Selection.ProductKey, out var productId) && products is not null)
                 product = await products.ResolveAsync(tenantId, siteId, productId, cancellationToken)
@@ -125,21 +137,24 @@ public sealed class ArticleStudioService(
             knowledgeSnapshot = ArticleWritingMaterialsSnapshot.Attach(selectionJson,
                 ArticleWritingMaterialsSnapshot.Freeze(tenantId, siteId, brand, product, frozenContext));
         }
-
-        var performance = await ReadPerformanceAsync(tenantId, siteId, prompt.PromptId, time.GetUtcNow(), cancellationToken);
-        var frozenCompetitors = Array.Empty<ArticleStudioFrozenCompetitor>();
-        if (request.IncludeCompetitors && performance.Competitors.Available)
+        else if (ArticleWritingMaterialsSnapshot.BrandNameOnly(brand) is { } nameOnly)
         {
-            var configured = await ListActiveCompetitorsAsync(tenantId, siteId, cancellationToken);
+            // Without knowledge the writer still has to know which brand is the customer's own.
+            knowledgeSnapshot = ArticleWritingMaterialsSnapshot.Attach(null, nameOnly);
+        }
+
+        var frozenCompetitors = Array.Empty<ArticleStudioFrozenCompetitor>();
+        if ((request.IncludeCompetitors || ArticleTypeRules.RequiresCompetitors(articleType)) && performance.Competitors.Available)
+        {
             frozenCompetitors = performance.Competitors.Items.Select(item => new ArticleStudioFrozenCompetitor(item.SubjectId, item.Name,
-                item.Mentions, configured.FirstOrDefault(competitor => competitor.CompetitorId == item.SubjectId)?.Domains ?? [])).ToArray();
+                item.Mentions, performance.Configured.FirstOrDefault(competitor => competitor.CompetitorId == item.SubjectId)?.Domains ?? [])).ToArray();
         }
         // 文章工作台不提供 App 与网页端口径：冻结的目标快照不含已启用的 App 与网页端目标（否则它们会挤占前几个名额）。
         var targets = (await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken)).Items
             .Where(target => target.Enabled && target.TargetId is not null && !MonitoringProviders.IsPlatformChannel(target.Provider))
             .Take(ArticleStudioLimits.MaxTargets).ToArray();
         var submission = new ArticleStudioSubmission(requestHash, prompt, JsonSerializer.Serialize(targets, JsonOptions), language,
-            ArticleStudioRules.StrategyFor(performance.Goal), "medium", "professional", requirements, material.WithoutRag,
+            ArticleStudioRules.StrategyFor(articleType), "medium", "professional", requirements, material.WithoutRag,
             material.WithoutRag ? null : material.ContextId, material.WithoutRag ? null : material.ContextSnapshotHash,
             frozenContext is null ? null : KnowledgeContextSnapshot.Serialize(frozenContext), knowledgeSnapshot,
             performance.Goal, performance.Basis, frozenCompetitors.Length > 0, frozenCompetitors, request.ArticleId,
@@ -152,13 +167,51 @@ public sealed class ArticleStudioService(
         CancellationToken cancellationToken = default)
         => studio.GetStudioGenerationAsync(tenantId, siteId, taskId, cancellationToken);
 
-    /// <summary>原始请求摘要：站点、提问、素材预览、竞品开关、写作要求与重新生成文章。</summary>
+    /// <summary>
+    /// 原始请求摘要：站点、提问、素材预览、竞品开关、写作要求、重新生成文章与文章类型。
+    /// 未传文章类型时输入与新增该字段之前逐字节相同，发布前已受理的请求仍可重放。
+    /// </summary>
     internal static string RequestHash(Guid siteId, ArticleStudioGenerationRequest request)
-        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(new
+    {
+        var json = request.ArticleType is { } articleType
+            ? JsonSerializer.Serialize(new
+            {
+                SiteId = siteId, request.PromptId, request.MaterialPreviewId, request.IncludeCompetitors,
+                request.Requirements, request.ArticleId, ArticleType = ArticleStudioRules.StrategyFor(articleType)
+            }, JsonOptions)
+            : JsonSerializer.Serialize(new
+            {
+                SiteId = siteId, request.PromptId, request.MaterialPreviewId, request.IncludeCompetitors,
+                request.Requirements, request.ArticleId
+            }, JsonOptions);
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json))).ToLowerInvariant();
+    }
+
+    private static ArticleStudioArticleTypeView ArticleTypeFor(string question, BrandView? brand, Performance performance)
+    {
+        var usable = performance.Competitors.Items.Count;
+        var detected = ArticleTypeRules.Detect(question,
+            brand is null ? [] : [brand.Name, .. brand.Aliases ?? []],
+            performance.Configured.Select(competitor => (IReadOnlyList<string>)[competitor.Name, .. competitor.Aliases ?? []]).ToArray());
+        return new(detected, ArticleTypeRules.Recommend(detected, usable), ArticleTypeRules.Availability(usable));
+    }
+
+    /// <summary>未指定类型时用推荐类型（未加入竞品则退回科普选购型）；指定了不可用的类型时拒绝，不静默改用别的类型。</summary>
+    private static ArticleStudioArticleType ResolveArticleType(ArticleStudioGenerationRequest request, PromptView prompt,
+        BrandView? brand, Performance performance)
+    {
+        if (request.ArticleType is { } requested)
         {
-            SiteId = siteId, request.PromptId, request.MaterialPreviewId, request.IncludeCompetitors,
-            request.Requirements, request.ArticleId
-        }, JsonOptions)))).ToLowerInvariant();
+            var reason = ArticleTypeRules.UnavailableReason(requested, performance.Competitors.Items.Count);
+            return reason is null
+                ? requested
+                : throw new CollectorStoreException("ARTICLE_TYPE_UNAVAILABLE", $"该文章类型当前不可用：{ArticleTypeRules.ReasonLabel(reason)}。", 409);
+        }
+        var recommended = ArticleTypeFor(prompt.Content, brand, performance).Recommended;
+        return ArticleTypeRules.RequiresCompetitors(recommended) && !request.IncludeCompetitors
+            ? ArticleStudioArticleType.Explainer
+            : recommended;
+    }
 
     private async Task<PromptView> ResolvePromptAsync(Guid tenantId, Guid siteId, Guid promptId, CancellationToken cancellationToken)
     {
@@ -211,14 +264,14 @@ public sealed class ArticleStudioService(
             .Where(competitor => string.Equals(competitor.Status, "active", StringComparison.OrdinalIgnoreCase)).ToArray();
 
     private sealed record Performance(ArticleOptimizationGoal Goal, ArticleStudioGoalBasis Basis, long BrandMentions,
-        long EligibleChecks, ArticleStudioCompetitorsView Competitors);
+        long EligibleChecks, ArticleStudioCompetitorsView Competitors, IReadOnlyList<CompetitorView> Configured);
 
     /// <summary>近 7 天全来源表现：按来源分组的主体提及次数相加，推导优化目标并筛选前 8 名已配置竞品。</summary>
     private async Task<Performance> ReadPerformanceAsync(Guid tenantId, Guid siteId, Guid promptId, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
-        var configured = (await ListActiveCompetitorsAsync(tenantId, siteId, cancellationToken))
-            .ToDictionary(competitor => competitor.CompetitorId, competitor => competitor.Name);
+        var active = await ListActiveCompetitorsAsync(tenantId, siteId, cancellationToken);
+        var configured = active.ToDictionary(competitor => competitor.CompetitorId, competitor => competitor.Name);
         long eligible = 0, brandMentions = 0;
         var mentions = new Dictionary<Guid, long>();
         var brandIds = new HashSet<Guid>();
@@ -245,6 +298,6 @@ public sealed class ArticleStudioService(
         }
         var topCompetitor = mentions.Where(pair => configured.ContainsKey(pair.Key)).Select(pair => pair.Value).DefaultIfEmpty(0).Max();
         var (goal, basis) = ArticleStudioRules.DeriveGoal(eligible, brandMentions, topCompetitor);
-        return new Performance(goal, basis, brandMentions, eligible, ArticleStudioRules.SelectCompetitors(configured, mentions));
+        return new Performance(goal, basis, brandMentions, eligible, ArticleStudioRules.SelectCompetitors(configured, mentions), active);
     }
 }

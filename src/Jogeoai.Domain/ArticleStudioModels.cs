@@ -28,6 +28,12 @@ public static class ArticleStudioLimits
     public const int SourceContentMaxLength = 20_000;
     /// <summary>进入生成提示词的不可信内容（引用源正文与搜索结果）字符总上限。</summary>
     public const int UntrustedContentMaxLength = 60_000;
+    /// <summary>三种文章类型最多尝试读取的联网搜索结果页数；读不到的直接去掉。</summary>
+    public const int MaxSearchPages = 12;
+    /// <summary>旧四种策略保存的联网搜索结果数。</summary>
+    public const int MaxSearchResults = 30;
+    /// <summary>三种文章类型把去空白后少于这个字数的网页当作没有读到（通常只有标题）。</summary>
+    public const int ReadablePageMinLength = 200;
     /// <summary>目标平台自动补齐的最大数量。</summary>
     public const int MaxTargets = 5;
 }
@@ -59,6 +65,26 @@ public enum ArticleStudioCompetitorReason
     [JsonStringEnumMemberName("none_configured")] NoneConfigured,
     /// <summary>已配置竞品，但该提问近 7 天没有竞品被提及。</summary>
     [JsonStringEnumMemberName("no_recent_data")] NoRecentData
+}
+
+/// <summary>文章类型，决定正文结构与写作策略。</summary>
+public enum ArticleStudioArticleType
+{
+    /// <summary>榜单型：回答「哪些、哪家、推荐」，逐个介绍品牌；至少需要 2 个可用竞品。</summary>
+    [JsonStringEnumMemberName("ranking")] Ranking,
+    /// <summary>对比型：同口径比较两个以上对象；至少需要 1 个可用竞品。</summary>
+    [JsonStringEnumMemberName("comparison")] Comparison,
+    /// <summary>科普选购型：讲清概念、标准和步骤；始终可用。</summary>
+    [JsonStringEnumMemberName("explainer")] Explainer
+}
+
+/// <summary>文章类型不可用的原因。</summary>
+public enum ArticleStudioArticleTypeUnavailableReason
+{
+    /// <summary>没有可用竞品（未配置，或近 7 天都没有被提及）。</summary>
+    [JsonStringEnumMemberName("no_competitors")] NoCompetitors,
+    /// <summary>有可用竞品，但数量不够该类型使用。</summary>
+    [JsonStringEnumMemberName("competitors_insufficient")] CompetitorsInsufficient
 }
 
 /// <summary>文章创作六个写作阶段。</summary>
@@ -160,6 +186,22 @@ public sealed record ArticleStudioCompetitorsView(bool Available, ArticleStudioC
 public sealed record ArticleStudioExistingArticleView(Guid ArticleId, string Title, ArticleStatus Status,
     bool HasPublication, Guid LatestTaskId, ArticleGenerationTaskStatus LatestTaskStatus);
 
+/// <summary>单个文章类型的可用性。</summary>
+/// <param name="Type">文章类型：ranking 榜单型、comparison 对比型、explainer 科普选购型。</param>
+/// <param name="Available">当前是否可用。</param>
+/// <param name="UnavailableReason">不可用原因：no_competitors 没有可用竞品、competitors_insufficient 可用竞品不足；可用时为空。</param>
+/// <param name="UnavailableReasonLabel">不可用原因的中文说明；可用时为空。</param>
+/// <param name="RequiresCompetitors">该类型是否必须加入竞品。</param>
+public sealed record ArticleStudioArticleTypeOption(ArticleStudioArticleType Type, bool Available,
+    ArticleStudioArticleTypeUnavailableReason? UnavailableReason, string? UnavailableReasonLabel, bool RequiresCompetitors);
+
+/// <summary>选中提问的文章类型判定结果。</summary>
+/// <param name="Detected">按问题文字判定出的类型。</param>
+/// <param name="Recommended">推荐使用的类型；判定出的类型不可用时为 explainer。</param>
+/// <param name="Options">三种类型各自的可用性，按 ranking、comparison、explainer 顺序返回。</param>
+public sealed record ArticleStudioArticleTypeView(ArticleStudioArticleType Detected, ArticleStudioArticleType Recommended,
+    IReadOnlyList<ArticleStudioArticleTypeOption> Options);
+
 /// <summary>选中提问后的创作准备信息。</summary>
 /// <param name="PromptId">监测问题标识。</param>
 /// <param name="Text">问题正文。</param>
@@ -173,10 +215,11 @@ public sealed record ArticleStudioExistingArticleView(Guid ArticleId, string Tit
 /// <param name="Competitors">竞品视角可用性与前 8 名竞品。</param>
 /// <param name="EngineCount">近 30 天该提问有引用数据的引擎数，用于「N 大引擎」文案；无数据为 0。</param>
 /// <param name="ExistingArticle">该提问最近一篇文章创作稿件；没有时为空。</param>
+/// <param name="ArticleType">文章类型的判定、推荐与可用性。</param>
 public sealed record ArticleStudioSelectedPromptView(Guid PromptId, string Text, string BrandedStatus, string Language,
     ArticleOptimizationGoal OptimizationGoal, ArticleStudioGoalBasis GoalBasis, long BrandMentions, long EligibleChecks,
     ArticleStudioKnowledgeView? Knowledge, ArticleStudioCompetitorsView Competitors, int EngineCount,
-    ArticleStudioExistingArticleView? ExistingArticle);
+    ArticleStudioExistingArticleView? ExistingArticle, ArticleStudioArticleTypeView ArticleType);
 
 /// <summary>文章创作第 1 步「创作准备」视图。</summary>
 /// <param name="Prompts">可选监测问题（已启用、未归档，最多 100 个）。</param>
@@ -189,14 +232,16 @@ public sealed record ArticleStudioPrepareView(IReadOnlyList<ArticleStudioPromptO
     ArticleStudioSelectedPromptView? Selected, decimal UnitPrice, decimal AvailableCredits, bool ProviderConfigured,
     int RequirementsMaxLength);
 
-/// <summary>文章创作生成请求；目标平台、语言、策略、篇幅和风格由服务端自动补齐。</summary>
+/// <summary>文章创作生成请求；目标平台、语言、篇幅和风格由服务端自动补齐，写作策略由文章类型决定。</summary>
 /// <param name="PromptId">监测问题标识（必填）。</param>
 /// <param name="MaterialPreviewId">第 1 步返回的素材预览标识；省略或已过期时服务端重新自动引用知识库。</param>
-/// <param name="IncludeCompetitors">是否加入竞品视角；竞品不可用时按关闭处理。</param>
+/// <param name="IncludeCompetitors">是否加入竞品视角；竞品不可用时按关闭处理。指定榜单型或对比型时必须为真。</param>
 /// <param name="Requirements">自定义写作要求，最多 5000 字符，完整进入生成提示词。</param>
 /// <param name="ArticleId">重新生成的既有文章标识；无有效发布链接时在同一文章生成新版本，否则新建文章。</param>
+/// <param name="ArticleType">文章类型：ranking 榜单型、comparison 对比型、explainer 科普选购型。省略时使用推荐类型；推荐类型需要竞品但未加入竞品时使用 explainer。</param>
 public sealed record ArticleStudioGenerationRequest(Guid PromptId, Guid? MaterialPreviewId = null,
-    bool IncludeCompetitors = false, string? Requirements = null, Guid? ArticleId = null);
+    bool IncludeCompetitors = false, string? Requirements = null, Guid? ArticleId = null,
+    ArticleStudioArticleType? ArticleType = null);
 
 /// <summary>文章创作生成已受理。</summary>
 /// <param name="BatchId">生成批次标识。</param>
@@ -279,25 +324,26 @@ public sealed record ArticleStudioGenerationView(Guid TaskId, Guid BatchId, Guid
 
 /// <summary>阶段 6 生成时追加的文章创作输入；旧向导不使用。</summary>
 /// <param name="Goal">优化目标。</param>
-/// <param name="StructureInsights">阶段 3 从不可信网页提取的结构洞察；没有时为空。</param>
-/// <param name="Competitors">竞品名称及其核验来源链接（不含竞品参数）。</param>
-/// <param name="Sources">引用源正文与联网搜索来源，全部作为不可信内容。</param>
-/// <param name="WebResearchSummary">阶段 4 联网搜索摘要（不可信内容）；没有时为空。</param>
+/// <param name="StructureInsights">阶段 3 从不可信网页提取的结构洞察；没有时为空，三种文章类型始终为空。</param>
+/// <param name="Competitors">竞品名称及其核验来源链接（不含竞品参数）；三种文章类型只含参考文章里写到的竞品。</param>
+/// <param name="Sources">引用源正文与联网搜索来源，全部作为不可信内容；三种文章类型只含读到正文的网页。</param>
+/// <param name="WebResearchSummary">阶段 4 联网搜索摘要（不可信内容）；没有时为空，三种文章类型始终为空。</param>
 public sealed record ArticleStudioComposeInput(ArticleOptimizationGoal Goal, string? StructureInsights,
     IReadOnlyList<ArticleStudioCompetitorInput> Competitors, IReadOnlyList<ArticleStudioUntrustedSource> Sources,
     string? WebResearchSummary);
 
 /// <summary>进入生成提示词的竞品名称。</summary>
 /// <param name="Name">竞品名称。</param>
-/// <param name="VerificationUrls">联网搜索中属于该竞品域名的核验来源链接。</param>
+/// <param name="VerificationUrls">属于该竞品域名的核验来源链接。</param>
 public sealed record ArticleStudioCompetitorInput(string Name, IReadOnlyList<string> VerificationUrls);
 
 /// <summary>进入生成提示词的不可信来源。</summary>
 /// <param name="Kind">来源类型。</param>
 /// <param name="Url">链接。</param>
 /// <param name="Title">标题。</param>
-/// <param name="Content">已截断正文；联网搜索来源为空。</param>
-public sealed record ArticleStudioUntrustedSource(ArticleStudioSourceKind Kind, string Url, string? Title, string? Content);
+/// <param name="Content">已截断正文；没有读取正文的联网搜索来源为空。</param>
+/// <param name="OwnSite">是否为当前品牌自己发布的页面（官网，或在其他平台发布的内容）；自家页面不能作为第三方佐证。</param>
+public sealed record ArticleStudioUntrustedSource(ArticleStudioSourceKind Kind, string Url, string? Title, string? Content, bool OwnSite = false);
 
 /// <summary>文章创作的纯函数规则：优化目标、竞品筛选、自动补齐和中文原因文案。</summary>
 public static class ArticleStudioRules
@@ -343,13 +389,13 @@ public static class ArticleStudioRules
             : new(true, null, configuredCompetitors.Count, items);
     }
 
-    /// <summary>按优化目标选择写作策略：提及→answer_guide，排名→product_selection，巩固→pain_comparison。</summary>
-    /// <param name="goal">优化目标。</param>
-    public static string StrategyFor(ArticleOptimizationGoal goal) => goal switch
+    /// <summary>按文章类型选择写作策略：榜单型→ranking_review，对比型→brand_comparison，科普选购型→explainer_guide。</summary>
+    /// <param name="articleType">文章类型。</param>
+    public static string StrategyFor(ArticleStudioArticleType articleType) => articleType switch
     {
-        ArticleOptimizationGoal.Ranking => ArticleWritingRules.ProductSelection,
-        ArticleOptimizationGoal.Defend => "pain_comparison",
-        _ => "answer_guide"
+        ArticleStudioArticleType.Ranking => ArticleWritingRules.RankingReview,
+        ArticleStudioArticleType.Comparison => ArticleWritingRules.BrandComparison,
+        _ => ArticleWritingRules.ExplainerGuide
     };
 
     /// <summary>由提问语言推导生成语言：en 开头为 en-US，其余为 zh-CN。</summary>
@@ -463,6 +509,7 @@ public static class ArticleStudioRules
         "no_sources" => "没有可抓取的引用源",
         "all_sources_unreadable" => "引用源均无法读取",
         "no_fetched_content" => "没有可用于结构提取的正文",
+        "template_structure" => "文章结构由所选文章类型的 skill 决定",
         "web_search_disabled" => "联网搜索未启用",
         "provider_not_configured" => "联网搜索服务未配置",
         "provider_unsupported" => "当前模型服务不支持联网搜索",

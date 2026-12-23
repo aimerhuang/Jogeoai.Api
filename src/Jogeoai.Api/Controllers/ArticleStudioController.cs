@@ -6,8 +6,8 @@ public sealed class ArticleStudioController(
     IArticleStudioService studio,
     TenantContextResolver tenantContext) : ContentControllerBase(tenantContext)
 {
-    /// <summary>读取创作准备：可选监测问题、单价与余额；传入 promptId 时返回优化目标、自动引用知识条数、竞品可用性、引擎数与当前稿件。</summary>
-    /// <remarks>优化目标按该问题近 7 天全来源表现推导；知识库 0 命中时返回 hitCount=0（将以不使用知识库方式生成），不报 422；只读角色不创建素材预览，团队被冻结时同样不创建。</remarks>
+    /// <summary>读取创作准备：可选监测问题、单价与余额；传入 promptId 时返回优化目标、文章类型（articleType）、自动引用知识条数、竞品可用性、引擎数与当前稿件。</summary>
+    /// <remarks>优化目标按该问题近 7 天全来源表现推导；文章类型按问题文字判定，竞品不足时榜单型与对比型不可用并返回原因，推荐类型回退为 explainer；知识库 0 命中时返回 hitCount=0（将以不使用知识库方式生成），不报 422；只读角色不创建素材预览，团队被冻结时同样不创建。</remarks>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="promptId">选中的监测问题标识；省略时只返回问题列表、单价与余额。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
@@ -22,8 +22,8 @@ public sealed class ArticleStudioController(
         => TenantContextResolver.FindMembership(HttpContext, tenantId) is { } membership
             && TenantStatuses.IsFrozen(membership.TenantStatus);
 
-    /// <summary>提交文章创作生成：自动补齐目标平台、语言、策略、篇幅与风格，预占 100 积分并进入六阶段写作；需要 Idempotency-Key 请求头。</summary>
-    /// <remarks>传 articleId 时为重新生成：该文章没有有效发布链接则在同一文章生成新版本，否则新建文章并返回 regeneratedAsNew=true；同一文章已有进行中的任务返回 409。</remarks>
+    /// <summary>提交文章创作生成：自动补齐目标平台、语言、篇幅与风格，按文章类型选择写作策略，预占 100 积分并进入六阶段写作；需要 Idempotency-Key 请求头。</summary>
+    /// <remarks>传 articleId 时为重新生成：该文章没有有效发布链接则在同一文章生成新版本，否则新建文章并返回 regeneratedAsNew=true；同一文章已有进行中的任务返回 409。articleType 可省略，省略时使用推荐类型；指定 ranking 或 comparison 但未加入竞品返回 400 ARTICLE_TYPE_REQUIRES_COMPETITORS，指定的类型当前不可用返回 409 ARTICLE_TYPE_UNAVAILABLE，两者都不预占积分。</remarks>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="request">生成请求（自定义写作要求最多 5000 字符）。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>

@@ -23,7 +23,8 @@ public sealed class ArticleStudioApiDocumentationTests
         "ArticleStudioPrepareView", "ArticleStudioPromptOption", "ArticleStudioSelectedPromptView", "ArticleStudioKnowledgeView",
         "ArticleStudioCompetitorsView", "ArticleStudioCompetitorView", "ArticleStudioExistingArticleView",
         "ArticleStudioGenerationRequest", "ArticleStudioGenerationAccepted", "ArticleStudioGenerationView",
-        "ArticleStudioStageView", "ArticleStudioStageDetail", "ArticleStudioSourceView"
+        "ArticleStudioStageView", "ArticleStudioStageDetail", "ArticleStudioSourceView",
+        "ArticleStudioArticleTypeView", "ArticleStudioArticleTypeOption", "ArticleVersionSourceView"
     ];
 
     [Fact]
@@ -66,6 +67,10 @@ public sealed class ArticleStudioApiDocumentationTests
             Assert.Equal(["pending", "fetched", "blocked", "failed", "skipped"], EnumValues(schemas, "ArticleStudioFetchStatus"));
             Assert.Equal(["citation", "web_search"], EnumValues(schemas, "ArticleStudioSourceKind"));
             Assert.Equal(["none_configured", "no_recent_data"], EnumValues(schemas, "ArticleStudioCompetitorReason"));
+            Assert.Equal(["ranking", "comparison", "explainer"], EnumValues(schemas, "ArticleStudioArticleType"));
+            Assert.Equal(["no_competitors", "competitors_insufficient"], EnumValues(schemas, "ArticleStudioArticleTypeUnavailableReason"));
+            foreach (var (schema, property) in new[] { ("ArticleStudioSelectedPromptView", "articleType"), ("ArticleStudioGenerationRequest", "articleType"), ("ArticleVersionView", "sources") })
+                AssertChinese(schemas.GetProperty(schema).GetProperty("properties").GetProperty(property).GetProperty("description").GetString(), $"{schema}.{property}");
 
             var openSchemas = openApi.RootElement.GetProperty("components").GetProperty("schemas");
             foreach (var name in new[] { "prompts", "selected", "unitPrice", "availableCredits", "providerConfigured", "requirementsMaxLength" })

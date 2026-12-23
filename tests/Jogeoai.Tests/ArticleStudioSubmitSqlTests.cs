@@ -8,7 +8,7 @@ using MySqlConnector;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 文章创作提交 / 认领 / 阶段 / 结算的 SQL 回归：只用显式隔离且已执行 001–040 的测试库（JOGEOAI_CONTENT_TEST_CONNECTION），
+/// 文章创作提交 / 认领 / 阶段 / 结算的 SQL 回归：只用显式隔离且已执行 001–040 与 092 的测试库（JOGEOAI_CONTENT_TEST_CONNECTION），
 /// 不调用 HTTP、模型或真实账户；未提供连接时跳过。
 /// </summary>
 [Collection("Knowledge isolated SQL")]
@@ -108,6 +108,67 @@ public sealed class ArticleStudioSubmitSqlTests
         Assert.Equal(["700", "100", "200"], await f.AccountAsync());
     }
 
+    [ContentMySqlFact]
+    public async Task TypedGenerationSavesSourcesFromTheTaskTableAndLegacyResultsHaveNone()
+    {
+        var f = await Fixture.CreateAsync();
+        // 未执行 092 的库上同样要能保存与读取，只是没有来源列表；两种状态都跑这一条。
+        var migrated = await f.HasVersionSourcesAsync();
+        ArticleVersionSourcesSchema.Reset();
+        var accepted = await f.Store.SubmitStudioGenerationAsync(f.Tenant, f.Site, f.User, f.Submission() with { Strategy = "ranking_review" }, "typed-1");
+        var work = await f.ClaimAsync(accepted.BatchId);
+        Assert.Equal("ranking_review", work.Strategy);
+        Assert.True(await f.Store.ReplaceSourcesAsync(work, ArticleStudioSourceKind.Citation,
+            [new(ArticleStudioSourceKind.Citation, "https://open.example/a", "open.example", "指南", ["deepseek"], 4, "third_party", false, ArticleStudioFetchStatus.Fetched, null, "正文", 1)]));
+        Assert.True(await f.Store.ReplaceSourcesAsync(work, ArticleStudioSourceKind.WebSearch,
+            [new(ArticleStudioSourceKind.WebSearch, "https://report.example/b", "report.example", null, [], 0, null, false, ArticleStudioFetchStatus.Skipped, null, null, 1)]));
+
+        // Unreadable pages are deleted; the number found still is the one of stage 1.
+        Assert.True(await f.Store.SaveStageAsync(work, new(ArticleStudioStageKey.Citations, ArticleStudioStageStatus.Succeeded, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, new ArticleStudioStageDetail(ItemCount: 8), null)));
+        var counts = (await f.Store.GetStudioGenerationAsync(f.Tenant, f.Site, accepted.TaskId))!;
+        Assert.Equal((1, 8), (counts.FetchedCount, counts.HitCount));
+
+        await f.Store.CompleteGenerationTaskAsync(work, StudioFakes.Result() with
+        {
+            StrategyVersion = "article-writing-v11",
+            Sources = ["https://report.example/b", "https://unknown.example/x", "https://open.example/a"],
+        });
+        var version = (await f.Store.GetArticleAsync(f.Tenant, f.Site, accepted.ArticleId))!.CurrentVersion!;
+        Assert.Equal("ranking_review", version.StrategyKey);
+        if (!migrated) Assert.Null(version.Sources);
+        else Assert.Equal(
+        [
+            new ArticleVersionSourceView("https://report.example/b", null, "report.example", ArticleStudioSourceKind.WebSearch),
+            new ArticleVersionSourceView("https://open.example/a", "指南", "open.example", ArticleStudioSourceKind.Citation),
+        ], version.Sources!);
+
+        var legacy = await f.Store.SubmitStudioGenerationAsync(f.Tenant, f.Site, f.User, f.Submission(), "typed-legacy");
+        await f.Store.CompleteGenerationTaskAsync(await f.ClaimAsync(legacy.BatchId), StudioFakes.Result());
+        Assert.Null((await f.Store.GetArticleAsync(f.Tenant, f.Site, legacy.ArticleId))!.CurrentVersion!.Sources);
+    }
+
+    [ContentMySqlFact]
+    public async Task BrandIdentityReturnsNamesOwnDomainsAndRegisteredPublicationLinks()
+    {
+        var f = await Fixture.CreateAsync();
+        var accepted = await f.Store.SubmitStudioGenerationAsync(f.Tenant, f.Site, f.User, f.Submission(), "identity-1");
+        var published = $"https://media.example/{Guid.NewGuid():N}";
+        await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, accepted.ArticleId, f.User, new ArticlePublicationLinkWrite(published, OwnershipMatch: false));
+        var home = $"https://www.studio-{f.Tenant:N}.test/about";
+
+        var rival = await f.CreateCompetitorAsync(new CompetitorWrite("竞品甲", ["RivalA"]));
+        var plain = await f.CreateCompetitorAsync(new CompetitorWrite("竞品乙"));
+
+        var identity = await f.Store.GetBrandIdentityAsync(f.Tenant, f.Site, [home, published, "https://media.example/other"]);
+
+        Assert.Contains("合成品牌", identity.Names);
+        // The formal name comes first, so a competitor without aliases can still be recognised.
+        Assert.Equal(["竞品甲", "RivalA"], identity.CompetitorAliases[rival]);
+        Assert.Equal(["竞品乙"], identity.CompetitorAliases[plain]);
+        Assert.Equal([home, published], identity.OwnUrls);
+        Assert.Empty((await f.Store.GetBrandIdentityAsync(Guid.NewGuid(), f.Site, [home])).OwnUrls);
+    }
+
     private sealed class Fixture
     {
         private readonly string connectionString;
@@ -155,6 +216,8 @@ public sealed class ArticleStudioSubmitSqlTests
             return f;
         }
 
+        internal async Task<Guid> CreateCompetitorAsync(CompetitorWrite competitor) => (await management.CreateCompetitorAsync(Tenant, Site, competitor)).CompetitorId;
+
         internal async Task<ArticleGenerationWorkItem> ClaimAsync(Guid batch)
         {
             // Prioritize only this fixture over retained diagnostic rows; other tenants' rows stay untouched.
@@ -170,6 +233,7 @@ public sealed class ArticleStudioSubmitSqlTests
         internal async Task<string[]> AccountAsync() => await RowAsync("SELECT CAST(available_credits AS SIGNED),CAST(reserved_credits AS SIGNED),CAST(lifetime_captured AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);");
         internal async Task<int> CountAsync(string table) => int.Parse((await RowAsync($"SELECT COUNT(*) FROM {table} WHERE tenant_id=UUID_TO_BIN(@tenant);"))[0], CultureInfo.InvariantCulture);
         internal async Task<int> LedgerCountAsync(string kind) => int.Parse((await RowAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type=@kind;", ("@kind", kind)))[0], CultureInfo.InvariantCulture);
+        internal async Task<bool> HasVersionSourcesAsync() => await ScalarAsync("SELECT COUNT(*) FROM information_schema.columns WHERE table_schema=DATABASE() AND table_name='content_article_versions' AND column_name='sources_json';") == 1;
         private async Task<long> ScalarAsync(string sql) => long.Parse((await RowAsync(sql))[0], CultureInfo.InvariantCulture);
 
         private async Task<string[]> RowAsync(string sql, params (string Name, object? Value)[] parameters)

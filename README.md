@@ -12,6 +12,15 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## 文章按类型生成：榜单型 / 对比型 / 科普选购型（迁移 092；v11 已定稿；本机 `jogeoai` 已执行 092，2026-12-23 10:13 同时重建 API / Worker 并真实生成三篇，每篇 159–172 秒；前端类型选择 2026-12-23 完成源码与走查；未发布）
+
+Trellis `12-22-article-typed-generation-p1-api`（父任务 `12-22-article-typed-generation`）。文章创作按问题文字判定文章类型，用户可以手动改；每种类型只按对应 skill 的原文写作，提问只提供关键词。只参考读得到的文章，不核查内容和框架，一篇最多 480 秒。价格仍为 100 积分，旧向导与旧四种策略的提示词不变。
+
+- **接口**：`prepare` 增加 `selectedPrompt.articleType`；提交增加可选 `articleType`，新错误码 `ARTICLE_TYPE_REQUIRES_COMPETITORS`（400）、`INVALID_ARTICLE_TYPE`（400）、`ARTICLE_TYPE_UNAVAILABLE`（409）；版本视图增加 `sources`。
+- **发布**：先执行 [092](db/migrations/092_article_version_sources.sql)（应用账号、utf8mb4），再**同时**发布 API / Worker，最后重新生成前端类型并发布前端。未迁移时生成照常，只是不保存来源。
+- **前端**：创作准备页显示系统判定的类型并可改，榜单型和对比型固定加入竞品；写完后左栏显示「发布前核对」。
+- **验证与边界**：见 [内容管理说明](docx/content-management.md)「按文章类型生成」。
+
 ## 国内模型监控配置增加网页端采集（网页采集重做 T5；迁移 091；2026-12-21，源码、定向单测与隔离库 SQL 测试，前端源码、定向 vitest 与构建；本机 `jogeoai` 已于 14:01 备份后执行 091 并同时重建 API / Worker，即时时隙经真实网页节点采集、结算一次；真实 12:01 轮次与补采未验证；未发布）
 
 Trellis `12-21-web-channel-monitoring`（子任务 `-api` / `-frontend`），对应采集端 PRD 第 6 节 T5；前置 T4（`12-20-web-node-api`，090）。

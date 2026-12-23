@@ -106,6 +106,8 @@ public sealed class ArticleGenerationWorker(
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+            // Hand the task back at once: waiting for the lease to run out would use up the time limit of the article types.
+            await TryFailAsync(task, "ARTICLE_GENERATION_INTERRUPTED", "文章生成因服务重启中断，稍后自动继续。", true, CancellationToken.None);
             throw;
         }
         catch (OperationCanceledException)

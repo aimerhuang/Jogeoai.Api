@@ -595,6 +595,31 @@ public sealed partial class ContentStoreSqlTests
         }
     }
 
+    [ContentMySqlFact]
+    public async Task VersionSourcesReadBackFromTheColumnAndStayNullWhenNotSaved()
+    {
+        var f = await Fixture.CreateAsync();
+        try
+        {
+            ArticleVersionSourcesSchema.Reset();
+            var plain = await f.ArticleAsync("无来源", DateTimeOffset.UtcNow.AddMinutes(-5), withVersion: true);
+            var sourced = await f.ArticleAsync("有来源", DateTimeOffset.UtcNow.AddMinutes(-4), withVersion: true);
+            // 未执行 092 的测试库会在这里报列不存在。
+            await f.SaveVersionSourcesAsync(sourced,
+                """[{"url":"https://open.example/a","title":"指南","domain":"open.example","kind":"citation"}]""");
+
+            Assert.Null((await f.Store.GetArticleAsync(f.Tenant, f.Site, plain))!.CurrentVersion!.Sources);
+            var detail = (await f.Store.GetArticleAsync(f.Tenant, f.Site, sourced))!;
+            var expected = new ArticleVersionSourceView("https://open.example/a", "指南", "open.example", ArticleStudioSourceKind.Citation);
+            Assert.Equal(expected, Assert.Single(detail.CurrentVersion!.Sources!));
+            Assert.Equal(expected, Assert.Single(Assert.Single(detail.Versions).Sources!));
+        }
+        finally
+        {
+            await f.CleanupAsync();
+        }
+    }
+
     private sealed partial class Fixture
     {
         private readonly string connectionString;
@@ -646,6 +671,10 @@ public sealed partial class ContentStoreSqlTests
                 new PromptWrite("哪款扫地机器人适合养宠家庭？", "zh-CN"));
             return fixture;
         }
+
+        public Task SaveVersionSourcesAsync(Guid article, string json) => ExecAsync(
+            "UPDATE content_article_versions SET sources_json=@json WHERE tenant_id=UUID_TO_BIN(@tenant) AND article_id=UUID_TO_BIN(@article);",
+            ("@json", json), ("@tenant", Tenant.ToString()), ("@article", article.ToString()));
 
         public async Task<Guid> ArticleAsync(string title, DateTimeOffset created, bool withVersion = false,
             string language = "zh-CN", string status = "active", string monitor = "inactive")

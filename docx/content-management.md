@@ -50,14 +50,54 @@ Trellis `10-30-article-studio-backend-pipeline` 实现创作准备、生成提�
   - 知识库：可写角色调用现有自动范围素材预览，0 命中不报 422，改存一条不使用知识库的预览并返回 `hitCount=0`（按现有无素材披露规则生成）；只读角色不创建预览（`knowledge` 为空）。
   - 竞品：只用当前启用的已配置竞品，取近 7 天提及次数 > 0 的前 8 名；未配置返回 `none_configured`，已配置但无提及返回 `no_recent_data`。
   - `engineCount`：近 30 天该提问有引用数据的引擎数；`existingArticle`：该提问最近一篇未归档 studio 文章及是否有有效发布链接。
-- **`POST article-studio/generations`**（可写角色，`Idempotency-Key` 必填）`{promptId, materialPreviewId?, includeCompetitors, requirements(≤5000), articleId?}` → 202。服务端补齐：目标平台 = 已启用目标前 5 个，语言由提问 locale 推导（en 开头 en-US，其余 zh-CN），策略按目标（mention→answer_guide，ranking→product_selection，defend→pain_comparison），篇幅 medium，风格 professional。预占 100；同键同请求重放返回原结果，同键不同请求 409。素材预览已过期时自动重新检索，未传时服务端自动检索。`articleId` 无有效发布链接 → 同一文章，成功后新增 `generated` 版本并切为当前版本；有有效发布链接 → 新建文章并返回 `regeneratedAsNew=true`；同一文章已有 pending/running 任务 → 409 `ARTICLE_GENERATION_IN_PROGRESS`；已归档 → 409 `ARTICLE_ARCHIVED`。竞品名单与域名在提交时冻结到批次快照。
-- **Worker 六阶段**（`pipeline=studio_v1` 才进入 `ArticleStudioPipeline`，旧任务直接进入写作模型列表）：① citations：近 30 天全来源该提问高频引用 URL 前 12（引擎集合、按回答去重的被引次数、归属）；② fetch：`ArticleSourceReader` 并发 4 抓取，`SOURCE_BLOCKED` 显示「访问被拒绝」，全部失败记 failed 后继续；③ structure：有可读正文时，按写作模型列表提取结构、对比维度和数据类型，候选模型共享 120 秒；④ web_research：DeepSeek Anthropic 兼容 Messages + `web_search_20250305`，复用 `deepseek-article` 凭据，地址由 `api.deepseek.com` 推导为 `/anthropic/v1/messages`；⑤ requirements：组装输入，不调用模型；⑥ compose：按写作模型列表生成正文，提示词追加 `OPTIMIZATION_GOAL`、`STRUCTURE_INSIGHTS`、`COMPETITORS`（仅名称与核验链接）数据段，引用源正文与搜索结果进入 `UNTRUSTED_CONTENT`（总量 ≤60000），5000 字要求完整进入提示词；旧任务的提示词不变。阶段 1–4 失败或无数据只记 skipped / failed 及原因，不阻断生成；阶段 6 若全部候选模型耗尽，含临时错误时才按任务重试规则再跑，全部为永久错误时直接失败并释放积分；重试跳过已成功 / 已跳过的阶段并复用已保存的来源与产物。阶段与来源写入受任务租约保护；写入发现租约已被其他 Worker 接管时立即停止，不再调用模型或联网搜索，也不结算积分。单个网页读取的任何异常只记该来源失败，不影响抓取阶段。
+- **`POST article-studio/generations`**（可写角色，`Idempotency-Key` 必填）`{promptId, materialPreviewId?, includeCompetitors, requirements(≤5000), articleId?}` → 202。服务端补齐：目标平台 = 已启用目标前 5 个，语言由提问 locale 推导（en 开头 en-US，其余 zh-CN），策略按文章类型（见下文「按文章类型生成」；未发布本功能的环境仍按目标选 answer_guide / product_selection / pain_comparison），篇幅 medium，风格 professional。预占 100；同键同请求重放返回原结果，同键不同请求 409。素材预览已过期时自动重新检索，未传时服务端自动检索。`articleId` 无有效发布链接 → 同一文章，成功后新增 `generated` 版本并切为当前版本；有有效发布链接 → 新建文章并返回 `regeneratedAsNew=true`；同一文章已有 pending/running 任务 → 409 `ARTICLE_GENERATION_IN_PROGRESS`；已归档 → 409 `ARTICLE_ARCHIVED`。竞品名单与域名在提交时冻结到批次快照。
+- **Worker 六阶段**（`pipeline=studio_v1` 才进入 `ArticleStudioPipeline`，旧任务直接进入写作模型列表）：① citations：近 30 天全来源该提问高频引用 URL 前 12（引擎集合、按回答去重的被引次数、归属）；② fetch：`ArticleSourceReader` 并发 4 抓取，`SOURCE_BLOCKED` 显示「访问被拒绝」，全部失败记 failed 后继续；③ structure：有可读正文时，按写作模型列表提取结构、对比维度和数据类型，候选模型共享 120 秒；④ web_research：DeepSeek Anthropic 兼容 Messages + `web_search_20250305`，复用 `deepseek-article` 凭据，地址由 `api.deepseek.com` 推导为 `/anthropic/v1/messages`；⑤ requirements：只组装输入，不调用模型；⑥ compose：按写作模型列表生成正文，提示词追加 `OPTIMIZATION_GOAL`、`STRUCTURE_INSIGHTS`、`COMPETITORS`（仅名称与核验链接）数据段，引用源正文与搜索结果进入 `UNTRUSTED_CONTENT`（总量 ≤60000），5000 字要求完整进入提示词；旧任务的提示词不变。以上 ②–⑥ 是旧四种策略的做法，三种文章类型见下文「按文章类型生成」。阶段 1–4 失败或无数据只记 skipped / failed 及原因，不阻断生成；阶段 6 若全部候选模型耗尽，含临时错误时才按任务重试规则再跑，全部为永久错误时直接失败并释放积分；重试跳过已成功 / 已跳过的阶段并复用已保存的来源与产物。阶段与来源写入受任务租约保护；写入发现租约已被其他 Worker 接管时立即停止，不再调用模型或联网搜索，也不结算积分。单个网页读取的任何异常只记该来源失败，不影响抓取阶段。
 - **联网搜索开关**：只有 `deepseek-article` 行的 `web_search_enabled=1` 时阶段 ④ 才发请求；033 种子与 `set-article-deepseek-key.sh` 都写 0，所以默认跳过（原因「联网搜索未启用」）。接口返回 400/404/422 视为「当前模型服务不支持联网搜索」（skipped），其他错误记 failed。2026-10-30 本机已实际调用联网搜索，结果见本节 AC-A7 记录。
 - **`GET article-studio/generations/{taskId}`**：六阶段（状态、开始/结束、耗时毫秒、计数/原因/错误码）、来源（标题、域名、引擎、被引次数、读取状态与中文失败原因、链接，不含正文）、`fetchedCount`（已抓取正文的引用源数）/ `hitCount`（阶段 1 找到的引用源数）、`versionId`、错误与预占状态。
 
 验证（2026-10-30）：`dotnet build Jogeoai.slnx` 0 错误；定向过滤 `ArticleStudio|ArticleGeneration|ArticleWriting|ContentStoreSql|CreditStoreSql|ContentApiDocumentation` 共 89 项。隔离临时库 `jogeoai_studio_20261030` / `jogeoai_studio_test_20261030`（root 创建，执行 001–040，用后均已删除）：040 第二次执行、回滚两次、重新应用前后完整 schema（列 / 约束 / 索引 / CHECK）比对一致，应用与回滚之差恰为 040 计划对象（AC-A1 通过）；SQL 测试需库名含 `_test`，在 `_test` 库上 `ArticleStudioSubmitSqlTests` 2、`ArticleGenerationSubmissionSqlTests` 4、`ContentStoreSqlTests` 6、`CreditStoreSqlTests` 1 逐类串行两轮全部通过，整组并行一轮 89/89；另两轮并行出现死锁，InnoDB 记录为两测试类夹具同时插入 `subject_terms`（`uq_subject_terms_scope_key` 间隙锁），与 040 及 studio 代码无关，属既有 SQL 测试并行隔离问题。联网搜索（AC-A7 通过，2026-10-30）：本机 `deepseek-article` 设置行已开启 `web_search_enabled`（此前为 0，阶段 4 会显示「跳过 / 联网搜索未启用」）；用户批准后用 `ArticleWebResearchLiveTests`（需 `JOGEOAI_ARTICLE_WEB_RESEARCH_LIVE_CONNECTION` 与 `JOGEOAI_ARTICLE_WEB_RESEARCH_REPORT`，默认跳过）对真实 DeepSeek Anthropic 兼容接口调用，返回 6 次搜索、2778 字摘要、30 条带标题来源（达到 30 条上限），约 17 秒；首次调用因报告目录缺失丢失结果，共调用 2 次。本机部署与真实验收（2026-10-30，用户批准）：备份 `~/jogeoai-backups/jogeoai-pre040-20261030-175332.sql.gz` 后以 root 执行 040（107 → 109 张表，任务 / 文章 / 账本行数不变），重启 5260 API 与完整 Worker。AC-A6：5260 `/openapi/v1.json` 含 prepare / generations / 轮询三个端点与中文说明，studio DTO 描述齐全（可空引用属性的描述位于 `oneOf` 内；枚举与既有约定一致显示为 integer）。AC-A8：临时会话调用优联品牌提问 `b319d9c7…`（prepare：巩固优势、4 条知识命中、6 个已配置竞品可用、11 引擎），提交 202 预占 100；阶段：citations 成功（12 条）、fetch 失败（12 条均「地址无法访问」，本机 Clash fake-ip 触发 `ArticleSourceReader` 私网守卫，环境问题）、structure 跳过（无正文）、web_research 成功（7 次搜索、30 条来源、21 秒）、requirements 成功、compose 首次 `ARTICLE_GENERATION_LENGTH_INVALID`（含 2 次修复重试）后任务级重试 15 秒成功；文章 2254 字，正文引用竞品信息均附官网来源并对无量化依据处如实说明；账本 `reserve -100` 与 `capture` 各一条，可用积分 1251890 → 1251790，`reserved` 回到原 500。临时会话与令牌已删除。
 
 验收中发现的既有缺陷（已修复）：素材预览对 `CreateContextAsync` 返回的内存上下文求摘要，但快照经 MySQL JSON 列落库会改写部分 double（实测 `7.6000000000000005` 读回 `7.6`），提交与 Worker 对回读快照重算摘要不一致，固定返回 409 `KNOWLEDGE_CONTEXT_STALE`（文章参考素材快照校验失败），旧向导提交同样受影响，取决于检索得分是否带浮点尾差。`ArticleMaterialSelectionService.PreviewAsync` 现改为对落库后回读的上下文求摘要并据此生成命中列表；回归测试 `ArticleMaterialPreviewHashTests`（去掉修复即失败）。
+
+### 按文章类型生成（一期后端，迁移 092；本机运行 v11，只用 skill 原文写作，已定稿）
+
+Trellis `12-22-article-typed-generation-p1-api`（父任务 `12-22-article-typed-generation`）。文章创作（`studio_v1`）按问题选文章类型，每种类型按对应 skill 的原文写作。单价 100 积分、旧向导都不变。
+
+**v11 由用户 2026-12-23 确认采用**，见[定稿方案](../.trellis/tasks/12-22-article-typed-generation-p1-api/fix-design-9.md)，取代 v4–v9 的事实核查和 v10 的自写模板与框架核查。没有新迁移，API / Worker 须**同时**发布。本机 `jogeoai` 已于 2026-12-22 09:56 备份后执行 092，2026-12-23 10:13 同时重建为 v11（退回 v10 的镜像 `pre-typedv11-20261223`），用 `gpt-6.3-astra`（思考开启）真实生成三种类型各一篇，每篇 159–172 秒，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v11-skill-only-20261223.md)。其他环境未发布。前端的类型选择与「发布前核对」已于 2026-12-23 完成源码、定向测试、夹具走查和本机真实页面走查，并从页面真实提交生成一篇，见 [前端任务记录](../.trellis/tasks/12-22-article-typed-generation-p1-frontend/prd.md)，未发布。
+
+| 文章类型（`articleType`） | 策略键 | 问题特征 | 需要的可用竞品 |
+|---|---|---|---|
+| 榜单型 `ranking` | `ranking_review` | 在要一份名单（哪些、哪家、推荐、排行…） | ≥ 2 |
+| 对比型 `comparison` | `brand_comparison` | 有对比词，或点到两个以上品牌 | ≥ 1 |
+| 科普选购型 `explainer` | `explainer_guide` | 其余问题 | 不需要 |
+
+- **判定**：`ArticleTypeRules`（Domain 纯函数，不调用模型）。`prepare` 的 `selectedPrompt.articleType` 返回判定类型、推荐类型和三种类型的可用性；判定类型因竞品不足不可用时，推荐科普选购型。可用竞品沿用现有口径：已配置且近 7 天有提及，最多 8 个。
+- **提交**：`articleType` 可选。不传时用推荐类型，推荐类型需要竞品而 `includeCompetitors=false` 时改用科普选购型。榜单型 / 对比型未开启竞品返回 400 `ARTICLE_TYPE_REQUIRES_COMPETITORS`；竞品不足返回 409 `ARTICLE_TYPE_UNAVAILABLE`，不预占积分；超出枚举范围的数字返回 400 `INVALID_ARTICLE_TYPE`。类型计入幂等摘要，不传时摘要与旧版相同。
+- **写作要求**：系统消息是该类型 skill 的全文（`src/Jogeoai.Infrastructure/ArticleSkills/`，逐字嵌入，MIT），另加运行环境和输出格式说明，不加其他写作规则。升级 skill 时整份替换文件。
+- **提问的用法**：只用来识别关键词，文章自然覆盖即可；主题、角度、标题和结构由模型决定。
+- **核查**：不核查内容和框架，只查格式、安全标记、密钥和最低字数。模型输出宽松读取，退稿原因写进 Worker 日志（不含正文）。
+- **参考文章**：只用读得到的。引用源每页最多等 8 秒、整批 20 秒；读不到或不足 200 字的从任务来源里删除，只在阶段明细里留数量。保存的网址不带 `www`，第一次读不到时补上 `www` 再试一次，仍不行才删除；靠 `www` 读到的，保存和引用都用带 `www` 的地址。联网搜索只找网页，最多试读 12 页，读不到的同样不保存。`hitCount` 仍是阶段 1 找到的数量。写作模型直接看到正文，作背景资料使用，不要求逐项核实。
+- **竞品**：Brief 的竞品库只列资料或主问题里写到的已配置竞品，写不写由 skill 和模型决定。
+- **时间**：从第一个阶段开始共 480 秒，重试接着计时；单个模型不超过自己的超时设置；只有一个模型时没有别的单模型上限。到时任务失败（`ARTICLE_GENERATION_TIMEOUT`）、退回积分，不再重试。重试时剩余时间不够就不再联网搜索。Worker 正常停止时把任务立即放回队列。排队等待不计入：Worker 一次只处理一篇。
+- **输出处理**：正文保留链接和编号引用，只去掉开头重复的 H1；来源列表只保留本次真正提供过的网址，最多 30 条；没有使用知识库时，缺少的披露说明由程序补上。
+- **来源列表**：迁移 [092](../db/migrations/092_article_version_sources.sql) 给 `content_article_versions` 增加 `sources_json`，版本接口返回 `sources`（网址、标题、域名、类型）。标题和域名取自任务来源表。人工编辑和智能优化产生的版本没有来源列表，需要读最近一个生成版本。未执行 092 时生成和读取照常，`sources` 为空。
+- **联网搜索提示词**：旧四种策略的在途任务仍要求写摘要并附来源链接；三种文章类型只要网页链接，按 skill 的来源顺序先找官网产品页和定价页。
+
+发布顺序：092 → **同时**发布 API / Worker → 重新生成前端类型并发布前端。旧 Worker 不认识新策略键，会把任务判为失败并释放积分。回滚：先回退前端，等新类型的在途任务跑完，再同时回退 API / Worker，最后按需执行 [092 回滚](../db/migrations/rollback/092_article_version_sources_rollback.sql)（会丢失已保存的来源列表，正文不受影响）。
+
+验证（2026-12-22）：`dotnet build Jogeoai.slnx` 0 错误；文章相关与 `AppAnalyticsTests` 定向测试 378 项通过（14 项 SQL 测试因未设连接跳过）。隔离库 `jogeoai_content_test_typed1222`（001–092）上，092 由应用账号执行、重放、回滚、再执行正确；`ArticleStudioSubmitSqlTests`、`ContentStoreSqlTests`、`ArticleGenerationSubmissionSqlTests` 共 24 项通过。`IdleGenerationClaimOpensNoTransactionAndOneTaskIsClaimedInOne` 要求队列为空，而 `ArticleStudioSubmitSqlTests` 的既有用例每次会留下一个 `pending` 任务，跑它之前要先清掉隔离库里的 `pending`。
+
+v11 验证（2026-12-23）：构建 0 错误；定向测试 1160 项通过、5 项跳过；隔离库 `jogeoai_content_test_typed1222` 上 `ArticleStudioSubmitSqlTests` 4 项通过；独立复核确认的 6 个问题已修复（之后已真实生成一篇确认）。真实生成见上文核对记录。同日 11:05 删除 v4–v9 的旧核查代码后再次重建，写法不变，并真实生成对比型一篇（183 秒），见[本机状态核对](local-state-verification.md)。
+
+已知边界：
+
+- 数值抄错、型号安错品牌、点名未配置的品牌都不会被程序发现，发布前需要人工看一遍。
+- 参考文章都读不到时照常写作，内容会偏通用。
+- 小节是否齐全没有程序检查。文章通常 6,500–7,300 字，不限制篇幅。
+- 单次输出上限 16,000 token，有的服务商把思考也算在内；被截断时直接换下一个模型，不原样重试。
+- 思考开启的模型较慢：grok-4.7 在 280 秒内没有写完过，换模型后要先看耗时。
+- 判定靠关键词表，个别问法会判错，用户可以手动改类型。榜单型仍需要至少 2 个可用竞品、对比型 1 个，否则推荐科普选购型。
+- 没有知识库素材时，自家品牌只有名称，内容会偏薄。
 
 ### 文章编辑器后端（草稿、智能微调、图片和 docx）
 
