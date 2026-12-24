@@ -208,7 +208,11 @@ public sealed class ArticleGenerationSchemaTests
     [InlineData("https://a.example/blog/task-management-software")]
     [InlineData("https://a.example/network-camera-buying-guide")]
     public async Task OrdinarySourceAddressesAreNoSecretsAndNoScript(string url)
-        => Assert.Contains(url, (await GenerateTyped(new RecordingFactory(Envelope(TypedPayload($"{LongBody}\n\n1. [来源]({url})\n2. <{url}>"))))).BodyMarkdown);
+    {
+        var factory = new RecordingFactory(Envelope(TypedPayload($"{LongBody}\n\n1. [来源]({url})\n2. <{url}>")));
+        Assert.Equal(LongBody + "\n\n1. 来源", (await GenerateTyped(factory)).BodyMarkdown);
+        Assert.Single(factory.Requests);
+    }
 
     [Theory]
     [InlineData("<img src=x onerror=alert(1)>")]
@@ -275,22 +279,24 @@ public sealed class ArticleGenerationSchemaTests
     }
 
     [Fact]
-    public async Task ATypedArticleIsTakenAsTheSkillWroteIt()
+    public async Task ATypedArticleLosesOnlyItsRepeatedTitleAndItsCitations()
     {
-        // Links, unlisted brands, unknown figures and placeholder words: the content is the business of the skill alone.
+        // Unlisted brands, unknown figures and placeholder words: the content is the business of the skill alone.
         var body = $"没听过的品牌 KX-900 标价 999 美元。[1] 价格待补充。\n\n{LongBody}\n\n## 参考来源\n\n1. [产品页]({CitedUrl})\n2. [别处](https://invented.example/x)";
         foreach (var strategy in ArticleWritingRules.StudioStrategies)
         {
-            // Only a repeated title in front of the text is taken off.
-            var factory = new RecordingFactory(Envelope(TypedPayload("# 合成文章标题\n\n" + body)));
+            var payload = TypedPayload("# 合成文章标题\n\n" + body);
+            payload["summary"] = "摘要。[S1]";
+            var factory = new RecordingFactory(Envelope(payload));
             var result = await GenerateTyped(factory, strategy: strategy);
             Assert.Single(factory.Requests);
-            Assert.Equal(body, result.BodyMarkdown);
+            Assert.Equal($"没听过的品牌 KX-900 标价 999 美元。 价格待补充。\n\n{LongBody}", result.BodyMarkdown);
+            Assert.Equal("摘要。", result.Summary);
             Assert.Empty(result.Uncertainties);
             // The source list is made from pages that were supplied, whether the model lists or only links them.
             Assert.Equal([CitedUrl], result.Sources!);
             Assert.Equal(["known"], result.EvidenceIds);
-            Assert.Equal("article-writing-v11", result.StrategyVersion);
+            Assert.Equal("article-writing-v12", result.StrategyVersion);
         }
     }
 

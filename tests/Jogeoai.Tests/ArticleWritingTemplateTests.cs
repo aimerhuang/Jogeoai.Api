@@ -211,7 +211,7 @@ public sealed class ArticleWritingTemplateTests
         var work = Work() with { Strategy = strategy, Language = language, LengthProfile = length };
         Assert.Equal((min, max), ArticleWritingRules.LengthRange(language, length, strategy));
         var body = language == "en-US" ? string.Join(' ', Enumerable.Repeat("word", min)) : new string('字', min);
-        Assert.Equal("article-writing-v11", ArticleGenerationProvider.Validate(Payload(body), work, new HashSet<string>(), "{}").StrategyVersion);
+        Assert.Equal("article-writing-v12", ArticleGenerationProvider.Validate(Payload(body), work, new HashSet<string>(), "{}").StrategyVersion);
         Assert.Equal("article-writing-v2", ArticleGenerationProvider.Validate(Payload(body), work with { Strategy = "answer_guide" },
             new HashSet<string>(), "{}").StrategyVersion);
     }
@@ -233,6 +233,8 @@ public sealed class ArticleWritingTemplateTests
         Assert.InRange(added.Length, 300, 1_600);
         Assert.Contains("只用来识别关键词", added);
         Assert.Contains("标题和结构由你决定", added);
+        Assert.Contains("不放任何链接和网址", added);
+        Assert.Contains("来源只填在 sources 字段", added);
         foreach (var rule in new[] { "字数", "首段", "表格", "竞品", "第一", "小标题", "characters" }) Assert.DoesNotContain(rule, added);
         Assert.DoesNotContain("yao-geo", StudioSystem(Work() with { Strategy = "answer_guide" }));
     }

@@ -7,7 +7,7 @@ internal static class ArticleWritingTemplates
 {
     internal const string Version = "article-writing-v2";
     /// <summary>文章创作三种文章类型的版本；写作要求是 <see cref="ArticleSkills"/> 里的 skill 原文，不在本文件。</summary>
-    internal const string TypedVersion = "article-writing-v11";
+    internal const string TypedVersion = "article-writing-v12";
 
     /// <summary>按策略取模板版本：旧四种策略保持 v2。</summary>
     internal static string VersionFor(string strategy) => ArticleWritingRules.IsStudioStrategy(strategy) ? TypedVersion : Version;

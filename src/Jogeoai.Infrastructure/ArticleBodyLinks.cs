@@ -13,15 +13,15 @@ internal static class ArticleBodyLinks
     private const string Target = @"\([ \t]*<?(?<url>(?:https?://|//|www\.|/|\#|mailto:|tel:|(?:[a-z0-9\-]+\.)+[a-z]{2,}(?=[/?\#:>\s)]))[^\s<>()]*(?:\([^\s<>()]*\)[^\s<>()]*)*)>?(?:[ \t]+(?:""[^""\n]*""|'[^'\n]*'|[^()\n]*))?[ \t]*\)";
     private const string BracketText = @"\[(?<text>(?>(?:[^\[\]\n]|\[[^\[\]\n]*\])*))\]";
 
-    private static readonly Regex Image = Create("!" + BracketText + Target);
-    private static readonly Regex Link = Create(BracketText + Target);
-    private static readonly Regex HtmlLink = Create(@"<a\s[^<>]*?\bhref\s*=[^<>]*>|<img\s[^<>]*?\bsrc\s*=[^<>]*>|</a\s*>");
-    private static readonly Regex Definition = Create(
+    internal static readonly Regex Image = Create("!" + BracketText + Target);
+    internal static readonly Regex Link = Create(BracketText + Target);
+    internal static readonly Regex HtmlLink = Create(@"<a\s[^<>]*?\bhref\s*=[^<>]*>|<img\s[^<>]*?\bsrc\s*=[^<>]*>|</a\s*>");
+    internal static readonly Regex Definition = Create(
         @"^[ ]{0,3}\[(?<id>[^\[\]\n]+)\]:[ \t]*<?(?<url>(?:https?://|//|www\.)[^\s<>]+)>?(?:[ \t]+(?:""[^""\n]*""|'[^'\n]*'|\([^()\n]*\)))?[ \t]*\r?(?:\n|\z)");
     // ASCII only, so Chinese text and punctuation right after a URL is never swallowed; "|" is excluded for table cells.
     // The second host form covers internationalised domains, which start with a non-ASCII letter.
     private const string UrlCharacters = @"[A-Za-z0-9\-._~:/?\#@!$&'()*+,;=%]";
-    private static readonly Regex BareUrl = Create(
+    internal static readonly Regex BareUrl = Create(
         @"(?:https?://(?:" + UrlCharacters + @"+|[\p{L}\p{N}\-.]+" + UrlCharacters + @"*)|(?<![A-Za-z0-9@./\-])www\." + UrlCharacters + "+)");
 
     /// <summary>找出网址。</summary>
@@ -60,7 +60,7 @@ internal static class ArticleBodyLinks
     }
 
     // Sentence punctuation, emphasis marks and an unmatched ")" after a URL belong to the text around it.
-    private static int UrlLength(string value)
+    internal static int UrlLength(string value)
     {
         var length = value.Length;
         var depth = value.Count(character => character == '(') - value.Count(character => character == ')');

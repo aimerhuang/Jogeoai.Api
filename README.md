@@ -36,6 +36,8 @@ Trellis `12-23-domestic-channel-unify`（子任务 `-api` / `-frontend`）。客
 
 ## 文章按类型生成：榜单型 / 对比型 / 科普选购型（迁移 092；v11 已定稿；本机 `jogeoai` 已执行 092，2026-12-23 10:13 同时重建 API / Worker 并真实生成三篇，每篇 159–172 秒；前端类型选择 2026-12-23 完成源码与走查；未发布）
 
+2026-12-24 起（v12，本机 5260 已重建并真实生成一篇确认，其他环境未发布）：正文不再出现引用编号、参考来源段落、资料入口列和网页链接，来源网址仍单独保存。没有迁移。见 [内容管理说明](docx/content-management.md)「按文章类型生成」。
+
 Trellis `12-22-article-typed-generation-p1-api`（父任务 `12-22-article-typed-generation`）。文章创作按问题文字判定文章类型，用户可以手动改；每种类型只按对应 skill 的原文写作，提问只提供关键词。只参考读得到的文章，不核查内容和框架，一篇最多 480 秒。价格仍为 100 积分，旧向导与旧四种策略的提示词不变。
 
 - **接口**：`prepare` 增加 `selectedPrompt.articleType`；提交增加可选 `articleType`，新错误码 `ARTICLE_TYPE_REQUIRES_COMPETITORS`（400）、`INVALID_ARTICLE_TYPE`（400）、`ARTICLE_TYPE_UNAVAILABLE`（409）；版本视图增加 `sources`。
