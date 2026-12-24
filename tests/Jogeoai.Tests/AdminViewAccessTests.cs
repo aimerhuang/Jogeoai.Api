@@ -241,9 +241,7 @@ public sealed class AdminViewAccessTests
     {
         var (service, proxy) = McpStoreProxy.Create<ICollectionCoverageService>();
         proxy.Handlers[nameof(ICollectionCoverageService.GetAsync)] = _ => Task.FromResult(new CollectionCoverageView(DateTimeOffset.UnixEpoch,
-            new CollectionCoverageApiView(CollectionCoverageApiState.Active, new DateOnly(2026, 12, 7), "Asia/Shanghai",
-                new(CollectionCoverageSlotStatus.Completed, null), new CollectionCoverageCounts(6, 4, 0, 1, 1, 0), [], 20m),
-            new CollectionCoverageAppView([], 30m)));
+            CollectionCoverageState.Active, new DateOnly(2026, 12, 7), "Asia/Shanghai", 20m, []));
         var controller = new CollectionCoverageController(service, Resolver(false))
         { ControllerContext = new() { HttpContext = Granted(adminOwnsTheTarget: true) } };
 
@@ -251,8 +249,7 @@ public sealed class AdminViewAccessTests
         Assert.Empty(proxy.Calls);
 
         var view = Assert.IsType<CollectionCoverageView>(Assert.IsType<OkObjectResult>((await controller.Get(Site, CancellationToken.None)).Result).Value);
-        Assert.Null(view.Api?.EstimatedBackfillCredits);
-        Assert.Null(view.App?.EstimatedBackfillCredits);
+        Assert.Null(view.EstimatedBackfillCredits);
         var call = Assert.Single(proxy.Calls);
         Assert.Equal(Target, call.Args[0]);
     }
@@ -270,7 +267,7 @@ public sealed class AdminViewAccessTests
         var team = new TeamController(summary, Resolver(false), management, monitoring)
         { ControllerContext = new() { HttpContext = Granted(adminOwnsTheTarget: true) } };
 
-        AssertForbidden(await team.PutMonitoringConfig(new TeamMonitoringConfigWrite(1, []), CancellationToken.None), "CONTENT_FORBIDDEN");
+        AssertForbidden(await team.PutMonitoringConfig(new TeamMonitoringPlatformsWrite(1, []), CancellationToken.None), "CONTENT_FORBIDDEN");
         AssertForbidden(await team.EstimateMonitoringConfig(new TeamMonitoringEstimateRequest([]), CancellationToken.None), "CONTENT_FORBIDDEN");
         Assert.Empty(managementProxy.Calls);
         Assert.Empty(monitoringProxy.Calls);

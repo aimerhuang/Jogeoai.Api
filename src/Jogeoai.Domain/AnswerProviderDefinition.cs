@@ -115,7 +115,7 @@ public sealed record AnswerProviderDefinition(
         "packy_yuanbao", "api", "api_response", "packy-responses-v1", "packy_yuanbao_call", "packy_yuanbao:", "CN", "zh-CN",
         ["tencent_yuanbao"])
     {
-        DisplayName = "元宝（PackyAPI）",
+        DisplayName = "腾讯元宝（PackyAPI）",
         PinnedSurface = true,
         NotConfiguredCode = PackyErrorCodes.NotConfigured,
         SupportedAnswerModes = [AnswerMode.Deep],

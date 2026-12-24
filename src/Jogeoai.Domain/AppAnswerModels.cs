@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Jogeoai.Domain;
 
-/// <summary>App 回答里没有可用 URL 的一条引用来源。它参与有来源回答覆盖统计，详情按标题或站点展示。</summary>
+/// <summary>回答里没有可用 URL 的一条引用来源。它参与有来源回答覆盖统计，详情按标题或站点展示。</summary>
 /// <param name="Title">来源标题。</param>
 /// <param name="Site">站点名；界面没有展示时为空。</param>
 /// <param name="List">来源所在的列表（例如 cited）；界面只有一个列表时为空。</param>

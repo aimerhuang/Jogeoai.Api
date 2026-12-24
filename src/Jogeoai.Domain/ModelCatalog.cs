@@ -35,7 +35,7 @@ public static class ModelCatalog
         new("qwen", "千问", ModelGroup.Domestic, 3),
         new("zhipu_qingyan", "智谱清言", ModelGroup.Domestic, 4),
         new("kimi", "Kimi", ModelGroup.Domestic, 5),
-        new("tencent_yuanbao", "元宝", ModelGroup.Domestic, 6),
+        new("tencent_yuanbao", "腾讯元宝", ModelGroup.Domestic, 6),
         new("ernie", "文心一言", ModelGroup.Domestic, 7),
         new("chatgpt", "ChatGPT", ModelGroup.International, 8),
         new("perplexity", "Perplexity", ModelGroup.International, 9),

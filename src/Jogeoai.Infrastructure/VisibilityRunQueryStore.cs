@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -12,8 +11,6 @@ namespace Jogeoai.Infrastructure;
 public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilityRunQueryStore
 {
     private static readonly HashSet<string> Statuses = ["queued", "running", "succeeded", "partial_failed", "failed", "cancelled"];
-    // App 与网页端（web_collector）周期 Run 的 Provider 也可以用来筛选；不筛选时列表本来就包含它们。
-    private static readonly HashSet<string> Providers = ["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", WebChannelDefinition.Provider, AppChannelDefinition.Provider];
     private sealed record RunCursor(DateTimeOffset SnapshotAt, DateTimeOffset LastAt, Guid LastId, string Scope);
 
     /// <inheritdoc />
@@ -42,21 +39,15 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
 
     /// <inheritdoc />
     public async Task<CursorPage<VisibilityRunSummary>> ListSiteRunsAsync(Guid tenantId, Guid siteId, string? status,
-        string? provider, DateTimeOffset? from, DateTimeOffset? to, string? cursor, int limit,
-        string? requiredWebExecutor = null, CancellationToken cancellationToken = default)
+        DateTimeOffset? from, DateTimeOffset? to, string? cursor, int limit, CancellationToken cancellationToken = default)
     {
         if (limit is < 1 or > 100) throw Error("INVALID_LIMIT", "limit 必须在 1–100。", 400);
         status = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
-        provider = string.IsNullOrWhiteSpace(provider) ? null : provider.Trim().ToLowerInvariant();
         if (status is not null && !Statuses.Contains(status)) throw Error("INVALID_STATUS", "运行状态无效。", 400);
-        if (provider is not null && !Providers.Contains(provider)) throw Error("INVALID_PROVIDER", "Provider 无效。", 400);
-        requiredWebExecutor = string.IsNullOrWhiteSpace(requiredWebExecutor) ? null : requiredWebExecutor.Trim().ToLowerInvariant();
-        if (requiredWebExecutor is not null && requiredWebExecutor != "android_browser")
-            throw Error("INVALID_WEB_EXECUTOR", "requiredWebExecutor 只接受 android_browser。", 400);
         if (from > to) throw Error("INVALID_TIME_RANGE", "from 不能晚于 to。", 400);
         var fromUtc = from?.ToUniversalTime();
         var toUtc = to?.ToUniversalTime();
-        var scope = Hash(JsonSerializer.Serialize(new { tenantId, siteId, status, provider, fromUtc, toUtc, requiredWebExecutor }));
+        var scope = Hash(JsonSerializer.Serialize(new { tenantId, siteId, status, fromUtc, toUtc }));
         RunCursor? position = null;
         if (cursor is not null)
         {
@@ -91,12 +82,9 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
             WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND r.site_id = UUID_TO_BIN(@site)
               AND r.created_at <= @snapshot
             """);
+        // The administrator's web node test runs are not the brand's runs (design 9.2); the task monitor lists them.
+        sql.Append(" AND ").Append(TestRunSql.ExcludeRun("r"));
         if (status is not null) sql.Append(" AND r.status = @status");
-        if (provider is not null) sql.Append(" AND EXISTS (SELECT 1 FROM run_engines e WHERE e.run_id = r.id AND e.provider = @provider)");
-        // 与上面 SELECT 读取同一字段：只保留显式要求安卓浏览器执行的国内网页运行。
-        if (requiredWebExecutor is not null)
-            sql.Append(" AND EXISTS (SELECT 1 FROM run_engines re2 WHERE re2.run_id = r.id AND re2.provider = 'domestic_collector'"
-                + " AND JSON_UNQUOTE(JSON_EXTRACT(re2.request_options,'$.requiredWebExecutor')) = @requiredWebExecutor)");
         if (fromUtc is not null) sql.Append(" AND r.created_at >= @from");
         if (toUtc is not null) sql.Append(" AND r.created_at <= @to");
         if (position is not null) sql.Append(" AND (r.created_at > @last OR (r.created_at = @last AND r.id > UUID_TO_BIN(@lastId)))");
@@ -107,8 +95,6 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         command.Parameters.AddWithValue("@snapshot", snapshotAt.UtcDateTime);
         command.Parameters.AddWithValue("@limit", limit + 1);
         if (status is not null) command.Parameters.AddWithValue("@status", status);
-        if (provider is not null) command.Parameters.AddWithValue("@provider", provider);
-        if (requiredWebExecutor is not null) command.Parameters.AddWithValue("@requiredWebExecutor", requiredWebExecutor);
         if (fromUtc is not null) command.Parameters.AddWithValue("@from", fromUtc.Value.UtcDateTime);
         if (toUtc is not null) command.Parameters.AddWithValue("@to", toUtc.Value.UtcDateTime);
         if (position is not null)
@@ -126,30 +112,23 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
                     reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4), createdAt,
                     reader.IsDBNull(6) ? null : Utc(reader.GetDateTime(6)),
                     reader.IsDBNull(7) ? null : Utc(reader.GetDateTime(7)),
-                    reader.IsDBNull(8) ? null : reader.GetString(8),
-                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    PublicReasonCodes.Code(reader.IsDBNull(8) ? null : reader.GetString(8)),
+                    PublicReasonCodes.Message(PublicReasonCodes.Code(reader.IsDBNull(8) ? null : reader.GetString(8))),
                     reader.IsDBNull(10) ? null : reader.GetString(10),
                     RequiredWebExecutor: reader.IsDBNull(11) ? null : reader.GetString(11));
                 rows.Add((summary, createdAt));
             }
         }
-        // 只有 App 与网页端周期 Run 会有未采集的检测：只为它们多读一次，其他 Run 的查询与结果不变。
-        var appRuns = rows.Where(row => MonitoringProviders.IsApp(row.Summary.Provider)).Select(row => row.Summary.RunId).ToArray();
-        if (appRuns.Length > 0)
-        {
-            var notCollected = await AppCollectionStore.CountNotCollectedAsync(connection, tenantId, appRuns, cancellationToken);
-            for (var i = 0; i < rows.Count; i++)
-                if (notCollected.TryGetValue(rows[i].Summary.RunId, out var cancelled))
-                    rows[i] = (rows[i].Summary with { CancelledChecks = cancelled }, rows[i].CreatedAt);
-        }
-        var webRuns = rows.Where(row => MonitoringProviders.IsWeb(row.Summary.Provider)).Select(row => row.Summary.RunId).ToArray();
-        if (webRuns.Length > 0)
-        {
-            var notCollected = await CountWebNotCollectedAsync(connection, tenantId, webRuns, cancellationToken);
-            for (var i = 0; i < rows.Count; i++)
-                if (notCollected.TryGetValue(rows[i].Summary.RunId, out var cancelled))
-                    rows[i] = (rows[i].Summary with { CancelledChecks = cancelled }, rows[i].CreatedAt);
-        }
+        var platforms = await PlatformKeysAsync(connection, rows.Select(row => row.Summary.RunId).ToArray(), cancellationToken);
+        // 只有国内平台的周期 Run 会有未采集的检测：只为它们多读一次。
+        var notCollected = await AppCollectionStore.CountNotCollectedAsync(connection, tenantId, rows
+            .Where(row => MonitoringProviders.IsPlatformChannel(row.Summary.Provider)).Select(row => row.Summary.RunId).ToArray(), cancellationToken);
+        for (var i = 0; i < rows.Count; i++)
+            rows[i] = (rows[i].Summary with
+            {
+                PlatformKeys = platforms.GetValueOrDefault(rows[i].Summary.RunId, []),
+                CancelledChecks = notCollected.GetValueOrDefault(rows[i].Summary.RunId),
+            }, rows[i].CreatedAt);
         var androidRuns = rows.Where(row => row.Summary.RequiredWebExecutor == "android_browser").Select(row => row.Summary.RunId).ToArray();
         if (androidRuns.Length > 0)
         {
@@ -165,30 +144,17 @@ public sealed class VisibilityRunQueryStore(MySqlDatabase database) : IVisibilit
         return new CursorPage<VisibilityRunSummary>(rows.Take(limit).Select(row => row.Summary).ToArray(), next);
     }
 
-    /// <inheritdoc />
-    public async Task<IReadOnlyDictionary<Guid, int>> CountWebNotCollectedAsync(Guid tenantId, IReadOnlyList<Guid> runIds,
-        CancellationToken cancellationToken = default)
-    {
-        if (runIds.Count == 0) return new Dictionary<Guid, int>();
-        await using var connection = database.CreateConnection();
-        await connection.OpenAsync(cancellationToken);
-        return await CountWebNotCollectedAsync(connection, tenantId, runIds, cancellationToken);
-    }
-
-    // Same reading as AppCollectionStore.CountNotCollectedAsync (ix_visibility_checks_run_status), for the web channel's provider.
-    private static async Task<IReadOnlyDictionary<Guid, int>> CountWebNotCollectedAsync(MySqlConnection connection, Guid tenantId,
+    /// <summary>每个运行包含的平台标识（目录顺序，不重复）。运行标识须已按租户核对。</summary>
+    internal static async Task<IReadOnlyDictionary<Guid, IReadOnlyList<string>>> PlatformKeysAsync(MySqlConnection connection,
         IReadOnlyList<Guid> runIds, CancellationToken ct)
     {
-        var args = runIds.Select((id, i) => (object)($"@run{i}", id.ToString())).ToList();
-        args.Add(("@tenant", tenantId.ToString()));
-        args.Add(("@provider", WebChannelDefinition.Provider));
+        if (runIds.Count == 0) return new Dictionary<Guid, IReadOnlyList<string>>();
         var rows = await DomesticCollectorStore.QueryRowsAsync(connection, null, $"""
-            SELECT BIN_TO_UUID(c.run_id), COUNT(*) FROM visibility_checks c
-            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.status = 'cancelled' AND c.provider = @provider
-              AND c.run_id IN ({string.Join(",", runIds.Select((_, i) => $"UUID_TO_BIN(@run{i})"))})
-            GROUP BY c.run_id;
-            """, ct, [.. args]);
-        return rows.ToDictionary(row => Guid.Parse(row[0]), row => int.Parse(row[1], CultureInfo.InvariantCulture));
+            SELECT DISTINCT BIN_TO_UUID(e.run_id), e.engine FROM run_engines e
+            WHERE e.run_id IN ({string.Join(",", runIds.Select((_, i) => $"UUID_TO_BIN(@run{i})"))});
+            """, ct, runIds.Select((id, i) => (object)($"@run{i}", id.ToString())).ToArray());
+        return rows.GroupBy(row => Guid.Parse(row[0])).ToDictionary(group => group.Key,
+            group => (IReadOnlyList<string>)PlatformIdentity.InOrder(group.Select(row => PlatformIdentity.Key(row[1])).Distinct(StringComparer.Ordinal)).ToArray());
     }
 
     internal static VisibilityRunSummary ApplyAndroidAnalysis(VisibilityRunSummary run, (int Completed, int Failed) work)

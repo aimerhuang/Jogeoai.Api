@@ -11,11 +11,11 @@ public sealed partial class CreditStore
 
     // capture 行 amount 恒为 0；真实金额来自文章预占（credit_reservations.amount）、监控计费项（monitoring_credit_items.amount）、
     // 文章链接监控轮次（article_monitoring_rounds.captured_credits，迁移 027）或智能微调操作（article_refine_operations.credits，迁移 041）。
-    // 最后一列是监控检测的 Provider（由它推导渠道）；不关联监控检测的流水为空。
+    // 最后一列是监控检测的模型代码（归到平台）；不关联监控检测的流水为空。
     private const string UsageSelectSql = """
         SELECT l.created_at, (l.article_version_id IS NOT NULL OR r.id IS NOT NULL), (l.monitoring_check_id IS NOT NULL),
                COALESCE(r.amount, i.amount, m.captured_credits, 0), (l.article_monitoring_round_id IS NOT NULL), 0,
-               vc.provider
+               vc.engine
         FROM credit_ledger l
         LEFT JOIN credit_reservations r ON r.tenant_id = l.tenant_id AND r.id = l.reservation_id
         LEFT JOIN monitoring_credit_items i ON i.tenant_id = l.tenant_id AND i.check_id = l.monitoring_check_id
@@ -28,7 +28,7 @@ public sealed partial class CreditStore
     private const string UsageSelectWithRefineSql = """
         SELECT l.created_at, (l.article_version_id IS NOT NULL OR r.id IS NOT NULL), (l.monitoring_check_id IS NOT NULL),
                COALESCE(r.amount, i.amount, m.captured_credits, o.credits, 0), (l.article_monitoring_round_id IS NOT NULL),
-               (l.refine_operation_id IS NOT NULL), vc.provider
+               (l.refine_operation_id IS NOT NULL), vc.engine
         FROM credit_ledger l
         LEFT JOIN credit_reservations r ON r.tenant_id = l.tenant_id AND r.id = l.reservation_id
         LEFT JOIN monitoring_credit_items i ON i.tenant_id = l.tenant_id AND i.check_id = l.monitoring_check_id

@@ -27,10 +27,10 @@ public sealed class MonitoringAnswerApiTests
         var detail = new MonitoringAnswerDetailView(Site, Check, Guid.NewGuid(), Guid.NewGuid(),
             "Historical question", "domestic_collector", "deepseek", null, null, null,
             "running", false, null, [], "unknown", [], null, null, null, null, null, false);
-        var controller = Controller("?snapshotToken=list-snapshot&search=%20History%20&mention=%20Mentioned%20", (method, args) =>
+        var controller = Controller("?snapshotToken=v3.list-snapshot&search=%20History%20&mention=%20Mentioned%20", (method, args) =>
         {
             Assert.Equal(nameof(IAnalyticsQueryStore.MonitoringAnswerDetailAsync), method.Name);
-            Assert.Equal(new object?[] { Tenant, Site, Check, "list-snapshot", " History ", " Mentioned ", cancellation.Token }, args);
+            Assert.Equal(new object?[] { Tenant, Site, Check, "v3.list-snapshot", " History ", " Mentioned ", cancellation.Token }, args);
             return Task.FromResult<MonitoringAnswerDetailView?>(detail);
         });
 
@@ -48,10 +48,10 @@ public sealed class MonitoringAnswerApiTests
     [InlineData("literal %_", "unknown", "perplexity", null)]
     [InlineData("literal %_", "unknown", "google-ai-overview", null)]
     [InlineData(null, null, "doubao", "zhihu.com")]
-    public async Task RecordsForwardSearchAndPreserveDefaultProviderPopulation(string? search, string? mention, string? engine,
+    public async Task RecordsForwardSearchAndReadEveryAnswer(string? search, string? mention, string? engine,
         string? citedDomain)
     {
-        var query = "?snapshotToken=list-snapshot&cursor=next&limit=25";
+        var query = "?snapshotToken=v3.list-snapshot&cursor=next&limit=25";
         if (engine is not null) query += "&engine=" + engine;
         if (search is not null) query += "&search=" + Uri.EscapeDataString(search);
         if (mention is not null) query += "&mention=" + Uri.EscapeDataString(mention);
@@ -64,11 +64,12 @@ public sealed class MonitoringAnswerApiTests
             Assert.Equal(Tenant, args[0]);
             Assert.Equal(Site, args[1]);
             var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            Assert.Equal(new[] { "cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector" }, filter.Providers);
+            Assert.Equal("all", filter.CollectionScope);
+            Assert.Null(filter.Providers);
             Assert.Equal(engine is null ? null : new[] { engine }, filter.Engines);
-            Assert.Equal(new[] { "api", "scraped" }, filter.CaptureModes);
-            Assert.Equal(new[] { "api_response", "observed_surface", "unknown" }, filter.EvidenceClasses);
-            Assert.Equal("list-snapshot", args[3]);
+            Assert.Null(filter.CaptureModes);
+            Assert.Null(filter.EvidenceClasses);
+            Assert.Equal("v3.list-snapshot", args[3]);
             Assert.Equal("next", args[4]);
             Assert.Equal(25, args[5]);
             Assert.Equal(search, args[6]);
@@ -85,14 +86,14 @@ public sealed class MonitoringAnswerApiTests
     }
 
     [Fact]
-    public async Task ExplicitDoubaoProviderFilterIsForwardedUnchanged()
+    public async Task AProviderParameterOfAnOldLinkIsIgnoredAndThePlatformFilterKept()
     {
         var page = new MonitoringRecordPage(null!, [], null, 0);
         var controller = Controller("?provider=doubao_api&engine=doubao", (method, args) =>
         {
             Assert.Equal(nameof(IAnalyticsQueryStore.MonitoringRecordsAsync), method.Name);
             var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            Assert.Equal(new[] { "doubao_api" }, filter.Providers);
+            Assert.Null(filter.Providers);
             Assert.Equal(new[] { "doubao" }, filter.Engines);
             return Task.FromResult(page);
         });
@@ -109,7 +110,7 @@ public sealed class MonitoringAnswerApiTests
     [InlineData("limit")]
     public async Task DetailRejectsListFiltersInsteadOfChangingTheSnapshot(string parameter)
     {
-        var controller = Controller($"?snapshotToken=list-snapshot&{parameter}=unexpected", UnexpectedQuery);
+        var controller = Controller($"?snapshotToken=v3.list-snapshot&{parameter}=unexpected", UnexpectedQuery);
 
         AssertError(await controller.MonitoringAnswerDetail(Site, Check, CancellationToken.None), 400, "INVALID_FILTER");
     }
@@ -127,7 +128,7 @@ public sealed class MonitoringAnswerApiTests
     }
 
     [Fact]
-    public async Task TaskStatusWithoutScopeUsesTheAllSourcesDefaults()
+    public async Task TaskStatusMergesEveryAnswer()
     {
         var view = CollectionTaskStatusRules.Compose(DateTimeOffset.UnixEpoch, 1, 0, 0, 0, 0, 0, 0, 0);
         var controller = Controller("?engine=doubao&from=2026-12-01T00:00:00Z&to=2026-12-07T00:00:00Z&timeZone=UTC", (method, args) =>
@@ -136,10 +137,10 @@ public sealed class MonitoringAnswerApiTests
             Assert.Equal(Tenant, args[0]);
             Assert.Equal(Site, args[1]);
             var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            Assert.Null(filter.CollectionScope);
-            Assert.Equal(AnalyticsSourceDefaults.Providers, filter.Providers);
-            Assert.Equal(AnalyticsSourceDefaults.CaptureModes, filter.CaptureModes);
-            Assert.Equal(AnalyticsSourceDefaults.EvidenceClasses, filter.EvidenceClasses);
+            Assert.Equal("all", filter.CollectionScope);
+            Assert.Null(filter.Providers);
+            Assert.Null(filter.CaptureModes);
+            Assert.Null(filter.EvidenceClasses);
             Assert.Equal(new[] { "doubao" }, filter.Engines);
             Assert.Equal("UTC", filter.TimeZone);
             return Task.FromResult(view);
@@ -151,10 +152,10 @@ public sealed class MonitoringAnswerApiTests
     }
 
     [Fact]
-    public async Task TaskStatusWithExplicitScopeKeepsTheRecordsListSources()
+    public async Task TaskStatusIgnoresTheChannelParametersOfOldLinks()
     {
         var view = CollectionTaskStatusRules.Compose(DateTimeOffset.UnixEpoch, 0, 0, 0, 0, 0, 0, 0, 0);
-        var controller = Controller("?collectionScope=all", (_, args) =>
+        var controller = Controller("?collectionScope=app&provider=cloro&captureMode=scraped&device=android", (_, args) =>
         {
             var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
             Assert.Equal("all", filter.CollectionScope);
@@ -194,10 +195,10 @@ public sealed class MonitoringAnswerApiTests
     }
 
     [Fact]
-    public void SwaggerTaskStatusDeclaresOnlySourceAndWindowParameters()
+    public void SwaggerTaskStatusDeclaresOnlyPlatformAndWindowParameters()
     {
         var operation = Operation(nameof(AnalyticsController.MonitoringTaskStatus));
-        Assert.Equal(new[] { "captureMode", "collectionScope", "device", "engine", "evidenceClass", "from", "provider", "timeZone", "to" },
+        Assert.Equal(new[] { "engine", "from", "timeZone", "to" },
             operation.Parameters!.Where(p => p.In == ParameterLocation.Query).Select(p => p.Name).Order());
         var method = typeof(AnalyticsController).GetMethod(nameof(AnalyticsController.MonitoringTaskStatus))!;
         Assert.Equal("monitoring/task-status", method.GetCustomAttribute<HttpGetAttribute>()!.Template);
@@ -212,7 +213,7 @@ public sealed class MonitoringAnswerApiTests
     [InlineData("RESOURCE_NOT_FOUND", 404)]
     public async Task DetailPreservesStoreErrorCodes(string code, int status)
     {
-        var controller = Controller("?snapshotToken=list-snapshot", (_, _) =>
+        var controller = Controller("?snapshotToken=v3.list-snapshot", (_, _) =>
             Task.FromException<MonitoringAnswerDetailView?>(new CollectorStoreException(code, "说明", status)));
 
         AssertError(await controller.MonitoringAnswerDetail(Site, Check, CancellationToken.None), status, code);
@@ -221,7 +222,7 @@ public sealed class MonitoringAnswerApiTests
     [Fact]
     public async Task MissingScopedRecordReturnsNotFound()
     {
-        var controller = Controller("?snapshotToken=list-snapshot", (_, _) => Task.FromResult<MonitoringAnswerDetailView?>(null));
+        var controller = Controller("?snapshotToken=v3.list-snapshot", (_, _) => Task.FromResult<MonitoringAnswerDetailView?>(null));
 
         AssertError(await controller.MonitoringAnswerDetail(Site, Check, CancellationToken.None), 404, "RESOURCE_NOT_FOUND");
     }
@@ -229,7 +230,7 @@ public sealed class MonitoringAnswerApiTests
     [Fact]
     public async Task DetailRequiresAnAuthenticatedTenantInProduction()
     {
-        var controller = Controller("?snapshotToken=list-snapshot", UnexpectedQuery);
+        var controller = Controller("?snapshotToken=v3.list-snapshot", UnexpectedQuery);
         controller.HttpContext.Items.Clear();
 
         AssertError(await controller.MonitoringAnswerDetail(Site, Check, CancellationToken.None), 401, "AUTHENTICATION_REQUIRED");
@@ -297,7 +298,7 @@ public sealed class MonitoringAnswerApiTests
         {
             Assert.Contains(declarations,
                 p => p.StatusCode == status && p.Type == typeof(MonitoringAnswerErrorResponse));
-            var controller = Controller("?snapshotToken=list-snapshot", (_, _) =>
+            var controller = Controller("?snapshotToken=v3.list-snapshot", (_, _) =>
                 Task.FromException<MonitoringAnswerDetailView?>(new CollectorStoreException(code, "说明", status)));
             var result = Assert.IsAssignableFrom<ObjectResult>(
                 await controller.MonitoringAnswerDetail(Site, Check, CancellationToken.None));

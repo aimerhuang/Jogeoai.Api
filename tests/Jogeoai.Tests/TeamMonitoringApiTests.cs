@@ -25,8 +25,8 @@ namespace Jogeoai.Tests;
 public sealed class TeamMonitoringApiTests
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
-    private static readonly TeamMonitoringConfigWrite Write = new(3, [new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.EveryThreeDays)]);
-    private static readonly TeamMonitoringEstimateRequest EstimateRequest = new([new("cloro", "chatgpt")]);
+    private static readonly TeamMonitoringPlatformsWrite Write = new(3, [new("deepseek", true, MonitoringFrequency.EveryThreeDays)]);
+    private static readonly TeamMonitoringEstimateRequest EstimateRequest = new([new("chatgpt")]);
 
     [Theory]
     [InlineData("owner", true)]
@@ -63,7 +63,7 @@ public sealed class TeamMonitoringApiTests
         var saved = Assert.IsType<TeamMonitoringConfigView>(Assert.IsType<OkObjectResult>(await f.Team.PutMonitoringConfig(Write, default)).Value);
         Assert.True(saved.CanEdit);
         var put = Assert.Single(f.Management.Calls);
-        Assert.Equal((nameof(IManagementStore.PutTeamMonitoringConfigAsync), f.TenantId, f.UserId, (object)Write),
+        Assert.Equal((nameof(IManagementStore.PutTeamPlatformsAsync), f.TenantId, f.UserId, (object)Write),
             (put.Method, (Guid)put.Args[0]!, (Guid)put.Args[1]!, put.Args[2]!));
         Assert.IsType<TeamMonitoringEstimateView>(Assert.IsType<OkObjectResult>(await f.Team.EstimateMonitoringConfig(EstimateRequest, default)).Value);
         var estimate = Assert.Single(f.Monitoring.Calls);
@@ -106,9 +106,9 @@ public sealed class TeamMonitoringApiTests
             Assert.Empty(f.Management.Calls);
             return;
         }
-        Assert.True(Assert.IsType<SiteTargetsView>(Assert.IsType<OkObjectResult>(result).Value).FollowsTeamDefault);
+        Assert.True(Assert.IsType<SitePlatformsView>(Assert.IsType<OkObjectResult>(result).Value).FollowsTeamDefault);
         var call = Assert.Single(f.Management.Calls);
-        Assert.Equal((nameof(IManagementStore.FollowTeamDefaultAsync), f.TenantId, site, 7u),
+        Assert.Equal((nameof(IManagementStore.FollowTeamDefaultPlatformsAsync), f.TenantId, site, 7u),
             (call.Method, (Guid)call.Args[0]!, (Guid)call.Args[1]!, ((FollowTeamDefaultRequest)call.Args[2]!).ExpectedVersion));
     }
 
@@ -116,10 +116,11 @@ public sealed class TeamMonitoringApiTests
     public async Task BrandTargetSaveIsMarkedAsAnIndividualConfiguration()
     {
         var f = new Fixture("member");
-        Assert.IsType<OkObjectResult>(await f.Brands.PutTargets(Guid.NewGuid(), new SiteTargetsWrite(1, [new("cloro", "chatgpt")]), default));
+        Assert.IsType<OkObjectResult>(await f.Brands.PutTargets(Guid.NewGuid(), new SitePlatformsWrite(1, [new("chatgpt")]), default));
         var call = Assert.Single(f.Management.Calls);
-        Assert.Equal(nameof(IManagementStore.PutSiteTargetsAsync), call.Method);
-        Assert.Equal(true, call.Args[4]);
+        Assert.Equal(nameof(IManagementStore.PutSitePlatformsAsync), call.Method);
+        // The platform-level save always marks the brand as individually configured (PlatformConfigSqlTests).
+        Assert.Equal(1u, ((SitePlatformsWrite)call.Args[2]!).ExpectedVersion);
     }
 
     [Theory]
@@ -190,16 +191,20 @@ public sealed class TeamMonitoringApiTests
                 StringComparison.Ordinal);
 
             var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
+            // The stored cells are internal: neither view documents them, and no per-channel cell schema is left.
+            Assert.False(schemas.GetProperty("TeamMonitoringConfigView").GetProperty("properties").TryGetProperty("cells", out _));
+            Assert.False(schemas.GetProperty("TeamMonitoringBrandView").GetProperty("properties").TryGetProperty("cells", out _));
+            Assert.False(schemas.TryGetProperty("TeamMonitoringCellView", out _));
             foreach (var (schema, property) in new[]
             {
-                ("TeamMonitoringConfigView", "configVersion"), ("TeamMonitoringConfigView", "canEdit"), ("TeamMonitoringConfigView", "cells"),
-                ("TeamMonitoringConfigView", "brands"), ("TeamMonitoringCellView", "provider"), ("TeamMonitoringCellView", "displayName"),
-                ("TeamMonitoringCellView", "answerMode"), ("TeamMonitoringCellView", "frequency"), ("TeamMonitoringBrandView", "followsTeamDefault"),
-                ("TeamMonitoringBrandView", "monitoringStarted"), ("TeamMonitoringBrandView", "targetConfigVersion"), ("TeamMonitoringBrandView", "cells"),
-                ("TeamMonitoringConfigWrite", "expectedVersion"), ("TeamMonitoringConfigWrite", "cells"), ("TeamMonitoringCellWrite", "answerMode"),
-                ("TeamMonitoringCellWrite", "frequency"), ("TeamMonitoringEstimateRequest", "cells"), ("TeamMonitoringEstimateView", "shortfall"),
+                ("TeamMonitoringConfigView", "configVersion"), ("TeamMonitoringConfigView", "canEdit"), ("TeamMonitoringConfigView", "platforms"),
+                ("TeamMonitoringConfigView", "brands"), ("TeamMonitoringPlatformView", "platformKey"), ("TeamMonitoringPlatformView", "displayName"),
+                ("TeamMonitoringPlatformView", "available"), ("TeamMonitoringPlatformView", "frequency"), ("TeamMonitoringBrandView", "followsTeamDefault"),
+                ("TeamMonitoringBrandView", "monitoringStarted"), ("TeamMonitoringBrandView", "targetConfigVersion"), ("TeamMonitoringBrandView", "platforms"),
+                ("TeamMonitoringPlatformsWrite", "expectedVersion"), ("TeamMonitoringPlatformsWrite", "platforms"), ("SitePlatformWrite", "enabled"),
+                ("SitePlatformWrite", "frequency"), ("TeamMonitoringEstimateRequest", "platforms"), ("TeamMonitoringEstimateView", "shortfall"),
                 ("TeamMonitoringEstimateView", "nextSlotCredits"), ("TeamMonitoringEstimateView", "brands"), ("TeamMonitoringBrandEstimate", "blockers"),
-                ("TeamMonitoringBrandEstimate", "weeklyCredits"), ("FollowTeamDefaultRequest", "expectedVersion"), ("SiteTargetsView", "followsTeamDefault"),
+                ("TeamMonitoringBrandEstimate", "weeklyCredits"), ("FollowTeamDefaultRequest", "expectedVersion"), ("SitePlatformsView", "followsTeamDefault"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
@@ -251,9 +256,9 @@ public sealed class TeamMonitoringApiTests
             (Management, Monitoring) = (managementProxy, monitoringProxy);
             var config = new TeamMonitoringConfigView(3, false, [new("cloro", "chatgpt", "chatgpt", AnswerMode.Fast, MonitoringFrequency.Daily)], []);
             managementProxy.Handlers[nameof(IManagementStore.GetTeamMonitoringConfigAsync)] = _ => Result(config);
-            managementProxy.Handlers[nameof(IManagementStore.PutTeamMonitoringConfigAsync)] = _ => Result(config with { ConfigVersion = 4 });
-            managementProxy.Handlers[nameof(IManagementStore.FollowTeamDefaultAsync)] = _ => Result(new SiteTargetsView(8, [], true));
-            managementProxy.Handlers[nameof(IManagementStore.PutSiteTargetsAsync)] = _ => Result(new SiteTargetsView(2, []));
+            managementProxy.Handlers[nameof(IManagementStore.PutTeamPlatformsAsync)] = _ => Result(config with { ConfigVersion = 4 });
+            managementProxy.Handlers[nameof(IManagementStore.FollowTeamDefaultPlatformsAsync)] = _ => Result(new SitePlatformsView(8, true, []));
+            managementProxy.Handlers[nameof(IManagementStore.PutSitePlatformsAsync)] = _ => Result(new SitePlatformsView(2, false, []));
             monitoringProxy.Handlers[nameof(IPromptMonitoringService.EstimateTeamMonitoringAsync)] =
                 _ => Result(new TeamMonitoringEstimateView(10m, 100m, 0m, 0m, 0m, 0m, []));
             var summary = McpStoreProxy.Create<ITeamSummaryQuery>().Store;

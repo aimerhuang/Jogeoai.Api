@@ -42,14 +42,12 @@ public static class ArticleMonitoringCalendar
 /// <summary>自动发现文章的来源摘要。</summary>
 /// <param name="CheckId">最早引用该链接的回答 Check。</param>
 /// <param name="DiscoveredAt">自动发现时间（UTC）。</param>
-/// <param name="Provider">该回答的采集 Provider。</param>
-/// <param name="Engine">该回答的大模型引擎。</param>
-/// <param name="CaptureMode">该回答保存的采集模式（api、scraped 或 app）；没有保存时为空。</param>
-public sealed record ArticleDiscoverySummary(Guid CheckId, DateTimeOffset DiscoveredAt, string Provider, string Engine,
-    string? CaptureMode = null)
+/// <param name="Engine">该回答的平台标识，与 PlatformKey 同值。</param>
+public sealed record ArticleDiscoverySummary(Guid CheckId, DateTimeOffset DiscoveredAt, string Engine)
 {
-    /// <summary>该回答的采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
-    public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
 }
 
 /// <summary>某一轮（品牌本地自然日）链接监控计费。</summary>

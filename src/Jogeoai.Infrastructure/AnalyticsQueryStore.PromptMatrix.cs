@@ -13,8 +13,8 @@ public sealed partial class AnalyticsQueryStore
         // 指标口径（与品牌概览相同的事实集合），再去掉回答记录列表不展示的采集失败 / 未采集，保证每个格子都能在回答记录中打开。
         var facts = FilterMonitoringRecords(data.Facts, null).ToArray();
         var stats = await LoadSubjectStatsAsync(data.Snapshot, cancellationToken);
-        var targets = (await LoadTargetIdentitiesAsync(data.Snapshot, cancellationToken, alignCaptureModeWithAnswers: true))
-            .Select(t => new PromptMatrixTarget(t.Provider, t.Engine, t.CaptureMode, t.Enabled)).ToArray();
+        var targets = (await LoadTargetIdentitiesAsync(data.Snapshot, cancellationToken))
+            .Select(t => new PromptMatrixTarget(t.PlatformKey, t.Enabled)).ToArray();
         var live = await LoadMatrixLiveChecksAsync(data.Snapshot, facts, cancellationToken);
         var groups = await LoadPromptGroupMapAsync(data.Snapshot, cancellationToken);
         return PromptMatrixProjector.Build(data.Meta, facts, data.Configuration, stats, data.Zone, targets, live, groups);
@@ -34,7 +34,8 @@ public sealed partial class AnalyticsQueryStore
             FROM visibility_runs r
             JOIN visibility_checks c ON c.run_id = r.id
             WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND r.site_id = UUID_TO_BIN(@site) AND r.status IN ('queued', 'running')
-              AND c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status IN ('pending', 'running');
+              AND c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status IN ('pending', 'running')
+              AND {TestRunSql.Exclude("c")};
             """, connection);
         command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
         command.Parameters.AddWithValue("@site", snapshot.SiteId.ToString());
@@ -60,7 +61,7 @@ public sealed partial class AnalyticsQueryStore
                 [], null, Device: NullString(reader, 5));
             if (!MatchesFilter(fact, filter) || IsExcluded(fact, snapshot.Filter)) continue;
             if (promptAttributesFiltered && !knownPrompts.Contains(promptId)) continue;
-            result.Add(new PromptMatrixLiveCheck(promptId, PlatformIdentity.Key(provider, engine, captureMode)));
+            result.Add(new PromptMatrixLiveCheck(promptId, PlatformIdentity.Key(engine)));
         }
         return result.ToArray();
     }

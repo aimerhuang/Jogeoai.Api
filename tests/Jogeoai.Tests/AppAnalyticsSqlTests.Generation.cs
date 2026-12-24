@@ -19,7 +19,9 @@ public sealed partial class AppAnalyticsSqlTests
         try
         {
             var targets = (await w.Rig.Store.GetSiteTargetsAsync(t, s)).Items;
-            var app = targets.Single(target => target.Provider == AppProvider && target.Engine == "doubao" && target.Enabled).TargetId!.Value;
+            // The brand's App rows are history (12-23-domestic-channel-unify design §2.2) and not listed any more: a preview from before may still name one.
+            var app = Guid.Parse(await RowAsync(w.Cs, "SELECT BIN_TO_UUID(id) FROM site_targets WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector' AND engine = 'doubao';",
+                ("@site", s.ToString())));
             var chatGpt = targets.Single(target => target.Provider == "cloro" && target.Engine == "chatgpt" && target.Enabled).TargetId!.Value;
 
             async Task<ArticleGenerationSubmitRequest> PreviewAsync(params Guid[] targetIds)

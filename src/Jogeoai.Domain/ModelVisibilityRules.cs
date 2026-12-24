@@ -112,20 +112,6 @@ public static class ModelVisibilityRules
         return requested.Where(key => hidden.Contains(key) && !before.Contains(key)).Distinct(StringComparer.Ordinal).ToArray();
     }
 
-    /// <summary>
-    /// 范围替换时把隐藏的已存条目并回：结果 = 请求中可见的键 ∪ 已存键中属于已禁用模型的键（不论请求是否带上），按序数排序、去重。
-    /// 请求里带上的隐藏键只在已存时保留（新启用由 <see cref="NewlyEnabledHidden"/> 拒绝），因此隐藏条目永远不会被新增或删除。
-    /// </summary>
-    /// <param name="requested">请求的键。</param>
-    /// <param name="stored">保存前的键；为空表示没有。</param>
-    /// <param name="hidden">属于已禁用模型的键。</param>
-    public static IReadOnlyList<string> MergeHidden(IEnumerable<string> requested, IEnumerable<string>? stored, IReadOnlySet<string> hidden)
-    {
-        var storedHidden = (stored ?? []).Where(hidden.Contains);
-        return requested.Where(key => !hidden.Contains(key)).Concat(storedHidden)
-            .Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
-    }
-
     /// <summary>已禁用模型的中文名称列表（用于错误文案），目录外的引擎用其代码。</summary>
     /// <param name="engines">引擎代码。</param>
     public static string DisplayNames(IEnumerable<string?> engines)

@@ -4,7 +4,7 @@ namespace Jogeoai.Domain;
 /// <param name="Meta">统一快照元数据。</param><param name="TotalChecks">区间检测数。</param>
 /// <param name="TodayChecks">当地今日检测数。</param><param name="ActiveModelCount">启用模型数。</param>
 /// <param name="BrandVisibility">品牌可见率。</param><param name="Latency">采集耗时统计。</param>
-/// <param name="TotalProviderRetries">Provider 重试总数。</param><param name="StatusCounts">模型状态计数。</param>
+/// <param name="TotalProviderRetries">失败后重试的总数。</param><param name="StatusCounts">模型状态计数。</param>
 /// <param name="Comparison">前一等长窗口比较。</param><param name="Quality">质量信息。</param>
 public sealed record MonitoringSummaryView(AnalyticsMeta Meta, long TotalChecks, long TodayChecks,
     long ActiveModelCount, MetricRatio BrandVisibility, LatencySummary Latency,
@@ -34,50 +34,85 @@ public sealed record MonitoringQuality(long FailedChecks, long NoAnswerChecks,
     long ModelVersionUnavailableChecks, IReadOnlyDictionary<string, long> QueryAvailability,
     string RuleVersion, int MinimumHealthySamples);
 
-/// <summary>单个模型的监控卡片。</summary>
-/// <param name="DisplayName">显示名称。</param><param name="Provider">Provider。</param><param name="Engine">引擎。</param>
-/// <param name="ModelVersion">实际模型版本。</param><param name="ModelVersionUnavailable">是否缺少具体版本。</param>
-/// <param name="Country">国家。</param><param name="Locale">语言地区。</param><param name="CaptureMode">采集模式。</param>
+/// <summary>单个平台的监控卡片；每个平台只有一张。</summary>
+/// <param name="PlatformKey">平台标识。</param><param name="DisplayName">平台名称。</param><param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="ModelVersion">最近一条回答的模型版本。</param><param name="ModelVersionUnavailable">是否缺少具体版本。</param>
+/// <param name="Country">最近一条回答的国家；没有回答时取监控配置。</param><param name="Locale">语言地区，取值同国家。</param>
 /// <param name="TodayChecks">今日检测数。</param><param name="RangeChecks">区间检测数。</param><param name="BrandVisibility">品牌可见率。</param>
 /// <param name="Latency">采集耗时统计。</param><param name="SuccessfulChecks">成功检测数。</param><param name="FailedChecks">失败检测数。</param>
-/// <param name="NoAnswerChecks">无回答检测数。</param><param name="ProviderRetries">Provider 重试数。</param><param name="LastCapturedAt">最后采集时间。</param>
+/// <param name="NoAnswerChecks">无回答检测数。</param><param name="ProviderRetries">失败后重试的次数。</param><param name="LastCapturedAt">最后采集时间。</param>
 /// <param name="Status">模型状态。</param><param name="StatusReason">状态原因。</param><param name="StatusRuleVersion">状态规则版本。</param>
 /// <param name="ConfigurationPath">配置入口。</param><param name="ContributionCheckCount">贡献检测数。</param>
-public sealed record MonitoringModelView(string DisplayName, string Provider, string Engine,
+public sealed record MonitoringModelView(string PlatformKey, string DisplayName, string Engine,
     string? ModelVersion, bool ModelVersionUnavailable, string Country, string Locale,
-    string CaptureMode, long TodayChecks, long RangeChecks, MetricRatio BrandVisibility,
+    long TodayChecks, long RangeChecks, MetricRatio BrandVisibility,
     LatencySummary Latency, long SuccessfulChecks, long FailedChecks, long NoAnswerChecks,
     long? ProviderRetries, DateTimeOffset? LastCapturedAt, string Status, string StatusReason,
     string StatusRuleVersion, string ConfigurationPath, long ContributionCheckCount);
 
+/// <summary>回答的引用来源概况。</summary>
+/// <param name="Displayed">平台展示的来源总数；平台不显示总数或没有记录时为空。大于 Usable 表示没有取全。</param>
+/// <param name="Usable">能拿到可用网址的来源数。</param>
+/// <param name="Status">read 已读到；absent 平台没有给引用；unreadable 有来源但没读到；unknown 没有记录引用读取情况。</param>
+public sealed record CitationSummaryView(int? Displayed, long Usable, CitationSummaryStatus Status);
+
+/// <summary>回答引用来源的读取状态。</summary>
+public enum CitationSummaryStatus
+{
+    /// <summary>已读到引用来源。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("read")]
+    Read,
+
+    /// <summary>平台没有给出引用来源。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("absent")]
+    Absent,
+
+    /// <summary>平台展示了引用来源，但没有读到。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("unreadable")]
+    Unreadable,
+
+    /// <summary>没有记录引用读取情况（国外平台及部分历史回答）。</summary>
+    [System.Text.Json.Serialization.JsonStringEnumMemberName("unknown")]
+    Unknown,
+}
+
 /// <summary>最近检测记录。</summary>
-/// <param name="CheckId">检测标识。</param><param name="CapturedAt">采集时间。</param><param name="DisplayName">显示名称。</param>
-/// <param name="Provider">Provider。</param><param name="Engine">引擎。</param><param name="ModelVersion">模型版本。</param>
+/// <param name="CheckId">检测标识。</param><param name="CapturedAt">采集时间。</param><param name="DisplayName">平台名称。</param>
+/// <param name="Provider">Provider。</param><param name="Engine">平台标识，与 PlatformKey 同值。</param><param name="ModelVersion">模型版本。</param>
 /// <param name="ModelVersionUnavailable">是否缺少具体版本。</param><param name="Country">国家。</param><param name="Locale">语言地区。</param>
 /// <param name="PromptId">Prompt 标识。</param><param name="PromptSnapshot">Prompt 快照。</param><param name="AnswerSummary">回答摘要。</param>
 /// <param name="AnswerSummaryTruncated">摘要是否截断。</param><param name="AnswerPresent">是否有回答。</param><param name="BrandMentioned">是否提及品牌。</param>
 /// <param name="VisibilityResult">可见性结果。</param><param name="CheckStatus">检测状态。</param><param name="AnalysisStatus">分析状态。</param>
-/// <param name="CollectionElapsedMs">采集耗时。</param><param name="ProviderRetries">Provider 重试数。</param><param name="CitationCount">引用数。</param>
+/// <param name="CollectionElapsedMs">采集耗时。</param><param name="ProviderRetries">失败后重试的次数。</param><param name="CitationCount">引用数。</param>
 /// <param name="QueryAvailability">搜索词可用性。</param><param name="DetailsPath">详情入口。</param>
 /// <param name="MentionState">快照内的品牌提及状态：mentioned 已提及、not_mentioned 已确认未提及、unknown 待确认、not_applicable 无可分析回答。</param>
 /// <param name="ResultQuality">当前快照中的回答及来源质量；历史未知为空。</param>
 /// <param name="BrandMetrics">本品牌在这一条回答中的排名与曝光分数（单条回答口径，与详情同一快照下取值一致）；不可用时各指标值为空并附原因代码，不以 0 代替。</param>
 /// <param name="ReputationSentiment">本条回答对本品牌的口碑判定（与口碑聚合同一快照、同一状态归并）；口碑迁移 038 未部署时为空。</param>
 /// <param name="AnswerMode">本条回答实际使用的回答模式（快速回答 / 深度思考），与详情取自同一列 visibility_checks.answer_mode；迁移 047 之前的历史回答为空（显示为「历史」）。</param>
-/// <param name="CaptureMode">本条回答保存的采集模式（api、scraped 或 app）；没有保存时为 unknown。渠道不能只由它判断，见 <see cref="Channel"/>。</param>
-/// <param name="ErrorCode">安全的采集错误代码；App 渠道未采集的检测（状态 cancelled）在这里给出未采集原因码。没有错误时为空。</param>
-/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
+/// <param name="CaptureMode">本条回答保存的采集模式，只在服务端使用。</param>
+/// <param name="ErrorCode">对外原因码（NOT_COLLECTED_* 或 PLATFORM_UNAVAILABLE）；没有错误时为空。</param>
+/// <param name="Device">采集设备，只在服务端使用。</param>
+/// <param name="CitationSummary">引用来源概况。</param>
 public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? CapturedAt,
-    string DisplayName, string Provider, string Engine, string? ModelVersion,
+    string DisplayName, [property: System.Text.Json.Serialization.JsonIgnore] string Provider, string Engine, string? ModelVersion,
     bool ModelVersionUnavailable, string Country, string Locale, string PromptId, string PromptSnapshot,
     string AnswerSummary, bool AnswerSummaryTruncated, bool AnswerPresent, bool BrandMentioned,
     string VisibilityResult, string CheckStatus, string AnalysisStatus, int? CollectionElapsedMs,
     long? ProviderRetries, long CitationCount, string QueryAvailability, string DetailsPath,
     string MentionState = "unknown", ResultQualityView? ResultQuality = null,
     CheckBrandMetrics? BrandMetrics = null, ReputationSentimentView? ReputationSentiment = null,
-    AnswerMode? AnswerMode = null, string? CaptureMode = null, string? ErrorCode = null, string? Device = null)
+    AnswerMode? AnswerMode = null, [property: System.Text.Json.Serialization.JsonIgnore] string? CaptureMode = null, string? ErrorCode = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] string? Device = null, CitationSummaryView? CitationSummary = null)
 {
-    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
+    // Derived members that are always there carry [Required] and an accessor that takes nothing: without a setter the OpenAPI document calls them
+    // optional and nullable. The value always follows the engine.
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
+
+    /// <summary>采集渠道，由 Provider 推导，只在服务端使用。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 
@@ -87,8 +122,8 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
 /// <param name="RunId">采集运行标识。</param>
 /// <param name="PromptId">历史问题的稳定标识。</param>
 /// <param name="PromptSnapshot">本次采集保存的完整问题快照。</param>
-/// <param name="Provider">实际采集来源。</param>
-/// <param name="Engine">实际采集引擎。</param>
+/// <param name="Provider">实际采集来源，只在服务端使用。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
 /// <param name="ModelVersion">实际模型版本；未提供时为空。</param>
 /// <param name="Country">保存的国家代码；未提供时为空。</param>
 /// <param name="Locale">保存的语言地区；未提供时为空。</param>
@@ -100,8 +135,8 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
 /// <param name="Citations">按原始位置排列的公共引用，保留重复链接。</param>
 /// <param name="CapturedAt">实际采集时间；未提供时为空。</param>
 /// <param name="DurationMs">保存的采集耗时毫秒数；未提供时为空，零值有效。</param>
-/// <param name="ErrorCode">安全的采集错误代码。</param>
-/// <param name="ErrorMessage">安全的采集错误说明。</param>
+/// <param name="ErrorCode">对外原因码（NOT_COLLECTED_* 或 PLATFORM_UNAVAILABLE）；没有错误时为空。</param>
+/// <param name="ErrorMessage">原因说明；没有错误时为空。</param>
 /// <param name="Analysis">同一发布版本及分析水位下的分析结果。</param>
 /// <param name="MatchesListFilters">是否匹配当前快照的列表筛选、搜索和提及状态；不是访问权限判据。</param>
 /// <param name="MentionState">与分析证据一致的品牌提及状态：mentioned、not_mentioned、unknown 或 not_applicable；缺少配置或未完成分析不等于未提及。</param>
@@ -111,22 +146,20 @@ public sealed record MonitoringRecordView(Guid CheckId, DateTimeOffset? Captured
 /// <param name="BrandMetrics">本品牌在这一条回答中的排名与曝光分数，与列表行在同一快照下取值一致；记录尚未到达或分析未完成时两项均不可用（ANALYSIS_NOT_READY）。</param>
 /// <param name="ReputationSentiment">口碑判定：状态、置信度、版本、原因码与判定依据片段的原文偏移（用于高亮），与列表行同一快照下取值一致；口碑迁移 038 未部署时为空。</param>
 /// <param name="AnswerMode">本条回答实际使用的回答模式（快速回答 / 深度思考），与列表行取值一致；迁移 047 之前的历史回答为空（显示为「历史」）。</param>
-/// <param name="CaptureMode">本条回答保存的采集模式（api、scraped 或 app），与列表行取值一致；没有保存时为 unknown。渠道不能只由它判断，见 <see cref="Channel"/>。</param>
-/// <param name="App">App 回答的采集环境与引用读取情况（不含账号代号）；不是 App 回答、或记录尚未到达快照时为空。</param>
+/// <param name="CaptureMode">本条回答保存的采集模式，只在服务端使用。</param>
+/// <param name="App">采集环境与引用读取情况，只在服务端使用。</param>
 /// <param name="SourcesWithoutUrl">
-/// App 回答里没有可用 URL 的引用来源，按界面上的顺序排列；它们计入新版有来源回答覆盖，且不进入域名和 URL 排名。
-/// 因元数据 16 KB 上限被截断时 app.sourcesWithoutUrlTruncated 为 true。不是 App 回答、或记录尚未到达快照时为空。
+/// 没有可用 URL 的引用来源，按界面上的顺序排列；它们计入有来源回答覆盖，且不进入域名和 URL 排名。来源很多时只保留前面若干条。
+/// 没有这类记录、或记录尚未到达快照时为空。
 /// </param>
-/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
-/// <param name="WebCitationsTotal">国内网页明确公布的来源总数；和返回的链接条数可用于区分部分来源，未公布时为空。</param>
-/// <param name="RequiredWebExecutor">网页回答的执行方式；未记录时为空。</param>
-/// <param name="WebSourceStatus">安卓浏览器本轮回答的来源读取状态；未记录时为空。</param>
+/// <param name="Device">采集设备，只在服务端使用。</param>
 /// <param name="Screenshot">
-/// App 回答的长截图存证：状态（none / pending / stored）、格式、字节数、宽高、保存时间与读取地址。
-/// 不是 App 回答、记录尚未到达快照或迁移 086 未执行时为空。
+/// 回答的长截图存证：状态（none / pending / stored）、格式、字节数、宽高、保存时间与读取地址。
+/// 没有截图存证的回答、记录尚未到达快照或迁移 086 未执行时为空。
 /// </param>
+/// <param name="CitationSummary">引用来源概况；记录尚未到达快照时为空。</param>
 public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid RunId,
-    Guid PromptId, string PromptSnapshot, string Provider, string Engine, string? ModelVersion,
+    Guid PromptId, string PromptSnapshot, [property: System.Text.Json.Serialization.JsonIgnore] string Provider, string Engine, string? ModelVersion,
     string? Country, string? Locale, string Status, bool AnswerPresent, VisibilityAnswer? Answer,
     IReadOnlyList<string> WebQueries, string QueryAvailability,
     IReadOnlyList<AnalysisCitationView> Citations, DateTimeOffset? CapturedAt, int? DurationMs,
@@ -134,14 +167,21 @@ public sealed record MonitoringAnswerDetailView(Guid SiteId, Guid CheckId, Guid 
     string MentionState = "unknown", CitationAttributionView? CitationAttribution = null,
     ResultQualityView? ResultQuality = null, bool ModelVersionUnavailable = true,
     CheckBrandMetrics? BrandMetrics = null, ReputationSentimentView? ReputationSentiment = null,
-    AnswerMode? AnswerMode = null, string? CaptureMode = null, AppAnswerView? App = null,
-    IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl = null, string? Device = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] int? WebCitationsTotal = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? WebSourceStatus = null,
-    AppScreenshotView? Screenshot = null)
+    AnswerMode? AnswerMode = null, [property: System.Text.Json.Serialization.JsonIgnore] string? CaptureMode = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] AppAnswerView? App = null,
+    IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl = null, [property: System.Text.Json.Serialization.JsonIgnore] string? Device = null,
+    AppScreenshotView? Screenshot = null, CitationSummaryView? CitationSummary = null)
 {
-    /// <summary>采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
+
+    /// <summary>平台名称。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string DisplayName { get => PlatformIdentity.DisplayName(Engine); init => _ = value; }
+
+    /// <summary>采集渠道，由 Provider 推导，只在服务端使用。</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
     public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
 }
 

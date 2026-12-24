@@ -94,19 +94,20 @@ public sealed partial class AppCollectorPoolStore : IAppCollectorAdminStore
            ?? throw new CollectorStoreException("APP_BINDING_NOT_FOUND", "绑定不存在。", 404);
 
     /// <inheritdoc />
-    public Task<bool> PausePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default)
+    public Task<bool> PausePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App)
     {
         var platform = AppAdminSql.RequirePlatform(platformCode);
         return InTransactionAsync(async (c, t, ct) =>
         {
             // A platform that is already paused (by an operator or by the verification breaker) keeps its reason.
-            if ((await LockPlatformAsync(c, t, platform, ct)).Paused) return Done(false);
-            await ExecuteAsync(c, t, """
-                UPDATE collector_app_platform_states SET paused_at = UTC_TIMESTAMP(6), pause_reason = @reason, updated_at = UTC_TIMESTAMP(6)
+            if ((await LockPlatformAsync(c, t, platform, ct, channel)).Paused) return Done(false);
+            await ExecuteAsync(c, t, $"""
+                UPDATE {PlatformStates(channel)} SET paused_at = UTC_TIMESTAMP(6), pause_reason = @reason, updated_at = UTC_TIMESTAMP(6)
                 WHERE platform_code = @platform;
                 """, ct, ("@reason", AppAdminRules.OperatorPauseReason), ("@platform", platform));
             await InsertEventAsync(c, t, new AppEvent("platform_paused", Operator(operatorUserId), PlatformCode: platform,
-                Detail: new { reason = AppAdminRules.OperatorPauseReason }), ct);
+                Detail: new { reason = AppAdminRules.OperatorPauseReason, channel = PlatformRouteRules.ChannelCode(channel) }), ct);
             return Done(true);
         }, cancellationToken);
     }

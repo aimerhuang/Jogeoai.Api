@@ -24,7 +24,7 @@ public sealed class ModelVisibilityLimitTests
         Assert.Null(ManagementStore.BrandHiddenLimitError(max - 2, 2));
         var error = ManagementStore.BrandHiddenLimitError(max - 1, 2);
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (error!.Code, error.StatusCode));
-        Assert.Contains("含 2 个因模型停用或渠道关闭", error.Message);
+        Assert.Contains("含 2 个暂不可用", error.Message);
         Assert.StartsWith("每日监控", error.Message);
     }
 
@@ -38,7 +38,7 @@ public sealed class ModelVisibilityLimitTests
         var error = ManagementStore.TeamHiddenLimitError(Many(max - 2, () => Api()), Many(3, () => Api("gemini")));
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (error!.Code, error.StatusCode));
         Assert.StartsWith("团队默认监控配置", error.Message);
-        Assert.Contains("含 3 个因模型停用或渠道关闭而暂时隐藏、仍保留的单元格", error.Message);
+        Assert.Contains("含 3 个暂不可用、仍保留的单元格", error.Message);
     }
 
     [Fact]
@@ -63,23 +63,5 @@ public sealed class ModelVisibilityLimitTests
         Assert.Same(already, PromptMonitoringService.WithTeamLimit(already, true));
         Assert.Equal(["MONITORING_TOO_LARGE"], PromptMonitoringService.WithTeamLimit(none, true));
         Assert.Equal(["MONITORING_TOO_LARGE", "MONITORING_TARGETS_REQUIRED"], PromptMonitoringService.WithTeamLimit(required, true));
-    }
-
-    [Fact]
-    public void PromptScopeIsRecheckedAfterMergingKeptHiddenKeys()
-    {
-        var max = PromptMonitoringScale.MaxScopeTargetKeys;
-        var visible = Enumerable.Range(0, max).Select(i => $"v{i:D2}").ToArray();
-        var hidden = new HashSet<string>(["h1", "h2"], StringComparer.Ordinal);
-        // The request alone is at the limit; one kept hidden key takes the merged scope over it: the existing limit error.
-        var error = Assert.Throws<CollectorStoreException>(() => PromptMonitoringScale.MergeHiddenKeys(visible, ["h1"], hidden));
-        Assert.Equal((PromptMonitoringScale.TargetInvalidCode, 400), (error.Code, error.StatusCode));
-        Assert.Equal("AI 平台范围必须为 1–20 个不重复的平台。", error.Message);
-        // Within the limit the merge is unchanged: visible ∪ stored hidden, sorted.
-        var merged = PromptMonitoringScale.MergeHiddenKeys(visible[..(max - 1)], ["h1", "x"], hidden);
-        Assert.Equal(max, merged.Count);
-        Assert.Equal("h1", merged[0]);
-        // Only stored hidden keys left (every visible key deselected is impossible, but a hidden-only replay is valid).
-        Assert.Equal(["h1"], PromptMonitoringScale.MergeHiddenKeys([], ["h1"], hidden));
     }
 }

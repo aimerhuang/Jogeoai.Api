@@ -7,7 +7,7 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// App 检测的计费（design 第 7 节，总 PRD KD-23；12-14-monitoring-round-1201）：常规时隙（每日监控时刻，含已停用的 App 晚间计划停用前留下的时隙）在时隙执行时为整轮一次性预留
-/// （<see cref="ReserveRunAsync"/>，每条检测一个 held 计费项）；即时时隙、补采时隙和免费体检仍在领取时为这一个检测预留一次的积分
+/// （<see cref="ReserveRunAsync"/>，每条检测一个 held 计费项），国内平台计划的全部时隙同样整批预留；App 计划的即时时隙、补采时隙和免费体检仍在领取时为这一个检测预留一次的积分
 /// （<see cref="ReserveAsync"/>，已有 held 计费项时不再预留）。结果被接受时结算，任务终态或到截止时点时释放。
 /// 结算、释放和预留汇总用的是 API 监控的同一套方法（<see cref="CloroVisibilityStore"/>）。
 /// <para>
@@ -18,17 +18,11 @@ namespace Jogeoai.Infrastructure;
 /// </summary>
 internal static class AppCreditReservations
 {
-    /// <summary>预留流水（credit_ledger.reason）的说明。</summary>
-    internal const string ReserveReason = "App 采集预留";
+    /// <summary>预留流水（credit_ledger.reason）的说明，不区分采集渠道（12-23-domestic-channel-unify）；历史流水保留原文。</summary>
+    internal const string ReserveReason = "AI 回答采集预留";
 
-    /// <summary>结算流水（credit_ledger.reason）的说明。</summary>
-    internal const string CaptureReason = "App 采集已提交";
-
-    /// <summary>网页端预留流水的说明（Trellis 12-21-web-channel-monitoring：网页端所有时隙都在展开时整批预留）。</summary>
-    internal const string WebReserveReason = "网页采集预留";
-
-    /// <summary>网页端结算流水的说明。</summary>
-    internal const string WebCaptureReason = "网页采集已提交";
+    /// <summary>结算流水（credit_ledger.reason）的说明，不区分采集渠道。</summary>
+    internal const string CaptureReason = "AI 回答采集";
 
     /// <summary>领取时逐条预留的流水 external_reference 前缀，后接检测标识；整轮预留（API 与 App 常规时隙）是 monitoring:reserve:&lt;runId&gt;。</summary>
     internal const string ReserveReferencePrefix = "monitoring:reserve:check:";
@@ -122,8 +116,7 @@ internal static class AppCreditReservations
     /// 结果被接受时结算这个检测的预留。返回 false 表示它没有 held 的计费项（不应出现）：什么都不结算，由调用方记录。
     /// 无论有没有计费项都先锁账户行，保持“账户 → 检测 / 分析状态 / Run”的顺序。
     /// </summary>
-    internal static async Task<bool> CaptureAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid checkId, CancellationToken ct,
-        string reason = CaptureReason)
+    internal static async Task<bool> CaptureAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid checkId, CancellationToken ct)
     {
         await LockAccountAsync(c, t, tenantId, ct);
         var item = await QuerySingleAsync(c, t, """
@@ -131,7 +124,7 @@ internal static class AppCreditReservations
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND check_id = UUID_TO_BIN(@check) FOR UPDATE;
             """, ct, ("@tenant", tenantId.ToString()), ("@check", checkId.ToString()));
         if (item is null || item[0] != "held") return false;
-        await CloroVisibilityStore.CaptureMonitoringItemAsync(c, t, tenantId, checkId, reason, ct);
+        await CloroVisibilityStore.CaptureMonitoringItemAsync(c, t, tenantId, checkId, CaptureReason, ct);
         return true;
     }
 
@@ -163,15 +156,15 @@ internal static class AppCreditReservations
     /// held 计费项，金额按检测自己的回答模式（快速 10、深度 15），合计等于 <paramref name="amount"/>。调用方已在同一事务里用
     /// <see cref="LockAvailableAsync"/> 锁住账户行并确认余额足够，且刚写入这个运行的检测。之后领取时 <see cref="ReserveAsync"/> 见到
     /// held 计费项返回 <see cref="Outcome.AlreadyHeld"/>，不再预留；结算与释放按计费项逐条进行。
-    /// 网页端周期运行（常规、即时、补采时隙）同样走这里，流水说明为 <see cref="WebReserveReason"/>。
+    /// 网页端计划与国内平台计划的周期运行（常规、即时、补采时隙）同样走这里。
     /// </summary>
     internal static async Task ReserveRunAsync(MySqlConnection c, MySqlTransaction t, Guid tenantId, Guid runId, decimal amount,
-        CancellationToken ct, string reason = ReserveReason)
+        CancellationToken ct)
     {
         var reservationId = Guid.NewGuid();
         object[] parameters = [("@tenant", tenantId.ToString()), ("@run", runId.ToString()), ("@reservation", reservationId.ToString()),
             ("@ledger", Guid.NewGuid().ToString()), ("@amount", amount), ("@unit", AppChannelPricing.UnitPrice(AnswerMode.Fast)),
-            ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep)), ("@deep", AnswerModeRules.Deep), ("@reason", reason)];
+            ("@deepPrice", AppChannelPricing.UnitPrice(AnswerMode.Deep)), ("@deep", AnswerModeRules.Deep), ("@reason", ReserveReason)];
         await ExecuteAsync(c, t, """
             UPDATE credit_accounts
             SET available_credits = available_credits - @amount, reserved_credits = reserved_credits + @amount,

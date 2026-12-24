@@ -110,13 +110,11 @@ public sealed record CompetitorView(Guid CompetitorId, string Name, IReadOnlyLis
 /// <param name="BrandedStatus">人工指定品牌词分类。</param>
 /// <param name="BrandedSource">人工分类来源。</param>
 /// <param name="GroupId">可选的提问分组标识。</param>
-/// <param name="TargetKeys">可选的 AI 平台范围（采集目标键 targetKey）。省略表示全部平台（all）；非空表示只在这些平台监测（custom），
-/// 须为 1–20 个不重复、品牌当前启用且可参与每日监控的目标键，否则返回 400 PROMPT_TARGET_INVALID；空数组无效。
-/// 已开放 App 渠道的团队还可以加入该品牌已启用的 App 目标键（每个平台一个，不占这 20 个）；App 目标键只决定该提问是否进入 App 渠道，
-/// 不参与每日监控的检测与计费，范围里只有 App 目标键的提问没有每日监控检测。</param>
+/// <param name="PlatformKeys">可选的 AI 平台范围（平台标识，例如 doubao、chatgpt）。省略或包含全部已启用平台表示全部平台（all，以后新启用的平台自动包含）；
+/// 其余表示只在这些平台监测（custom），须为品牌已启用的平台（可以包含已启用但暂不可用的平台），否则返回 400 PROMPT_TARGET_INVALID；套餐不含的平台返回 400 PLAN_MODEL_NOT_INCLUDED。</param>
 public sealed record PromptWrite(string Content, string Locale = "en-US", bool Enabled = true,
     IReadOnlyList<Guid>? TagIds = null, string? BrandedStatus = null, string? BrandedSource = null,
-    Guid? GroupId = null, IReadOnlyList<string>? TargetKeys = null);
+    Guid? GroupId = null, IReadOnlyList<string>? PlatformKeys = null);
 
 /// <summary>Prompt 局部更新；省略字段保留当前版本。</summary>
 /// <param name="Content">可选问题正文。</param>
@@ -129,13 +127,13 @@ public sealed record PromptWrite(string Content, string Locale = "en-US", bool E
 /// <param name="ExpectedVersion">必填的当前配置版本。</param>
 /// <param name="GroupId">可选的目标分组标识；省略表示保留当前分组。</param>
 /// <param name="ClearGroup">是否清除当前分组；与 GroupId 不能同时为 true。</param>
-/// <param name="TargetKeys">可选的 AI 平台范围。省略表示保持不变；非空表示改为只在这些平台监测（custom，规则同创建）；
+/// <param name="PlatformKeys">可选的 AI 平台范围（平台标识）。省略表示保持不变；非空表示改为只在这些平台监测（custom，规则同创建）；
 /// 空数组表示恢复为全部平台（all）。平台范围变化只递增 configVersion，不产生新的提问版本。</param>
-/// <param name="ResetTargetScope">为 true 时恢复为全部平台（all），是空数组 TargetKeys 的显式写法；不能与非空 TargetKeys 同时指定。</param>
+/// <param name="ResetTargetScope">为 true 时恢复为全部平台（all），是空数组 PlatformKeys 的显式写法；不能与非空 PlatformKeys 同时指定。</param>
 public sealed record PromptPatch(string? Content = null, string? Locale = null, bool? Enabled = null,
     IReadOnlyList<Guid>? TagIds = null, string? BrandedStatus = null, string? BrandedSource = null,
     bool Archive = false, int? ExpectedVersion = null, Guid? GroupId = null, bool ClearGroup = false,
-    IReadOnlyList<string>? TargetKeys = null, bool? ResetTargetScope = null);
+    IReadOnlyList<string>? PlatformKeys = null, bool? ResetTargetScope = null);
 
 /// <summary>Prompt 当前版本及标签。</summary>
 /// <param name="PromptId">Prompt 稳定标识。</param>
@@ -151,19 +149,20 @@ public sealed record PromptPatch(string? Content = null, string? Locale = null, 
 /// <param name="ArchivedAt">归档 UTC 时间。</param>
 /// <param name="ConfigVersion">乐观并发配置版本。</param>
 /// <param name="GroupId">所属提问分组标识；未分组时为空。</param>
-/// <param name="TargetScope">AI 平台范围：all 表示品牌启用的全部可监控平台；custom 表示只在 TargetKeys 所列平台监测。</param>
-/// <param name="TargetKeys">custom 时选中的采集目标键（按序数排序）；all 时为空。实际监测平台为它与品牌当前启用平台的交集。</param>
+/// <param name="TargetScope">AI 平台范围：all 表示品牌启用的全部可监控平台；custom 表示只在 PlatformKeys 所列平台监测。</param>
+/// <param name="TargetKeys">custom 时存储的采集目标键（按序数排序），只在服务内部使用，不对外返回；all 时为空。</param>
 /// <param name="CreationSource">创建来源：manual、ai_recommend、keyword_expand 或 batch_import；历史提问为空。</param>
 /// <param name="InstantCollection">写接口附带的立即采集结果：创建启用的提问（POST /prompts）或平台范围变更后新增了有效模型（PATCH /prompts/{promptId}）时返回；
 /// 其他情况及列表、详情接口不返回该字段。</param>
-/// <param name="AppEligibility">该提问当前能否进入 App 渠道（自动检查与运营人员的人工排除，人工排除优先）：eligible 为 false 时 reasonCode 给出原因，
-/// 该提问不生成 App 任务，API 渠道照常采集。只对已开放 App 渠道的团队返回；未开放的团队不返回该字段。</param>
+/// <param name="DomesticEligibility">该提问当前能否在国内平台采集；只在提问列表与详情中返回。</param>
+/// <param name="PlatformKeys">targetScope 为 custom 时选中的平台标识，按目录顺序排列；空数组表示当前没有可用平台，不等于全部。all 时为空。</param>
 public sealed record PromptView(Guid PromptId, string Content, int Version, string Locale, bool Enabled,
     IReadOnlyList<TagView> Tags, string BrandedStatus, string BrandedSource,
     DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt, DateTimeOffset? ArchivedAt = null, uint ConfigVersion = 1,
-    Guid? GroupId = null, string TargetScope = "all", IReadOnlyList<string>? TargetKeys = null, string? CreationSource = null,
+    Guid? GroupId = null, string TargetScope = "all", [property: JsonIgnore] IReadOnlyList<string>? TargetKeys = null, string? CreationSource = null,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InstantCollectionView? InstantCollection = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AppPromptEligibility? AppEligibility = null);
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] DomesticPromptEligibility? DomesticEligibility = null,
+    IReadOnlyList<string>? PlatformKeys = null);
 
 /// <summary>Prompt 分组中的提问数量摘要。</summary>
 /// <param name="PromptCount">匹配筛选条件的未归档 Prompt 数量。</param>
@@ -329,26 +328,31 @@ public sealed record CollectionTargetUnavailableReason(string Code, string Messa
 /// <param name="TagIds">按标签解析 Prompt。</param>
 /// <param name="TargetIds">站点已启用目标标识。</param>
 /// <param name="SampleCount">每组回答样本数，范围 1–10。</param>
+/// <param name="PlatformKeys">品牌已启用的国外平台标识，例如 chatgpt；与 TargetIds 二选一。国内平台返回 400 PLATFORM_MANUAL_RUN_UNSUPPORTED。</param>
 public sealed record CollectionSelection(IReadOnlyList<Guid>? PromptIds, IReadOnlyList<Guid>? TagIds,
-    IReadOnlyList<Guid>? TargetIds, int SampleCount = 1);
+    IReadOnlyList<Guid>? TargetIds, int SampleCount = 1, IReadOnlyList<string>? PlatformKeys = null);
 
 /// <summary>固定规模预览，含按此预览创建运行时预计预占的积分。</summary>
 /// <param name="PreviewId">预览标识。</param>
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="PromptIds">固定的 Prompt 集合。</param>
-/// <param name="Targets">固定的 Target 集合。</param>
+/// <param name="Targets">固定的 Target 集合，只在服务端使用。</param>
 /// <param name="SampleCount">每组回答样本数。</param>
 /// <param name="ExpectedChecks">预期 Check 数。</param>
-/// <param name="EstimatedUnits">预计 Provider 调用单位。</param>
+/// <param name="EstimatedUnits">预计调用单位，等于预期 Check 数。</param>
 /// <param name="EstimatedAmount">预计预占的积分：预期检测数 × 每日监控单价（10）；按此预览创建运行时预占同样的数额。</param>
 /// <param name="Availability">所选目标可用性。</param>
 /// <param name="SubjectConfigVersion">主体配置版本。</param>
 /// <param name="ExpiresAt">预览过期 UTC 时间。</param>
 /// <param name="TargetConfigVersion">目标配置版本。</param>
 public sealed record CollectionPreviewView(Guid PreviewId, Guid SiteId, IReadOnlyList<Guid> PromptIds,
-    IReadOnlyList<SiteTargetWrite> Targets, int SampleCount, int ExpectedChecks, decimal EstimatedUnits,
+    [property: JsonIgnore] IReadOnlyList<SiteTargetWrite> Targets, int SampleCount, int ExpectedChecks, decimal EstimatedUnits,
     decimal? EstimatedAmount, string Availability, uint SubjectConfigVersion, DateTimeOffset ExpiresAt,
-    uint TargetConfigVersion = 1);
+    uint TargetConfigVersion = 1)
+{
+    /// <summary>预览包含的平台标识，按目录顺序。</summary>
+    public IReadOnlyList<string> PlatformKeys { get; init; } = [];
+}
 
 /// <summary>导入或批量创建的单行内容。新增字段均可省略，省略时行为与旧版导入一致（幂等哈希也不变）。</summary>
 /// <param name="Content">问题正文。</param>
@@ -366,8 +370,8 @@ public sealed record PromptImportRow(string Content, string Locale = "en-US", IR
 
 /// <summary>批量创建监测问题的请求体（POST /sites/{siteId}/prompts/batch，幂等键放在 Idempotency-Key 请求头）。</summary>
 /// <param name="Rows">1–200 行待创建的问题。</param>
-/// <param name="TargetKeys">本次新建问题统一使用的 AI 平台范围；省略表示全部平台（all），非空时规则同 PromptWrite.TargetKeys。</param>
-public sealed record PromptBatchCreateRequest(IReadOnlyList<PromptImportRow> Rows, IReadOnlyList<string>? TargetKeys = null);
+/// <param name="PlatformKeys">本次新建问题统一使用的 AI 平台范围（平台标识）；省略表示全部平台（all），规则同 PromptWrite.PlatformKeys。</param>
+public sealed record PromptBatchCreateRequest(IReadOnlyList<PromptImportRow> Rows, IReadOnlyList<string>? PlatformKeys = null);
 
 /// <summary>导入预览的一行校验结果。</summary>
 /// <param name="Row">从 1 开始的行号。</param>

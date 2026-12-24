@@ -18,6 +18,7 @@ import { DeviceInspector } from "./devices.ts";
 import { DriverError, MAX_SWIPES_PER_CALL, type DeviceDriver } from "./driver.ts";
 import { EvidenceStore, appRecordSchema, sha256File, type AppRecord } from "./evidence.ts";
 import { AppChannelError } from "./failure.ts";
+import { resultSubmission } from "./node.ts";
 import {
   MOCK_FOREIGN_PACKAGE,
   MOCK_PACKAGE,
@@ -190,6 +191,7 @@ function adapterHarness(options: HarnessOptions, store: AppAdapterOptions["store
       | "qwenFollowUp"
       | "stopping"
       | "answerMode"
+      | "citationRule"
     >,
   ) =>
     adapter.collect({
@@ -4100,6 +4102,65 @@ describe("several source lists of one answer", () => {
     expect(h.driverCalls()).not.toContain("readClipboard");
   });
 
+  it("starts no second list when a kept part of the first one left the conversation", async () => {
+    // Task with a `citationRule`: the cited entry opens a browser, whose address is kept as one of
+    // the two stated sources, and the App comes back on another of its screens.
+    const browser = "com.android.browser";
+    let shown: "conversation" | "browser" | "elsewhere" = "conversation";
+    const h = await harness({
+      app: APP,
+      contract: (contract) => {
+        copyTwoPaths(contract);
+        Object.assign(path(contract, "cited"), {
+          entry: { id: "com.larus.nova:id/tv_reference_title" },
+          count: { from: "entry", pattern: "([0-9]+)" },
+        });
+      },
+      screen: (screen) => {
+        if (shown === "browser")
+          return {
+            foreground: browser,
+            nodes: [{ id: browser + ":id/url", text: "https://source.example/1" }],
+          };
+        if (shown === "elsewhere")
+          return {
+            foreground: MOCK_PACKAGE,
+            nodes: [{ className: "android.widget.TextView", text: "使用 2 个工具，合成说明" }],
+          };
+        const entry = (node: MockNode): MockNode =>
+          node.id?.endsWith("/tv_reference_title")
+            ? { ...node, onTap: () => void (shown = "browser") }
+            : { ...node, children: node.children?.map(entry) };
+        return { ...screen, nodes: screen.nodes.map(entry) };
+      },
+    });
+    const open = h.drivers.open.bind(h.drivers);
+    h.drivers.open = async (target) => {
+      const driver = await open(target);
+      driver.beginExternalTab = async () => ({
+        closeOwned: async () => true,
+        dispose: async () => {},
+      });
+      const activate = driver.activateApp.bind(driver);
+      driver.activateApp = async (pkg) => {
+        if (shown === "browser") shown = "elsewhere";
+        await activate(pkg);
+      };
+      return driver;
+    };
+    const outcome = await h.collect(undefined, {
+      task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+      onSendIntent: async () => {},
+      onConfirmedSend: async () => {},
+      citationRule: { minUsablePercent: 80 },
+    });
+    expect(shown).toBe("elsewhere");
+    expect(outcome).toMatchObject({ status: "failed", failureCode: "app_contract_changed" });
+    expect(failureCause(h)).toMatchObject({ cause: "answer_end_not_visible" });
+    expect(unreadable(h)).toMatchObject([{ list: "cited" }]);
+    expect(lookedForSearchEntry(h)).toBe(false);
+  });
+
   it("merges the keywords of several lists, each once", async () => {
     const h = await harness({
       // The cited panel's keyword line names one keyword twice; the search steps repeat it.
@@ -7950,4 +8011,163 @@ describe("Doubao long screenshot", () => {
       else if (kind !== "bad png") expect(frames).toBe(0);
     }
   });
+});
+
+describe("citation rule of a leased task", () => {
+  const leased = {
+    task: { taskId: ANSWER_IDS[1]!, leaseVersion: 1 },
+    onSendIntent: async () => {},
+    onConfirmedSend: async () => {},
+  };
+  const citationRule = { minUsablePercent: 80 };
+  const context = {
+    nodeId: "mac-local",
+    taskId: ANSWER_IDS[1]!,
+    leaseVersion: 1,
+    revision: "r",
+    now: new Date(),
+  };
+
+  it.each(["deepseek", "qwen", "kimi", "tencent_yuanbao", "doubao"] as const)(
+    "fails a %s answer that shows no sources",
+    async (platformCode) => {
+      const h = await syntheticHarness({
+        platformCode,
+        recording: "off",
+        app: { citations: [] },
+      });
+      const citationCounts = { displayed: 0, usable: 0 };
+      expect(await h.collect(undefined, { ...leased, citationRule })).toMatchObject({
+        status: "failed",
+        failureCode: "citation_incomplete",
+        failureCause: "no_citations",
+        phase: "post_send",
+        citationCounts,
+      });
+      expect(h.records[0]).toMatchObject({
+        citationRule,
+        citationCounts,
+        citationFailureCause: "no_citations",
+        citationsStatus: "absent",
+      });
+      expect(h.app.sent).toEqual([QUESTION]);
+    },
+  );
+
+  it("keeps the old rules and record for a task without one", async () => {
+    const h = await syntheticHarness({
+      platformCode: "deepseek",
+      recording: "off",
+      app: { citations: [] },
+    });
+    const outcome = await h.collect(undefined, leased);
+    expect(outcome).toMatchObject({ status: "valid" });
+    expect(outcome).not.toHaveProperty("citationCounts");
+    for (const key of ["citationRule", "citationCounts", "citationsStated"])
+      expect(h.records[0]).not.toHaveProperty(key);
+  });
+
+  it.each([
+    [4, "valid"],
+    [3, "failed"],
+  ] as const)("judges %i rows read of 5 stated sources: %s", async (shown, status) => {
+    const h = await syntheticHarness({
+      platformCode: "deepseek",
+      recording: "off",
+      panelUrls: true,
+      app: {
+        citations: Array.from({ length: 5 }, (_, i) => ({
+          title: `合成来源${i}`,
+          url: `https://source.example/${i}`,
+        })),
+      },
+      contract: (contract) =>
+        Object.assign(contract.citations, {
+          entry: { id: "com.larus.nova:id/tv_reference_title" },
+          count: { from: "entry", pattern: "参考\\s*(\\d+)\\s*篇资料" },
+        }),
+      screen: (screen) =>
+        screen.nodes.some((node) => node.id === "com.larus.nova:id/bottom_sheet_title")
+          ? { ...screen, nodes: screen.nodes.slice(0, shown - 5) }
+          : screen,
+    });
+    const outcome = await h.collect(undefined, { ...leased, citationRule });
+    expect(outcome.status).toBe(status);
+    const [record] = h.records;
+    expect(record).toMatchObject({
+      citationsStatus: "read",
+      citationsPartial: true,
+      citationsStated: 5,
+    });
+    expect(record!.citations).toHaveLength(shown);
+    if (status === "valid") {
+      const body = resultSubmission(record!, context);
+      expect(body).toMatchObject({
+        citationsDisplayed: 5,
+        citationsOmitted: 0,
+        citationsPartial: true,
+        citationsStatus: "read",
+      });
+      expect(body.citations).toHaveLength(4);
+    } else
+      expect(outcome).toMatchObject({
+        failureCause: "citation_list_partial",
+        citationCounts: { displayed: 5, usable: 3 },
+      });
+  });
+
+  it.each([
+    [1, "valid"],
+    [3, "failed"],
+  ] as const)(
+    "judges the one address of an entry that opens a browser by its %i stated sources",
+    async (stated, status) => {
+      const browser = "com.android.browser";
+      const address = "https://source.example/first";
+      let external = false;
+      const h = await syntheticHarness({
+        platformCode: "deepseek",
+        recording: "off",
+        app: { citations: Array.from({ length: stated }, (_, i) => ({ title: `来源${i}` })) },
+        contract: ({ citations }) => {
+          citations.entry = { id: "com.larus.nova:id/tv_reference_title" };
+          citations.count = { from: "entry", pattern: "([0-9]+)" };
+        },
+        screen: (screen) => {
+          if (external)
+            return {
+              foreground: browser,
+              nodes: [{ id: browser + ":id/url", text: address, onTap: () => {} }],
+            };
+          const entry = (node: MockNode): MockNode =>
+            node.id?.endsWith("/tv_reference_title")
+              ? { ...node, onTap: () => void (external = true) }
+              : { ...node, children: node.children?.map(entry) };
+          return { ...screen, nodes: screen.nodes.map(entry) };
+        },
+      });
+      const open = h.drivers.open.bind(h.drivers);
+      h.drivers.open = async (target) => {
+        const driver = await open(target);
+        driver.beginExternalTab = async () => ({
+          closeOwned: async () => true,
+          dispose: async () => {},
+        });
+        const activate = driver.activateApp.bind(driver);
+        driver.activateApp = async (pkg) => {
+          external = false;
+          await activate(pkg);
+        };
+        return driver;
+      };
+      const outcome = await h.collect(undefined, { ...leased, citationRule });
+      expect(outcome.status).toBe(status);
+      expect(h.records[0]).toMatchObject({
+        citations: [{ url: address }],
+        citationsStated: stated,
+      });
+      if (status === "failed")
+        expect(outcome.citationCounts).toEqual({ displayed: stated, usable: 1 });
+    },
+  );
 });

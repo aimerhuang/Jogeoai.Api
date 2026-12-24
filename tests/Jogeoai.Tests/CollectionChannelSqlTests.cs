@@ -61,10 +61,10 @@ public sealed partial class CollectionChannelSqlTests
             Assert.True((await EnabledAsync(cs, site))[DeepSeekKey]);
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [ChatGpt, DeepSeekFast], SiteTargetsScope.Monitoring));
             Assert.True((await EnabledAsync(cs, site))[DeepSeekKey]);
-            // Newly enabling an API target (another mode = another target) is refused with CHANNEL_DISABLED; nothing is written.
+            // Newly enabling an API target (another mode = another target) is refused with PLATFORM_UNAVAILABLE (was CHANNEL_DISABLED: 12-23-domestic-channel-unify design 9.4); nothing is written.
             var refused = await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutSiteTargetsAsync(tenant, site,
                 new SiteTargetsWrite(view.ConfigVersion, [ChatGpt, DeepSeekDeep], SiteTargetsScope.Monitoring)));
-            Assert.Equal((CollectionChannelRules.DisabledCode, 400), (refused.Code, refused.StatusCode));
+            Assert.Equal((PlatformConfigRules.UnavailableCode, 400), (refused.Code, refused.StatusCode));
             Assert.Equal(view.ConfigVersion, (await store.GetSiteTargetsAsync(tenant, site)).ConfigVersion);
 
             await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
@@ -101,12 +101,12 @@ public sealed partial class CollectionChannelSqlTests
             var kept = await store.PutSiteTargetsAsync(tenant, site, new(siteView.ConfigVersion, [desktop]));
             var error = await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutSiteTargetsAsync(tenant, site,
                 new(kept.ConfigVersion, [desktop, android with { Engine = "google-ai-mode" }])));
-            Assert.Equal(("CHANNEL_DISABLED", 400), (error.Code, error.StatusCode));
+            Assert.Equal(("PLATFORM_UNAVAILABLE", 400), (error.Code, error.StatusCode));
             var saved = await store.PutTeamMonitoringConfigAsync(tenant, actor, new(team.ConfigVersion, [defaultDesktop]));
             Assert.Equal("desktop", Assert.Single(saved.Cells).Device);
             var teamError = await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutTeamMonitoringConfigAsync(tenant, actor,
                 new(saved.ConfigVersion, [defaultAndroid with { Engine = "google-ai-mode" }])));
-            Assert.Equal(("CHANNEL_DISABLED", 400), (teamError.Code, teamError.StatusCode));
+            Assert.Equal(("PLATFORM_UNAVAILABLE", 400), (teamError.Code, teamError.StatusCode));
         }
         finally { await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null); }
         var restored = (await store.GetSiteTargetsAsync(tenant, site)).Items.Where(t => t.Enabled).ToArray();
@@ -141,12 +141,12 @@ public sealed partial class CollectionChannelSqlTests
             await channels.SetAsync("cloro_android", false, null, TestAudit.Actor(actor), null);
             var create = await Assert.ThrowsAsync<CollectorStoreException>(() => schedules.CreateAsync(
                 new(tenant, site, "refused", "daily", null, "09:00", "UTC", both)));
-            Assert.Equal(("CHANNEL_DISABLED", 400), (create.Code, create.StatusCode));
+            Assert.Equal(("PLATFORM_UNAVAILABLE", 400), (create.Code, create.StatusCode));
 
             var other = await schedules.CreateAsync(new(tenant, site, "web-only", "daily", null, "09:00", "UTC", webOnly, true));
             var add = await Assert.ThrowsAsync<CollectorStoreException>(() => schedules.UpdateAsync(
                 new(tenant, site, other.Id, other.Version, Selection: both)));
-            Assert.Equal(("CHANNEL_DISABLED", 400), (add.Code, add.StatusCode));
+            Assert.Equal(("PLATFORM_UNAVAILABLE", 400), (add.Code, add.StatusCode));
 
             var edit = await schedules.UpdateAsync(new(tenant, site, existing.Id, existing.Version, LocalTime: "10:00", Selection: both));
             Assert.True(edit!.Enabled);
@@ -160,7 +160,7 @@ public sealed partial class CollectionChannelSqlTests
             var otherPaused = await schedules.UpdateAsync(new(tenant, site, other.Id, other.Version, Enabled: false));
             var resumeWithNew = await Assert.ThrowsAsync<CollectorStoreException>(() => schedules.UpdateAsync(
                 new(tenant, site, otherPaused!.Id, otherPaused.Version, Selection: both, Enabled: true)));
-            Assert.Equal(("CHANNEL_DISABLED", 400), (resumeWithNew.Code, resumeWithNew.StatusCode));
+            Assert.Equal(("PLATFORM_UNAVAILABLE", 400), (resumeWithNew.Code, resumeWithNew.StatusCode));
             await schedules.UpdateAsync(new(tenant, site, otherPaused.Id, otherPaused.Version, Enabled: true));
 
             // The resumed plan's slot runs the desktop target and trims Android. The nominal date predates the other fixtures.
@@ -334,10 +334,12 @@ public sealed partial class CollectionChannelSqlTests
         var google = new SiteTargetWrite("cloro", "google-ai-mode", Country: "DE", Locale: "de-DE", Enabled: false);
         await channels.SetAsync("api", true, null, TestAudit.Actor(Guid.NewGuid()), null);
         var targets = await store.GetSiteTargetsAsync(tenant, site);
-        targets = await store.PutSiteTargetsAsync(tenant, site, new(targets.ConfigVersion, [google, ChatGpt, DeepSeekFast]));
+        targets = await store.PutSiteTargetsAsync(tenant, site, new(targets.ConfigVersion, [google, ChatGpt, ChatGpt with { Engine = "gemini" }, DeepSeekFast]));
+        // One of two foreign platforms: a scope that covers every enabled platform would be stored as "all" (12-23-domestic-channel-unify design §9.5).
         var chatKey = targets.Items.Single(t => t.Engine == "chatgpt").TargetKey!;
+        var geminiKey = targets.Items.Single(t => t.Engine == "gemini").TargetKey!;
         var androidKey = ManagementStore.NormalizeTarget(google with { Device = "android" }).Key;
-        var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("Cloro 范围回填验证", TargetKeys: [chatKey]));
+        var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("Cloro 范围回填验证", PlatformKeys: ["chatgpt"]));
         // 063 can restore this custom scope without creating a brand target for a disabled Google desktop row.
         await ExecAsync(cs, """
             INSERT INTO prompt_target_scopes (tenant_id,site_id,prompt_id,target_key,created_at)
@@ -352,12 +354,12 @@ public sealed partial class CollectionChannelSqlTests
             var page = await store.ListPromptsAsync(tenant, site, null, null, null, 10);
             Assert.Equal(current.TargetKeys, Assert.Single(page.Items).TargetKeys);
             var changed = await store.UpdatePromptAsync(tenant, site, prompt.PromptId,
-                new(ExpectedVersion: checked((int)current.ConfigVersion), TargetKeys: [DeepSeekKey]));
-            Assert.Equal([DeepSeekKey], changed.TargetKeys);
+                new(ExpectedVersion: checked((int)current.ConfigVersion), PlatformKeys: ["gemini"]));
+            Assert.Equal([geminiKey], changed.TargetKeys);
         }
         finally { await channels.SetAsync("cloro_android", true, null, TestAudit.Actor(actor), null); }
         var restored = await store.GetPromptAsync(tenant, site, prompt.PromptId);
-        Assert.Equal(new[] { androidKey, DeepSeekKey }.Order(StringComparer.Ordinal), restored!.TargetKeys);
+        Assert.Equal(new[] { androidKey, geminiKey }.Order(StringComparer.Ordinal), restored!.TargetKeys);
         Assert.DoesNotContain(androidKey, (await EnabledAsync(cs, site)).Keys);
     }
 

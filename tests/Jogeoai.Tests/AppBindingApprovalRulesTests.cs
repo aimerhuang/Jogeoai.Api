@@ -159,7 +159,7 @@ public sealed class AppBindingApprovalRulesTests
         var view = quiet with { HasAlerts = true, PendingApprovalBindings = [pending] };
         var body = AppDailyReportRules.Render(new DateOnly(2026, 11, 27), view).ReplaceLineEndings("\n");
         Assert.Contains("结论：有告警（待批准的绑定 1 条）。", body);
-        Assert.Contains($"  - node-a / AI_Apps_4KB_3 / {AppChannelDefinition.TryGetPlatform("doubao")!.DisplayName}（doubao） / doubao-c：登记于 2026-11-27T02:10:00Z", body);
+        Assert.Contains($"  - node-a / AI_Apps_4KB_3 / {AppChannelDefinition.TryGetPlatform("doubao")!.DisplayName}（doubao） App / doubao-c：登记于 2026-11-27T02:10:00Z", body);
         // Not double-counted: the stopped-bindings section stays empty.
         Assert.Contains("二、停止的绑定\n  无", body);
         Assert.DoesNotContain("停止的绑定 1 条", body);

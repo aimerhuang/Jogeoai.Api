@@ -22,8 +22,12 @@ public sealed record AdminMonitoringWindowRange(string Window, DateTimeOffset Fr
 /// <param name="TenantId">租户精确匹配。</param>
 /// <param name="SiteId">品牌精确匹配。</param>
 /// <param name="ExcludeSystemTenants">是否排除系统租户（没有开系统租户开关且没有指定租户时为是）。</param>
+/// <param name="Platform">平台代码（模型目录里的引擎代码）；为空表示不筛选。</param>
+/// <param name="Channel">渠道；为空表示不筛选。</param>
+/// <param name="BackupOnly">只看含备用补采任务的轮次。</param>
 public sealed record AdminMonitoringRunFilter(IReadOnlyList<string> Statuses, DateTimeOffset? From, DateTimeOffset? To,
-    string? Provider, decimal? MinFailureRate, DateTimeOffset? CreatedBefore, Guid? TenantId, Guid? SiteId, bool ExcludeSystemTenants)
+    string? Provider, decimal? MinFailureRate, DateTimeOffset? CreatedBefore, Guid? TenantId, Guid? SiteId, bool ExcludeSystemTenants,
+    string? Platform = null, string? Channel = null, bool BackupOnly = false)
 {
     /// <summary>状态交集为空：不查库，直接返回空页。</summary>
     public bool IsEmpty => Statuses.Count == 0;
@@ -97,11 +101,11 @@ public static class AdminMonitoringRules
 
     /// <summary>
     /// 「正常跳过」名单（design §6.2），代码里唯一的出处，SQL 参数和 C# 判定都从这里取：
-    /// 频率未到期、本周期已采集、首轮已执行、计划 / 品牌 / 目标已停用。名单外的码一律算异常，包括空码和以后新增的码；
+    /// 频率未到期、本周期已采集、首轮已执行、计划 / 品牌 / 目标已停用、旧渠道计划已退役。名单外的码一律算异常，包括空码和以后新增的码；
     /// MONITORING_SELECTION_EMPTY、MONITORING_ACTIVATION_PENDING 只看码分不出正常与故障，暂按异常（D3）。
     /// </summary>
     public static IReadOnlyList<string> NormalSkipCodes { get; } =
-        ["MONITORING_NOT_DUE", "MONITORING_ALREADY_COLLECTED", "INITIAL_RUN_ALREADY_EXECUTED", "SCHEDULE_DISABLED"];
+        ["MONITORING_NOT_DUE", "MONITORING_ALREADY_COLLECTED", "INITIAL_RUN_ALREADY_EXECUTED", "SCHEDULE_DISABLED", PlatformRouteRules.PlanRetiredCode];
 
     /// <summary>算异常的执行结果（被跳过的时隙另按原因码判断）。</summary>
     public static IReadOnlyList<string> ProblemOutcomes { get; } =
@@ -206,17 +210,18 @@ public static class AdminMonitoringRules
 
     // ---- 计划类型 ----
 
-    /// <summary>计划类型：主计划、（已停用的）凌晨计划为 daily，App 计划、（已停用的）App 晚间计划为 app，网页端计划为 web，其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划类型：主计划、（已停用的）凌晨计划为 daily，App 计划、（已停用的）App 晚间计划为 app，网页端计划为 web，国内平台计划为 domestic，其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleKind(string? scheduleName) => scheduleName switch
     {
         PromptMonitoringIdentity.ScheduleName or PromptMonitoringIdentity.NightScheduleName => AdminMonitoringScheduleKinds.Daily,
         PromptMonitoringIdentity.AppScheduleName or PromptMonitoringIdentity.AppEveningScheduleName => AdminMonitoringScheduleKinds.App,
         PromptMonitoringIdentity.WebScheduleName => AdminMonitoringScheduleKinds.Web,
+        PromptMonitoringIdentity.DomesticScheduleName => AdminMonitoringScheduleKinds.Domestic,
         _ => AdminMonitoringScheduleKinds.Custom,
     };
 
-    /// <summary>计划变体：main、night（已停用，历史时隙）、app、app_evening（已停用，历史时隙）、web，其余为 custom。精确比较，区分大小写。</summary>
+    /// <summary>计划变体：main、domestic，以及只出现在历史时隙的 night、app、app_evening、web，其余为 custom。精确比较，区分大小写。</summary>
     /// <param name="scheduleName">计划名称。</param>
     public static string ScheduleVariant(string? scheduleName) => scheduleName switch
     {
@@ -225,6 +230,7 @@ public static class AdminMonitoringRules
         PromptMonitoringIdentity.AppScheduleName => AdminMonitoringScheduleVariants.App,
         PromptMonitoringIdentity.AppEveningScheduleName => AdminMonitoringScheduleVariants.AppEvening,
         PromptMonitoringIdentity.WebScheduleName => AdminMonitoringScheduleVariants.Web,
+        PromptMonitoringIdentity.DomesticScheduleName => AdminMonitoringScheduleVariants.Domestic,
         _ => AdminMonitoringScheduleVariants.Custom,
     };
 
@@ -238,33 +244,46 @@ public static class AdminMonitoringRules
         return string.IsNullOrEmpty(value) ? UnknownProvider : value;
     }
 
-    /// <summary>渠道标签（小写）：由 <see cref="MonitoringProviders.Channel"/> 推导；unknown 归为 api。</summary>
-    /// <param name="provider">Provider。</param>
+    /// <summary>
+    /// 检测的渠道标签（小写）：由 <see cref="MonitoringProviders.Channel"/> 推导；unknown 归为 api。只用于检测上的 Provider：
+    /// 轮次目标上的 domestic_platform 没有固定渠道，传入时报错，不会被当成 api。
+    /// </summary>
+    /// <param name="provider">检测的 Provider。</param>
     public static string Channel(string? provider) => MonitoringProviders.Channel(provider) switch
     {
         CollectionChannel.App => AdminMonitoringChannels.App,
         CollectionChannel.Web => AdminMonitoringChannels.Web,
+        CollectionChannel.Platform => throw new ArgumentOutOfRangeException(nameof(provider), provider, "国内平台目标没有固定的采集渠道。"),
         _ => AdminMonitoringChannels.Api,
     };
 
-    /// <summary>模型显示名：取模型目录的中文名，目录里没有的引擎原样返回。</summary>
-    /// <param name="engine">引擎代码。</param>
-    public static string EngineName(string engine) => ModelCatalog.TryGet(engine)?.DisplayName ?? engine;
+    /// <summary>一个渠道包含的检测 Provider；api 返回空，表示「不属于 app 与 web 的其余全部」（含没有 Provider 的检测）。</summary>
+    /// <param name="channel">渠道。</param>
+    public static IReadOnlyList<string> ChannelProviders(string channel) => channel switch
+    {
+        AdminMonitoringChannels.App => [AppChannelDefinition.Provider],
+        AdminMonitoringChannels.Web => [WebChannelDefinition.Provider, MonitoringProviders.DomesticWebProvider],
+        _ => [],
+    };
 
     /// <summary>
-    /// 分组排序：渠道（api、app、web）→ 模型目录顺序（目录里没有的引擎排在目录之后，按引擎代码字典序）→ Provider 字典序。
+    /// 按平台分组：平台按模型目录顺序（目录里没有的引擎排在目录之后，按引擎代码字典序），平台内按渠道 api、app、web。
     /// </summary>
-    /// <typeparam name="T">分组类型。</typeparam>
-    /// <param name="groups">分组。</param>
-    /// <param name="provider">取分组的 Provider。</param>
-    /// <param name="engine">取分组的引擎代码。</param>
-    public static IReadOnlyList<T> OrderGroups<T>(IEnumerable<T> groups, Func<T, string> provider, Func<T, string> engine)
-        => groups
-            .OrderBy(group => ChannelRank(Channel(provider(group))))
-            .ThenBy(group => ModelCatalog.TryGet(engine(group))?.Order ?? int.MaxValue)
-            .ThenBy(engine, StringComparer.Ordinal)
-            .ThenBy(provider, StringComparer.Ordinal)
+    /// <typeparam name="TRow">渠道行。</typeparam>
+    /// <typeparam name="TPlatform">平台分组。</typeparam>
+    /// <param name="rows">渠道行；同一平台、同一渠道只应出现一次。</param>
+    /// <param name="platform">由平台代码与它的渠道行构造分组。</param>
+    public static IReadOnlyList<TPlatform> GroupByPlatform<TRow, TPlatform>(IEnumerable<(string PlatformKey, string Channel, TRow Row)> rows,
+        Func<string, IReadOnlyList<TRow>, TPlatform> platform)
+        => rows.GroupBy(row => row.PlatformKey, StringComparer.Ordinal)
+            .OrderBy(group => ModelCatalog.TryGet(group.Key)?.Order ?? int.MaxValue).ThenBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => platform(group.Key, group.OrderBy(row => ChannelRank(row.Channel)).Select(row => row.Row).ToArray()))
             .ToArray();
+
+    /// <summary>把渠道去重并按 api、app、web 的顺序排列。</summary>
+    /// <param name="channels">渠道。</param>
+    public static IReadOnlyList<string> OrderChannels(IEnumerable<string> channels)
+        => channels.Distinct(StringComparer.Ordinal).OrderBy(ChannelRank).ToArray();
 
     /// <summary>成功率 = 已完成 ÷（已完成 + 失败 + 未采集）；分母为 0 时为空。</summary>
     /// <param name="completed">已完成。</param>
@@ -327,6 +346,7 @@ public static class AdminMonitoringRules
     /// <item>时间范围按创建时间：两个都不传时 state=active 不限时间，其余为最近 24 小时；只传 to 时 from = to − 24 小时，只传 from 时
     /// to = min(from + 24 小时, now)；from 必须早于 to，跨度不超过 7 天。</item>
     /// <item>provider 必须是 <see cref="RunProviders"/> 之一（忽略首尾空白与大小写），返回规范写法。</item>
+    /// <item>platform 必须是模型目录里的代码；channel 只能是 api、app 或 web。</item>
     /// </list>
     /// 以上错误都抛出 400 INVALID_QUERY。limit 与游标由 Store 校验。
     /// </summary>
@@ -368,7 +388,10 @@ public static class AdminMonitoringRules
         var (from, to) = RunRange(query.From?.ToUniversalTime(), query.To?.ToUniversalTime(), state, utcNow);
         var provider = NormalizeProvider(query.Provider);
         return new(statuses.ToArray(), from, to, provider, query.MinFailureRate, createdBefore, query.TenantId, query.SiteId,
-            ExcludesSystemTenants(query.IncludeSystemTenants, query.TenantId));
+            ExcludesSystemTenants(query.IncludeSystemTenants, query.TenantId), NormalizePlatform(query.Platform),
+            string.IsNullOrWhiteSpace(query.Channel) ? null
+                : Choose(query.Channel, AdminMonitoringChannels.All, AdminMonitoringChannels.Api, "channel 只能是 api、app 或 web。"),
+            query.BackupOnly);
     }
 
     /// <summary>失败率是否不低于下限：检测总数大于 0 且（总数 − 成功）≥ 下限 × 总数（SQL 同式，用 decimal 比较，边界相等时命中）。</summary>
@@ -449,11 +472,11 @@ public static class AdminMonitoringRules
         return new(day, from, to);
     }
 
-    /// <summary>计划类型参数：缺省不筛选；只能是 daily、app、web、custom，否则抛出 400 INVALID_QUERY。</summary>
+    /// <summary>计划类型参数：缺省不筛选；只能是 daily、domestic、app、web、custom，否则抛出 400 INVALID_QUERY。</summary>
     /// <param name="kind">计划类型参数。</param>
     public static string? NormalizeKind(string? kind)
         => string.IsNullOrWhiteSpace(kind) ? null
-            : Choose(kind, AdminMonitoringScheduleKinds.All, AdminMonitoringScheduleKinds.Daily, "kind 只能是 daily、app、web 或 custom。");
+            : Choose(kind, AdminMonitoringScheduleKinds.All, AdminMonitoringScheduleKinds.Daily, "kind 只能是 daily、domestic、app、web 或 custom。");
 
     /// <summary>执行结果参数（可多个）：去重，空白项忽略；出现 9 种以外的值抛出 400 INVALID_QUERY。</summary>
     /// <param name="outcomes">执行结果参数。</param>
@@ -491,6 +514,9 @@ public static class AdminMonitoringRules
         return RunProviders.FirstOrDefault(known => string.Equals(known, value, StringComparison.OrdinalIgnoreCase))
             ?? throw InvalidQuery($"provider 只能是 {string.Join("、", RunProviders)} 之一。");
     }
+
+    private static string? NormalizePlatform(string? platform)
+        => string.IsNullOrWhiteSpace(platform) ? null : ModelCatalog.TryGet(platform)?.Engine ?? throw InvalidQuery("platform 不是已知的平台代码。");
 
     private static int ChannelRank(string channel)
     {

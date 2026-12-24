@@ -39,11 +39,14 @@ public sealed record AppResultCitation(string? Title, string? Site, string? Url,
 /// 采集端发题前在界面上确认过的回答模式；任务带要求的模式（answerMode）时必须提供且与之相同，否则结果被拒收（400
 /// <see cref="AppResultRules.AnswerModeMismatchCode"/>）。任务不带要求的模式时忽略。
 /// </param>
+/// <param name="CitationsDisplayed">平台展示的来源总数（去重后，0–10000）；旧采集端不提供时为空，按提交的条数判定。</param>
+/// <param name="CitationsOmitted">因提交上限没有提交的可用来源数（0–10000）；只在来源达到条数或字节上限时采信。</param>
 public sealed record AppResultCommand(string NodeId, Guid TaskId, int LeaseVersion, string IdempotencyKey, string CollectorBuildRevision,
     DateTimeOffset SentAt, DateTimeOffset CompletedAt, string AnswerText, IReadOnlyList<AppResultCitation> Citations,
     AppCitationsStatus CitationsStatus, string? CitationsIssue, AppVisibleState WebSearch, AppVisibleState DeepThinking,
     IReadOnlyList<string>? SearchQueries, string DeviceId, string AndroidVersion, string? Abi, string AppPackage, string AppVersion,
-    string? ScreenshotSha256, string? QueryAvailability = null, bool CitationsPartial = false, AnswerMode? ConfirmedAnswerMode = null);
+    string? ScreenshotSha256, string? QueryAvailability = null, bool CitationsPartial = false, AnswerMode? ConfirmedAnswerMode = null,
+    int? CitationsDisplayed = null, int? CitationsOmitted = null);
 
 /// <summary>App 结果提交的纯规则（contract.md 9.6）：校验与上限、回显判定、幂等用的内容哈希。不访问数据库。</summary>
 public static partial class AppResultRules
@@ -175,6 +178,8 @@ public static partial class AppResultRules
             throw Invalid("app 需要 1–255 个字符的 package 和 1–64 个字符的 version。");
         var screenshot = Optional(command.ScreenshotSha256)?.ToLowerInvariant();
         if (screenshot is not null && !Sha256Hex().IsMatch(screenshot)) throw Invalid("screenshotSha256 必须是 64 位十六进制。");
+        if (!CitationQualityRules.IsValidCount(command.CitationsDisplayed) || !CitationQualityRules.IsValidCount(command.CitationsOmitted))
+            throw Invalid($"citationsDisplayed 与 citationsOmitted 必须在 0–{CitationQualityRules.MaxReportedCount} 之间。");
         if (command.ConfirmedAnswerMode is { } confirmed && !Enum.IsDefined(confirmed)) throw Invalid("confirmedAnswerMode 必须是 fast 或 deep。");
 
         return command with

@@ -8,7 +8,7 @@ using MySqlConnector;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 隔离库（已执行 001–065、库名 jogeoai_answer_mode_*）上的 API 渠道采集完成度复核与一键补采
+/// 隔离库（已执行 001–065、库名 jogeoai_answer_mode_*）上国外平台的采集完成度复核与一键补采
 /// （task 12-07-collection-completeness-coverage 步骤 2 与 4）：缺失清单恰好是失败与未生成的组合并带原因码；当天主时隙未生成时全部为
 /// 未到采集时间；非到期日的 every_three_days 目标不算应采；手动运行不计入；补采只为缺失组合建检测、同键重放返回同一运行、新键没有缺失；
 /// 主时隙未生成没有可补、未处理的时隙为定时采集进行中；余额不足、Provider 未配置、暂停与未开始的原因码。
@@ -34,14 +34,35 @@ public sealed class CollectionCoverageSqlTests
         return TestCollectionChannels.WithApiOpen(connectionString);
     }
 
-    private static PromptMonitoringService Service(MySqlDatabase database, IAnswerProviderSettingsStore? settings = null,
-        ILogger<PromptMonitoringService>? logger = null)
-        => new(database, new ManagementStore(database), new CollectionScheduleStore(database), new CloroVisibilityStore(database), settings,
-            logger: logger);
+    private static PromptMonitoringService Service(MySqlDatabase database, IAnswerProviderSettingsStore? settings = null)
+        => new(database, new ManagementStore(database), new CollectionScheduleStore(database), new CloroVisibilityStore(database), settings);
+
+    // Every platform of the catalog available (or only the given ones): what makes a foreign platform available is the Cloro settings and key pool,
+    // which these cases leave alone.
+    internal static CollectionCoverageService Coverage(MySqlDatabase database, IPromptMonitoringService? monitoring = null, ILogger<CollectionCoverageService>? logger = null,
+        params string[] available) => new(database, monitoring: monitoring, logger: logger, management: StudioFakes.Of<IManagementStore>((method, _) =>
+            method == nameof(IManagementStore.GetPlatformCatalogAsync)
+                ? Task.FromResult(new CollectionPlatformCatalogView(ModelCatalog.All.Select(entry => new CollectionPlatformView(entry.Engine, entry.DisplayName,
+                    PlatformConfigRules.Group(entry.Engine), available.Length == 0 || available.Contains(entry.Engine), null, 10m)).ToArray()))
+                : throw new InvalidOperationException(method)));
+
+    // platform:available:expected/succeeded/in progress/failed/not generated/not yet scheduled of every platform.
+    internal static string Counts(CollectionCoverageView view) => string.Join(' ', view.Platforms.Select(item =>
+        $"{item.PlatformKey}:{item.Available}:{item.Counts.Expected}/{item.Counts.Succeeded}/{item.Counts.InProgress}/{item.Counts.Failed}/{item.Counts.NotGenerated}/{item.Counts.NotYetScheduled}"));
 
     private static string Digest(Guid tenant, string key) => CollectionCoverageRules.BackfillKeyDigest(tenant, key);
+    private static string RunKey(Guid site, string digest) => CollectionCoverageRules.BackfillRunKey(site, digest);
 
-    // ---------------------------------------------------------------- step 2: coverage of the API channel
+    // The run a backfill created under its key; null when it created none.
+    private static async Task<string?> RunOfAsync(string cs, Guid tenant, Guid site, string key) => (await RowsAsync(cs,
+        "SELECT BIN_TO_UUID(id) FROM visibility_runs WHERE tenant_id=UUID_TO_BIN(@tenant) AND idempotency_key=@key;",
+        ("@tenant", tenant.ToString()), ("@key", RunKey(site, Digest(tenant, key))))).SingleOrDefault()?[0];
+
+    // platform:queued:leased:skipped for credits:reason of every platform listed.
+    private static string Platforms(CollectionBackfillView view) => string.Join(' ', view.Platforms.Select(row =>
+        $"{row.PlatformKey}:{row.QueuedCount}:{row.LeasedCount}:{row.SkippedForCredits}:{row.ReasonCode ?? "-"}"));
+
+    // ---------------------------------------------------------------- step 2: coverage of the foreign platforms
 
     // 2001-02-05 (Monday) local; 10:00 local = 02:00 UTC.
     private static readonly DateOnly Day = new(2001, 2, 5);
@@ -53,7 +74,7 @@ public sealed class CollectionCoverageSqlTests
         var cs = ConnectionString();
         var (tenant, site, prompts) = await SeedAsync(cs, 3);
         var database = new MySqlDatabase(cs);
-        var coverage = new CollectionCoverageService(database);
+        var coverage = Coverage(database);
         var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini);
         try
         {
@@ -66,34 +87,40 @@ public sealed class CollectionCoverageSqlTests
             // A manual run that collected the missing pair does not count.
             await ManualRunAsync(database, cs, tenant, site, prompts[2], Gemini, "2001-02-05 02:30:00");
 
-            var view = (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!;
-            Assert.Equal((CollectionCoverageApiState.Active, Day, Zone), (view.State, view.LocalDate, view.TimeZone));
-            Assert.Equal(new CollectionCoverageSlotView(CollectionCoverageSlotStatus.Completed, null), view.Slot);
-            Assert.Equal(new CollectionCoverageCounts(6, 2, 2, 1, 1, 0), view.Counts);
-            var expected = new[]
-            {
-                (prompts[1], ChatGptKey, CollectionCoverageStatus.Failed, "CLORO_TASK_FAILED"),
-                (prompts[2], GeminiKey, CollectionCoverageStatus.NotGenerated, CollectionCoverageCodes.NotInSlot),
-            }.OrderBy(m => m.Item1).ThenBy(m => m.Item2, StringComparer.Ordinal);
-            Assert.Equal(expected, view.Missing.Select(m => (m.PromptId, m.TargetKey, m.Status, m.ReasonCode!)));
-            Assert.All(view.Missing, m => Assert.Equal(("cloro", (string?)null), (m.Provider, m.Device)));
+            var view = await coverage.GetAsync(tenant, site, At(Day, 3), default);
+            Assert.Equal((CollectionCoverageState.Active, Day, Zone), (view.State, view.LocalDate, view.TimeZone));
+            // One item per platform (12-23-domestic-channel-unify design 9.5; was one list per channel with target keys).
+            Assert.Equal("chatgpt:True:3/1/1/1/0/0 gemini:True:3/1/1/0/1/0", Counts(view));
+            Assert.All(view.Platforms, item => Assert.Equal((PlatformGroup.Global, 0), (item.Group, item.ExcludedPrompts.Count)));
+            // 10:00 local on the 5th: the current round is the one of the day before; the next is at 12:01.
+            Assert.All(view.Platforms, item => Assert.Equal((new DateTimeOffset(2001, 2, 5, 4, 1, 0, TimeSpan.Zero), 24d), (item.CycleEndsAt!.Value, (item.CycleEndsAt - item.CycleStartsAt)!.Value.TotalHours)));
+            // The provider's code is never shown; a pair the slot did not contain has no reason of its own while there are credits.
+            Assert.Equal([new CollectionCoverageMissingPrompt(prompts[1], CollectionCoverageStatus.Failed, PublicReasonCodes.Failed)], view.Platforms[0].Missing);
+            Assert.Equal([new CollectionCoverageMissingPrompt(prompts[2], CollectionCoverageStatus.NotGenerated, null)], view.Platforms[1].Missing);
             Assert.Equal(20m, view.EstimatedBackfillCredits);
-            // The brand has no App target and the tenant is not open: no App part.
-            Assert.Null((await coverage.GetAsync(tenant, site, At(Day, 3), default)).App);
+            // Not enough for one check: that is the reason.
+            await ExecAsync(cs, "UPDATE credit_accounts SET available_credits=9.999 WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
+            Assert.Equal(PublicReasonCodes.Credit, Assert.Single((await coverage.GetAsync(tenant, site, At(Day, 3), default)).Platforms[1].Missing).ReasonCode);
+            await ExecAsync(cs, "UPDATE credit_accounts SET available_credits=1000 WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
+
+            // A platform that is not available now: only what it already has a check for, and nothing of it is estimated.
+            var down = await Coverage(database, available: ["chatgpt"]).GetAsync(tenant, site, At(Day, 3), default);
+            Assert.Equal("chatgpt:True:3/1/1/1/0/0 gemini:False:2/1/1/0/0/0", Counts(down));
+            Assert.Equal(10m, down.EstimatedBackfillCredits);
 
             // every_three_days Gemini anchored two days before: not due that day (due again the next day), so not expected at all.
             await ExecAsync(cs, "UPDATE site_targets SET frequency='every_three_days', frequency_anchor='2001-02-03' WHERE site_id=UUID_TO_BIN(@site) AND engine='gemini';",
                 ("@site", site.ToString()));
-            var offDay = (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!;
-            Assert.Equal(new CollectionCoverageCounts(3, 1, 1, 1, 0, 0), offDay.Counts);
-            var onlyMissing = Assert.Single(offDay.Missing);
-            Assert.Equal((prompts[1], ChatGptKey), (onlyMissing.PromptId, onlyMissing.TargetKey));
+            var offDay = await coverage.GetAsync(tenant, site, At(Day, 3), default);
+            Assert.Equal("chatgpt:True:3/1/1/1/0/0 gemini:True:0/0/0/0/0/0", Counts(offDay));
+            Assert.Equal((new DateTimeOffset(2001, 2, 3, 4, 1, 0, TimeSpan.Zero), new DateTimeOffset(2001, 2, 6, 4, 1, 0, TimeSpan.Zero)),
+                (offDay.Platforms[1].CycleStartsAt!.Value, offDay.Platforms[1].CycleEndsAt!.Value));
 
             // The next day at 08:30 local: no 09:01 slot row and no initial run yet → every pair is not yet scheduled, none missing.
-            var nextMorning = (await coverage.GetAsync(tenant, site, new DateTimeOffset(2001, 2, 6, 0, 30, 0, TimeSpan.Zero), default)).Api!;
-            Assert.Equal((new DateOnly(2001, 2, 6), CollectionCoverageSlotStatus.NotGenerated), (nextMorning.LocalDate, nextMorning.Slot.Status));
-            Assert.Equal(new CollectionCoverageCounts(6, 0, 0, 0, 0, 6), nextMorning.Counts);
-            Assert.Empty(nextMorning.Missing);
+            var nextMorning = await coverage.GetAsync(tenant, site, new DateTimeOffset(2001, 2, 6, 0, 30, 0, TimeSpan.Zero), default);
+            Assert.Equal(new DateOnly(2001, 2, 6), nextMorning.LocalDate);
+            Assert.Equal("chatgpt:True:3/0/0/0/0/3 gemini:True:3/0/0/0/0/3", Counts(nextMorning));
+            Assert.All(nextMorning.Platforms, item => Assert.Equal(((DateTimeOffset?)null, (DateTimeOffset?)null, 0), (item.CycleStartsAt, item.CycleEndsAt, item.Missing.Count)));
             Assert.Equal(0m, nextMorning.EstimatedBackfillCredits);
         }
         finally { await ParkAsync(cs, site); }
@@ -105,23 +132,27 @@ public sealed class CollectionCoverageSqlTests
         var cs = ConnectionString();
         var (tenant, site, prompts) = await SeedAsync(cs, 2);
         var database = new MySqlDatabase(cs);
-        var coverage = new CollectionCoverageService(database);
+        var coverage = Coverage(database);
         try
         {
-            var notStarted = (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!;
-            Assert.Equal((CollectionCoverageApiState.NotStarted, new CollectionCoverageCounts(0, 0, 0, 0, 0, 0), 0),
-                (notStarted.State, notStarted.Counts, notStarted.Missing.Count));
+            var notStarted = await coverage.GetAsync(tenant, site, At(Day, 3), default);
+            Assert.Equal((CollectionCoverageState.NotStarted, "chatgpt:True:0/0/0/0/0/0 gemini:True:0/0/0/0/0/0", (decimal?)0m),
+                (notStarted.State, Counts(notStarted), notStarted.EstimatedBackfillCredits));
 
             var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini);
-            await InsertSlotAsync(cs, tenant, plan, DayKey, new([.. prompts], [ChatGpt, Gemini]), "skipped", "CREDIT_INSUFFICIENT");
-            var skipped = (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!;
-            Assert.Equal(new CollectionCoverageSlotView(CollectionCoverageSlotStatus.Skipped, "CREDIT_INSUFFICIENT"), skipped.Slot);
-            Assert.Equal(new CollectionCoverageCounts(4, 0, 0, 0, 4, 0), skipped.Counts);
-            Assert.All(skipped.Missing, m => Assert.Equal((CollectionCoverageStatus.NotGenerated, "CREDIT_INSUFFICIENT"), (m.Status, m.ReasonCode)));
+            // Made and waiting for the Worker: scheduled, not missing.
+            var pending = await InsertSlotAsync(cs, tenant, plan, DayKey, new([.. prompts], [ChatGpt, Gemini]));
+            Assert.Equal("chatgpt:True:2/0/0/0/0/2 gemini:True:2/0/0/0/0/2", Counts(await coverage.GetAsync(tenant, site, At(Day, 3), default)));
+            await ExecAsync(cs, "UPDATE schedule_slots SET status='skipped', skip_code='CREDIT_INSUFFICIENT' WHERE id=UUID_TO_BIN(@id);", ("@id", pending.Id.ToString()));
+            var skipped = await coverage.GetAsync(tenant, site, At(Day, 3), default);
+            Assert.Equal("chatgpt:True:2/0/0/0/2/0 gemini:True:2/0/0/0/2/0", Counts(skipped));
+            Assert.All(skipped.Platforms.SelectMany(item => item.Missing), m => Assert.Equal((CollectionCoverageStatus.NotGenerated, PublicReasonCodes.Credit), (m.Status, m.ReasonCode)));
+            await ExecAsync(cs, "UPDATE schedule_slots SET skip_code='CLORO_KEY_POOL_EXHAUSTED' WHERE id=UUID_TO_BIN(@id);", ("@id", pending.Id.ToString()));
+            Assert.All((await coverage.GetAsync(tenant, site, At(Day, 3), default)).Platforms.SelectMany(item => item.Missing), m => Assert.Equal(PublicReasonCodes.PlatformUnavailable, m.ReasonCode));
 
             // Paused: still computed, reported as paused. Another tenant / an unknown brand: 404.
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE, next_slot_at=NULL WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
-            Assert.Equal(CollectionCoverageApiState.Paused, (await coverage.GetAsync(tenant, site, At(Day, 3), default)).Api!.State);
+            Assert.Equal(CollectionCoverageState.Paused, (await coverage.GetAsync(tenant, site, At(Day, 3), default)).State);
             foreach (var (t, s) in new[] { (Guid.NewGuid(), site), (tenant, Guid.NewGuid()) })
                 Assert.Equal(("RESOURCE_NOT_FOUND", 404), await CodeAsync(() => coverage.GetAsync(t, s, At(Day, 3), default)));
         }
@@ -137,7 +168,9 @@ public sealed class CollectionCoverageSqlTests
         var (tenant, site, prompts) = await SeedAsync(cs, 3);
         var database = new MySqlDatabase(cs);
         var log = new BackfillLog();
-        var service = Service(database, logger: log);
+        var service = Service(database);
+        // The brand's own backfill: this part under the run key of its idempotency key, one log entry per call.
+        var coverage = Coverage(database, service, log);
         var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini);
         try
         {
@@ -147,10 +180,12 @@ public sealed class CollectionCoverageSqlTests
                 ("@tenant", tenant.ToString()));
 
             const string key = "backfill-key-first-0001";
-            var first = (await service.BackfillAsync(tenant, site, Digest(tenant, key)))!;
-            Assert.Equal((CollectionBackfillApiStatus.Started, 2, 20m, (string?)null, false),
-                (first.Status, first.CheckCount, first.EstimatedCredits, first.ReasonCode, first.Replayed));
-            var runId = first.RunId!.Value.ToString();
+            var first = await coverage.BackfillAsync(tenant, site, key);
+            Assert.Equal((CollectionBackfillStatus.Queued, 2, 4, 20m, (string?)null, false),
+                (first.Status, first.QueuedCount, first.LeasedCount, first.EstimatedCredits, first.ReasonCode, first.Replayed));
+            // The failed ChatGPT pair and the Gemini pair without a check, each under its platform; the other four are in progress.
+            Assert.Equal("chatgpt:1:2:0:- gemini:1:2:0:-", Platforms(first));
+            var runId = (await RunOfAsync(cs, tenant, site, key))!;
             Assert.Equal(new string?[] { PromptMonitoringIdentity.InstantRequestedBy(site), CollectionCoverageRules.BackfillRunKey(site, Digest(tenant, key)) },
                 Assert.Single(await RowsAsync(cs, "SELECT requested_by, idempotency_key FROM visibility_runs WHERE id=UUID_TO_BIN(@run);", ("@run", runId))));
             var pairs = (await RowsAsync(cs, """
@@ -163,23 +198,23 @@ public sealed class CollectionCoverageSqlTests
 
             // Same key: the same run, nothing recomputed or created.
             var runs = await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
-            var replay = (await service.BackfillAsync(tenant, site, Digest(tenant, key)))!;
-            Assert.Equal((CollectionBackfillApiStatus.Started, first.RunId, 2, true), (replay.Status, replay.RunId, replay.CheckCount, replay.Replayed));
+            var replay = await coverage.BackfillAsync(tenant, site, key);
+            Assert.Equal((CollectionBackfillStatus.Queued, 2, 20m, true), (replay.Status, replay.QueuedCount, replay.EstimatedCredits, replay.Replayed));
+            Assert.Equal("chatgpt:1:0:0:- gemini:1:0:0:-", Platforms(replay));
             // Another key: the backfill's checks are pending, so nothing is missing any more.
-            var other = (await service.BackfillAsync(tenant, site, Digest(tenant, "backfill-key-second-0002")))!;
-            Assert.Equal((CollectionBackfillApiStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, (Guid?)null),
-                (other.Status, other.ReasonCode, other.RunId));
+            var other = await coverage.BackfillAsync(tenant, site, "backfill-key-second-0002");
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, 6), (other.Status, other.ReasonCode, other.LeasedCount));
             Assert.Equal(runs, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
             // The coverage counts the backfill run (instant initiator): nothing missing, two pairs in progress.
-            var view = (await new CollectionCoverageService(database).GetAsync(tenant, site))!.Api!;
-            Assert.Equal((6, 0, 0), (view.Counts.Expected, view.Counts.Failed + view.Counts.NotGenerated, view.Missing.Count));
+            var view = await Coverage(database).GetAsync(tenant, site);
+            Assert.Equal("chatgpt:True:3/0/3/0/0/0 gemini:True:3/0/3/0/0/0", Counts(view));
 
             // Logs: one entry per call, the key digest prefix only, never the key.
             Assert.Equal(3, log.Events.Count);
             Assert.All(log.Events, e =>
             {
-                Assert.Equal("api", e.Fields["Channel"]);
+                Assert.Equal("foreign", e.Fields["Part"]);
                 Assert.Equal(8, ((string)e.Fields["KeyDigest"]!).Length);
                 Assert.DoesNotContain("backfill-key", string.Join(" ", e.Fields.Values), StringComparison.Ordinal);
             });
@@ -198,64 +233,36 @@ public sealed class CollectionCoverageSqlTests
         try
         {
             // No main plan: reported, and monitoring is not started.
-            var notStarted = (await service.BackfillAsync(tenant, site, Digest(tenant, "not-started-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, CollectionCoverageCodes.MonitoringNotStarted), (notStarted.Status, notStarted.ReasonCode));
+            var notStarted = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "not-started-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, CollectionCoverageCodes.MonitoringNotStarted), (notStarted.Status, notStarted.ReasonCode));
             Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM collection_schedules WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
             var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini);
             // Today's 09:01 slot not generated and no initial run: not due yet, nothing to backfill.
-            var early = (await service.BackfillAsync(tenant, site, Digest(tenant, "too-early-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill), (early.Status, early.ReasonCode));
+            var early = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "too-early-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill), (early.Status, early.ReasonCode));
 
             // Materialized and not processed yet: the scheduled collection is in progress.
             var pending = await InsertSlotAsync(cs, tenant, plan, TodayKey(), new([.. prompts], [ChatGpt, Gemini]));
-            var busy = (await service.BackfillAsync(tenant, site, Digest(tenant, "pending-slot-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, CollectionCoverageCodes.ScheduledSlotPending), (busy.Status, busy.ReasonCode));
+            var busy = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "pending-slot-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, CollectionCoverageCodes.ScheduledSlotPending), (busy.Status, busy.ReasonCode));
             Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
             // The slot runs; every check fails. Paused → MONITORING_PAUSED; too little credit → CREDIT_INSUFFICIENT; no run either way.
             Assert.True(await new CollectionScheduleStore(database).ProcessSlotAsync(pending, new CloroVisibilityStore(database)));
             await ExecAsync(cs, "UPDATE visibility_checks SET status='failed', error_code='CLORO_TASK_FAILED' WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=FALSE WHERE id=UUID_TO_BIN(@plan);", ("@plan", plan.Id.ToString()));
-            var paused = (await service.BackfillAsync(tenant, site, Digest(tenant, "paused-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, "MONITORING_PAUSED"), (paused.Status, paused.ReasonCode));
+            var paused = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "paused-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, "MONITORING_PAUSED"), (paused.Status, paused.ReasonCode));
             await ExecAsync(cs, "UPDATE collection_schedules SET enabled=TRUE WHERE id=UUID_TO_BIN(@plan);", ("@plan", plan.Id.ToString()));
             await ExecAsync(cs, "UPDATE credit_accounts SET available_credits=15 WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
-            var poor = (await service.BackfillAsync(tenant, site, Digest(tenant, "credit-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, "CREDIT_INSUFFICIENT", 4, 40m, (decimal?)25m),
-                (poor.Status, poor.ReasonCode, poor.CheckCount, poor.EstimatedCredits, poor.Shortfall));
+            var poor = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "credit-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, "CREDIT_INSUFFICIENT", 4, 40m, 0),
+                (poor.Status, poor.ReasonCode, poor.SkippedForCredits, poor.EstimatedCredits, poor.QueuedCount));
+            Assert.Equal("chatgpt:0:0:2:CREDIT_INSUFFICIENT gemini:0:0:2:CREDIT_INSUFFICIENT", Platforms(poor));
             Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
             // A brand / tenant mismatch is a 404, not a skipped result.
-            Assert.Equal(("RESOURCE_NOT_FOUND", 404), await CodeAsync(() => service.BackfillAsync(Guid.NewGuid(), site, "0123456789abcdef0123456789abcdef")));
-        }
-        finally { await ParkAsync(cs, site); }
-    }
-
-    [AnswerModeMySqlFact]
-    public async Task BackfillOfOnlyAnUnconfiguredProviderReservesNothing()
-    {
-        var cs = ConnectionString();
-        var (tenant, site, prompts) = await SeedAsync(cs, 1);
-        var database = new MySqlDatabase(cs);
-        await ExecAsync(cs, """
-            INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,monitoring_enabled_at,created_at,updated_at)
-            VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,'1980-01-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
-            """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", DoubaoKey));
-        var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini, Doubao);
-        try
-        {
-            // The slot ran on the Cloro targets only; the Doubao pair has no check.
-            await ProcessSlotAsync(cs, database, plan, tenant, TodayKey(), new([.. prompts], [ChatGpt, Gemini]));
-            var balance = await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
-                ("@tenant", tenant.ToString()));
-            var result = (await Service(database, new DeepSeekProviderOrchestrationTests.FakeSettings())
-                .BackfillAsync(tenant, site, Digest(tenant, "unconfigured-provider")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, "TARGET_UNAVAILABLE", (Guid?)null, 1, 10m),
-                (result.Status, result.ReasonCode, result.RunId, result.CheckCount, result.EstimatedCredits));
-            Assert.Contains("本次补采", result.Message, StringComparison.Ordinal);
-            Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
-            Assert.Equal(balance, await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
-                ("@tenant", tenant.ToString())));
+            Assert.Equal(("RESOURCE_NOT_FOUND", 404), await CodeAsync(() => service.BackfillAsync(Guid.NewGuid(), site, null, "0123456789abcdef0123456789abcdef")));
         }
         finally { await ParkAsync(cs, site); }
     }
@@ -289,50 +296,40 @@ public sealed class CollectionCoverageSqlTests
                 """, ("@id", nightSlot.ToString()), ("@plan", night.ToString()), ("@key", TodayKey()[..9] + "0005"),
                 ("@selection", JsonSerializer.Serialize(new CollectionScheduleSelection([.. prompts], [ChatGpt]), Web)));
 
-            var busy = (await service.BackfillAsync(tenant, site, Digest(tenant, "night-pending-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, CollectionCoverageCodes.ScheduledSlotPending, (Guid?)null),
-                (busy.Status, busy.ReasonCode, busy.RunId));
+            var busy = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "night-pending-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, CollectionCoverageCodes.ScheduledSlotPending, 0),
+                (busy.Status, busy.ReasonCode, busy.QueuedCount));
             Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
             // Once the night slot is done, the same backfill goes through for the failed pair.
             await ExecAsync(cs, "UPDATE schedule_slots SET status='skipped', skip_code='TEST_PARKED' WHERE id=UUID_TO_BIN(@id);", ("@id", nightSlot.ToString()));
-            var started = (await service.BackfillAsync(tenant, site, Digest(tenant, "night-pending-key")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Started, 1, false), (started.Status, started.CheckCount, started.Replayed));
+            var started = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "night-pending-key"))))!;
+            Assert.Equal((CollectionBackfillStatus.Queued, 1, false), (started.Status, started.QueuedCount, started.Replayed));
         }
         finally { await ParkAsync(cs, site); }
     }
 
-    // An exhausted Cloro key pool drops only the Cloro pairs of the backfill; with nothing else left it is CLORO_KEY_POOL_EXHAUSTED.
+    // An exhausted Cloro key pool: every missing foreign pair is PLATFORM_UNAVAILABLE, no run, no reservation. (The main plan has no other provider
+    // any more: 12-23-domestic-channel-unify design §7.)
     [AnswerModeMySqlFact]
-    public async Task AnExhaustedCloroPoolDropsOnlyTheCloroPairsOfTheBackfill()
+    public async Task AnExhaustedCloroPoolRefusesTheBackfill()
     {
         var cs = ConnectionString();
         var (tenant, site, prompts) = await SeedAsync(cs, 1);
         var database = new MySqlDatabase(cs);
-        await ExecAsync(cs, """
-            INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,monitoring_enabled_at,created_at,updated_at)
-            VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,'1980-01-01',UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
-            """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", DoubaoKey));
-        var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini, Doubao);
+        var plan = await CreatePlanAsync(database, tenant, site, prompts, ChatGpt, Gemini);
         var exhausted = new InMemoryCloroKeyPool();
         exhausted.Add("fixture", "fixture", status: "exhausted");
         var service = new PromptMonitoringService(database, new ManagementStore(database), new CollectionScheduleStore(database),
-            new CloroVisibilityStore(database), new DeepSeekProviderOrchestrationTests.FakeSettings("doubao_api"), exhausted);
+            new CloroVisibilityStore(database), new DeepSeekProviderOrchestrationTests.FakeSettings(), exhausted);
         try
         {
-            // The slot collected ChatGPT only: Gemini and Doubao are missing.
+            // The slot collected ChatGPT only: Gemini is missing.
             await ProcessSlotAsync(cs, database, plan, tenant, TodayKey(), new([.. prompts], [ChatGpt]));
-            var partial = (await service.BackfillAsync(tenant, site, Digest(tenant, "pool-exhausted-01")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Started, 1, 10m), (partial.Status, partial.CheckCount, partial.EstimatedCredits));
-            Assert.Contains("Cloro", partial.Message, StringComparison.Ordinal);
-            Assert.Equal(new string?[] { "doubao_api" }, (await RowsAsync(cs, "SELECT provider FROM visibility_checks WHERE run_id=UUID_TO_BIN(@run);",
-                ("@run", partial.RunId!.Value.ToString()))).Select(row => row[0]));
-
-            // Only the Gemini pair is left missing: nothing but Cloro, refused for the pool, no run.
             var runs = await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString()));
-            var cloroOnly = (await service.BackfillAsync(tenant, site, Digest(tenant, "pool-exhausted-02")))!;
-            Assert.Equal((CollectionBackfillApiStatus.Skipped, "CLORO_KEY_POOL_EXHAUSTED", (Guid?)null),
-                (cloroOnly.Status, cloroOnly.ReasonCode, cloroOnly.RunId));
+            var refused = (await service.BackfillAsync(tenant, site, null, RunKey(site, Digest(tenant, "pool-exhausted-01"))))!;
+            Assert.Equal((CollectionBackfillStatus.Skipped, "PLATFORM_UNAVAILABLE", 0, 0m), (refused.Status, refused.ReasonCode, refused.QueuedCount, refused.EstimatedCredits));
+            Assert.Equal("chatgpt:0:1:0:- gemini:0:0:0:PLATFORM_UNAVAILABLE", Platforms(refused));
             Assert.Equal(runs, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
         }
         finally { await ParkAsync(cs, site); }
@@ -454,7 +451,7 @@ public sealed class CollectionCoverageSqlTests
         return (tenant, site, prompts);
     }
 
-    private sealed class BackfillLog : ILogger<PromptMonitoringService>
+    private sealed class BackfillLog : ILogger<CollectionCoverageService>
     {
         public List<(LogLevel Level, Dictionary<string, object?> Fields)> Events { get; } = [];
         public bool IsEnabled(LogLevel level) => true;
@@ -462,7 +459,7 @@ public sealed class CollectionCoverageSqlTests
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception? exception, Func<TState, Exception?, string> formatter)
         {
             var fields = ((IEnumerable<KeyValuePair<string, object?>>)(object)state!).ToDictionary();
-            if (fields.ContainsKey("Channel")) Events.Add((level, fields));
+            if (fields.ContainsKey("Part")) Events.Add((level, fields));
         }
     }
 

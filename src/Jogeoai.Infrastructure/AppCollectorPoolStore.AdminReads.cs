@@ -168,9 +168,11 @@ public sealed partial class AppCollectorPoolStore
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<AppPlatformStateView>> ListPlatformsAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<AppPlatformStateView>> ListPlatformsAsync(CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App)
     {
         await using var connection = await OpenMigratedAsync(cancellationToken);
+        if (channel == CycleChannel.Web) return await ListWebPlatformsAsync(connection, cancellationToken);
         var states = (await QueryRowsAsync(connection, null, $"""
                 SELECT platform_code, 0, NULL, {Iso("last_dispatched_at")}, paused_at IS NOT NULL, {Iso("paused_at")}, pause_reason
                 FROM collector_app_platform_states;
@@ -210,6 +212,31 @@ public sealed partial class AppCollectorPoolStore
         return result;
     }
 
+    // The web channel has a pause and an entry, nothing else the App gate has. Before 093 its platforms cannot be paused.
+    private static async Task<IReadOnlyList<AppPlatformStateView>> ListWebPlatformsAsync(MySqlConnection connection, CancellationToken ct)
+    {
+        var paused = !await PlatformRouteSchema.IsMigratedAsync(connection, null, ct) ? []
+            : (await QueryRowsAsync(connection, null, $"""
+                SELECT platform_code, {Iso("paused_at")}, pause_reason FROM collector_web_platform_states WHERE paused_at IS NOT NULL;
+                """, ct)).ToDictionary(row => row[0], StringComparer.Ordinal);
+        var dispatched = (await QueryRowsAsync(connection, null, $"""
+            SELECT platform_code, {Iso("MAX(last_leased_at)")} FROM collector_app_bindings
+            WHERE TRUE{await AppBindingChannelSql.WebOnlyAsync(connection, null, "", ct)} GROUP BY platform_code;
+            """, ct)).ToDictionary(row => row[0], row => ParseIsoOrNull(row[1]), StringComparer.Ordinal);
+        var entries = (await QueryRowsAsync(connection, null, $"""
+            SELECT platform_code, enabled, COALESCE(unavailable_reason, '') FROM collector_platform_entries
+            WHERE channel = '{WebNodeTaskChannel}' AND region = 'cn' ORDER BY platform_code, version DESC;
+            """, ct)).ToLookup(row => row[0], StringComparer.Ordinal);
+        return AppChannelDefinition.Platforms.Select(platform =>
+        {
+            var (available, reason) = EntryState([.. entries[platform.Code]]);
+            var state = paused.GetValueOrDefault(platform.Code);
+            return new AppPlatformStateView(platform.Code, platform.DisplayName, 0, null, dispatched.GetValueOrDefault(platform.Code), state is not null,
+                state is null ? null : ParseIsoOrNull(state[1]), state is null ? null : AppAdminSql.Text(state[2]), available, reason, false)
+            { Channel = PlatformRouteChannel.Web };
+        }).ToArray();
+    }
+
     /// <summary>
     /// 入口是否可用（任一 consumer_app 入口启用，与领取路径的判断相同）；不可用时的原因取版本最高的那条停用入口的原因。
     /// 行按版本倒序：platform_code | enabled | unavailable_reason。
@@ -221,16 +248,22 @@ public sealed partial class AppCollectorPoolStore
     }
 
     /// <inheritdoc />
-    public async Task<IReadOnlyList<AppPlatformQueueView>> GetQueueAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<AppPlatformQueueView>> GetQueueAsync(CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App)
     {
+        // Web: what the web lease could return (an expired web lease is never handed out again).
+        var (tasks, waiting) = channel == CycleChannel.Web
+            ? ($"channel = '{WebNodeTaskChannel}' AND required_web_executor = '{WebNodeExecutor}'",
+                "(deadline_at IS NULL OR deadline_at > UTC_TIMESTAMP(6)) AND status IN ('pending', 'retryable_failed')")
+            : ($"channel = '{AppChannel}'", $"deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus}");
         await using var connection = await OpenMigratedAsync(cancellationToken);
         // Waiting: what a lease could still return (backoff included, any tenant). In progress: an unexpired lease, whatever the deadline.
         var rows = (await QueryRowsAsync(connection, null, $"""
                 SELECT platform_code,
-                       COALESCE(SUM(deadline_at > UTC_TIMESTAMP(6) AND {LeasableStatus}), 0),
+                       COALESCE(SUM({waiting}), 0),
                        COALESCE(SUM(status IN ('leased', 'collecting') AND lease_until > UTC_TIMESTAMP(6)), 0)
                 FROM collector_tasks
-                WHERE channel = '{AppChannel}' AND status IN ('pending', 'retryable_failed', 'leased', 'collecting')
+                WHERE {tasks} AND status IN ('pending', 'retryable_failed', 'leased', 'collecting')
                 GROUP BY platform_code;
                 """, cancellationToken))
             .ToDictionary(row => row[0], StringComparer.Ordinal);
@@ -251,20 +284,22 @@ public sealed partial class AppCollectorPoolStore
                    {Iso("task.completed_at")}, chk.status, chk.error_code
             FROM collector_tasks task
             LEFT JOIN visibility_checks chk ON chk.id = task.check_id
-            WHERE task.id = UUID_TO_BIN(@id) AND task.channel = '{AppChannel}';
+            WHERE task.id = UUID_TO_BIN(@id) AND {NodeTaskSql("task")};
             """, cancellationToken, id);
-        // A web task is not an App task: this route does not say whether it exists.
+        // Every task of the node protocol, whichever channel it is on now: a transfer moves a task from one to the other and its attempts on
+        // both are here. A task of the old desktop web is not one of them: this route does not say whether it exists.
         if (task is null) throw new CollectorStoreException("APP_TASK_NOT_FOUND", "App 采集任务不存在。", 404);
         // One row per lease. The accepted result is found through its submission, which carries the lease version it was
         // submitted under; a late or repeated submission of another lease is stored as stale or duplicate, never accepted.
         // 079: the optional failure detail; NULL before it.
         var detail = await AppChannelSchema.HasCollectorWaitAsync(connection, null, cancellationToken) ? "a.failure_detail" : "NULL";
+        var channel = await AppBindingChannelSql.ChannelColumnAsync(connection, null, "b", cancellationToken);
         var attempts = (await QueryRowsAsync(connection, null, $"""
                 SELECT a.lease_version, a.node_id, a.device_id, BIN_TO_UUID(a.binding_id), COALESCE(b.platform_code, @platform), b.account_label,
                        {Iso("a.leased_at")}, {Iso("a.lease_until")}, a.send_state, {Iso("a.sent_at")}, a.failure_code, {Iso("a.failed_at")},
                        EXISTS (SELECT 1 FROM collector_result_submissions s
                                WHERE s.collector_task_id = a.task_id AND s.lease_version = a.lease_version AND s.disposition = 'accepted'),
-                       {detail}
+                       {detail}, COALESCE({channel}, 'app')
                 FROM collector_app_device_attempts a
                 LEFT JOIN collector_app_bindings b ON b.id = a.binding_id
                 WHERE a.task_id = UUID_TO_BIN(@id)
@@ -272,7 +307,7 @@ public sealed partial class AppCollectorPoolStore
                 """, cancellationToken, id, ("@platform", task[0])))
             .Select(row => new AppTaskAttemptView(Int(row[0]), row[1], row[2], Guid.Parse(row[3]), row[4], AppAdminSql.Text(row[5]),
                 ParseIso(row[6]), ParseIso(row[7]), AppAdminSql.Text(row[8]), ParseIsoOrNull(row[9]), AppAdminSql.Text(row[10]),
-                ParseIsoOrNull(row[11]), Flag(row[12]), AppAdminSql.Text(row[13]))).ToArray();
+                ParseIsoOrNull(row[11]), Flag(row[12]), AppAdminSql.Text(row[13])) { Channel = row[14] }).ToArray();
         var outcome = task[1] switch
         {
             "succeeded" => AppTaskAttemptsView.OutcomeCollected,

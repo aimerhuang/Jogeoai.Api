@@ -69,6 +69,18 @@ public sealed class PlanModelRulesTests
         Assert.Contains("Gemini", refused.Message);
         Assert.Contains("不在当前套餐内", refused.Message);
 
+        // The platform-level saves say the same (README「体验版只能采集国内大模型」): a platform outside the plan is not "temporarily unavailable".
+        foreach (var outside in new[]
+                 {
+                     Assert.Throws<CollectorStoreException>(() => ManagementStore.EnsureAvailable([new("gemini"), new("doubao")], [], [], free)),
+                     Assert.Throws<CollectorStoreException>(() => PromptMonitoringScale.PlatformScope(["gemini"], new(new Dictionary<string, string[]>(), new Dictionary<string, string>()), exclusion: free)),
+                 })
+        {
+            Assert.Equal((400, PlanModelRules.NotIncludedCode), (outside.StatusCode, outside.Code));
+            Assert.Contains("（Gemini）不在当前套餐内", outside.Message);
+        }
+        Assert.Equal(PlatformConfigRules.UnavailableCode, Assert.Throws<CollectorStoreException>(() => ManagementStore.EnsureAvailable([new("chatgpt")], [], [], free)).Code);
+
         var store = ManagementStore.ModelDisabled(["gemini"], free);
         Assert.Equal(PlanModelRules.NotIncludedCode, store.Code);
         Assert.Equal(ModelVisibilityRules.DisabledCode, ManagementStore.ModelDisabled(["gemini"]).Code);

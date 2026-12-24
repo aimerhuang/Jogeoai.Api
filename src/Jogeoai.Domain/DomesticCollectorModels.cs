@@ -87,7 +87,7 @@ public sealed record CreateVisibilityRunCommand(
 /// <param name="CreatedAt">创建时间。</param>
 /// <param name="SucceededChecks">已成功的回答数。</param>
 /// <param name="FailedChecks">已失败的回答数。</param>
-/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式，只在服务端使用。</param>
 public sealed record VisibilityRunCreated(
     Guid RunId,
     string Status,
@@ -95,7 +95,7 @@ public sealed record VisibilityRunCreated(
     DateTimeOffset CreatedAt,
     int SucceededChecks = 0,
     int FailedChecks = 0,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null);
+    [property: JsonIgnore] string? RequiredWebExecutor = null);
 
 /// <summary>Collector 领取任务的请求。</summary>
 /// <param name="TenantId">Collector 允许访问的租户。</param>
@@ -200,6 +200,14 @@ public sealed record CollectorResultResponse(
     CollectorResultDisposition Disposition,
     Guid? CheckId)
 {
+    /// <summary>App 与网页节点的结果没有入库的原因（<see cref="CitationQualityRules.UnqualifiedReason"/>）；只由节点接口返回。</summary>
+    [JsonIgnore]
+    public string? Reason { get; init; }
+
+    /// <summary>引用不合格时的来源计数；只由节点接口返回。</summary>
+    [JsonIgnore]
+    public AppCitationCounts? Citations { get; init; }
+
     /// <summary>重复提交时原提交的处置。</summary>
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public CollectorResultDisposition? OriginalDisposition { get; init; }
@@ -226,11 +234,11 @@ public sealed record CollectorResultResponse(
 /// <param name="CreatedAt">创建 UTC 时间。</param>
 /// <param name="StartedAt">开始 UTC 时间。</param>
 /// <param name="CompletedAt">结束 UTC 时间。</param>
-/// <param name="ErrorCode">错误代码。</param>
-/// <param name="ErrorMessage">错误说明。</param>
-/// <param name="Provider">运行使用的 Provider。</param>
-/// <param name="CancelledChecks">未采集的检查数（状态为 cancelled）。只有 App 与网页端（web_collector）周期运行会有未采集的检查，其他运行恒为零。</param>
-/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
+/// <param name="ErrorCode">对外原因码（NOT_COLLECTED_* 或 PLATFORM_UNAVAILABLE）；没有错误时为空。</param>
+/// <param name="ErrorMessage">原因说明；没有错误时为空。</param>
+/// <param name="Provider">运行首个目标的 Provider，只在服务端使用。</param>
+/// <param name="CancelledChecks">未采集的检查数（状态为 cancelled）；未采集不计为失败，也不扣积分。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式，只在服务端使用。</param>
 public sealed record VisibilityRunSummary(
     Guid RunId,
     Guid SiteId,
@@ -243,17 +251,20 @@ public sealed record VisibilityRunSummary(
     DateTimeOffset? CompletedAt,
     string? ErrorCode,
     string? ErrorMessage,
-    string? Provider = null,
+    [property: JsonIgnore] string? Provider = null,
     int CancelledChecks = 0,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null)
+    [property: JsonIgnore] string? RequiredWebExecutor = null)
 {
+    /// <summary>运行包含的平台标识，按目录顺序，不重复。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public IReadOnlyList<string> PlatformKeys { get; init; } = [];
     /// <summary>预期回答样本数。</summary>
     public int ExpectedChecks => TotalChecks;
     /// <summary>采集已结束的样本数：成功、失败与未采集（cancelled）之和；未采集不计为失败，但采集已经结束。</summary>
     public int CollectionCompletedChecks => SucceededChecks + FailedChecks + CancelledChecks;
-    /// <summary>安卓网页按当前发布版本汇总已接收回答的分析进度。</summary>
+    /// <summary>已接收回答的分析进度：not_started、in_progress、completed 或 failed；只有部分历史运行会统计。</summary>
     public string AnalysisStatus { get; init; } = "not_started";
-    /// <summary>当前发布版本中已完成分析的安卓网页回答数。</summary>
+    /// <summary>已完成分析的回答数；只有部分历史运行会统计。</summary>
     public int AnalyzedChecks { get; init; }
 }
 
@@ -269,24 +280,24 @@ public sealed record VisibilityCitation(
 /// <param name="CheckId">检查标识。</param>
 /// <param name="PromptId">Prompt 标识。</param>
 /// <param name="PromptSnapshot">采集时的问题正文。</param>
-/// <param name="Engine">采集引擎。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
 /// <param name="Status">检查状态。</param>
 /// <param name="Answer">回答正文。</param>
-/// <param name="CollectorNodeId">Collector 节点标识。</param>
-/// <param name="CollectorRegion">Collector 区域。</param>
-/// <param name="EgressCountry">出口国家。</param>
-/// <param name="CollectorBuildRevision">Collector 构建版本。</param>
+/// <param name="CollectorNodeId">采集节点标识，只在服务端使用。</param>
+/// <param name="CollectorRegion">采集节点区域，只在服务端使用。</param>
+/// <param name="EgressCountry">出口国家，只在服务端使用。</param>
+/// <param name="CollectorBuildRevision">采集程序构建版本，只在服务端使用。</param>
 /// <param name="CapturedAt">采集 UTC 时间。</param>
 /// <param name="Citations">引用列表。</param>
-/// <param name="ErrorCode">错误代码。</param>
-/// <param name="ErrorMessage">错误说明。</param>
+/// <param name="ErrorCode">对外原因码（NOT_COLLECTED_* 或 PLATFORM_UNAVAILABLE）；没有错误时为空。</param>
+/// <param name="ErrorMessage">原因说明；没有错误时为空。</param>
 /// <param name="PromptVersionId">冻结的 Prompt 版本标识。</param>
 /// <param name="PromptTagsSnapshot">冻结的标签名称。</param>
 /// <param name="BrandedStatusSnapshot">冻结的品牌词分类。</param>
 /// <param name="BrandedSourceSnapshot">冻结的分类来源。</param>
 /// <param name="SubjectConfigVersion">冻结的主体配置版本。</param>
 /// <param name="SnapshotMissing">旧数据中是否缺少完整快照。</param>
-/// <param name="RequiredWebExecutor">建单时指定的网页执行方式；历史或其他方式为空。</param>
+/// <param name="RequiredWebExecutor">建单时指定的网页执行方式，只在服务端使用。</param>
 public sealed record VisibilityCheckView(
     Guid CheckId,
     Guid PromptId,
@@ -294,10 +305,10 @@ public sealed record VisibilityCheckView(
     string Engine,
     string Status,
     string? Answer,
-    string? CollectorNodeId,
-    string? CollectorRegion,
-    string? EgressCountry,
-    string? CollectorBuildRevision,
+    [property: JsonIgnore] string? CollectorNodeId,
+    [property: JsonIgnore] string? CollectorRegion,
+    [property: JsonIgnore] string? EgressCountry,
+    [property: JsonIgnore] string? CollectorBuildRevision,
     DateTimeOffset? CapturedAt,
     IReadOnlyList<VisibilityCitation> Citations,
     string? ErrorCode,
@@ -308,10 +319,17 @@ public sealed record VisibilityCheckView(
     string? BrandedSourceSnapshot = null,
     uint? SubjectConfigVersion = null,
     bool SnapshotMissing = true,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? RequiredWebExecutor = null)
+    [property: JsonIgnore] string? RequiredWebExecutor = null)
 {
-    /// <summary>安卓网页执行进度，仅返回业务进度和证据，不包含执行设备或账号标识。</summary>
-    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
+
+    /// <summary>引用来源概况。</summary>
+    public CitationSummaryView? CitationSummary { get; init; }
+
+    /// <summary>历史安卓网页的执行进度，只在服务端使用。</summary>
+    [JsonIgnore]
     public WebCheckProgress? WebProgress { get; init; }
 }
 

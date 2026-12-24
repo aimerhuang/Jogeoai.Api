@@ -24,15 +24,15 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     public const string DevBridgeRequestedBy = "dev-bridge";
 
     /// <summary>
-    /// 由有写权限的成员创建一次可见性运行。<c>previewId</c> / <c>targetIds</c> / <c>tagIds</c> 与 <c>targets</c> 两种形态走 API 回答 Provider，
+    /// 由有写权限的成员创建一次可见性运行。<c>previewId</c> / <c>targetIds</c> / <c>tagIds</c> 与 <c>targets</c> 两种形态采集国外平台，
     /// 按每日监控同价预占积分（检测数 × 10），余额不足返回 402 <c>CREDIT_INSUFFICIENT</c> 且不创建运行；同一 Idempotency-Key 重放不重复预占。
-    /// <c>platforms</c> 形态走国内网页采集通道，不计费：非 Development 环境只允许系统管理员发起（否则 403 <c>ADMIN_REQUIRED</c>），
+    /// 国内平台只按每日监控自动采集，选择它们返回 400 <c>PLATFORM_MANUAL_RUN_UNSUPPORTED</c>。
+    /// <c>platforms</c> 形态只供系统管理员测试，不计费：非 Development 环境由其他人发起返回 403 <c>ADMIN_REQUIRED</c>，
     /// 最多 200 个 Prompt、20 个平台入口（超出返回 400 <c>INVALID_RUN</c>）。运行的发起人标识由服务端写入，请求中的 requestedBy 不被存储。
-    /// 已在全系统停用的模型（后台模型可见性开关）不会被采集：所选目标或平台中的这些模型被剔除、只采集其余模型并按其余模型预占积分；
-    /// 所选全部为已停用模型时返回 400 <c>MODEL_DISABLED</c>，不创建运行。使用 <c>previewId</c> 时预览按整体冻结、不能只运行其中一部分：
-    /// 预览中任一模型已停用即返回 400 <c>MODEL_DISABLED</c>（请在该模型重新启用后或取消选择后重新预览），不创建运行。
-    /// 已关闭的采集渠道（后台采集渠道开关；「国内 API 提问」不含经 Cloro 接入的国际模型）同样被剔除：所选全部属于已关闭渠道时返回 400
-    /// <c>CHANNEL_DISABLED</c>；预览中任一目标属于已关闭渠道时返回 400 <c>CHANNEL_DISABLED</c>。模型停用与渠道关闭同时命中时报 <c>MODEL_DISABLED</c>。
+    /// 已在全系统停用的模型不会被采集：所选目标中的这些模型被剔除、只采集其余模型并按其余模型预占积分；
+    /// 所选全部为已停用模型时返回 400 <c>MODEL_DISABLED</c>，不创建运行。暂不可用的平台同样被剔除，所选全部暂不可用时返回 400 <c>PLATFORM_UNAVAILABLE</c>。
+    /// 使用 <c>previewId</c> 时预览按整体冻结、不能只运行其中一部分：预览中任一模型已停用返回 400 <c>MODEL_DISABLED</c>，
+    /// 任一平台暂不可用返回 400 <c>PLATFORM_UNAVAILABLE</c>，不创建运行；请取消选择后重新预览。
     /// </summary>
     /// <param name="request">站点、Prompt 和平台入口。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -103,8 +103,9 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
                 if (request.Platforms is { Count: > 0 })
                     return Invalid("TARGETS_PLATFORMS_MUTUALLY_EXCLUSIVE", "targets and platforms cannot be used together.");
                 var requestedTargets = request.Targets.Select(ToTarget).ToArray();
-                // App targets are only expanded by the App plans; naming one in a manual run is refused, not ignored.
-                if (requestedTargets.Any(target => MonitoringProviders.IsApp(target.Provider))) return AppTargetNotAllowed();
+                // Domestic platforms are only collected by their plan; naming one in a manual run is refused, not ignored.
+                if (requestedTargets.Any(target => MonitoringProviders.IsDomesticPlatform(target.Provider) || MonitoringProviders.IsLegacyDomestic(target.Provider)))
+                    return DomesticNotAllowed();
                 var exclusion = await ExclusionAsync(tenantId, cancellationToken);
                 var targets = VisibleTargets(requestedTargets, exclusion);
                 if (targets.Count == 0) return Excluded(requestedTargets, exclusion);
@@ -115,7 +116,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             }
             if ((request.Platforms ?? []).Any(platform => string.Equals(platform?.Channel?.Trim(), AppChannelDefinition.CollectorChannel,
                     StringComparison.OrdinalIgnoreCase)))
-                return AppTargetNotAllowed();
+                return DomesticNotAllowed();
             if ((request.SampleCount ?? 1) != 1)
                 return Invalid("SAMPLE_COUNT_UNSUPPORTED", "国内 Collector 兼容请求仅支持单样本。");
             return AcceptedRun(await store.CreateRunAsync(new CreateVisibilityRunCommand(tenantId, request.SiteId, request.PromptIds ?? [],
@@ -202,7 +203,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         => CollectionChannelRules.Visible(targets, t => t.Engine, t => t.Provider, exclusion, t => t.Device);
 
     // Every selected target is excluded (preview: the dropped targets of a frozen preview): MODEL_DISABLED when one of them
-    // belongs to a disabled model, otherwise CHANNEL_DISABLED.
+    // belongs to a disabled model, otherwise PLATFORM_UNAVAILABLE.
     private BadRequestObjectResult Excluded(IReadOnlyList<CloroVisibilityTarget> targets, CollectionExclusion exclusion, bool preview = false)
     {
         var models = targets.Where(t => exclusion.IsModelDisabled(t.Engine)).Select(t => (string?)t.Engine).ToArray();
@@ -217,14 +218,14 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
                 ? $"预览中的模型（{names}）已在全系统停用，未创建运行。请在该模型重新启用后重新预览，或取消选择这些目标后重新预览。"
                 : $"所选模型（{names}）已在全系统停用，未创建运行。");
         }
-        var channels = CollectionChannelRules.DisplayNames(targets.Select(t => ((string?)t.Provider, t.Device)));
-        return Invalid(CollectionChannelRules.DisabledCode, preview
-            ? $"预览中的采集渠道（{channels}）已在全系统关闭，未创建运行。请在该渠道重新开启后重新预览，或取消选择这些目标后重新预览。"
-            : $"所选目标的采集渠道（{channels}）已在全系统关闭，未创建运行。");
+        // Told to customers: the platform is not available, not which channel of it is closed (design §9.4).
+        var platforms = ModelVisibilityRules.DisplayNames(targets.Select(t => (string?)t.Engine));
+        return Invalid(PlatformConfigRules.UnavailableCode, preview
+            ? $"预览中的平台（{platforms}）暂不可用，未创建运行。请取消选择后重新预览。"
+            : $"所选平台（{platforms}）暂不可用，未创建运行。");
     }
 
-    private BadRequestObjectResult AppTargetNotAllowed()
-        => Invalid(AppChannelDefinition.TargetNotAllowedCode, AppChannelDefinition.TargetNotAllowedMessage);
+    private ObjectResult DomesticNotAllowed() => Error(PlatformConfigRules.ManualRunUnsupported());
 
     private static CloroVisibilityTarget ToTarget(CloroTargetRequest? target) => new(target?.Provider ?? string.Empty,
         target?.Engine ?? string.Empty, target?.Locale, target?.Country, target?.Options?.GetRawText(),
@@ -270,7 +271,7 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
     private static string NormalizeOptions(JsonElement? options)
         => options is not { } value || value.ValueKind == JsonValueKind.Object && !value.EnumerateObject().Any() ? "{}" : value.GetRawText();
 
-    /// <summary>查询运行概要。</summary>
+    /// <summary>查询运行概要；platformKeys 为运行包含的平台。系统管理员的测试运行对其他人返回 404。</summary>
     /// <param name="runId">运行标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}"), ProducesResponseType<VisibilityRunSummary>(200), ProducesResponseType(404)]
@@ -281,54 +282,45 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         try { tenantId = Tenant(); }
         catch (CollectorStoreException exception) { return Error(exception); }
         var provider = await cloroStore.GetRunProviderAsync(tenantId, runId, cancellationToken);
-        // Runs of any registered API answer provider (cloro, doubao_api, deepseek_api) live in the shared CloroVisibilityStore.
-        // An App cycle run (app_collector) is read by the second branch: that summary reads visibility_runs by tenant and id
-        // only, whichever store created the run.
+        // Runs of any registered API answer provider live in the shared CloroVisibilityStore. A cycle run of the domestic platforms (the
+        // platform plan's, and the former App and web plans') is read by the second branch: that summary reads visibility_runs by
+        // tenant and id only, whichever store created the run.
         var result = AnswerProviderDefinition.IsRegistered(provider)
             ? await cloroStore.GetRunAsync(tenantId, runId, cancellationToken)
             : await store.GetRunAsync(tenantId, runId, cancellationToken);
-        if (result is null) return NotFound();
-        // Only an App or web-channel cycle run can have checks that were not collected (cancelled); they count as finished
-        // collection. A web-channel cycle run (web_collector) is read like a web node run by the second branch above.
-        var cancelled = MonitoringProviders.IsApp(provider)
-            ? (await appStore.CountNotCollectedAsync(tenantId, [runId], cancellationToken)).GetValueOrDefault(runId)
-            : MonitoringProviders.IsWeb(provider)
-                ? (await runQueryStore.CountWebNotCollectedAsync(tenantId, [runId], cancellationToken)).GetValueOrDefault(runId)
-                : 0;
+        if (result is null || await IsHiddenTestRunAsync(result, cancellationToken)) return NotFound();
+        // Only a cycle run of the domestic platforms can have checks that were not collected (cancelled); they count as finished collection.
+        var cancelled = MonitoringProviders.IsPlatformChannel(provider)
+            ? (await appStore.CountNotCollectedAsync(tenantId, [runId], cancellationToken)).GetValueOrDefault(runId) : 0;
         return Ok(result with { Provider = provider, CancelledChecks = cancelled });
     }
 
-    /// <summary>按站点、状态、Provider 和创建时间稳定分页查询运行历史。</summary>
+    /// <summary>按站点、状态和创建时间稳定分页查询运行历史；不含系统管理员的测试运行。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="status">可选运行状态。</param>
-    /// <param name="provider">可选 Provider。</param>
     /// <param name="from">可选创建时间下界，含端点。</param>
     /// <param name="to">可选创建时间上界，含端点。</param>
     /// <param name="cursor">上页返回的筛选绑定游标。</param>
     /// <param name="limit">每页数量，范围 1 到 100。</param>
-    /// <param name="requiredWebExecutor">可选，只接受 android_browser，仅返回历史上显式要求安卓浏览器执行的国内网页运行（安卓网页采集已于 2026-12-11 下线，只读）。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("/api/v1/sites/{siteId:guid}/visibility-runs"), ProducesResponseType<CursorPage<VisibilityRunSummary>>(200)]
     [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult<CursorPage<VisibilityRunSummary>>> ListSiteRuns(Guid siteId, [FromQuery] string? status,
-        [FromQuery] string? provider, [FromQuery(Name = "from")] DateTimeOffset? from,
-        [FromQuery(Name = "to")] DateTimeOffset? to, [FromQuery] string? cursor, [FromQuery] int limit = 50,
-        [FromQuery] string? requiredWebExecutor = null, CancellationToken cancellationToken = default)
-        => await Query(() => runQueryStore.ListSiteRunsAsync(Tenant(), siteId, status, provider, from, to, cursor, limit,
-            requiredWebExecutor, cancellationToken));
+        [FromQuery(Name = "from")] DateTimeOffset? from, [FromQuery(Name = "to")] DateTimeOffset? to,
+        [FromQuery] string? cursor, [FromQuery] int limit = 50, CancellationToken cancellationToken = default)
+        => await Query(() => runQueryStore.ListSiteRunsAsync(Tenant(), siteId, status, from, to, cursor, limit, cancellationToken));
 
     /// <summary>分页查询运行中的回答和引用。</summary>
     /// <param name="runId">运行标识。</param>
     /// <param name="cursor">上页返回的不透明游标。</param>
     /// <param name="limit">每页数量，范围 1 到 100。</param>
-    /// <param name="provider">可选的 Provider 过滤；API 回答 Provider 运行只接受其自身 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi 或 packy_yuanbao），App 周期运行只接受 app_collector，网页端周期运行只接受 web_collector，网页节点测试运行只接受 domestic_collector。</param>
-    /// <param name="status">可选的检查状态；App 与网页端周期运行中未采集的检查为 cancelled，错误码是未采集原因码。</param>
-    /// <param name="engine">可选的引擎（Cloro 引擎、doubao、deepseek、qwen、zhipu_qingyan、kimi、tencent_yuanbao 或 ernie）；App 与网页端周期运行按平台代码筛选（ernie 只有网页端），网页节点测试运行不支持。</param>
+    /// <param name="status">可选的检查状态；本周期没有采集到的国内检测为 cancelled，errorCode 是未采集原因码。</param>
+    /// <param name="engine">可选的平台标识，例如 doubao、chatgpt。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpGet("{runId:guid}/checks"), ProducesResponseType<CursorPage<VisibilityCheckView>>(200)]
     [AdminViewReadable(AdminViewArea.Monitoring)]
     public async Task<ActionResult> Checks(Guid runId, [FromQuery] string? cursor, [FromQuery] int limit = 50,
-        [FromQuery] string? provider = null, [FromQuery] string? status = null, [FromQuery] string? engine = null,
+        [FromQuery] string? status = null, [FromQuery] string? engine = null,
         CancellationToken cancellationToken = default)
     {
         try
@@ -336,30 +328,22 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
             var tenantId = Tenant();
             var runProvider = await cloroStore.GetRunProviderAsync(tenantId, runId, cancellationToken);
             if (AnswerProviderDefinition.IsRegistered(runProvider))
-                return !string.IsNullOrWhiteSpace(provider) && !string.Equals(provider.Trim(), runProvider, StringComparison.OrdinalIgnoreCase)
-                    ? Ok(new CursorPage<CloroVisibilityCheckView>([], null))
-                    : Ok(await cloroStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
-            // An App cycle run or a web-channel cycle run (web_collector, 12-21-web-channel-monitoring) is neither an API run nor a
-            // web node test run: same check view as an API run, read by the App store (no collector node, binding or account details).
-            // Its own provider is the only filter it accepts.
-            if (MonitoringProviders.IsApp(runProvider) || MonitoringProviders.IsWeb(runProvider))
-                return !string.IsNullOrWhiteSpace(provider) && !string.Equals(provider.Trim(), runProvider, StringComparison.OrdinalIgnoreCase)
-                    ? Ok(new CursorPage<CloroVisibilityCheckView>([], null))
-                    : Ok(await appStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
-            // Resolve existence before applying a provider filter. Otherwise a
-            // missing run queried with provider=domestic_collector would look
-            // like an empty, successful page instead of a tenant-scoped 404.
-            if (await store.GetRunAsync(tenantId, runId, cancellationToken) is null)
+                return Ok(await cloroStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
+            // A cycle run of the domestic platforms: same check view, read by the App store whichever channel collected each check.
+            if (MonitoringProviders.IsPlatformChannel(runProvider))
+                return Ok(await appStore.GetChecksAsync(tenantId, runId, cursor, limit, engine, status, cancellationToken));
+            // What is left is a former desktop web run, or an administrator's web node test run.
+            if (await store.GetRunAsync(tenantId, runId, cancellationToken) is not { } run || await IsHiddenTestRunAsync(run, cancellationToken))
                 return NotFound();
-            // A web node test run (domestic_collector) keeps the domestic web check view.
-            if (provider is not null && !string.Equals(provider.Trim(), MonitoringProviders.DomesticWebProvider, StringComparison.OrdinalIgnoreCase))
-                return Ok(new CursorPage<VisibilityCheckView>([], null));
-            if (engine is not null)
-                return Invalid("ENGINE_FILTER_NOT_SUPPORTED", "engine filter is only available for Cloro runs.");
-            return Ok(await store.GetChecksAsync(tenantId, runId, cursor, limit, status, cancellationToken));
+            return Ok(await store.GetChecksAsync(tenantId, runId, cursor, limit, status, engine, cancellationToken));
         }
         catch (CollectorStoreException exception) { return Error(exception); }
     }
+
+    // A web node test run belongs to the system administrator who started it: for everyone else it does not exist (design 9.3).
+    private async Task<bool> IsHiddenTestRunAsync(VisibilityRunSummary run, CancellationToken cancellationToken)
+        => run.RequiredWebExecutor == WebNodeExecutor
+            && await SystemAdministratorAccess.RequireAsync(this, adminStore, cancellationToken) is not null;
 
     // Availability is checked per provider present in the target set: Cloro keeps its settings + key pool rule,
     // every settings-backed provider (NotConfiguredCode set: doubao_api, deepseek_api) requires an enabled
@@ -392,14 +376,14 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
         var settings = await cloroSettingsStore.GetAsync(cancellationToken);
         var availability = IsCloroEndpointConfigured(settings) ? await cloroKeyPool.GetAvailabilityAsync(cancellationToken) : null;
         if (availability is not { EnabledKeys: > 0 })
-            return Error(503, "CLORO_NOT_CONFIGURED", "Cloro 未配置、未启用或配置无效。");
+            return Error(503, "CLORO_NOT_CONFIGURED", "国外平台的采集服务尚未配置或未启用。");
         if (!availability.CreditsExhausted) return null;
         return StatusCode(503, new
         {
             error = new
             {
                 code = "CLORO_KEY_POOL_EXHAUSTED",
-                message = "Cloro 积分池已耗尽，请等待账号恢复或联系管理员补充账号。",
+                message = "国外平台的采集服务额度已用完，请稍后再试或联系管理员。",
                 nextAvailableAt = availability.NextAvailableAt,
             },
         });
@@ -423,38 +407,37 @@ public sealed class VisibilityRunsController(IVisibilityCollectorStore store, IC
 /// <summary>创建运行请求。</summary>
 /// <param name="SiteId">目标站点标识。</param>
 /// <param name="PromptIds">需要采集的 Prompt 标识。</param>
-/// <param name="Platforms">兼容的国内 Collector 平台入口，最多 20 个；非 Development 环境只允许系统管理员使用，不计费。</param>
+/// <param name="Platforms">系统管理员测试用的平台入口，最多 20 个，不计费；其他人使用返回 403 ADMIN_REQUIRED。</param>
 /// <param name="RequestedBy">已忽略，由服务端写入：运行的发起人标识按会话用户生成，本字段仅为兼容旧客户端保留，不被存储，也不参与任何计费判断。</param>
-/// <param name="Targets">API 回答 Provider（cloro、doubao_api、deepseek_api）采集目标。</param>
+/// <param name="Targets">国外平台的采集目标；国内平台返回 400 PLATFORM_MANUAL_RUN_UNSUPPORTED。</param>
 /// <param name="TagIds">按标签解析的 Prompt 集合。</param>
 /// <param name="TargetIds">站点已启用 Target 标识。</param>
 /// <param name="SampleCount">每个 Prompt 和 Target 的回答样本数，范围 1–10。</param>
 /// <param name="PreviewId">可选的固定采集预览标识。</param>
 /// <param name="RequiredWebExecutor">
-/// 网页执行器：省略时是旧桌面网页任务；web_node 时创建网页节点测试运行（迁移 090）：只能与 platforms 一起使用，任何环境都只限系统管理员，
-/// 不计费，任务由网页节点（collector:web:serve）领取，截止时间为创建后 24 小时；未执行 090 时返回 503 WEB_NODE_SCHEMA_NOT_MIGRATED。
-/// 其他值（包括已下线的 android_browser）返回 400 INVALID_WEB_EXECUTOR。
+/// 系统管理员测试用的执行方式：省略，或为 web_node（只能与 platforms 一起使用，不计费，截止时间为创建后 24 小时；
+/// 未执行迁移 090 时返回 503 WEB_NODE_SCHEMA_NOT_MIGRATED）。其他值返回 400 INVALID_WEB_EXECUTOR。
 /// </param>
 public sealed record CreateVisibilityRunRequest(Guid SiteId, IReadOnlyList<Guid>? PromptIds,
     IReadOnlyList<PlatformSelectionRequest>? Platforms, string? RequestedBy = null, IReadOnlyList<CloroTargetRequest>? Targets = null,
     IReadOnlyList<Guid>? TagIds = null, IReadOnlyList<Guid>? TargetIds = null, int? SampleCount = null, Guid? PreviewId = null,
     string? RequiredWebExecutor = null);
 
-/// <summary>平台入口请求。</summary>
+/// <summary>平台入口请求，只供系统管理员测试。</summary>
 /// <param name="PlatformCode">国内平台代码。</param>
 /// <param name="EntryCode">平台入口代码。</param>
 /// <param name="Language">回答语言。</param>
-/// <param name="Channel">采集渠道。</param>
+/// <param name="Channel">入口类型。</param>
 public sealed record PlatformSelectionRequest(string PlatformCode, string EntryCode, string Language = "zh-CN",
     string Channel = "consumer_web");
 
-/// <summary>API 回答 Provider 目标请求。</summary>
-/// <param name="Provider">Provider：cloro、doubao_api 或 deepseek_api。</param>
-/// <param name="Engine">引擎代码：Cloro 引擎、doubao 或 deepseek。</param>
+/// <summary>国外平台的采集目标请求。</summary>
+/// <param name="Provider">服务标识；国外平台为 cloro。</param>
+/// <param name="Engine">平台标识，例如 chatgpt。</param>
 /// <param name="Locale">可选的 BCP-47 区域语言。</param>
 /// <param name="Country">可选的 ISO 国家代码。</param>
-/// <param name="Options">可选的脱敏 Provider 选项。</param>
-/// <param name="AnswerMode">可选的回答模式（快速回答 / 深度思考）；省略为 Provider 默认模式。必须是采集目标目录中该 Provider 支持的模式，否则返回 400 ANSWER_MODE_UNSUPPORTED。</param>
-/// <param name="Device">Cloro 设备 desktop 或 android；省略时使用桌面。</param>
+/// <param name="Options">可选的服务选项。</param>
+/// <param name="AnswerMode">可选的回答模式（快速回答 / 深度思考）；省略为平台默认模式。平台不支持所选模式时返回 400 ANSWER_MODE_UNSUPPORTED。</param>
+/// <param name="Device">浏览设备 desktop 或 android，只有部分国外平台支持；省略时使用桌面。</param>
 public sealed record CloroTargetRequest(string Provider, string Engine, string? Locale = null, string? Country = null,
     JsonElement? Options = null, AnswerMode? AnswerMode = null, CollectionDevice? Device = null);

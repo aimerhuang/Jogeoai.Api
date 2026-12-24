@@ -49,7 +49,10 @@ public static class WebChannelDefinition
         => engine is not null && Engines.Contains(engine.Trim(), StringComparer.OrdinalIgnoreCase);
 }
 
-/// <summary>按平台启用的采集渠道（App 与网页端）。周期计划、任务、覆盖、截止与补采按它区分，两个渠道互不影响。</summary>
+/// <summary>
+/// 周期计划、覆盖、截止与补采按它区分的采集范围。<see cref="App"/> 与 <see cref="Web"/> 是任务实际使用的渠道；
+/// <see cref="Platform"/> 是国内平台计划（12-23-domestic-channel-unify），不是渠道：它的每条任务按主备设置使用 App 或网页端。
+/// </summary>
 public enum CycleChannel
 {
     /// <summary>手机 App（app_collector，consumer_app）。</summary>
@@ -57,4 +60,7 @@ public enum CycleChannel
 
     /// <summary>网页端（web_collector，consumer_web + web_node）。</summary>
     Web,
+
+    /// <summary>国内平台（domestic_platform）：一个计划，两个渠道的任务互相覆盖。</summary>
+    Platform,
 }

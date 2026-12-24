@@ -88,55 +88,6 @@ public sealed class AnswerModeSqlTests
         Assert.False((await TargetRowsAsync(cs, site))[DomesticKey].Enabled);
     }
 
-    [AnswerModeMySqlFact]
-    public async Task NextSlotIncludesNewPlatformForFullBatchScopeAndNewModeForCustomScope()
-    {
-        var cs = ConnectionString();
-        var (tenant, site, seedPrompt) = await SeedAsync(cs);
-        var database = new MySqlDatabase(cs);
-        var store = new ManagementStore(database);
-        var targets = await store.GetSiteTargetsAsync(tenant, site);
-        async Task SetTargets(params SiteTargetWrite[] cells)
-            => targets = await store.PutSiteTargetsAsync(tenant, site, new(targets.ConfigVersion, cells, SiteTargetsScope.Monitoring));
-
-        // This prompt already includes the destination key from an earlier configuration.
-        await SetTargets(ChatGpt, DeepSeekFast, DeepSeekDeep);
-        var historical = await store.CreatePromptAsync(tenant, site, new("已有两种回答模式", TargetKeys: [DeepSeekLegacyKey, DeepSeekDeepKey]));
-        await SetTargets(ChatGpt, DeepSeekFast);
-        var chatGptKey = CollectionIdentity.TargetKey(ChatGptTarget);
-        var full = Assert.Single((await store.ImportAsync(tenant, site, [new("全选并跟随后续平台")], "full-scope",
-            targetKeys: [chatGptKey, DeepSeekLegacyKey])).PromptIds);
-        var custom = Assert.Single((await store.ImportAsync(tenant, site, [new("只选 DeepSeek")], "custom-scope",
-            targetKeys: [DeepSeekLegacyKey])).PromptIds);
-        var schedules = new CollectionScheduleStore(database);
-        var main = await schedules.CreateAutomaticPlanAsync(new(tenant, site, PromptMonitoringIdentity.ScheduleName, "daily", null,
-            "12:01", Zone, new([seedPrompt], [ChatGptTarget]), Enabled: true));
-        try
-        {
-            await SetTargets(ChatGpt, DeepSeekDeep, Doubao);
-            Assert.Equal("all", (await store.GetPromptAsync(tenant, site, full))!.TargetScope);
-            foreach (var promptId in new[] { custom, historical.PromptId })
-            {
-                var prompt = (await store.GetPromptAsync(tenant, site, promptId))!;
-                Assert.Equal("custom", prompt.TargetScope);
-                Assert.Equal([DeepSeekDeepKey], prompt.TargetKeys);
-            }
-            await BackdateAsync(cs, site);
-            await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2000-01-04 04:01:00' WHERE id=UUID_TO_BIN(@id);",
-                ("@id", main.Id.ToString()));
-            Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 4, 4, 2, 0, TimeSpan.Zero), 1));
-            var slot = await SlotAsync(cs, main.Id, "20000104T1201");
-            Assert.Equal("pending", slot.Status);
-            var frozen = slot.Selection;
-            var pairs = MonitoringMatrix.Expand(frozen.PromptIds, frozen.Targets, frozen.PromptTargets);
-            var doubaoKey = CollectionIdentity.TargetKey("doubao_api", "doubao", "api", "CN", "zh-CN");
-            Assert.Equal(new[] { chatGptKey, DeepSeekDeepKey, doubaoKey }.Order(), pairs.Where(p => p.PromptId == full).Select(p => p.TargetKey).Order());
-            Assert.Equal(DeepSeekDeepKey, Assert.Single(pairs, p => p.PromptId == custom).TargetKey);
-            Assert.Equal(DeepSeekDeepKey, Assert.Single(pairs, p => p.PromptId == historical.PromptId).TargetKey);
-        }
-        finally { await ParkAsync(cs, site); }
-    }
-
     // 055: every_three_days is stored on site targets and team default cells and moves the anchor like every_other_day / weekly.
     // Needs 055 on the isolated database.
     [AnswerModeMySqlFact]
@@ -247,16 +198,16 @@ public sealed class AnswerModeSqlTests
             .LeaseTasksAsync("answer-mode-sql", 10, 60, "doubao_api"));
         Assert.Equal("deep", doubaoLease.AnswerMode);
 
-        // Site target ids resolve with their mode (manual runs by targetIds, previews).
-        var resolved = await management.ResolveRunAsync(tenant, site,
-            new CollectionSelection([prompt], null, targets.Items.Where(i => i.Provider == "deepseek_api").Select(i => i.TargetId!.Value).ToArray()), null);
-        Assert.Equal(new string?[] { null, "deep" }, resolved.Targets.Select(t => t.AnswerMode));
-
-        // A manual schedule may hold both modes of one engine; the snapshot keeps the deep target.
-        var schedule = await new CollectionScheduleStore(database).CreateAsync(new CreateCollectionScheduleCommand(tenant, site,
-            "answer-mode-sql", "daily", null, "10:00", Zone,
-            new CollectionScheduleSelection([prompt], [DeepSeekTarget with { AnswerMode = "deep" }, DeepSeekTarget with { AnswerMode = "fast" }])));
-        Assert.Equal(new string?[] { null, "deep" }, schedule.Selection.Targets.Select(t => t.AnswerMode));
+        // Domestic platforms are only collected by their plan: neither target ids, a preview nor a custom plan may name them (design §9.3).
+        var ids = targets.Items.Where(i => i.Provider == "deepseek_api").Select(i => i.TargetId!.Value).ToArray();
+        foreach (var refused in new[]
+        {
+            await Assert.ThrowsAsync<CollectorStoreException>(() => management.ResolveRunAsync(tenant, site, new CollectionSelection([prompt], null, ids), null)),
+            await Assert.ThrowsAsync<CollectorStoreException>(() => management.CreatePreviewAsync(tenant, site, new CollectionSelection([prompt], null, ids))),
+            await Assert.ThrowsAsync<CollectorStoreException>(() => new CollectionScheduleStore(database).CreateAsync(new CreateCollectionScheduleCommand(tenant,
+                site, "answer-mode-sql", "daily", null, "10:00", Zone, new CollectionScheduleSelection([prompt], [DeepSeekTarget])))),
+        })
+            Assert.Equal(("PLATFORM_MANUAL_RUN_UNSUPPORTED", 400), (refused.Code, refused.StatusCode));
 
         // Once deep is disabled, runs requiring enabled targets reject it by its mode-aware key.
         await management.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(targets.ConfigVersion, [DeepSeekFast, Doubao], SiteTargetsScope.Monitoring));
@@ -380,9 +331,10 @@ public sealed class AnswerModeSqlTests
         var store = new ManagementStore(database);
         var schedules = new CollectionScheduleStore(database);
         var runs = new CloroVisibilityStore(database);
-        var weeklyFast = DeepSeekFast with { Frequency = MonitoringFrequency.Weekly };
+        // A second foreign platform: domestic API targets are no longer part of the main plan (12-23-domestic-channel-unify design §7).
+        var weekly = ChatGpt with { Engine = "gemini", Frequency = MonitoringFrequency.Weekly };
         var view = await store.GetSiteTargetsAsync(tenant, site);
-        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [ChatGpt, weeklyFast], SiteTargetsScope.Monitoring));
+        view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [ChatGpt, weekly], SiteTargetsScope.Monitoring));
         var main = await schedules.CreateAutomaticPlanAsync(new CreateCollectionScheduleCommand(tenant, site, PromptMonitoringIdentity.ScheduleName,
             "daily", null, "12:01", Zone, new CollectionScheduleSelection([prompt], [ChatGptTarget]), Enabled: true));
         try
@@ -402,7 +354,7 @@ public sealed class AnswerModeSqlTests
                 ("@id", main.Id.ToString()));
 
             // Only the weekly cell left: Wednesday has nothing due → skipped as MONITORING_NOT_DUE, no run and no reservation.
-            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [weeklyFast], SiteTargetsScope.Monitoring));
+            view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [weekly], SiteTargetsScope.Monitoring));
             Assert.Equal(1, await schedules.MaterializeDueSlotsAsync(new DateTimeOffset(2000, 1, 5, 4, 2, 0, TimeSpan.Zero), 1));
             var wednesday = await SlotAsync(cs, main.Id, "20000105T1201");
             Assert.Equal(("skipped", AutomaticMonitoringSelection.NotDueCode, (string?)null), (wednesday.Status, wednesday.SkipCode, wednesday.RunId));
@@ -414,7 +366,7 @@ public sealed class AnswerModeSqlTests
             // A night slot materialized by the old Worker before the night plan was retired, processed while the plan row is still
             // enabled (no reconcile yet), ends on its old path: an automatic monitoring run of its own plan.
             view = await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion,
-                [ChatGpt, weeklyFast, DeepSeekDeep], SiteTargetsScope.Monitoring));
+                [ChatGpt, weekly, DeepSeekDeep], SiteTargetsScope.Monitoring));
             await BackdateAsync(cs, site);
             await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at='2099-01-01' WHERE id=UUID_TO_BIN(@id);", ("@id", main.Id.ToString()));
             var nightSelection = new CollectionScheduleSelection([prompt], [DeepSeekTarget with { AnswerMode = "deep" }], 1,

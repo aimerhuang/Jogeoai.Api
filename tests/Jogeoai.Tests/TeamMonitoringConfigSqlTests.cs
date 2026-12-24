@@ -317,7 +317,10 @@ public sealed class TeamMonitoringConfigSqlTests
         var cs = ConnectionString();
         var database = new MySqlDatabase(cs);
         var store = new ManagementStore(database);
-        var service = new PromptMonitoringService(database, store, new CollectionScheduleStore(database), new CloroVisibilityStore(database));
+        // The isolated database has no Cloro key: the proxy only marks the foreign platforms available.
+        var management = DispatchProxy.Create<IManagementStore, AvailableCatalogProxy>();
+        ((AvailableCatalogProxy)(object)management).Inner = store;
+        var service = new PromptMonitoringService(database, management, new CollectionScheduleStore(database), new CloroVisibilityStore(database));
         var tenant = await SeedTenantAsync(cs, credits: 25m);
         var first = await SeedBrandAsync(cs, tenant, "甲", follows: true, locale: "zh-CN", created: "2026-04-01");
         await SeedPromptAsync(cs, first);
@@ -327,13 +330,13 @@ public sealed class TeamMonitoringConfigSqlTests
         var individual = await SeedBrandAsync(cs, tenant, "丙", follows: false, locale: "zh-CN", created: "2026-04-03");
         await SeedPromptAsync(cs, individual);
 
-        TeamMonitoringCellWrite[] draft = [new("cloro", "chatgpt"), new("deepseek_api", "deepseek", AnswerMode.Deep, MonitoringFrequency.Weekly)];
+        // Foreign platforms only: this database is not converted, so domestic ones count for nothing (12-23-domestic-channel-unify design §11.1).
+        SitePlatformWrite[] draft = [new("chatgpt"), new("gemini", true, MonitoringFrequency.Weekly)];
         var estimate = await service.EstimateTeamMonitoringAsync(tenant, new TeamMonitoringEstimateRequest(draft));
         Assert.Equal([first, second], estimate.Brands.Select(b => b.SiteId));
         foreach (var brand in estimate.Brands)
         {
-            var materialized = (await store.MaterializeTeamCellsForFollowersAsync(tenant, draft)).Single(b => b.SiteId == brand.SiteId);
-            var single = await service.EstimateTargetsAsync(tenant, brand.SiteId, new MonitoringTargetsEstimateRequest(materialized.Targets));
+            var single = await service.EstimateTargetsAsync(tenant, brand.SiteId, new PlatformsEstimateRequest(draft));
             Assert.Equal((single.PromptCount, single.WeeklyChecks, single.WeeklyCredits, single.NextSlotChecks, single.NextSlotCredits),
                 (brand.PromptCount, brand.WeeklyChecks, brand.WeeklyCredits, brand.NextSlotChecks, brand.NextSlotCredits));
             Assert.Equal(single.Blockers, brand.Blockers);
@@ -352,8 +355,8 @@ public sealed class TeamMonitoringConfigSqlTests
         Assert.Equal(0u, (await store.GetTeamMonitoringConfigAsync(tenant)).ConfigVersion);
         Assert.Empty(await TargetRowsAsync(cs, first));
         var invalid = await Assert.ThrowsAsync<CollectorStoreException>(() => service.EstimateTeamMonitoringAsync(tenant,
-            new TeamMonitoringEstimateRequest([new("cloro", "chatgpt", AnswerMode.Deep)])));
-        Assert.Equal(("ANSWER_MODE_UNSUPPORTED", 400), (invalid.Code, invalid.StatusCode));
+            new TeamMonitoringEstimateRequest([new("chatgpt"), new("chatgpt")])));
+        Assert.Equal(("DUPLICATE_TARGET", 400), (invalid.Code, invalid.StatusCode));
     }
 
     private static string Cell(TeamMonitoringCellView cell)
@@ -371,6 +374,7 @@ public sealed class TeamMonitoringConfigSqlTests
             if (targetMethod!.Name == nameof(IManagementStore.GetTargetCatalogAsync))
                 return AvailableCatalogAsync(args is { Length: > 0 } && args[0] is CancellationToken ct ? ct : default,
                     args is { Length: > 1 } ? args[1] as Guid? : null);
+            if (targetMethod.Name == nameof(IManagementStore.GetPlatformCatalogAsync)) return PlatformsAsync(Inner, (Guid)args![0]!);
             try { return targetMethod.Invoke(Inner, args); }
             catch (TargetInvocationException exception) when (exception.InnerException is not null)
             {
@@ -380,7 +384,13 @@ public sealed class TeamMonitoringConfigSqlTests
         }
 
         private async Task<IReadOnlyList<CollectionTargetView>> AvailableCatalogAsync(CancellationToken ct, Guid? tenantId)
-            => (await Inner.GetTargetCatalogAsync(ct, tenantId)).Select(t => t with { Availability = "available" }).ToArray();
+            => (await Inner.GetTargetCatalogAsync(ct, tenantId))
+                .Select(t => MonitoringProviders.IsDomesticPlatform(t.Provider) ? t : t with { Availability = "available" }).ToArray();
+
+        // Foreign platforms only: whether a domestic one is available is what its routes and accounts say.
+        internal static async Task<CollectionPlatformCatalogView> PlatformsAsync(IManagementStore inner, Guid tenantId)
+            => new((await inner.GetPlatformCatalogAsync(tenantId)).Platforms.Select(platform => platform.Group == PlatformGroup.Global
+                ? platform with { Available = true, UnavailableMessage = null } : platform).ToArray());
     }
 
     internal static async Task<Guid> SeedTenantAsync(string cs, decimal credits = 1000m)

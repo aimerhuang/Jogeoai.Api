@@ -53,7 +53,7 @@ public sealed partial class AdminMonitoringStore
 
         // 1. 排队中 / 执行中：从未结束的轮次出发（ix_visibility_runs_status_created_at），再到未结束的检测（ix_visibility_checks_run_status）
         //    与各自的采集任务（uq_collector_tasks_check）。SQL 只分组计数，归类在 C# 里调用与任务透视相同的函数。
-        var groups = new Dictionary<(string Provider, string Engine), LiveAccumulator>();
+        var groups = new Dictionary<(string PlatformKey, string Channel), LiveAccumulator>();
         var parameters = new List<(string Name, object? Value)>();
         var tenantScope = TenantScopeSql(scope, "r.site_id", parameters);
         await using (var command = Command(connection, transaction, $"""
@@ -71,7 +71,7 @@ public sealed partial class AdminMonitoringStore
             {
                 var phase = CollectionTaskStatusRules.Classify(reader.GetString(2), NullString(reader, 3), NullString(reader, 4));
                 if (phase == CollectionTaskPhase.None) continue;
-                var key = (AdminMonitoringRules.GroupProvider(NullString(reader, 0)), reader.GetString(1));
+                var key = GroupKey(NullString(reader, 0), reader.GetString(1));
                 if (!groups.TryGetValue(key, out var group)) groups[key] = group = new LiveAccumulator();
                 var count = reader.GetInt64(5);
                 if (phase == CollectionTaskPhase.Queued)
@@ -108,15 +108,17 @@ public sealed partial class AdminMonitoringStore
             : 0;
         await transaction.CommitAsync(cancellationToken);
 
-        var ordered = AdminMonitoringRules.OrderGroups(
-            groups.Where(pair => pair.Value.Queued > 0 || pair.Value.Running > 0)
-                .Select(pair => new AdminMonitoringLiveGroup(pair.Key.Provider, pair.Key.Engine, AdminMonitoringRules.EngineName(pair.Key.Engine),
-                    AdminMonitoringRules.Channel(pair.Key.Provider), pair.Value.Queued, pair.Value.Running, pair.Value.OldestQueuedAt)),
-            group => group.Provider, group => group.Engine);
-        var oldestQueued = ordered.Where(group => group.OldestQueuedAt is not null).Select(group => group.OldestQueuedAt).Min();
-        return new AdminMonitoringLive(asOf, ordered.Sum(group => group.Queued), ordered.Sum(group => group.Running), mentions, reputation,
-            activeRuns, activeTenants, oldestQueued, ordered);
+        return new AdminMonitoringLive(asOf, groups.Values.Sum(group => group.Queued), groups.Values.Sum(group => group.Running), mentions, reputation,
+            activeRuns, activeTenants, groups.Values.Select(group => group.OldestQueuedAt).Min(),
+            AdminMonitoringRules.GroupByPlatform(
+                groups.Where(pair => pair.Value.Queued > 0 || pair.Value.Running > 0).Select(pair => (pair.Key.PlatformKey, pair.Key.Channel,
+                    new AdminMonitoringLiveChannel(AdminMonitoringChannels.Of(pair.Key.Channel), pair.Value.Queued, pair.Value.Running, pair.Value.OldestQueuedAt))),
+                (platform, channels) => new AdminMonitoringLivePlatform(platform, channels)));
     }
+
+    // One row per platform and channel: the providers of a channel (web: the web node and the old desktop collector) count together.
+    private static (string PlatformKey, string Channel) GroupKey(string? provider, string engine)
+        => (ModelCatalog.Normalize(engine), AdminMonitoringRules.Channel(AdminMonitoringRules.GroupProvider(provider)));
 
     private static async Task<long> CountAnalyzingAsync(MySqlConnection connection, MySqlTransaction transaction,
         AdminMonitoringReadScope scope, string table, string statuses, CancellationToken cancellationToken)
@@ -149,13 +151,16 @@ public sealed partial class AdminMonitoringStore
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
+        // 备用补采数取自任务上的角色（迁移 093）；未执行时没有备用补采。与检测同一条语句（uq_collector_tasks_check 逐条等值），所以与三个计数是同一批检测。
+        var (backup, backupJoin) = await PlatformRouteSchema.IsMigratedAsync(connection, null, cancellationToken)
+            ? ("COALESCE(SUM(bt.route_role = 'backup'), 0)", "LEFT JOIN collector_tasks bt ON bt.check_id = c.id") : ("0", "");
         await using var transaction = await connection.BeginTransactionAsync(IsolationLevel.RepeatableRead, isReadOnly: true,
             cancellationToken);
         var asOf = Now();
-        var groups = new Dictionary<(string Provider, string Engine), WindowAccumulator>();
+        var groups = new Dictionary<(string PlatformKey, string Channel), WindowAccumulator>();
         WindowAccumulator Group(string? provider, string engine)
         {
-            var key = (AdminMonitoringRules.GroupProvider(provider), engine);
+            var key = GroupKey(provider, engine);
             if (!groups.TryGetValue(key, out var group)) groups[key] = group = new WindowAccumulator();
             return group;
         }
@@ -164,31 +169,37 @@ public sealed partial class AdminMonitoringStore
         var parameters = WindowParameters(range);
         var tenantScope = TenantScopeSql(scope, "s.id", parameters);
         await using (var command = Command(connection, transaction, $"""
-            SELECT c.provider, c.engine, COUNT(*)
+            SELECT c.provider, c.engine, COUNT(*), {backup}
             FROM tenants t
             STRAIGHT_JOIN sites s ON s.tenant_id = t.id
             STRAIGHT_JOIN analytics_check_arrivals ar
                  ON ar.site_id = s.id AND ar.captured_at >= @from AND ar.captured_at < @to
             STRAIGHT_JOIN visibility_checks c ON c.id = ar.check_id
+            {backupJoin}
             WHERE {tenantScope} AND c.status = 'succeeded' AND c.captured_at >= @from AND c.captured_at < @to
             GROUP BY c.provider, c.engine;
             """, parameters, WindowCommandTimeoutSeconds))
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
             while (await reader.ReadAsync(cancellationToken))
-                Group(NullString(reader, 0), reader.GetString(1)).Completed += reader.GetInt64(2);
+            {
+                var group = Group(NullString(reader, 0), reader.GetString(1));
+                group.Completed += reader.GetInt64(2);
+                group.BackupTasks += Int64(reader, 3);
+            }
 
         // 2. 失败与未采集，同一条语句给出分组计数和原因分布。
         var reasons = new List<AdminMonitoringFailureRow>();
         parameters = WindowParameters(range);
         tenantScope = TenantScopeSql(scope, "s.id", parameters);
         await using (var command = Command(connection, transaction, $"""
-            SELECT c.status, c.provider, c.engine, c.error_code, COUNT(*)
+            SELECT c.status, c.provider, c.engine, c.error_code, COUNT(*), {backup}
             FROM tenants t
             STRAIGHT_JOIN sites s ON s.tenant_id = t.id
             STRAIGHT_JOIN visibility_runs r FORCE INDEX (ix_visibility_runs_site_created_at)
                  ON r.site_id = s.id AND r.created_at >= @run_from AND r.created_at < @run_to
             STRAIGHT_JOIN visibility_checks c FORCE INDEX (ix_visibility_checks_run_status)
                  ON c.run_id = r.id AND c.status IN ('failed', 'cancelled')
+            {backupJoin}
             WHERE {tenantScope}
               AND COALESCE(c.captured_at, c.created_at) >= @from AND COALESCE(c.captured_at, c.created_at) < @to
             GROUP BY c.status, c.provider, c.engine, c.error_code;
@@ -201,6 +212,7 @@ public sealed partial class AdminMonitoringStore
                 var provider = AdminMonitoringRules.GroupProvider(NullString(reader, 1));
                 var group = Group(provider, reader.GetString(2));
                 var count = reader.GetInt64(4);
+                group.BackupTasks += Int64(reader, 5);
                 if (category == AdminMonitoringFailureCategories.Failed) group.Failed += count;
                 else group.NotCollected += count;
                 reasons.Add(new AdminMonitoringFailureRow(NullString(reader, 3), category, provider, count));
@@ -230,24 +242,22 @@ public sealed partial class AdminMonitoringStore
                 Group(MonitoringProviders.DomesticWebProvider, reader.GetString(0)).CollectorFailedTasks += reader.GetInt64(1);
         await transaction.CommitAsync(cancellationToken);
 
-        var ordered = AdminMonitoringRules.OrderGroups(
+        var completed = groups.Values.Sum(group => group.Completed);
+        var failed = groups.Values.Sum(group => group.Failed);
+        var notCollected = groups.Values.Sum(group => group.NotCollected);
+        var platforms = AdminMonitoringRules.GroupByPlatform(
             groups.Where(pair => pair.Value.Completed + pair.Value.Failed + pair.Value.NotCollected + pair.Value.CollectorFailedTasks > 0)
                 .Select(pair =>
                 {
-                    var (key, value) = (pair.Key, pair.Value);
-                    var channel = AdminMonitoringRules.Channel(key.Provider);
-                    return new AdminMonitoringWindowGroup(key.Provider, key.Engine, AdminMonitoringRules.EngineName(key.Engine), channel,
-                        value.Completed, value.Failed, value.NotCollected,
+                    var (channel, value) = (pair.Key.Channel, pair.Value);
+                    return (pair.Key.PlatformKey, channel, new AdminMonitoringWindowChannel(AdminMonitoringChannels.Of(channel), value.Completed, value.Failed, value.NotCollected,
                         AdminMonitoringRules.SuccessRate(value.Completed, value.Failed, value.NotCollected),
-                        channel == AdminMonitoringChannels.Web ? value.CollectorFailedTasks : null);
+                        channel == AdminMonitoringChannels.Web ? value.CollectorFailedTasks : null, value.BackupTasks));
                 }),
-            group => group.Provider, group => group.Engine);
-        var completed = ordered.Sum(group => group.Completed);
-        var failed = ordered.Sum(group => group.Failed);
-        var notCollected = ordered.Sum(group => group.NotCollected);
+            (platform, channels) => new AdminMonitoringWindowPlatform(platform, channels));
         return new AdminMonitoringWindowSummary(range.Window, range.From, range.To, asOf, completed, failed, notCollected,
-            AdminMonitoringRules.SuccessRate(completed, failed, notCollected), ordered.Sum(group => group.CollectorFailedTasks ?? 0),
-            ordered, AdminMonitoringRules.TopFailureReasons(reasons));
+            AdminMonitoringRules.SuccessRate(completed, failed, notCollected), groups.Values.Sum(group => group.CollectorFailedTasks),
+            platforms, AdminMonitoringRules.TopFailureReasons(reasons));
     }
 
     private static List<(string Name, object? Value)> WindowParameters(AdminMonitoringWindowRange range)
@@ -270,5 +280,6 @@ public sealed partial class AdminMonitoringStore
         public long Failed;
         public long NotCollected;
         public long CollectorFailedTasks;
+        public long BackupTasks;
     }
 }

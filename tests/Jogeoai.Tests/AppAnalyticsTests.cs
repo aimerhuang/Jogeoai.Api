@@ -20,26 +20,56 @@ namespace Jogeoai.Tests;
 public sealed class AppAnalyticsTests
 {
     [Fact]
-    public void AndroidWebAnswerHistoryUsesStoredExecutorAndSourceOnlyAfterArrival()
+    public void DesktopWebAnswerHistorySummarisesItsReportedSourcesOnlyAfterArrival()
     {
         const string evidence = """{"webEvidence":{"requiredWebExecutor":"android_browser","sourceStatus":"partial","reportedCitationCount":3}}""";
         var row = Stored("domestic_collector", "scraped", evidence);
         var filter = Filter with { CollectionScope = "web" };
         var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(row, [], null, filter, null);
-        Assert.Equal(("android_browser", "partial", (int?)3), (detail.RequiredWebExecutor, detail.WebSourceStatus, detail.WebCitationsTotal));
+        // Three sources were shown and none was stored (design 9.5 citationSummary; the executor and source status fields are gone, 9.3).
+        Assert.Equal(new CitationSummaryView(3, 0, CitationSummaryStatus.Unreadable), detail.CitationSummary);
         Assert.Equal(CollectionChannel.Web, detail.Channel);
         Assert.Null(detail.Device);
         Assert.True(AnalyticsCollectionScope.Matches("all", detail.Provider, detail.CaptureMode));
         Assert.True(AnalyticsCollectionScope.Matches("web", detail.Provider, detail.CaptureMode));
         Assert.False(AnalyticsCollectionScope.Matches("app", detail.Provider, detail.CaptureMode));
         Assert.False(AnalyticsCollectionScope.Matches("api", detail.Provider, detail.CaptureMode));
-        foreach (var other in new[] { row with { ArrivalId = null }, Stored("cloro", "scraped", evidence),
-                     row with { ResultMetadata = """{"webEvidence":{"reportedCitationCount":3}}""" } })
-        {
-            var historical = AnalyticsQueryStore.BuildMonitoringAnswerDetail(other, [], null, filter, null);
-            Assert.Null(historical.RequiredWebExecutor);
-            Assert.Null(historical.WebSourceStatus);
-        }
+        CitationSummaryView? Summary(AnalyticsQueryStore.MonitoringStoredAnswer stored)
+            => AnalyticsQueryStore.BuildMonitoringAnswerDetail(stored, [], null, filter, null).CitationSummary;
+        Assert.Null(Summary(row with { ArrivalId = null }));
+        Assert.Equal(new CitationSummaryView(null, 0, CitationSummaryStatus.Unknown), Summary(Stored("cloro", "scraped", evidence)));
+        Assert.Equal(new CitationSummaryView(0, 0, CitationSummaryStatus.Absent),
+            Summary(row with { ResultMetadata = """{"webEvidence":{"reportedCitationCount":0}}""" }));
+        Assert.Equal(new CitationSummaryView(null, 0, CitationSummaryStatus.Unknown), Summary(row with { ResultMetadata = null }));
+    }
+
+    // Design 9.5: displayed / usable / status per answer; a missing total, a refused or an undeclared list never reads as "no sources".
+    [Theory]
+    [InlineData("""{"app":{"citationsStatus":"read","citationsTotal":8,"citationsWithUrl":8,"citationsDisplayed":10,"citationsUsable":8}}""", 10, 8, CitationSummaryStatus.Read)]
+    [InlineData("""{"app":{"citationsStatus":"read","citationsTotal":5,"citationsWithUrl":2}}""", 5, 2, CitationSummaryStatus.Read)]
+    [InlineData("""{"app":{"citationsStatus":"read","citationsTotal":3,"citationsWithUrl":3,"citationsPartial":true}}""", null, 3, CitationSummaryStatus.Read)]
+    [InlineData("""{"app":{"citationsStatus":"absent","citationsTotal":0,"citationsWithUrl":0}}""", 0, 0, CitationSummaryStatus.Absent)]
+    [InlineData("""{"app":{"citationsStatus":"unreadable","citationsTotal":0,"citationsWithUrl":0}}""", null, 0, CitationSummaryStatus.Unreadable)]
+    [InlineData("""{"app":{"citationsStatus":"not_declared","citationsTotal":0,"citationsWithUrl":0}}""", null, 0, CitationSummaryStatus.Unknown)]
+    [InlineData(null, null, 4, CitationSummaryStatus.Unknown)]
+    public void TheCitationSummaryIsTheSameForAppAndWebAnswers(string? metadata, int? displayed, long usable, CitationSummaryStatus status)
+    {
+        foreach (var provider in new[] { "app_collector", "web_collector" })
+            Assert.Equal(new CitationSummaryView(displayed, usable, status), AppAnswerMetadataCodec.CitationSummary(provider, metadata, 4));
+    }
+
+    // The intake stores the counts it judged by; a partial list without a reported total stores no total.
+    [Fact]
+    public void TheStoredMetadataCarriesTheJudgedCitationCounts()
+    {
+        var command = Command(new AppResultCitation("来源", null, "https://a.test/1", "cited"));
+        string Stored(CitationQuality? quality, bool partial = false) => "{\"app\": " + AppCollectorPoolStore.AppMetadata(
+            command with { CitationsPartial = partial }, "AVD", "label", 3, 16_000, quality).Metadata + "}";
+        Assert.Equal(new CitationSummaryView(10, 9, CitationSummaryStatus.Read), AppAnswerMetadataCodec.CitationSummary("web_collector",
+            Stored(new(10, 9, CitationVerdict.Qualified, CitationBasis.Reported)), 0));
+        Assert.Equal(new CitationSummaryView(null, 1, CitationSummaryStatus.Read), AppAnswerMetadataCodec.CitationSummary("app_collector",
+            Stored(new(1, 1, CitationVerdict.Qualified, CitationBasis.SubmittedPartial), true), 0));
+        Assert.Equal(new CitationSummaryView(1, 1, CitationSummaryStatus.Read), AppAnswerMetadataCodec.CitationSummary("app_collector", Stored(null), 0));
     }
 
     // Same as Program.cs AddJsonOptions: web defaults plus string enums.
@@ -74,7 +104,7 @@ public sealed class AppAnalyticsTests
         }
         // Whatever the providers are, including the full default set.
         Assert.Equal(("INVALID_FILTER", 400), Code(Assert.Throws<CollectorStoreException>(() => Normalize(new AnalyticsFilterRequest(
-            Providers: AnalyticsSourceDefaults.Providers, CaptureModes: [.. AnalyticsSourceDefaults.CaptureModes, "app"])))));
+            Providers: LegacySources.Providers, CaptureModes: [.. LegacySources.CaptureModes, "app"])))));
 
         // Still refused: an unknown capture mode, and the collector-side channel name.
         foreach (var unknown in new[] { "consumer_app", "consumer_web", "web", "apps" })
@@ -100,16 +130,13 @@ public sealed class AppAnalyticsTests
         Assert.Equal(["scraped"], legacy.CaptureModes);
         Assert.Equal(["observed_surface"], legacy.EvidenceClasses);
 
-        // The "all sources" default (monitoring, dashboard, reputation, prompts, MCP).
-        Assert.Equal(DefaultSources, AnalyticsSourceDefaults.Providers);
-        Assert.Equal(["api", "scraped"], AnalyticsSourceDefaults.CaptureModes);
-        Assert.Equal(["api_response", "observed_surface", "unknown"], AnalyticsSourceDefaults.EvidenceClasses);
+        // The "all sources" set of a store request without a scope (customer routes always send scope = all, design 9.1).
         Assert.Equal(DefaultSources, AnalyticsQueryStore.DefaultProviders);
         var all = AnalyticsQueryStore.AllSourcesRequest(Now.AddDays(-7), Now, null);
         Assert.Equal(DefaultSources, all.Providers);
         Assert.Equal(["api", "scraped"], all.CaptureModes);
-        Assert.DoesNotContain(AppChannelDefinition.Provider, AnalyticsSourceDefaults.Providers);
-        Assert.DoesNotContain(AppChannelDefinition.CaptureMode, AnalyticsSourceDefaults.CaptureModes);
+        Assert.DoesNotContain(AppChannelDefinition.Provider, all.Providers!);
+        Assert.DoesNotContain(AppChannelDefinition.CaptureMode, all.CaptureModes!);
     }
 
     private static MonitoringRecordView Record(string provider, string? captureMode, string? errorCode = null, string status = "succeeded")
@@ -125,41 +152,42 @@ public sealed class AppAnalyticsTests
     [InlineData("doubao_api", "api", "api")]
     [InlineData("packy_kimi", "api", "api")]
     [InlineData("unknown", "unknown", "api")]
-    public void EveryViewDerivesTheChannelFromTheProviderWithTheSameRule(string provider, string captureMode, string channel)
+    public void EveryViewKeepsTheChannelOnTheServerAndReturnsThePlatform(string provider, string captureMode, string channel)
     {
         var expected = MonitoringProviders.Channel(provider);
         Assert.Equal(channel, AppContractNames.ToStorage(expected));
 
         var row = Record(provider, captureMode);
         Assert.Equal(expected, row.Channel);
-        var json = JsonSerializer.SerializeToNode(row, Api)!;
-        Assert.Equal((captureMode, channel), (json["captureMode"]!.GetValue<string>(), json["channel"]!.GetValue<string>()));
-        Assert.Null(json["errorCode"]);
+        AssertPlatformOnly(row);
+        Assert.Null(JsonSerializer.SerializeToNode(row, Api)!["errorCode"]);
 
         var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(Stored(provider, captureMode, null), [], null, Filter, null);
         Assert.Equal((expected, captureMode), (detail.Channel, detail.CaptureMode));
-        var detailJson = JsonSerializer.SerializeToNode(detail, Api)!;
-        Assert.Equal((captureMode, channel), (detailJson["captureMode"]!.GetValue<string>(), detailJson["channel"]!.GetValue<string>()));
+        AssertPlatformOnly(detail);
 
-        var evidence = new ArticleMonitoringEvidenceView(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "提问", provider, "doubao",
-            "zh-CN", "CN", Now, "https://a.test/x", 1, null, null, "/api/v1/visibility-checks/x", captureMode);
-        Assert.Equal(expected, evidence.Channel);
-        var evidenceJson = JsonSerializer.SerializeToNode(evidence, Api)!;
-        Assert.Equal((captureMode, channel), (evidenceJson["captureMode"]!.GetValue<string>(), evidenceJson["channel"]!.GetValue<string>()));
+        AssertPlatformOnly(new ArticleMonitoringEvidenceView(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "提问", "doubao",
+            "zh-CN", "CN", Now, "https://a.test/x", 1, null, null, "/api/v1/visibility-checks/x"));
+        AssertPlatformOnly(new ArticleDiscoverySummary(Guid.NewGuid(), Now, "doubao"));
+        AssertPlatformOnly(new AnalyticsEvidenceRow(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), null, null, 1, Now, provider, "doubao",
+            "succeeded", "completed", [], false));
+    }
 
-        var discovery = new ArticleDiscoverySummary(Guid.NewGuid(), Now, provider, "doubao", captureMode);
-        Assert.Equal(expected, discovery.Channel);
-        var discoveryJson = JsonSerializer.SerializeToNode(discovery, Api)!;
-        Assert.Equal((captureMode, channel), (discoveryJson["captureMode"]!.GetValue<string>(), discoveryJson["channel"]!.GetValue<string>()));
+    // 12-23-domestic-channel-unify design 9.3: customer views name the platform and nothing about how it was collected.
+    private static void AssertPlatformOnly(object view)
+    {
+        var json = JsonSerializer.SerializeToNode(view, Api)!.AsObject();
+        Assert.Equal(("doubao", "doubao"), (json["platformKey"]!.GetValue<string>(), json["engine"]!.GetValue<string>()));
+        foreach (var gone in new[] { "provider", "captureMode", "channel", "device", "app", "webSourceStatus", "requiredWebExecutor", "webCitationsTotal" })
+            Assert.False(json.ContainsKey(gone), $"{view.GetType().Name}.{gone}");
     }
 
     // 7.2: a check that was not collected is listed with its reason code.
     [Fact]
     public void ARecordRowCarriesTheNotCollectedReasonCode()
     {
-        var json = JsonSerializer.SerializeToNode(Record("app_collector", "app", "APP_NOT_COLLECTED_DEADLINE", "cancelled"), Api)!;
-        Assert.Equal(("cancelled", "APP_NOT_COLLECTED_DEADLINE", "app"),
-            (json["checkStatus"]!.GetValue<string>(), json["errorCode"]!.GetValue<string>(), json["channel"]!.GetValue<string>()));
+        var json = JsonSerializer.SerializeToNode(Record("app_collector", "app", PublicReasonCodes.Capacity, "cancelled"), Api)!;
+        Assert.Equal(("cancelled", PublicReasonCodes.Capacity), (json["checkStatus"]!.GetValue<string>(), json["errorCode"]!.GetValue<string>()));
     }
 
     private static AnalyticsFilter Filter => new(Now.AddDays(-30), Now, "UTC", ["app_collector"], [], [], [], ["app"],
@@ -181,7 +209,7 @@ public sealed class AppAnalyticsTests
 
     // 7.2: the detail returns the App block written by the intake, without the account label, and the sources that have no URL.
     [Fact]
-    public void TheDetailReturnsTheAppBlockWithoutTheAccountLabelAndTheSourcesWithoutUrl()
+    public void TheDetailReturnsTheCitationSummaryAndTheSourcesWithoutUrlButNoCollectionEnvironment()
     {
         const string label = "doubao-account-label-7c1";
         var command = Command(new("记账工具横评", "少数派", "https://www.sspai.com/post/1", "cited"), new("知乎回答", "知乎", null, "cited"),
@@ -201,12 +229,11 @@ public sealed class AppAnalyticsTests
         Assert.DoesNotContain(label, text);
         Assert.DoesNotContain("accountLabel", text, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain("REQUEST_DEVICE", text);
-        Assert.Equal(["androidVersion", "appPackage", "appVersion", "citationsIssue", "citationsStatus", "citationsTotal", "citationsWithUrl",
-                "deepThinking", "deviceId", "promptRuleVersion", "screenshotSha256", "sourcesWithoutUrlTruncated", "webSearch"],
-            json.GetProperty("app").EnumerateObject().Select(member => member.Name).Order(StringComparer.Ordinal));
-        Assert.Equal(("on", "off", "read", false), (json.GetProperty("app").GetProperty("webSearch").GetString(),
-            json.GetProperty("app").GetProperty("deepThinking").GetString(), json.GetProperty("app").GetProperty("citationsStatus").GetString(),
-            json.GetProperty("app").GetProperty("sourcesWithoutUrlTruncated").GetBoolean()));
+        // The collection environment stays on the server (PRD 3.3); the sources are summed up instead (design 9.5).
+        AssertPlatformOnly(detail);
+        foreach (var hiddenValue in new[] { "AI_Apps_4KB", "com.larus.nova", "15.7.0" }) Assert.DoesNotContain(hiddenValue, text);
+        Assert.Equal((4, 1, "read"), (json.GetProperty("citationSummary").GetProperty("displayed").GetInt32(),
+            json.GetProperty("citationSummary").GetProperty("usable").GetInt32(), json.GetProperty("citationSummary").GetProperty("status").GetString()));
         // title, site and list of each source, in the order they were shown; null when the App showed none.
         Assert.Equal(["title=知乎回答|site=知乎|list=cited", "title=公众号文章|site=微信|list=more", "title=只有标题|site=|list="],
             json.GetProperty("sourcesWithoutUrl").EnumerateArray().Select(source
@@ -215,6 +242,7 @@ public sealed class AppAnalyticsTests
         // A record that has not arrived in the snapshot shows no body, no citations and no App block.
         var hidden = AnalyticsQueryStore.BuildMonitoringAnswerDetail(Stored("app_collector", "app", metadata) with { ArrivalId = null }, [], null, Filter, null);
         Assert.Null(hidden.App);
+        Assert.Null(hidden.CitationSummary);
         Assert.Null(hidden.SourcesWithoutUrl);
         Assert.Null(hidden.Answer);
         Assert.Equal(("app", CollectionChannel.App), (hidden.CaptureMode, hidden.Channel));
@@ -233,7 +261,7 @@ public sealed class AppAnalyticsTests
         Assert.InRange(detail.SourcesWithoutUrl!.Count, 1, 20);
         // What is kept is the head of the list, in order.
         Assert.Equal(Enumerable.Range(0, detail.SourcesWithoutUrl.Count).Select(i => $"{i:000}"), detail.SourcesWithoutUrl.Select(source => source.Title![..3]));
-        Assert.True(JsonNode(JsonSerializer.Serialize(detail, Api)).GetProperty("app").GetProperty("sourcesWithoutUrlTruncated").GetBoolean());
+        Assert.Equal(new CitationSummaryView(100, 0, CitationSummaryStatus.Read), detail.CitationSummary);
 
         // Short titles: all of them fit and nothing is marked.
         var small = Command(Enumerable.Range(0, 100).Select(i => new AppResultCitation($"来源 {i}", null, null, null)).ToArray());
@@ -260,7 +288,7 @@ public sealed class AppAnalyticsTests
         Assert.Null(detail.SourcesWithoutUrl);
         Assert.Equal(CollectionChannel.Api, detail.Channel);
         var json = JsonNode(JsonSerializer.Serialize(detail, Api));
-        Assert.Equal((JsonValueKind.Null, JsonValueKind.Null), (json.GetProperty("app").ValueKind, json.GetProperty("sourcesWithoutUrl").ValueKind));
+        Assert.Equal((JsonValueKind.Null, "unknown"), (json.GetProperty("sourcesWithoutUrl").ValueKind, json.GetProperty("citationSummary").GetProperty("status").GetString()));
     }
 
     // A block written before the marker existed: truncation is told from the counts.
@@ -339,100 +367,39 @@ public sealed class AppAnalyticsTests
 
     private static readonly string Hash = new('a', 64);
 
-    // Follow-up B: an explicitly empty captureMode= means every capture mode. With a provider list that is also every
-    // provider (provider=) or names the App provider, the request would merge the App channel with the others. Refused by
-    // the controller's Filter(), so a route of the "all sources" family and a legacy route are both covered.
-    [Theory]
-    [InlineData("?captureMode=&provider=")]
-    [InlineData("?captureMode=&provider=app_collector")]
-    [InlineData("?captureMode=&provider=cloro,app_collector")]
-    [InlineData("?captureMode=&provider=cloro&provider=APP_COLLECTOR")]
-    [InlineData("?captureMode=,&provider=app_collector")]
-    [InlineData("?captureMode=&provider=,")]
-    public async Task AnEmptyCaptureModeWithAllProvidersOrTheAppProviderIsRefused(string query)
-    {
-        foreach (var action in new Func<AnalyticsController, Task<IActionResult>>[] { c => c.MonitoringSummary(Site, default), c => c.Overview(Site, default) })
-        {
-            var calls = new List<(string Method, object?[] Args)>();
-            var result = Assert.IsAssignableFrom<ObjectResult>(await action(Controller(query, calls)));
-            var error = JsonSerializer.SerializeToElement(result.Value).GetProperty("error");
-            Assert.Equal((400, "INVALID_FILTER"), (result.StatusCode, error.GetProperty("code").GetString()));
-            Assert.Contains("app_collector", error.GetProperty("message").GetString());
-            Assert.Contains(error.GetProperty("message").GetString()!, character => character is >= '一' and <= '鿿');
-            Assert.Empty(calls);
-        }
-    }
-
-    // Every other combination reaches the store with the filter it reached it with before.
-    [Theory]
-    [InlineData("?captureMode=", null, new string[0])]
-    [InlineData("?provider=", new string[0], null)]
-    [InlineData("?captureMode=app&provider=app_collector", new[] { "app_collector" }, new[] { "app" })]
-    [InlineData("?captureMode=&provider=cloro", new[] { "cloro" }, new string[0])]
-    [InlineData("?captureMode=&provider=domestic_collector,doubao_api", new[] { "domestic_collector", "doubao_api" }, new string[0])]
-    [InlineData("?captureMode=api&provider=", new string[0], new[] { "api" })]
-    [InlineData("", null, null)]
-    public async Task OtherSourceCombinationsReachTheStoreUnchanged(string query, string[]? providers, string[]? modes)
-    {
-        var calls = new List<(string Method, object?[] Args)>();
-        await Controller(query, calls).Overview(Site, default);
-        var legacy = Assert.IsType<AnalyticsFilterRequest>(Assert.Single(calls).Args[2]);
-        Assert.Equal(providers, legacy.Providers?.ToArray());
-        Assert.Equal(modes, legacy.CaptureModes?.ToArray());
-
-        // The "all sources" routes fill an omitted key with its defaults, as before.
-        calls.Clear();
-        await Controller(query, calls).MonitoringSummary(Site, default);
-        var all = Assert.IsType<AnalyticsFilterRequest>(Assert.Single(calls).Args[2]);
-        Assert.Equal(providers ?? [.. AnalyticsSourceDefaults.Providers], all.Providers!.ToArray());
-        Assert.Equal(modes ?? [.. AnalyticsSourceDefaults.CaptureModes], all.CaptureModes!.ToArray());
-    }
-
-    // 7.3: every route of the family accepts channel and passes it on; without it the call is the one made before the
-    // parameter existed (same overload, same arguments), so a deployment that never sends channel is untouched.
+    // Design 9.1: every route of the family reads the merged population; the channel, device and scope of an old link change nothing.
     [Fact]
-    public async Task TheCitationRoutesForwardTheChannelAndCallTheOriginalOverloadWithoutIt()
+    public async Task TheCitationRoutesReadTheMergedPopulationWhateverAnOldLinkAsksFor()
     {
-        var none = CancellationToken.None;
-        var routes = new (string Query, Func<AnalyticsController, Task<IActionResult>> Call, string Method, object?[] Before, int ChannelIndex)[]
+        var routes = new (string Query, Func<AnalyticsController, Task<IActionResult>> Call, string Method)[]
         {
-            ("?engine=doubao", c => c.CitationDomainSummary(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryAsync), [], 4),
-            ("?snapshotToken=frozen&q=a", c => c.CitationDomainSummaryDomains(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryDomainsAsync),
-                [Tenant, Site, "frozen", "a", null, null, null, 20, none], 8),
-            ("?snapshotToken=frozen&domain=a.test", c => c.CitationDomainSummaryEvidence(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryEvidenceAsync),
-                [Tenant, Site, "frozen", "a.test", null, 20, none], 6),
-            ("?snapshotToken=frozen&domain=a.test", c => c.CitationDomainSummaryUrls(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryUrlsAsync),
-                [Tenant, Site, "frozen", "a.test", null, null, null, null, 50, none], 9),
-            ("?snapshotToken=frozen&domain=a.test", c => c.CitationDomainSummaryDetail(Site, default), nameof(IAnalyticsQueryStore.CitationDomainDetailAsync),
-                [Tenant, Site, "frozen", "a.test", null, none], 5),
-            ($"?snapshotToken=frozen&urlHash={Hash}", c => c.CitationDomainSummaryUrlPrompts(Site, default), nameof(IAnalyticsQueryStore.CitationUrlPromptsAsync),
-                [Tenant, Site, "frozen", Hash, null, none], 5),
+            ("?engine=doubao", c => c.CitationDomainSummary(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryAsync)),
+            ("?snapshotToken=v3.frozen&q=a", c => c.CitationDomainSummaryDomains(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryDomainsAsync)),
+            ("?snapshotToken=v3.frozen&domain=a.test", c => c.CitationDomainSummaryEvidence(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryEvidenceAsync)),
+            ("?snapshotToken=v3.frozen&domain=a.test", c => c.CitationDomainSummaryUrls(Site, default), nameof(IAnalyticsQueryStore.CitationDomainSummaryUrlsAsync)),
+            ("?snapshotToken=v3.frozen&domain=a.test", c => c.CitationDomainSummaryDetail(Site, default), nameof(IAnalyticsQueryStore.CitationDomainDetailAsync)),
+            ($"?snapshotToken=v3.frozen&urlHash={Hash}", c => c.CitationDomainSummaryUrlPrompts(Site, default), nameof(IAnalyticsQueryStore.CitationUrlPromptsAsync)),
         };
-        foreach (var (query, call, method, before, channelIndex) in routes)
+        foreach (var (query, call, method) in routes)
         {
             var calls = new List<(string Method, object?[] Args)>();
             Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller(query, calls))).StatusCode);
             var plain = Assert.Single(calls);
             Assert.Equal(method, plain.Method);
-            // The original overload ends at the cancellation token.
-            Assert.Equal(channelIndex + 1, plain.Args.Length);
-            if (before.Length > 0) Assert.Equal(before, plain.Args);
-
-            foreach (var channel in new[] { "app", "api", "nonsense" })
+            if (plain.Args[2] is AnalyticsFilterRequest request)
+                Assert.Equal(("all", null, null, null), (request.CollectionScope, request.Providers, request.CaptureModes, request.Devices));
+            else
             {
-                calls.Clear();
-                Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller($"{query}&channel={channel}", calls))).StatusCode);
-                var forwarded = Assert.Single(calls);
-                Assert.Equal((method, channel), (forwarded.Method, forwarded.Args[channelIndex]));
-                // Everything before the channel is what the original call passes.
-                Assert.Equal(plain.Args[..channelIndex].Select(Text), forwarded.Args[..channelIndex].Select(Text));
+                Assert.Equal("v3.frozen", plain.Args[2]);
+                Assert.Equal((null, "all"), (plain.Args[^2], plain.Args[^1]));
             }
 
-            calls.Clear();
-            Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller($"{query}&device=android", calls))).StatusCode);
-            var args = Assert.Single(calls).Args;
-            var devices = args[2] is AnalyticsFilterRequest request ? request.Devices : Assert.IsType<string[]>(args[^2]);
-            Assert.Equal(["android"], devices);
+            foreach (var old in new[] { "channel=app", "channel=nonsense", "device=android", "collectionScope=web", "provider=app_collector&captureMode=app" })
+            {
+                calls.Clear();
+                Assert.Equal(200, Assert.IsType<ObjectResult>(await call(Controller($"{query}&{old}", calls))).StatusCode);
+                Assert.Equal(plain.Args.Select(Text), Assert.Single(calls).Args.Select(Text));
+            }
         }
     }
 
@@ -466,20 +433,6 @@ public sealed class AppAnalyticsTests
 
     private static string Text(object? value) => value is AnalyticsFilterRequest request ? JsonSerializer.Serialize(request) : value?.ToString() ?? "∅";
 
-    // 7.3: the summary still does not accept the legacy source overrides; the channel is the only way to choose sources.
-    [Theory]
-    [InlineData("?provider=app_collector")]
-    [InlineData("?captureMode=app")]
-    [InlineData("?channel=app&provider=app_collector")]
-    [InlineData("?channel=app&captureMode=app")]
-    public async Task TheCitationSummaryStillRefusesProviderAndCaptureMode(string query)
-    {
-        var calls = new List<(string Method, object?[] Args)>();
-        var result = Assert.IsAssignableFrom<ObjectResult>(await Controller(query, calls).CitationDomainSummary(Site, default));
-        Assert.Equal((400, "INVALID_FILTER"), (result.StatusCode, JsonSerializer.SerializeToElement(result.Value).GetProperty("error").GetProperty("code").GetString()));
-        Assert.Empty(calls);
-    }
-
     // 7.3: an invalid channel is refused before any database access.
     [Fact]
     public async Task AnInvalidCitationChannelIsRefusedBeforeAnyDatabaseAccess()
@@ -501,52 +454,41 @@ public sealed class AppAnalyticsTests
 
     private static readonly TimeZoneInfo Utc = TimeZoneInfo.Utc;
 
-    private static CreditUsageRecord Monitoring(string time, string? provider, decimal credits = 10m)
-        => new(DateTimeOffset.Parse(time), false, true, credits, MonitoringProvider: provider);
+    private static CreditUsageRecord Monitoring(string time, string? engine, decimal credits = 10m)
+        => new(DateTimeOffset.Parse(time), false, true, credits, MonitoringEngine: engine);
 
-    // 7.5: a monitoring entry names its channel. Without App consumption the entries are the ones returned before, plus the field.
+    // 12-23-domestic-channel-unify design 9.5: a monitoring entry names its platform, never how the answer was collected. (Was: one entry per channel.)
     [Fact]
-    public void CreditUsageItemsCarryTheChannelOfPromptMonitoring()
+    public void CreditUsageItemsCarryThePlatformOfPromptMonitoring()
     {
         var (from, to) = (new DateOnly(2026, 11, 16), new DateOnly(2026, 11, 17));
-        CreditUsageRecord[] apiOnly =
+        CreditUsageRecord[] records =
         [
-            Monitoring("2026-11-16T01:00:00Z", "cloro"), Monitoring("2026-11-16T02:00:00Z", "doubao_api"),
-            // The check row is gone or was never linked: still API, as before.
+            Monitoring("2026-11-16T01:00:00Z", "chatgpt"),
+            // The same platform collected through three sources over time (official interface, App, web page) is one entry.
+            Monitoring("2026-11-16T02:00:00Z", "doubao"), Monitoring("2026-11-16T05:00:00Z", " Doubao "), Monitoring("2026-11-17T05:00:00Z", "doubao"),
+            // The check row is gone or was never linked: monitoring without a platform.
             Monitoring("2026-11-16T03:00:00Z", null),
             new(DateTimeOffset.Parse("2026-11-16T04:00:00Z"), true, false, 100m),
             new(DateTimeOffset.Parse("2026-11-17T04:00:00Z"), false, false, 20m, IsArticleMonitoring: true),
         ];
-        var before = CreditUsageAggregator.Build(from, to, "UTC", Utc, apiOnly, apiOnly[0]);
-        Assert.Equal([new CreditUsageItem(CreditUsageType.ArticleGeneration, 100m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 30m, 3, CollectionChannel.Api)],
-            before.Days[0].Items);
-        Assert.Equal([new CreditUsageItem(CreditUsageType.ArticleGeneration, 100m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 30m, 3, CollectionChannel.Api),
-            new CreditUsageItem(CreditUsageType.ArticleMonitoring, 20m, 1)], before.Totals);
-        Assert.Equal(new CreditUsageLatest(CreditUsageType.PromptMonitoring, 10m, apiOnly[0].OccurredAt, CollectionChannel.Api), before.Latest);
-        // Same types, credits and counts as the entries had before the field existed.
-        Assert.Equal([(CreditUsageType.ArticleGeneration, 100m, 1), (CreditUsageType.PromptMonitoring, 30m, 3), (CreditUsageType.ArticleMonitoring, 20m, 1)],
-            before.Totals.Select(item => (item.Type, item.Credits, item.Count)));
-        var json = JsonSerializer.SerializeToNode(before, Api)!;
-        Assert.Equal(("prompt_monitoring", "api"), (json["totals"]![1]!["type"]!.GetValue<string>(), json["totals"]![1]!["channel"]!.GetValue<string>()));
-        Assert.Null(json["totals"]![0]!["channel"]);
-        Assert.Equal("api", json["latest"]!["channel"]!.GetValue<string>());
+        var usage = CreditUsageAggregator.Build(from, to, "UTC", Utc, records, records[3]);
+        Assert.Equal([new CreditUsageItem(CreditUsageType.ArticleGeneration, 100m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 20m, 2, "doubao"),
+            new CreditUsageItem(CreditUsageType.PromptMonitoring, 10m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 10m, 1, "chatgpt")], usage.Days[0].Items);
+        Assert.Equal([new CreditUsageItem(CreditUsageType.ArticleGeneration, 100m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 30m, 3, "doubao"),
+            new CreditUsageItem(CreditUsageType.ArticleMonitoring, 20m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 10m, 1),
+            new CreditUsageItem(CreditUsageType.PromptMonitoring, 10m, 1, "chatgpt")], usage.Totals);
+        Assert.Equal((160m + 10m, 2), (usage.TotalCredits, usage.ActiveDays));
+        Assert.Equal(new CreditUsageLatest(CreditUsageType.PromptMonitoring, 10m, records[3].OccurredAt, "doubao"), usage.Latest);
 
-        // App consumption is its own entry of the same type; the totals of the range are the sum of both.
-        CreditUsageRecord[] withApp = [.. apiOnly, Monitoring("2026-11-16T05:00:00Z", "app_collector"), Monitoring("2026-11-17T05:00:00Z", "app_collector")];
-        var after = CreditUsageAggregator.Build(from, to, "UTC", Utc, withApp, withApp[^1]);
-        Assert.Equal([new CreditUsageItem(CreditUsageType.ArticleGeneration, 100m, 1), new CreditUsageItem(CreditUsageType.PromptMonitoring, 30m, 3, CollectionChannel.Api),
-            new CreditUsageItem(CreditUsageType.PromptMonitoring, 20m, 2, CollectionChannel.App), new CreditUsageItem(CreditUsageType.ArticleMonitoring, 20m, 1)],
-            after.Totals);
-        Assert.Equal(before.TotalCredits + 20m, after.TotalCredits);
-        Assert.Equal(new CreditUsageLatest(CreditUsageType.PromptMonitoring, 10m, withApp[^1].OccurredAt, CollectionChannel.App), after.Latest);
-        // The API entries are exactly the ones of the API-only range.
-        Assert.Equal(before.Totals, after.Totals.Where(item => item.Channel != CollectionChannel.App));
-        Assert.Equal("app", JsonSerializer.SerializeToNode(after, Api)!["totals"]![2]!["channel"]!.GetValue<string>());
+        var json = JsonSerializer.SerializeToNode(usage, Api)!;
+        Assert.Equal("doubao", json["totals"]![1]!["platformKey"]!.GetValue<string>());
+        Assert.Equal(["count", "credits", "platformKey", "type"], json["totals"]![0]!.AsObject().Select(member => member.Key).Order(StringComparer.Ordinal));
+        Assert.Equal(["credits", "occurredAt", "platformKey", "type"], json["latest"]!.AsObject().Select(member => member.Key).Order(StringComparer.Ordinal));
 
-        // Only prompt monitoring has a channel, whatever provider the row happens to name.
-        Assert.Null(CreditUsageAggregator.ChannelOf(new(Now, true, true, 1m, MonitoringProvider: "app_collector")));
-        Assert.Null(CreditUsageAggregator.ChannelOf(new(Now, false, false, 1m, IsArticleRefine: true)));
-        Assert.Equal(CollectionChannel.App, CreditUsageAggregator.ChannelOf(Monitoring("2026-11-17T05:00:00Z", " App_Collector ")));
+        // Only prompt monitoring has a platform, whatever the row happens to name.
+        Assert.Null(CreditUsageAggregator.PlatformOf(new(Now, true, true, 1m, MonitoringEngine: "doubao")));
+        Assert.Null(CreditUsageAggregator.PlatformOf(new(Now, false, false, 1m, IsArticleRefine: true)));
     }
 
     // 7.5a: a check that was not collected is finished collection; it is not a failure.
@@ -570,11 +512,12 @@ public sealed class AppAnalyticsTests
     [
         Target("app_collector", "doubao"), Target("app_collector", "kimi"), Target("cloro", "chatgpt"), Target("app_collector", "deepseek"),
         Target("doubao_api", "doubao"), Target("domestic_collector", "doubao"), Target("cloro", "gemini", enabled: false), Target("app_collector", "qwen", enabled: false),
+        Target("domestic_platform", "kimi"),
     ];
 
-    // 7.6: the team summary offers no App view, so a brand row lists no enabled App target.
+    // 12-23-domestic-channel-unify design 9.1 / 9.5: one entry per platform; the per-channel rows left by the conversion are not enabled platforms.
     [Fact]
-    public async Task TheTeamSummaryDoesNotListEnabledAppTargets()
+    public async Task TheTeamSummaryListsPlatformsAndNoLegacyChannelTarget()
     {
         var brand = new BrandView(Site, "品牌", null, [], [], "CN", "zh-CN", "Asia/Shanghai", "active", 1, Now, Now);
         AnalyticsFilterRequest? sent = null;
@@ -600,20 +543,15 @@ public sealed class AppAnalyticsTests
 
         var view = await new TeamSummaryQuery(management, analytics, content, monitoring).SummaryAsync(Tenant, Guid.NewGuid(), new TeamSummaryRequest());
         var targets = Assert.Single(view.Brands).EnabledTargets;
-        Assert.Equal(["cloro|chatgpt", "doubao_api|doubao", "domestic_collector|doubao"], targets.Select(target => $"{target.Provider}|{target.Engine}"));
-        Assert.DoesNotContain(view.EnabledEngines, target => target.Provider == AppChannelDefinition.Provider);
-        // The sources of the metrics are the fixed set, without the App source.
-        Assert.Equal(DefaultSources, sent!.Providers);
-        Assert.Equal(["api", "scraped"], sent.CaptureModes);
-
-        // The App provider is still not a provider the team summary can be filtered by.
-        Assert.Equal(("INVALID_FILTER", 400), Code(await Assert.ThrowsAsync<CollectorStoreException>(() => new TeamSummaryQuery(management, analytics, content, monitoring)
-            .SummaryAsync(Tenant, Guid.NewGuid(), new TeamSummaryRequest(Provider: "app_collector")))));
+        Assert.Equal([new TeamBrandTarget("kimi", "Kimi"), new TeamBrandTarget("chatgpt", "ChatGPT")], targets);
+        Assert.Equal(targets, view.EnabledEngines);
+        // The metrics cover every answer of every platform.
+        Assert.Equal(("all", null, null), (sent!.CollectionScope, sent.Providers, sent.CaptureModes));
     }
 
-    // 7.6: the article studio freezes the first five enabled targets of the brand; App targets do not take those places.
+    // The article studio freezes the first five enabled platforms of the brand; the per-channel rows left by the conversion (094) do not take those places.
     [Fact]
-    public async Task TheArticleStudioFreezesNoAppTarget()
+    public async Task TheArticleStudioFreezesPlatformsAndNoLegacyChannelTarget()
     {
         var prompt = Guid.NewGuid();
         ArticleStudioSubmission? submitted = null;
@@ -655,9 +593,7 @@ public sealed class AppAnalyticsTests
         await service.SubmitAsync(Tenant, Site, Guid.NewGuid(), new ArticleStudioGenerationRequest(prompt), "studio-key");
         var frozen = JsonSerializer.Deserialize<JsonElement>(submitted!.TargetSnapshotJson).EnumerateArray()
             .Select(target => $"{target.GetProperty("provider").GetString()}|{target.GetProperty("engine").GetString()}").ToArray();
-        // The three enabled non-App targets, in the brand's order; with the App targets counted the first five would have
-        // been three App targets and two others.
-        Assert.Equal(["cloro|chatgpt", "doubao_api|doubao", "domestic_collector|doubao"], frozen);
+        Assert.Equal(["cloro|chatgpt", "domestic_platform|kimi"], frozen);
         Assert.DoesNotContain(AppChannelDefinition.Provider, submitted.TargetSnapshotJson);
     }
 }

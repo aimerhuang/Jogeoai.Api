@@ -142,15 +142,14 @@ public sealed partial class AnalyticsQueryStore
             analysis?.Status, analysis?.ConfigurationMissing ?? true,
             analysis?.Mentions.Any(m => m.SubjectType == "brand") ?? false);
         // app 块与没有 URL 的引用来自同一份回答元数据；与正文、引用一样，未到达的记录不返回。
+        var (errorCode, errorMessage) = PublicReasonCodes.Check(fact.Status, row.ErrorCode);
         var (app, sourcesWithoutUrl) = arrived ? AppAnswerMetadataCodec.Decode(row.ResultMetadata) : (null, null);
-        var web = arrived && fact.Provider is MonitoringProviders.DomesticWebProvider or WebChannelDefinition.Provider
-            ? AppAnswerMetadataCodec.ReadWebEvidence(row.ResultMetadata) : default;
         return new MonitoringAnswerDetailView(row.SiteId, fact.CheckId, fact.RunId, fact.PromptId,
             fact.PromptSnapshot ?? "", fact.Provider, fact.Engine, fact.ModelVersion,
             row.Country, row.Locale, fact.Status, arrived && fact.AnswerPresent,
             arrived && row.Answer is not null && (filter.CollectionScope is null || fact.AnswerPresent) ? CloroVisibilityStore.ReadAnswer(row.Answer, row.OriginalText) : null,
             arrived ? row.WebQueries : [], fact.QueryAvailability, arrived ? citations : [],
-            fact.CapturedAt, fact.DurationMs, row.ErrorCode, row.ErrorMessage,
+            fact.CapturedAt, fact.DurationMs, errorCode, errorMessage,
             arrived ? analysis : null, arrived && MonitoringMatchesListFilters(fact, filter, normalizedSearch)
                 && MatchesMonitoringMention(mentionState, normalizedMention), mentionState,
             ResultQuality: arrived ? row.ResultQuality : null,
@@ -158,8 +157,7 @@ public sealed partial class AnalyticsQueryStore
             BrandMetrics: brandMetrics, AnswerMode: AnswerModeSchema.ParseStored(row.AnswerMode),
             CaptureMode: fact.CaptureMode, App: app, SourcesWithoutUrl: sourcesWithoutUrl,
             Device: CloroDeviceRules.ViewDevice(fact.Provider, fact.Device),
-            WebCitationsTotal: filter.CollectionScope is not null ? web.Total : null,
-            RequiredWebExecutor: web.Executor, WebSourceStatus: web.SourceStatus);
+            CitationSummary: arrived ? AppAnswerMetadataCodec.CitationSummary(fact.Provider, row.ResultMetadata, citations.Count, app) : null);
     }
 
     /// <inheritdoc />
@@ -198,7 +196,7 @@ public sealed partial class AnalyticsQueryStore
             LEFT JOIN analytics_check_arrivals ar ON ar.check_id = c.id
               AND ar.tenant_id = c.tenant_id AND ar.site_id = c.site_id
             WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
-              AND c.id = UUID_TO_BIN(@check);
+              AND c.id = UUID_TO_BIN(@check) AND {TestRunSql.Exclude("c")};
             """, connection, transaction);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
         command.Parameters.AddWithValue("@site", siteId.ToString());
@@ -267,6 +265,8 @@ public sealed partial class AnalyticsQueryStore
         {
             // An accepted submission can still contain the full list after the 16 KB metadata budget truncated it.
             var app = detail.App ?? submittedApp;
+            if (detail.App is null)
+                detail = detail with { CitationSummary = AppAnswerMetadataCodec.CitationSummary(row.Fact.Provider, null, citations.Count, submittedApp) };
             if (recovered.UnlinkedSources.Count > (detail.SourcesWithoutUrl?.Count ?? 0) || detail.App is null)
                 detail = detail with { App = app with { SourcesWithoutUrlTruncated = recovered.UnlinkedSources.Count < app.CitationsTotal - app.CitationsWithUrl },
                     SourcesWithoutUrl = recovered.UnlinkedSources };

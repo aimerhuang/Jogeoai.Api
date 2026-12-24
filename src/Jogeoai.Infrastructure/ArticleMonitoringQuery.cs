@@ -63,8 +63,6 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
                 TimeZoneInfo.ConvertTime(row.CapturedAt, snapshot.Zone).DateTime))
             .Select(group => new ArticleTrendPoint(group.Key, group.LongCount()))
             .OrderBy(point => point.Date).ToArray();
-        var sourceGroups = events.GroupBy(SourceKey, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.LongCount(), StringComparer.Ordinal);
         var domains = events.GroupBy(row => row.Domain, StringComparer.Ordinal)
             .Select(group =>
             {
@@ -77,7 +75,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
             snapshot.Citations.Meta.SnapshotToken, snapshot.Citations.Meta.ExpiresAt,
             eligible, citationEvents, articleCitationCount,
             publications.Select(link => link.ArticleId).Distinct().LongCount(),
-            publications.Count(link => link.Status == "active"), trend, sourceGroups, domains,
+            publications.Count(link => link.Status == "active"), trend, domains,
             eligible == 0 ? null : events.Select(row => row.ArticleId).Distinct().LongCount());
     }
 
@@ -95,7 +93,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         var cursorToken = ReadSnapshotToken(cursor);
         if (snapshotToken is not null && cursorToken is not null && snapshotToken != cursorToken)
             throw new CollectorStoreException("INVALID_CURSOR", "游标与快照不匹配。", 400);
-        snapshotToken ??= cursorToken;
+        snapshotToken ??= collectionScope is null ? cursorToken : AnalyticsCollectionScope.RequirePublicSnapshot(cursorToken);
         if (snapshotToken is not null)
         {
             // The controller's omitted from/to defaults are evaluated again on
@@ -126,10 +124,9 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
         var hasNext = rows.Length > limit;
         var pageRows = rows.Take(limit).Select(row => new ArticleMonitoringEvidenceView(
             row.ArticleId, row.PublicationLinkId, row.CheckId, row.PromptId, row.PromptSnapshot,
-            row.Provider, row.Engine, row.Locale, row.Country, row.CapturedAt, row.Url,
+            row.Engine, row.Locale, row.Country, row.CapturedAt, row.Url,
             row.Position, row.Title, null,
-            $"/api/v1/visibility-checks/{row.CheckId}?snapshotToken={Uri.EscapeDataString(snapshot.Citations.Meta.SnapshotToken)}",
-            Null(row.CaptureMode)))
+            $"/api/v1/visibility-checks/{row.CheckId}?snapshotToken={Uri.EscapeDataString(snapshot.Citations.Meta.SnapshotToken)}"))
             .ToArray();
         string? next = null;
         if (hasNext && pageRows.Length > 0)
@@ -307,7 +304,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
     /// 同一已发布 release、到达与分析水位、时间窗口内。内容管理文章监控与引用域名详情共用，口径只有一份。
     /// 参数：@tenant @site @release @arrival @analysis @from @to；别名 p r c arrival analysis ce rel article monitor_scope。
     /// </summary>
-    internal const string OwnCitationGateSql = """
+    internal static readonly string OwnCitationGateSql = $"""
             FROM content_publication_links p
             JOIN content_references r ON r.tenant_id=p.tenant_id AND r.id=p.reference_id
             JOIN visibility_checks c ON c.tenant_id=p.tenant_id AND c.site_id=p.site_id
@@ -326,6 +323,7 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
               AND monitor_scope.site_id=article.site_id AND monitor_scope.article_id=article.id
             WHERE p.tenant_id=UUID_TO_BIN(@tenant) AND p.site_id=UUID_TO_BIN(@site)
               AND arrival.id<=@arrival AND c.captured_at IS NOT NULL
+              AND {TestRunSql.Exclude("c")}
               AND c.captured_at>=@from AND c.captured_at<@to
               AND COALESCE(p.published_at,p.created_at)<=c.captured_at
               AND (p.status='active' OR p.disabled_at IS NULL OR c.captured_at<p.disabled_at)
@@ -388,9 +386,6 @@ public sealed class ArticleMonitoringQuery(IAnalyticsQueryStore analytics, MySql
     private static IReadOnlyList<MonitoringRow> Deduplicate(IReadOnlyList<MonitoringRow> rows)
         => rows.GroupBy(row => (row.ArticleId, row.CheckId, row.UrlHash))
             .Select(group => group.OrderBy(item => item.Position).First()).ToArray();
-
-    private static string SourceKey(MonitoringRow row)
-        => $"{row.Provider}|{row.CaptureMode}|{row.EvidenceClass}";
 
     private static bool IsAfterCursor(MonitoringRow row, MonitoringCursor cursor)
     {

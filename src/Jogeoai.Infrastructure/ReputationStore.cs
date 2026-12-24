@@ -562,7 +562,7 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
                   AND a.site_id = UUID_TO_BIN(@site){scope};
                 UPDATE reputation_analysis_jobs SET total_checks = (
                     SELECT COUNT(*) FROM reputation_check_work w JOIN visibility_checks c ON c.id = w.check_id
-                    WHERE w.release_id = UUID_TO_BIN(@release) AND w.site_id = UUID_TO_BIN(@site){scope})
+                    WHERE w.release_id = UUID_TO_BIN(@release) AND w.site_id = UUID_TO_BIN(@site){scope} AND {TestRunSql.Exclude("c")})
                 WHERE id = UUID_TO_BIN(@job);
                 """, connection, transaction);
             insert.Parameters.AddWithValue("@job", jobId.ToString());
@@ -622,7 +622,7 @@ public sealed class ReputationStore(MySqlDatabase database) : IReputationStore
             JOIN visibility_checks c ON c.id = w.check_id
             LEFT JOIN reputation_check_sentiments s ON s.release_id = w.release_id AND s.check_id = w.check_id
             WHERE w.release_id = UUID_TO_BIN(@release) AND w.site_id = UUID_TO_BIN(@site)
-              AND w.tenant_id = UUID_TO_BIN(@tenant){window};
+              AND w.tenant_id = UUID_TO_BIN(@tenant){window} AND {TestRunSql.Exclude("c")};
             """, connection);
         progress.Parameters.AddWithValue("@release", releaseId.ToString());
         progress.Parameters.AddWithValue("@site", siteId.ToString());

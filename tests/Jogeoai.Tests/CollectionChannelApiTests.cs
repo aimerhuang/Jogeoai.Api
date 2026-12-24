@@ -134,18 +134,17 @@ public sealed class CollectionChannelApiTests
                 ("CollectionChannelView", "description"), ("CollectionChannelView", "enabled"), ("CollectionChannelView", "updatedAt"),
                 ("CollectionChannelView", "updatedBy"), ("CollectionChannelView", "updatedByName"), ("CollectionChannelView", "affectedBrands"),
                 ("CollectionChannelUpdateRequest", "enabled"), ("CollectionChannelUpdateRequest", "expectedUpdatedAt"),
-                ("AnalyticsFilter", "excludedChannels"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
                 Assert.True(properties.TryGetProperty(property, out var description), $"{schema}.{property} 缺失");
                 Assert.True(HasChinese(FindDescription(description)), $"{schema}.{property} 缺少中文说明");
             }
-            Assert.Equal(["api", "app", "web"],
-                schemas.GetProperty("CollectionChannel").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+            // The frozen filter and the channel of an answer are server-side only (12-23-domestic-channel-unify design 9.3).
+            foreach (var hidden in new[] { "AnalyticsFilter", "CollectionChannel" }) Assert.False(schemas.TryGetProperty(hidden, out _), hidden);
             Assert.Equal(["api", "app", "cloro_android", "web"],
                 schemas.GetProperty("CollectionChannelSwitch").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
-            Assert.True(HasChinese(schemas.GetProperty("CollectionChannel").GetProperty("description").GetString()));
+            Assert.True(HasChinese(schemas.GetProperty("CollectionChannelSwitch").GetProperty("description").GetString()));
         }
         finally { await app.StopAsync(); }
     }

@@ -6,12 +6,14 @@ import {
   appFailureRequestSchema,
   appLeaseRequestSchema,
   appLeaseResponseSchema,
+  appResultResponseSchema,
   appResultSubmissionSchema,
   appTaskWaitRequestSchema,
   appTaskWaitResponseSchema,
   appTerminalHeartbeatRequestSchema,
   appTerminalHeartbeatResponseSchema,
   estimatedJsonBytes,
+  webLeaseResponseSchema,
 } from "./index.ts";
 
 const TASK = "0b9c3c5e-c4a1-11f0-9a3b-0242ac120002";
@@ -298,6 +300,60 @@ describe("App-channel control-plane contract (contract.md §9)", () => {
     expect(
       valid({ phase: "probe", sendState: undefined, sentAt: undefined, task: undefined }),
     ).toBe(false);
+  });
+  it("carries the citation rule and its counts as optional fields", () => {
+    const failure = {
+      nodeId: "n",
+      bindingId: BINDING,
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+      sendState: "sent",
+      sentAt: "2026-11-18T00:00:00.000Z",
+      task: { taskId: TASK, leaseVersion: 1 },
+      failureDetail: "no_citations",
+    };
+    const counted = { ...failure, citationsDisplayed: 10, citationsUsable: 7 };
+    expect(appFailureRequestSchema.parse(failure)).toEqual(failure);
+    expect(appFailureRequestSchema.parse(counted)).toEqual(counted);
+    for (const [schema, channel] of [
+      [appLeaseResponseSchema, "consumer_app"],
+      [webLeaseResponseSchema, "consumer_web"],
+    ] as const) {
+      const lease = (extra: object) =>
+        schema.safeParse({
+          task: { ...leasedTask, channel, ...extra },
+          reason: null,
+          retryAfterSeconds: null,
+        });
+      const citationRule = { minUsablePercent: 80 };
+      expect(lease({ citationRule }).data?.task?.citationRule).toEqual(citationRule);
+      expect(lease({ citationRule: null }).data?.task?.citationRule).toBeNull();
+      expect(lease({}).data?.task).not.toHaveProperty("citationRule");
+    }
+    for (const citationsUsable of [-1, 1.5, 10_001, null])
+      expect(appFailureRequestSchema.safeParse({ ...counted, citationsUsable }).success).toBe(
+        false,
+      );
+    const result = { ...validResult, citationsDisplayed: 120, citationsOmitted: 20 };
+    expect(appResultSubmissionSchema.parse(result)).toMatchObject({
+      citationsDisplayed: 120,
+      citationsOmitted: 20,
+    });
+    expect(appResultSubmissionSchema.parse(validResult)).not.toHaveProperty("citationsDisplayed");
+    expect(
+      appResultSubmissionSchema.safeParse({ ...result, citationsDisplayed: 10_001 }).success,
+    ).toBe(false);
+  });
+  it("reads why an answer was not taken, and never refuses a final answer over it", () => {
+    const stale = { disposition: "stale", sampleId: null };
+    expect(appResultResponseSchema.parse(stale)).toMatchObject(stale);
+    const citations = { displayed: 10, usable: 7, minUsablePercent: 80 };
+    expect(
+      appResultResponseSchema.parse({ ...stale, reason: "citation_unqualified", citations }),
+    ).toEqual({ ...stale, reason: "citation_unqualified", citations });
+    expect(
+      appResultResponseSchema.parse({ ...stale, reason: 5, citations: "future" }),
+    ).toMatchObject({ ...stale, reason: null, citations: null });
   });
   it("reads the wait-mode capabilities, heartbeat and candidate wait (wait mode v1)", () => {
     const report = {

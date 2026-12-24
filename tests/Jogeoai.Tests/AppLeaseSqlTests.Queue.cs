@@ -59,7 +59,7 @@ public sealed partial class AppLeaseSqlTests
         foreach (var minutes in new[] { 0, 0, 0, 15, 30, 60, 60 })
         {
             var task = (await store.LeaseAsync(new(node, a, 120))).Task!;
-            await store.ReportFailureAsync(new(node, a, AppFailureCode.CitationIncomplete, CollectorPhase.PostSend,
+            await store.ReportFailureAsync(new(node, a, AppFailureCode.RecordingFailed, CollectorPhase.PostSend,
                 new(task.Id, task.LeaseVersion), "unknown"));
             await pool.AgeTaskAttemptsAsync(task.Id);
             if (minutes == 0) continue;
@@ -195,17 +195,23 @@ public sealed partial class AppLeaseSqlTests
         Assert.Fail($"Expected {count} lease requests to be waiting on the held row lock.");
     }
 
-    // Holds a row lock, starts both leases, waits until both are blocked behind it, then lets them go.
+    // Holds a row lock, starts the leases one after the other, waits until all are blocked behind it, then lets them go. The next lease starts
+    // only once the one before is waiting: two that read the queue at the same moment may pass each other's tasks over. For one open tenant and
+    // a small table MySQL scans the tenant's tasks, the other platform's included, and SKIP LOCKED skips a row the other scan holds just then;
+    // that lease finds no task (a collector asks again), never waits, and this helper would time out.
     internal static async Task<AppLeaseResult[]> RaceAsync(Pool pool, string lockSql, string waitingPattern, params Func<Task<AppLeaseResult>>[] leases)
     {
-        Task<AppLeaseResult>[] running;
+        var running = new List<Task<AppLeaseResult>>();
         await using (var holder = new MySqlConnection(pool.Cs))
         {
             await holder.OpenAsync();
             await using var transaction = await holder.BeginTransactionAsync();
             await using (var command = new MySqlCommand(lockSql, holder, transaction)) await command.ExecuteNonQueryAsync();
-            running = leases.Select(lease => Task.Run(lease)).ToArray();
-            await BlockedAsync(pool, waitingPattern, leases.Length);
+            foreach (var lease in leases)
+            {
+                running.Add(Task.Run(lease));
+                await BlockedAsync(pool, waitingPattern, running.Count);
+            }
             Assert.All(running, task => Assert.False(task.IsCompleted));
             await transaction.CommitAsync();
         }

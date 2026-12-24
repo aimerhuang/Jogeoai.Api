@@ -58,7 +58,7 @@ public sealed partial class AppLeaseSqlTests
         // Accepted: settled under the web ledger reason.
         Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, "deepseek-01", first))).Disposition);
         Assert.Equal("970.000|20.000|10.000", await AccountAsync(pool, rig.Tenant));
-        Assert.Equal("网页采集已提交", await pool.RowAsync("""
+        Assert.Equal("AI 回答采集", await pool.RowAsync("""
             SELECT reason FROM credit_ledger WHERE tenant_id = UUID_TO_BIN(@tenant) AND entry_type = 'capture' AND monitoring_check_id = UUID_TO_BIN(@check);
             """, ("@tenant", rig.Tenant.ToString()), ("@check", first.CheckId.ToString())));
 

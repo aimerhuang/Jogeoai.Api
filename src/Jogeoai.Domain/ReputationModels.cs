@@ -153,10 +153,16 @@ public sealed record ReputationScore(long Positive, long Neutral, long Negative,
 /// <param name="AnalysisPendingChecks">提及分析尚未完成的回答数（不属于有效回答）。</param>
 /// <param name="AnalysisFailedChecks">提及分析失败的回答数（不属于有效回答）。</param>
 public sealed record ReputationMeta(string SnapshotToken, DateTimeOffset AsOf, DateTimeOffset ExpiresAt,
-    AnalyticsFilter Filters, string TimeZone, ReputationView View, DateOnly LocalFrom, DateOnly LocalTo,
+    [property: System.Text.Json.Serialization.JsonIgnore] AnalyticsFilter Filters, string TimeZone, ReputationView View, DateOnly LocalFrom, DateOnly LocalTo,
     Guid ReleaseId, DateTimeOffset DataCutoff, DateTimeOffset? LastCapturedAt, bool InProgress,
     int MinSampleSize, double PartialCoverageThreshold, string HealthVersion, string ClassifierVersion,
-    IReadOnlyList<ReputationLevelThreshold> LevelThresholds, long AnalysisPendingChecks, long AnalysisFailedChecks);
+    IReadOnlyList<ReputationLevelThreshold> LevelThresholds, long AnalysisPendingChecks, long AnalysisFailedChecks)
+{
+    /// <summary>快照冻结的筛选条件。</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("filters")]
+    [System.ComponentModel.DataAnnotations.Required]
+    public PublicAnalyticsFilter PublicFilters { get => PublicAnalyticsFilter.Of(Filters); init => _ = value; }
+}
 
 /// <summary>顶部口碑 KPI。</summary>
 /// <param name="Score">整体口碑计数、占比、健康度与质量标记。</param>
@@ -184,32 +190,27 @@ public sealed record ReputationComparison(DateTimeOffset PreviousFrom, DateTimeO
 public sealed record ReputationTrendPoint(DateOnly Date, ReputationScore Score);
 
 /// <summary>单个平台的逐日口碑序列（趋势大图中的平台分线）。</summary>
-/// <param name="PlatformKey">平台身份键 provider|engine|captureMode。</param>
+/// <param name="PlatformKey">平台标识。</param>
 /// <param name="Points">与整体趋势相同日期集合的逐日点。</param>
 public sealed record ReputationPlatformTrend(string PlatformKey, IReadOnlyList<ReputationTrendPoint> Points);
 
-/// <summary>有数据平台的口碑卡片；平台身份 = provider + engine + captureMode，同一引擎的网页与 APP 分别聚合。</summary>
-/// <param name="PlatformKey">平台身份键 provider|engine|captureMode，热力图列与此一致。</param>
-/// <param name="Provider">采集来源。</param>
-/// <param name="Engine">回答引擎。</param>
-/// <param name="CaptureMode">采集模式：scraped 页面抓取、api 官方接口。</param>
-/// <param name="DisplayName">显示名称，与模型监控卡片 displayName 同一函数生成。</param>
+/// <summary>有数据平台的口碑卡片；每个平台一项，合并该平台的全部回答。</summary>
+/// <param name="PlatformKey">平台标识，热力图列与此一致。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="DisplayName">平台名称。</param>
 /// <param name="Score">该平台的口碑计数与健康度（与 KPI 同一 0–100 公式）。</param>
 /// <param name="HealthDifference">与整体健康度的差值（平台 − 整体）；任一侧为空时为空。</param>
 /// <param name="IsBest">是否为健康度最高的平台；只在至少两个非样本不足平台之间比较，最高与最低相同时均为 false。</param>
 /// <param name="IsWorst">是否为健康度最低的平台；规则同 IsBest。</param>
-public sealed record ReputationPlatformView(string PlatformKey, string Provider, string Engine, string CaptureMode,
+public sealed record ReputationPlatformView(string PlatformKey, string Engine,
     string DisplayName, ReputationScore Score, double? HealthDifference, bool IsBest, bool IsWorst);
 
 /// <summary>当前筛选下没有判定样本的平台（折叠展示，不以 0 分卡片出现）。</summary>
-/// <param name="PlatformKey">平台身份键 provider|engine|captureMode。</param>
-/// <param name="Provider">采集来源。</param>
-/// <param name="Engine">回答引擎。</param>
-/// <param name="CaptureMode">采集模式。</param>
-/// <param name="DisplayName">显示名称，与模型监控卡片 displayName 同一函数生成。</param>
+/// <param name="PlatformKey">平台标识。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="DisplayName">平台名称。</param>
 /// <param name="Reason">无数据原因：NO_ANSWERS 窗口内没有有效回答；NO_MENTIONS 有效回答均未提及本品牌；NOT_CLASSIFIED 已提及但全部未判定。</param>
-public sealed record ReputationPlatformWithoutData(string PlatformKey, string Provider, string Engine,
-    string CaptureMode, string DisplayName, string Reason);
+public sealed record ReputationPlatformWithoutData(string PlatformKey, string Engine, string DisplayName, string Reason);
 
 /// <summary>监测问题口碑排名的一行；默认按健康度升序（风险优先），同值按已判定回答数降序，样本不足的问题置后。</summary>
 /// <param name="PromptId">监测问题稳定标识。</param>
@@ -224,7 +225,7 @@ public sealed record ReputationQuestionView(Guid PromptId, string PromptText, Re
 public sealed record ReputationQuestionWithoutData(Guid PromptId, string PromptText, string Reason);
 
 /// <summary>问题 × 平台热力图单元格；分值为该组合下所有已判定回答合并计算的健康度，不是每日值的平均。</summary>
-/// <param name="PlatformKey">列的平台身份键。</param>
+/// <param name="PlatformKey">列的平台标识。</param>
 /// <param name="State">单元格状态：ok、low_sample、no_data、pending。</param>
 /// <param name="Score">该组合的口碑计数与健康度。</param>
 public sealed record ReputationHeatmapCell(string PlatformKey, ReputationCellState State, ReputationScore Score);
@@ -236,7 +237,7 @@ public sealed record ReputationHeatmapCell(string PlatformKey, ReputationCellSta
 public sealed record ReputationHeatmapRow(Guid PromptId, string PromptText, IReadOnlyList<ReputationHeatmapCell> Cells);
 
 /// <summary>问题 × 平台热力图；列集合与顺序与 platforms 完全一致，行与 questions 顺序一致。</summary>
-/// <param name="Columns">列的平台身份键，与 platforms[].platformKey 相同且同序。</param>
+/// <param name="Columns">列的平台标识，与 platforms[].platformKey 相同且同序。</param>
 /// <param name="Rows">每个有判定样本的监测问题一行。</param>
 public sealed record ReputationHeatmap(IReadOnlyList<string> Columns, IReadOnlyList<ReputationHeatmapRow> Rows);
 
@@ -349,8 +350,9 @@ public sealed record ReputationFact(Guid CheckId, Guid PromptId, string PromptTe
     DateOnly? LocalDate, string Provider, string Engine, string CaptureMode, ReputationSentimentState State,
     string? RationaleCode, IReadOnlyList<ReputationFactTerm> Terms)
 {
-    /// <summary>平台身份键 provider|engine|captureMode。</summary>
-    public string PlatformKey => PlatformIdentity.Key(Provider, Engine, CaptureMode);
+    /// <summary>平台标识：同一平台的回答不论如何采集都合并。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
 }
 
 /// <summary>单条回答中的一个印象词事实（不对外序列化）。</summary>
@@ -360,13 +362,19 @@ public sealed record ReputationFact(Guid CheckId, Guid PromptId, string PromptTe
 /// <param name="Occurrences">该回答原文中的出现次数。</param>
 public sealed record ReputationFactTerm(string TermKey, string TermText, ReputationTermPolarity Polarity, int Occurrences);
 
-/// <summary>平台身份与显示名称的唯一实现：平台 = provider + engine + captureMode。</summary>
+/// <summary>平台身份与名称的唯一实现（Trellis 12-23-domestic-channel-unify）：平台就是规范化后的引擎代码，与采集方式无关。</summary>
 public static class PlatformIdentity
 {
-    /// <summary>平台身份键 provider|engine|captureMode。</summary>
-    public static string Key(string provider, string engine, string captureMode)
-        => string.Join('|', provider, engine, captureMode);
+    /// <summary>平台标识（platformKey）：规范化的引擎代码，例如 doubao、chatgpt。</summary>
+    /// <param name="engine">引擎代码。</param>
+    public static string Key(string engine) => ModelCatalog.Normalize(engine);
 
-    /// <summary>平台显示名称；模型监控卡片（monitoring/models）与口碑平台卡片共用，当前为引擎名，网页与 APP 由 captureMode 区分。</summary>
-    public static string DisplayName(string provider, string engine, string captureMode) => engine;
+    /// <summary>平台名称；目录中没有的历史平台返回标识本身。</summary>
+    /// <param name="engine">引擎代码。</param>
+    public static string DisplayName(string engine) => PlatformConfigRules.DisplayName(Key(engine));
+
+    /// <summary>平台标识按目录顺序排列；目录中没有的按标识排在最后。</summary>
+    /// <param name="keys">平台标识。</param>
+    public static IEnumerable<string> InOrder(IEnumerable<string> keys)
+        => keys.OrderBy(PlatformConfigRules.Order).ThenBy(key => key, StringComparer.Ordinal);
 }

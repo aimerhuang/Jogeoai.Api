@@ -1,12 +1,29 @@
 # App 渠道采集（安卓模拟器上的消费级 App）
 
-## 网页端与 App 分开、绑定按渠道过滤（091，2026-12-21；本机已执行 091 并重建 API / Worker，未发布）
+> **2026-12-23 起 App 是国内平台的一种采集渠道，不再是单独的监控目标（源码与隔离库测试完成，未执行迁移 093/094，未发布）。** 主备渠道、转备用、引用要求、积分与补采见[国内平台主备渠道](platform-collection-routes.md)。本文继续说明 App 终端、绑定、领取、限速与运营。094 执行前，各环境仍按旧的 App 计划运行。
 
-网页采集重做 T5（Trellis `12-21-web-channel-monitoring-api`）。网页节点复用本文的节点协议（090：绑定带 `channel=web`），但网页端是**独立渠道**：目标 provider `web_collector`、网页计划 `jogeoai:auto-prompt-monitoring:web:v1`、任务 `consumer_web` + `required_web_executor=web_node`，覆盖、积分判断、开关（「网页采集」）与补采计数都与 App 分开。实现上 App 周期代码按渠道参数化（`CycleChannel`），App 行为不变。产品口径与发布顺序见 README「国内模型监控配置增加网页端采集」。
+## 新版对 App 终端与运营的影响（2026-12-23）
 
-- **修复**：090 之后网页绑定（`collector_app_bindings.channel='web'`）被算进 App 的产能、候选、派单、告警、验证熔断（按平台统计登录 / 人机校验事件）、「全部绑定被拒」判断与截止前的可用绑定判断。现在这些 App 查询与后台读取只算 `channel='app'`，网页产能查询只算 `channel='web'`；网页账号掉登录不会触发 App 平台熔断。后台设备列表两种都列，标出 App / 网页。
-- **与 App 的差异**：网页端没有开放名单（全部租户）；只有快速回答；网页时隙展开时整批预留（App 常规时隙同样整轮预留，即时 / 补采在领取时预留），网页余额单独判断并让位于同轮主计划与 App；网页任务截止比下一轮时刻早 30 分钟；覆盖按「本周期已有网页任务」判断；可能已发出（已发 / 状态不明 / 租约过期）的网页任务从不原地重派（T4 规则），补采时先按未采集收尾再新建任务重问一次；网页计划启停跟随主计划，没有主计划时跟随 App 计划。
-- **验证**：隔离库定向测试（含「网页绑定不进 App 产能」）；本机 2026-12-21 即时时隙 15 条网页任务经网页节点（终端 `t-krvc98f0c2`）全部采集入库、积分结算，见[本机状态核对](local-state-verification.md) 2026-12-21 一节。App 终端在新代码上的真实领取未在本次核对。
+- **计划**：App 计划 `jogeoai:auto-prompt-monitoring:app:v1` 退役，由每个品牌一个的国内平台计划取代。平台用 App 还是网页端，在生成任务时决定。
+- **预留**：常规、即时和补采时隙都在展开时整批预留，领取时不再预留。只有首页免费体检和上线前的旧任务仍在领取时预留。
+- **截止**：国内平台任务在下一次到期轮次前 30 分钟截止。旧 App 任务按原截止结束。
+- **回答模式**：国内平台一律快速回答。平台开启回答模式控制后，任务的要求模式只会是快速。
+- **引用要求**：领取响应带 `citationRule: { minUsablePercent: 80 }`，为空时按旧规则处理。结果可带 `citationsDisplayed`（平台展示的来源总数）与 `citationsOmitted`（因上限没提交的可用来源数），均为 0–10000。
+  - 不合格的结果返回 200，`disposition` 为 `stale`，并带 `reason: "citation_unqualified"` 与 `citations` 计数。采集端不应重交，也不应重新提问。
+  - 采集端自己判为不合格时，上报 `citation_incomplete`，细因可用 `no_citations`。这类失败不再回到 App 队列，立即转网页端或结束。
+- **转备用**：转走的任务换成新的租约版本。原节点迟到的结果或失败上报返回 `stale`，不再返回 403；同一结果重复提交仍返回 `duplicate`。
+- **候选与领取**：从网页端转来的任务与首次尝试的 App 任务一起排队。
+- **暂停平台**：暂停 App 平台后，新任务改用备用渠道；没有可用渠道的平台不建任务，补采也不再为它排队。已有任务仍会保留或转备用。
+- **人工排除提问**：对平台生效，两个渠道都不采。
+
+## 绑定按渠道过滤（091，2026-12-21；本机已执行 091 并重建 API / Worker，未发布）
+
+网页节点复用本文的节点协议（090），绑定带 `channel=web`，任务为 `consumer_web` + `required_web_executor=web_node`。
+
+- App 的产能、候选、派单、告警、验证熔断、「全部绑定被拒」和截止前的可用绑定判断只算 `channel='app'`；网页产能只算 `channel='web'`。网页账号掉登录不会触发 App 平台熔断。后台设备列表两种都列，标出 App / 网页。
+- 网页任务一旦可能已发出（已发、状态不明、租约过期），不会由网页端自动重派。新版会转到备用渠道，或由补采重新排队。
+- **验证**：隔离库定向测试；本机 2026-12-21 旧版的即时时隙有 15 条网页任务经网页节点采集入库、积分结算，见[本机状态核对](local-state-verification.md) 2026-12-21 一节。
+
 ## 首领优先与跨设备退避
 
 2026-12-17：服务端源码与隔离库定向测试通过，未部署到远程 API。无迁移，仅需发布 API。以下规则覆盖旧说明中的「其他设备不受影响」与「5 分钟即可重领」；5 分钟仍是同设备最低间隔。
@@ -83,7 +100,7 @@ Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot
 
 ## 等待模式、终端轻心跳与重试预算（079，2026-12-12；全部默认关闭；未在真实终端验证）
 
-Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dispatch` 的 API 部分）。线上契约见[共享契约](../.trellis/tasks/12-12-app-collector-idle-dispatch/design.md)，服务端实现与偏差见[任务设计](../.trellis/tasks/12-12-app-collector-wait-api/design.md)「实现偏差」。
+Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dispatch` 的 API 部分）。线上契约见[共享契约](../.trellis/tasks/archive/2026-12/12-12-app-collector-idle-dispatch/design.md)，服务端实现与偏差见[任务设计](../.trellis/tasks/archive/2026-12/12-12-app-collector-wait-api/design.md)「实现偏差」。
 
 - **能力协商**：`bindings/report` 响应可带 `capabilities`。`AppChannel:CandidateWait:Enabled=true` 时含 `candidate-wait-v1`、`terminal-heartbeat-v1`；已执行 079 时含 `failure-detail-v1`。一个都没有时省略该字段（与旧版逐字节一致）。采集端只有同时协商到前两项、且本地 `APP_COLLECTOR_DISPATCH_MODE=wait` 时才进入等待模式。
 - **候选等待** `POST internal/collector/app/tasks/wait`（16 KiB，节点令牌）：长轮询至多 25 秒，返回 `{"candidates":[{bindingId, deviceId, platformCode, kind: lease|recheck, expiresInSeconds}], "retryAfterSeconds": null}`。等待期间不占数据库连接、不写任何内容、不进入领取事务；每个终端只保留一个在途等待（新的到达时旧的以空集合结束），客户端断开即注销。每个 API 实例只在有等待者时按 `ProbeIntervalMs`（默认 2 秒）跑一轮聚合只读查询（先 EXISTS 预检查），查询数与终端数、绑定数无关；结果、失败、绑定上报、运营恢复与免费体检建单之后进程内提前一轮。提示不是租约，正式领取仍走 `/leases`。提示不含题文、账号、品牌、租户、余额或其他节点信息。网关读超时须大于 40 秒，采集端此请求的超时不小于 `waitSeconds + 10`。
@@ -208,10 +225,12 @@ Trellis `12-12-app-collector-wait-api`（父任务 `12-12-app-collector-idle-dis
 
 ## 1. 模块概览
 
+> 本节的目标、计划、频率与计费是 094 执行前的旧版口径，新版见本文开头与[国内平台主备渠道](platform-collection-routes.md)。平台、绑定、设备间隔、结果与运营两版相同。
+
 App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的监控目标：
 
 - **目标身份**：Provider `app_collector`，采集模式 `app`，引擎是平台代码，国家和语言固定为 CN / zh-CN，只支持快速回答。频率 2026-12-16 起为三档（1天1次 / 3天1次 / 1周1次；源码完成、未发布），见下文「三档频率」。
-- **平台**：豆包、DeepSeek、腾讯元宝、通义千问、Kimi、智谱清言，共 6 个可用平台。文心一言的入口存在，但种子就是停用的，原因是 `APP_CONTENT_UNREADABLE`。
+- **平台**：豆包、DeepSeek、腾讯元宝、千问、Kimi、智谱清言，共 6 个可用平台。文心一言的入口存在，但种子就是停用的，原因是 `APP_CONTENT_UNREADABLE`。
 - **目标键**：`CollectionIdentity.TargetKey("app_collector", engine, "app", "CN", "zh-CN")`。它与同平台 API 目标的键不同，现有的目标键都没有变。
 - **原有配置与旧客户端默认集合**：App 没有加入 `AnswerProviderDefinition.All`。主计划、夜间计划、立即采集、手动采集、默认统计口径都不包含 App。
   - 立即采集和手动采集里如果带了 App 目标，返回 400 `APP_TARGET_NOT_ALLOWED`。
@@ -244,9 +263,9 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 | 定义与规则 | `src/Jogeoai.Domain/AppChannelDefinition.cs`、`AppPromptRules.cs`、`AppCycleRules.cs`、`MonitoringProviders.cs` |
 | 计划与周期 Run | `src/Jogeoai.Infrastructure/AppMonitoringPlan.cs`、`AppCollectionStore*.cs` |
 | 账号池、领取与结果 | `src/Jogeoai.Infrastructure/AppCollectorPoolStore*.cs`、`AppCreditReservations.cs` |
-| 容量、预估、状态 | `AppCapacityQuery.cs`、`AppMonitoringEstimate.cs`、`AppCollectionStatusQuery.cs` |
+| 容量、预估、状态 | `AppCapacityQuery.cs`、`AppMonitoringEstimate.cs`；旧版另有 `AppCollectionStatusQuery.cs`，新版源码已删除 |
 | 告警与每日汇报 | `AppAlertQuery.cs`、`AppDailyReportStore.cs`、`src/Jogeoai.Worker/AppDailyReportWorker.cs` |
-| 接口 | `src/Jogeoai.Api/Controllers/AppCollectorController.cs`、`AppCollectorAdminController.cs`、`AppCollectionStatusController.cs` |
+| 接口 | `src/Jogeoai.Api/Controllers/AppCollectorController.cs`、`AppCollectorAdminController.cs`；旧版另有 `AppCollectionStatusController.cs`，新版源码已删除 |
 | 迁移是否已执行 | `src/Jogeoai.Infrastructure/AppChannelSchema.cs`（未执行时 App 相关入口返回 503 `APP_CHANNEL_SCHEMA_NOT_MIGRATED`） |
 
 ## 2. 配置项
@@ -294,7 +313,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 - **发布顺序**：先在目标库执行 068（应用账号即可，`--default-character-set=utf8mb4`，依赖 049，只做加法、可重放）→ **同时**发布 API 与 Worker → 发布前端 → 最后升级采集端。采集端升级之前修改间隔只影响服务端阈值（只会放宽），终端仍按 60 秒上报。
 - **未执行 068 时**：所有读取按默认值 60 / 120 运行，采集接口照常工作并下发默认值，终端自报间隔不记录；只有上面两个管理接口返回 503 `COLLECTOR_RUNTIME_SCHEMA_NOT_MIGRATED`。
 - **回滚**：把两个值改回 60 / 120 即恢复原行为。需要移除结构时先回退采集端和前端，再回退 API / Worker，最后执行 [068 回滚](../db/migrations/rollback/068_collector_runtime_settings_rollback.sql)（删表、删两列）。
-- **验证范围**：隔离库上的定向测试、前端单测和夹具预览已通过。本机 `jogeoai` 已于 2026-12-09 执行 068 并重建 API 与 Worker 容器，用系统管理员会话在真实接口上核对了读取、保存、409、400 和审计事件，见[本机状态核对](local-state-verification.md)与[验证记录](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/verification.md)。**未验证**：真实终端。采集端尚未按[采集端说明](../.trellis/tasks/12-09-zero-touch-heartbeat-interval/collector-brief.md)升级，没有终端自报过间隔，也没有终端调用过网页在线心跳，改间隔后的上报节奏和在线保持都没有观察过。其他运行库是否已执行 068 不能由本机推导。
+- **验证范围**：隔离库上的定向测试、前端单测和夹具预览已通过。本机 `jogeoai` 已于 2026-12-09 执行 068 并重建 API 与 Worker 容器，用系统管理员会话在真实接口上核对了读取、保存、409、400 和审计事件，见[本机状态核对](local-state-verification.md)与[验证记录](../.trellis/tasks/archive/2026-12/12-09-zero-touch-heartbeat-interval/verification.md)。**未验证**：真实终端。采集端尚未按[采集端说明](../.trellis/tasks/archive/2026-12/12-09-zero-touch-heartbeat-interval/collector-brief.md)升级，没有终端自报过间隔，也没有终端调用过网页在线心跳，改间隔后的上报节奏和在线保持都没有观察过。其他运行库是否已执行 068 不能由本机推导。
 
 ## 3. 部署顺序
 
@@ -378,7 +397,7 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 | 路由 | 作用 |
 |---|---|
 | `GET platforms` | 每个平台的合计间隔、每日上限、是否暂停及原因、App 入口是否可用及原因、入口能否由运营恢复 |
-| `POST platforms/{code}/pause`、`resume` | 暂停或恢复平台。恢复时也会解除验证熔断，熔断计数从这一刻重新开始 |
+| `POST platforms/{code}/pause`、`resume` | 暂停或恢复平台的 App 渠道；网页端目前不能在后台暂停。恢复时也会解除验证熔断，熔断计数从这一刻重新开始 |
 | `PUT platforms/{code}/limits` | `{ minIntervalSeconds, dailyCap }`，间隔 10–86400 秒，上限 1–100000，或为 `null` 表示不设（按 Asia/Shanghai 的自然日计算）。两个值整体替换 |
 | `POST platforms/{code}/entry/restore` | 恢复因为“App 拒绝模拟器”而被置为不可用的入口。其他原因停用的入口（例如文心一言的 `APP_CONTENT_UNREADABLE`）返回 409 `APP_ENTRY_NOT_RESTORABLE` |
 
@@ -396,9 +415,9 @@ App 渠道把“在安卓模拟器上的 App 里提问”当作一种正式的�
 
 ### 4.5 提问排除
 
-- 自动检查：`AppPromptRules`（候选规则 v1）。长度 1–200（按 UTF-16 码元计），单行，不含控制字符，不含 URL。**这套规则还没有经用户确认（DC-01）。** 没有通过检查的提问不生成 App 任务，提问管理的列表里会显示 `appEligibility`。
+- 自动检查：`AppPromptRules`（候选规则 v1）。长度 1–200（按 UTF-16 码元计），单行，不含控制字符，不含 URL。**这套规则还没有经用户确认（DC-01）。** 没有通过检查的提问不生成 App 任务，新版在提问接口里返回 `domesticEligibility`（是否可采与原因），取代 `appEligibility`。
 - 人工排除：`POST prompt-exclusions`（`{ tenantId, siteId, promptId, reason }`，原因 1–500 个字符），撤销用 `POST prompt-exclusions/revoke`。
-  - 从下一个尚未展开的周期开始生效，API 渠道不受影响。
+  - 从下一个尚未展开的周期开始生效。新版对国内平台的两个渠道都生效，国外平台不受影响；旧版只对 App 生效。
   - 排除记录只追加和撤销，不会被删除，它本身就是审计记录。另外还会写一条审计事件，事件里只有标识，不含提问原文和原因。
   - 审计事件在单独的事务里写。如果它写入失败，排除仍然有效，只记一条警告日志。
 

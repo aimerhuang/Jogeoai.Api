@@ -55,6 +55,7 @@ chmod 600 deploy/.env
 | `COLLECTOR_CHINA_SERVICE_TOKEN` | 网页采集端（Playwright）调用 `/internal/collector/*` 的令牌；不用网页采集可留空 |
 | `COLLECTOR_CHINA_TENANT_ID_0` | 网页采集端允许的租户 GUID |
 | `COLLECTOR_APP_TENANT_ID_0` | 单个开放 App 渠道的租户 GUID，可留空 |
+| `APP_CHANNEL_OPEN_TO_ALL_TENANTS` | `true` 时 App 渠道对全部租户开放，不再看租户名单；默认 `false`。API 与 Worker 用同一个值。发布国内平台主备渠道前必须为 `true`，否则名单外的团队用不了 App |
 | `COLLECTOR_APP_TENANT_IDS` | 可填写多个租户 GUID，用逗号、分号或空格分隔。与上一项合并，两项都留空时对所有租户关闭。修改后用 Compose 重新创建 API 和 Worker 容器 |
 | `EMAIL_*` | 注册验证码和重置密码邮件共用的 SMTP；密码填 SMTP 授权码 |
 | `PASSWORD_RESET_SITE_URL` | 管理员触发的重置密码链接所用的前端地址（如 `https://app.example.com`），只传给 api 容器（`Auth__PasswordReset__SiteUrl`）。链接为 `{地址}/reset-password#token=…`。留空时两个重置接口返回 503 `PASSWORD_RESET_NOT_CONFIGURED`；不会退回到 `Blog:SiteUrl`。依赖迁移 073，见 [后台用户管理说明](admin-user-management.md) |
@@ -71,7 +72,7 @@ chmod 600 deploy/.env
 
 先核对目标项目和卷。本地与服务器 Compose 都默认使用项目名 `jogeoai`。同机已有开发栈时，在服务器的 `deploy/.env` 设置独立的 `COMPOSE_PROJECT_NAME`、无冲突的网段和空闲的 `API_PORT`。
 
-- **全新 MySQL 卷。** [Dockerfile.mysql](../deploy/Dockerfile.mysql) 把 `db/migrations/*.sql` 全部打入镜像，当前为 001–064。默认入口只在空卷首次启动时按文件名用 utf8mb4 执行，包含 063。即使三个回填数都是零，063 也会写入一次性完成标记，后来重放不会补入新增数据。用于正式发布时按下例推迟 063。
+- **全新 MySQL 卷。** [Dockerfile.mysql](../deploy/Dockerfile.mysql) 把 `db/migrations/*.sql` 全部打入镜像，当前为 001–094。空库执行到 094 时没有可转换的数据，直接进入平台配置状态，不需要清单和确认。默认入口只在空卷首次启动时按文件名用 utf8mb4 执行，包含 063。即使三个回填数都是零，063 也会写入一次性完成标记，后来重放不会补入新增数据。用于正式发布时按下例推迟 063。
 - **已有业务库或恢复备份。** 已初始化的数据卷不会自动补迁移。先按 2.5 节核实备份和实际结构，完成本次发布的前置迁移，再启 API 和 Worker。
 
 在全新生产卷首次启动前，在部署机的 `deploy/` 下准备一个仅含 SQL 注释的普通文件 `defer-063.sql`，并将下列 Compose 覆盖保存为 `deploy/compose.defer-063.yml`。它只覆盖镜像内 063 的初始化文件，062、064 和完成标记脚本仍按序执行。下列挂载方案未在生产服务器实测。
@@ -231,6 +232,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec -T mysql \
 ```
 
 - **Cloro 安卓网页采集。** 确认已迁移到 061 后备份并执行 062，再同时发布 API 与 Worker、发布新版 Web。取得真实调用的积分授权，分别验证两个 Google 引擎的安卓检测，向受影响团队通知检测数、积分和统计口径的变化，然后执行原始 063 文件并记录三个回填数。若目标库已经有 063 完成标记，先核对上线记录与目标配置；重放会直接返回零。首个到期时隙与回滚条件见[设备说明](cloro-device.md)。
+- **国内平台主备渠道。** 已有业务库须按固定顺序执行：备份 → 补齐 075、079 等前置迁移 → 093 → 导出清单并由用户逐项确认 → 停旧 API、等旧 Worker 清空待处理时隙后停 Worker → 094 → **同时**启动新 API 与 Worker → 发布新版 Web → 打开「网页采集」。094 改写数据，执行期间不能有任何版本的 API 或 Worker 运行，并避开每日监控时刻前后 30 分钟。API 与 Worker 都须设置 `APP_CHANNEL_OPEN_TO_ALL_TENANTS=true`。**不能直接恢复旧镜像回滚**：须先构建带跨渠道覆盖补丁的回滚镜像。完整步骤见[国内平台主备渠道](platform-collection-routes.md) §9、§10。
 - **全渠道统计。** 064 是独立的历史补算批次表迁移，可在 063 推迟期间执行。顺序为 064 → 同时发布 API 与 Worker → 升级采集节点 → 发布试点 Web。执行迁移后，历史补算仍须显式发起。见[全渠道统计与历史补算](all-channel-analytics.md)。
 
 其他模块按 [README](../README.md) 对应章节核对前置迁移。
@@ -239,7 +241,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env exec -T mysql \
 
 选择本次版本，在 `deploy/.env` 写入唯一的 `JOGEOAI_TAG`。按 2.5 节完成发布前迁移，再执行 2.3 节的服务启动和检查。保留旧标签对应的本地镜像。
 
-回滚前先核对模块的数据库和在途任务兼容条件，尤其是已存在安卓任务的 062 / 063。符合回退条件后恢复旧标签，用同一套 Compose 配置执行 `up -d --no-build`。镜像回滚不会改变数据库；涉及数据移除时按模块说明确认对象、备份与回滚步骤。每日备份 MySQL 和存放知识库文件的 `knowledge_data` 卷，并异地保存。
+回滚前先核对模块的数据库和在途任务兼容条件，尤其是已存在安卓任务的 062 / 063，以及已执行 094 的库（须先执行 094 回滚，再启动专用回滚镜像）。符合回退条件后恢复旧标签，用同一套 Compose 配置执行 `up -d --no-build`。镜像回滚不会改变数据库；涉及数据移除时按模块说明确认对象、备份与回滚步骤。每日备份 MySQL 和存放知识库文件的 `knowledge_data` 卷，并异地保存。
 
 ### 2.7 内存与 GC
 
@@ -263,7 +265,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker
 | 通道 | 运行位置 | 采集端操作手册 |
 |---|---|---|
 | **App 通道**（安卓模拟器，主力） | 每台采集电脑上原生运行 | 本节步骤及 `docs/runbooks/app-channel-node.md`、`docs/runbooks/app-channel-local.md` |
-| 网页节点（Camoufox 浏览器，测试中） | 需要有人登录浏览器账号的 Mac | `docs/12-19-web-camoufox-cn/`：PRD、[测试结果与环境配置汇总](../collector/docs/12-19-web-camoufox-cn/results-and-environment.md) |
+| 网页节点（Camoufox 浏览器） | 需要有人登录浏览器账号的 Mac | `docs/12-19-web-camoufox-cn/`：PRD、[测试结果与环境配置汇总](../collector/docs/12-19-web-camoufox-cn/results-and-environment.md) |
 
 > 为什么采集端不放进服务器的 Docker：安卓模拟器不能在 Mac 的 Docker 里运行，App 通道需要宿主机上的 adb 和模拟器；网页通道需要有人在浏览器里登录、处理验证码。`deploy/compose.yml` 里的 `collector` 服务（profile `collector`，默认不启动）以公开导出布局的 `collector/` 为构建上下文。双仓布局直接使用相邻采集端工作区。该镜像只包含 Node 工作区，真实采集需要原生运行的浏览器或 adb。
 
@@ -274,7 +276,7 @@ docker compose -f deploy/compose.yml --env-file deploy/.env logs -f api worker
 **1）后端准备（一次性）**
 
 - 核对目标库的 049–053 基础迁移、054 设备详细状态及 055 五档频率。先迁移，再同时发布 API 与 Worker，随后升级采集端与管理页面。缺少 054 时连旧采集端的 `bindings/report` 也会返回 503 并停止领取；缺少 055 时无法保存非每周的 App 频率。见 [App 渠道说明](app-channel.md)。含旧版采集端时先设置 `APP_CHANNEL_TERMINAL_STALE_SECONDS=660`，待全部节点稳定按 60 秒上报后再改为 `180` 并重建 API 容器。
-- 在 2.2 节的任一 App 名单变量中加入目标租户，同时确认全局 App 渠道已开启，并为目标品牌开启 App 目标。
+- 设置 `APP_CHANNEL_OPEN_TO_ALL_TENANTS=true`，或在 2.2 节的任一 App 名单变量中加入目标租户，并确认「App 采集」开关已打开。品牌只需启用平台，由系统按主备设置决定是否使用 App；094 执行前的旧版须为品牌单独开启 App 目标。
 - 系统管理员在「设备管理」生成新终端授权码，填写名称、设备配额和有效期（默认 30 分钟）。将页面显示的激活命令交给该电脑的授权操作人。旧脚本可以继续调用 `POST /api/v1/admin/collector-app/nodes` 登记并单独轮换令牌。
 - 一个节点默认最多登记 4 台不同的模拟器。这台电脑要接更多模拟器时，先调高上限：`PUT /api/v1/admin/collector-app/nodes/{nodeId}/max-devices`，请求体 `{"maxDevices": 8}`（1–64，不能低于已登记的台数）。超出上限的模拟器，它的绑定不会被登记。
 
@@ -360,7 +362,7 @@ launchctl bootout gui/$(id -u)/com.aivc.app-node   # 停止
 
 ### 3.2 网页通道
 
-网页采集于 2026-12-19 重做：网页节点在采集 Mac 上用 Camoufox 为每个账号固定一套设备身份，经 **App 节点协议**（`/internal/collector/app/*`，终端凭证，绑定 `channel=web`）领取系统管理员发起的 `web_node` 任务，结果与 App 同结构、按网页渠道入库、不计费。依赖迁移 090；发布顺序：090 → 同时发布 API / Worker → 后台发授权码、设备上限 ≥ 账号数 → 采集端 `collector:web:activate` / `serve`。登录与验证码由人在浏览器窗口里处理。环境参数与本机测试结论见采集端 `docs/12-19-web-camoufox-cn/results-and-environment.md`；生产环境尚未验证。旧的共享令牌网页通道（`/internal/collector/*`、`COLLECTOR_CHINA_SERVICE_TOKEN`）代码仍在但已不使用，它的运行手册已删除。采集端根目录的 `compose.yaml` 是 **Mock** 演示环境（API 4311），不是生产部署方式，生产采集不能指向 4311 / 4312。
+网页采集于 2026-12-19 重做：网页节点在采集 Mac 上用 Camoufox 为每个账号固定一套设备身份，经 **App 节点协议**（`/internal/collector/app/*`，终端凭证，绑定 `channel=web`）领取网页任务，结果与 App 同结构、按网页渠道入库。任务有两类：品牌监控的网页任务，照常计费，依赖 091 与「网页采集」开关；系统管理员发起的测试运行，不计费，不进客户报表。094 执行后，网页端是千问、Kimi、文心一言的主渠道，也是其余国内平台的备用；文心一言没有备用，账号没备好就不采集。基础依赖迁移 090；发布顺序：090 → 同时发布 API / Worker → 后台发授权码、设备上限 ≥ 账号数 → 采集端 `collector:web:activate` / `serve`。登录与验证码由人在浏览器窗口里处理。环境参数与本机测试结论见采集端 `docs/12-19-web-camoufox-cn/results-and-environment.md`；生产环境尚未验证。旧的共享令牌网页通道（`/internal/collector/*`、`COLLECTOR_CHINA_SERVICE_TOKEN`）代码仍在但已不使用，它的运行手册已删除。采集端根目录的 `compose.yaml` 是 **Mock** 演示环境（API 4311），不是生产部署方式，生产采集不能指向 4311 / 4312。
 
 ## 4. 上线前必须完成
 

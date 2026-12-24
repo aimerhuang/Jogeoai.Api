@@ -31,19 +31,27 @@ public sealed partial class AppCollectionStore
         var expired = 0;
         for (var batch = 0; batch < MaxDeadlineBatches; batch++)
         {
-            var handled = await ExpireBatchAsync(connection, cancellationToken);
+            var (found, handled) = await ExpireBatchAsync(connection, cancellationToken);
             expired += handled;
-            if (handled < DeadlineBatchSize) break;
+            if (found < DeadlineBatchSize || handled == 0) break;
         }
         // Web node tasks (090) need the web_node executor value; before 090 there is none.
         if (await AppCollectorPoolStore.HasWebNodeAsync(connection, null, cancellationToken))
             for (var batch = 0; batch < MaxDeadlineBatches; batch++)
             {
-                var handled = await ExpireBatchAsync(connection, cancellationToken, CycleChannel.Web);
+                var (found, handled) = await ExpireBatchAsync(connection, cancellationToken, CycleChannel.Web);
                 expired += handled;
-                if (handled < DeadlineBatchSize) break;
+                if (found < DeadlineBatchSize || handled == 0) break;
             }
         return expired;
+    }
+
+    /// <inheritdoc />
+    public async Task<int> TransferDueTasksAsync(CancellationToken cancellationToken = default)
+    {
+        await using var connection = database.CreateConnection();
+        await connection.OpenAsync(cancellationToken);
+        return await PlatformTaskTransfer.SweepAsync(connection, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
     }
 
     /// <summary>截止前补齐阻塞原因时提前的秒数：截止时点在这之内的任务先补齐。</summary>
@@ -118,44 +126,82 @@ public sealed partial class AppCollectionStore
     // The web channel (12-21-web-channel-monitoring) takes the same steps over web node tasks (consumer_web + web_node): an overdue
     // task that is queued, waiting for a retry or behind an expired lease is written off (never dispatched again, its credits
     // released); a live lease is left until it runs out. The old desktop web tasks (no executor) are never touched.
-    private static async Task<int> ExpireBatchAsync(MySqlConnection c, CancellationToken ct, CycleChannel channel = CycleChannel.App)
+    private static async Task<(int Found, int Handled)> ExpireBatchAsync(MySqlConnection c, CancellationToken ct, CycleChannel channel = CycleChannel.App)
     {
         await using var t = await c.BeginTransactionAsync(IsolationLevel.ReadCommitted, ct);
-        // The App claim index starts with the channel, so only the channel's tasks are read and locked.
         // A task whose lease has not expired is left for a later pass, as is a task another worker is handling (SKIP LOCKED).
         // The check must still be open: an overdue task is handled exactly once.
-        var executor = channel == CycleChannel.Web ? $" AND task.required_web_executor = '{WebChannelDefinition.Executor}'" : "";
-        var tasks = await QueryRowsAsync(c, t, $"""
-            SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
-                   task.failure_count, task.last_block_reason, task.last_error_code
-            FROM collector_tasks task FORCE INDEX (ix_collector_tasks_app_claim)
-            WHERE task.channel = '{channel.TaskChannel()}'{executor}
+        var overdue = $"""
+            task.channel = '{channel.TaskChannel()}'{(channel == CycleChannel.Web ? $" AND task.required_web_executor = '{WebChannelDefinition.Executor}'" : "")}
               AND task.deadline_at <= UTC_TIMESTAMP(6)
               AND (task.status IN ('pending', 'retryable_failed', 'terminal_failed')
                    OR (task.status IN ('leased', 'collecting') AND task.lease_until <= UTC_TIMESTAMP(6)))
               AND EXISTS (SELECT 1 FROM visibility_checks c WHERE c.id = task.check_id AND c.status IN ('pending', 'running'))
+            """;
+        // Found without a lock (the App claim index starts with the channel, so only the channel's tasks are read), then locked by primary key
+        // and checked again, like the switch sweep (PlatformTaskTransfer). A locking read of the index keeps the index entries of the tasks it
+        // skips: a result being accepted holds the credit account and waits for its task's entry, this pass would hold the entry and wait for
+        // the account.
+        var found = await QueryRowsAsync(c, t, $"""
+            SELECT BIN_TO_UUID(task.id) FROM collector_tasks task FORCE INDEX (ix_collector_tasks_app_claim)
+            WHERE {overdue}
             ORDER BY task.deadline_at, task.id
-            LIMIT @limit
-            FOR UPDATE OF task SKIP LOCKED;
+            LIMIT @limit;
             """, ct, ("@limit", DeadlineBatchSize));
+        if (found.Count == 0) return (0, 0);
+        var citationRules = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
+        var tasks = await QueryRowsAsync(c, t, $"""
+            SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
+                   task.failure_count, task.last_block_reason, task.last_error_code, {(citationRules ? "task.citation_rule" : "NULL")}, task.platform_code
+            FROM collector_tasks task FORCE INDEX (PRIMARY)
+            WHERE task.id IN ({string.Join(", ", found.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND {overdue}
+            FOR UPDATE OF task SKIP LOCKED;
+            """, ct, [.. found.Select((row, i) => (object)($"@id{i}", row[0]))]);
+        var blocked = channel == CycleChannel.Web ? await StampWebBlockReasonsAsync(c, t, tasks, citationRules, ct) : new(StringComparer.Ordinal);
         var cancelled = 0;
         var runs = new SortedSet<string>(StringComparer.Ordinal);
         // Tenant by tenant: each task locks its tenant's credit account, so two passes take the accounts in the same order.
         foreach (var task in tasks.OrderBy(task => task[1], StringComparer.Ordinal))
         {
             var code = AppNotCollectedRules.Resolve(int.Parse(task[4], CultureInfo.InvariantCulture),
-                task[5].Length == 0 ? null : task[5], task[6].Length == 0 ? null : task[6]);
+                task[5].Length == 0 ? blocked.GetValueOrDefault(task[0]) : task[5], task[6].Length == 0 ? null : task[6], task[7] == "1");
             if (!await MarkNotCollectedAsync(c, t, Guid.Parse(task[0]), Guid.Parse(task[1]), Guid.Parse(task[3]), code, ct)) continue;
             runs.Add(task[2]);
             cancelled++;
         }
         foreach (var run in runs) await UpdateRunStatusAsync(c, t, Guid.Parse(run), ct);
         await t.CommitAsync(ct);
-        return cancelled;
+        return (found.Count, cancelled);
+    }
+
+    // A web lease that comes back empty leaves no reason on the waiting tasks, so a paused platform (093) or a disabled web entry is read when they
+    // are written off (AppDeadlineBlockRules). Without it they would read as "not enough capacity". Kept on the tasks as the evidence for the
+    // reason code. The rows are locked by the caller.
+    private static async Task<Dictionary<string, string>> StampWebBlockReasonsAsync(MySqlConnection c, MySqlTransaction t, List<string[]> tasks,
+        bool pauses, CancellationToken ct)
+    {
+        var reasons = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var platform in tasks.Where(task => task[5].Length == 0).GroupBy(task => task[8], StringComparer.Ordinal))
+        {
+            var state = (await QuerySingleAsync(c, t, $"""
+                SELECT {(pauses ? "EXISTS (SELECT 1 FROM collector_web_platform_states WHERE platform_code = @platform AND paused_at IS NOT NULL)" : "0")},
+                       EXISTS (SELECT 1 FROM collector_platform_entries WHERE platform_code = @platform
+                               AND channel = '{WebChannelDefinition.CollectorChannel}' AND region = 'cn' AND enabled = TRUE);
+                """, ct, ("@platform", platform.Key)))!;
+            if (AppDeadlineBlockRules.Resolve(Flag(state[0]), Flag(state[1]), usableBinding: true, creditBlocked: false) is not { } reason) continue;
+            var ids = platform.Select(task => task[0]).ToArray();
+            await ExecuteAsync(c, t, $"""
+                UPDATE collector_tasks SET last_block_reason = @reason, updated_at = UTC_TIMESTAMP(6)
+                WHERE id IN ({string.Join(", ", ids.Select((_, i) => $"UUID_TO_BIN(@id{i})"))});
+                """, ct, [("@reason", reason), .. ids.Select((id, i) => (object)($"@id{i}", id))]);
+            foreach (var id in ids) reasons[id] = reason;
+        }
+        return reasons;
     }
 
     /// <summary>
-    /// Makes one App task terminal and its still-open check "not collected" (cancelled with <paramref name="code"/>), and queues
+    /// Makes one App task terminal and its still-open check "not collected" (cancelled with <paramref name="code"/>, or with
+    /// <see cref="AppNotCollectedCodes.Citations"/> when it was moved to the backup channel for an answer without enough sources), and queues
     /// the check for analysis in the same transaction. Shared by the deadline pass and by a failure report that closes the
     /// task (a verification screen, an emulator rejection, a rate limit). The caller holds the task lock and updates the run
     /// afterwards. False when the check was no longer open.
@@ -163,13 +209,21 @@ public sealed partial class AppCollectionStore
     internal static async Task<bool> MarkNotCollectedAsync(MySqlConnection c, MySqlTransaction t, Guid taskId, Guid tenantId, Guid checkId,
         string code, CancellationToken ct)
     {
+        var routed = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
+        // The main channel got an answer without enough sources and the backup did not get one either: that is what the customer is told,
+        // not what went wrong on the backup (design §9.4). The transfer cleared the task's own error code.
+        if (routed && code != AppNotCollectedCodes.Citations && await QuerySingleAsync(c, t, """
+                SELECT 1 FROM collector_task_transfers WHERE task_id = UUID_TO_BIN(@id) AND from_error_code = @citations;
+                """, ct, ("@id", taskId.ToString()), ("@citations", AppContractNames.ToStorage(AppFailureCode.CitationIncomplete))) is not null)
+            code = AppNotCollectedCodes.Citations;
         // implement 6.4: a terminal task gives back the credits reserved for its check, in this transaction. The tenant's
         // account row is locked first (before the check and the analysis state), whether or not there is anything to release.
         await AppCreditReservations.ReleaseAsync(c, t, tenantId, checkId, AppNotCollectedRules.Message(code), ct);
-        // The last error code and block reason stay on the task: they are the evidence for the reason code.
-        await ExecuteAsync(c, t, """
+        // The last error code and block reason stay on the task: they are the evidence for the reason code. From 093 its switch time goes.
+        var switchAt = routed ? " switch_at = NULL," : "";
+        await ExecuteAsync(c, t, $"""
             UPDATE collector_tasks
-            SET status = 'terminal_failed', lease_owner = NULL, lease_until = NULL,
+            SET status = 'terminal_failed', lease_owner = NULL, lease_until = NULL,{switchAt}
                 completed_at = COALESCE(completed_at, UTC_TIMESTAMP(6)), updated_at = UTC_TIMESTAMP(6)
             WHERE id = UUID_TO_BIN(@id);
             """, ct, ("@id", taskId.ToString()));

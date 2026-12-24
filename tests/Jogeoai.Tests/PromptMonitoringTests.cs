@@ -136,7 +136,7 @@ public sealed class PromptMonitoringTests
     }
 
     // A tenant catalog with every kind of row: Cloro (desktop and android), domestic API providers, the domestic web collector
-    // and App platforms (one of them unavailable).
+    // and the domestic platforms (one of them unavailable).
     internal static CollectionTargetView[] MixedCatalog(bool foreignModels)
     {
         static CollectionTargetView Row(string provider, string engine, string mode, string country, string locale, string availability = "available",
@@ -148,10 +148,10 @@ public sealed class PromptMonitoringTests
             Row("doubao_api", "doubao", "api", "CN", "zh-CN"),
             Row("deepseek_api", "deepseek", "api", "CN", "zh-CN"),
             Row("domestic_collector", "doubao", "scraped", "CN", "zh-CN"),
-            Row("app_collector", "kimi", "app", "CN", "zh-CN"),
-            Row("app_collector", "doubao", "app", "CN", "zh-CN"),
-            Row("app_collector", "ernie", "app", "CN", "zh-CN", "unavailable"),
-            Row("app_collector", "deepseek", "app", "CN", "zh-CN"),
+            Row("domestic_platform", "kimi", "platform", "CN", "zh-CN"),
+            Row("domestic_platform", "doubao", "platform", "CN", "zh-CN"),
+            Row("domestic_platform", "ernie", "platform", "CN", "zh-CN", "unavailable"),
+            Row("domestic_platform", "deepseek", "platform", "CN", "zh-CN"),
         };
         if (foreignModels)
             rows.InsertRange(0, [
@@ -165,18 +165,19 @@ public sealed class PromptMonitoringTests
     }
 
     [Fact]
-    public void DefaultTargetsAreEveryAvailableAppPlatformAndCloroModelAndNeverDomesticApiOrWebRows()
+    public void DefaultTargetsAreEveryAvailablePlatformOnceAndNeverAPerChannelDomesticRow()
     {
-        // Trial plan: the catalog has no foreign model, so only the App platforms are written (fast, daily, CN / zh-CN / app).
+        // Trial plan: the catalog has no foreign model, so only the domestic platforms are written (fast, daily, CN / zh-CN / platform).
         var trial = PromptMonitoringDefaults.Targets(MixedCatalog(foreignModels: false), "zh-CN");
-        Assert.Equal(["app_collector:doubao", "app_collector:deepseek", "app_collector:kimi"], trial.Select(t => $"{t.Provider}:{t.Engine}"));
-        Assert.All(trial, t => Assert.Equal(("app", "CN", "zh-CN", MonitoringFrequency.Daily, (AnswerMode?)null, true),
+        Assert.Equal(["domestic_platform:doubao", "domestic_platform:deepseek", "domestic_platform:kimi"], trial.Select(t => $"{t.Provider}:{t.Engine}"));
+        Assert.All(trial, t => Assert.Equal(("platform", "CN", "zh-CN", MonitoringFrequency.Daily, (AnswerMode?)null, true),
             (t.CaptureMode, t.Country, t.Locale, t.Frequency, t.AnswerMode, t.Enabled)));
 
-        // Paid plan: the available Cloro rows (android included as its own target) first, then the App platforms.
+        // Paid plan: the available foreign platforms first, then the domestic ones. One target per platform (12-23-domestic-channel-unify PRD 3.1
+        // 「每个平台只采一份」, implement step 6): a platform with a mobile row starts on its desktop row only.
         var paid = PromptMonitoringDefaults.Targets(MixedCatalog(foreignModels: true), "zh-CN");
-        Assert.Equal(["cloro:chatgpt:", "cloro:gemini:", "cloro:google-ai-mode:", "cloro:google-ai-mode:android",
-                "app_collector:doubao:", "app_collector:deepseek:", "app_collector:kimi:"],
+        Assert.Equal(["cloro:chatgpt:", "cloro:gemini:", "cloro:google-ai-mode:",
+                "domestic_platform:doubao:", "domestic_platform:deepseek:", "domestic_platform:kimi:"],
             paid.Select(t => $"{t.Provider}:{t.Engine}:{t.Device}"));
         Assert.All(paid.Where(t => t.Provider == "cloro"), t => Assert.Equal(("scraped", "US", "zh-CN", MonitoringFrequency.Daily),
             (t.CaptureMode, t.Country, t.Locale, t.Frequency)));
@@ -186,7 +187,7 @@ public sealed class PromptMonitoringTests
 
         // Only domestic API and web rows: nothing to start with.
         Assert.Equal("MONITORING_PROVIDER_UNAVAILABLE", Assert.Throws<CollectorStoreException>(() => PromptMonitoringDefaults.Targets(
-            MixedCatalog(false).Where(t => t.Provider != "app_collector").ToArray(), "zh-CN")).Code);
+            MixedCatalog(false).Where(t => t.Provider != "domestic_platform").ToArray(), "zh-CN")).Code);
     }
 
     private static PromptView Prompt(Guid id, int version = 1) => new(id, "选中的问题", version, "zh-CN", true,
@@ -373,7 +374,7 @@ public sealed class PromptMonitoringTests
         store.Handlers[nameof(IManagementStore.UpdatePromptAsync)] = _ => Task.FromResult(after);
 
         var view = Assert.IsType<PromptView>(Assert.IsType<OkObjectResult>(
-            await controller.PatchPrompt(site, id, new PromptPatch(ExpectedVersion: 4, TargetKeys: ["a", "b"]), default)).Value);
+            await controller.PatchPrompt(site, id, new PromptPatch(ExpectedVersion: 4, PlatformKeys: ["a", "b"]), default)).Value);
         Assert.Same(monitoring.Instant, view.InstantCollection);
         Assert.Equal([nameof(IManagementStore.GetPromptAsync), nameof(IManagementStore.UpdatePromptAsync)], store.Calls);
         var call = Assert.Single(monitoring.InstantCalls);
@@ -445,7 +446,7 @@ public sealed class PromptMonitoringTests
         Assert.Equal([nameof(IManagementStore.UpdatePromptAsync)], store.Calls);
 
         // `before` read at another version than expectedVersion is not the state the update replaced: no diff.
-        await controller.PatchPrompt(Guid.NewGuid(), id, new PromptPatch(ExpectedVersion: 6, TargetKeys: ["a"]), default);
+        await controller.PatchPrompt(Guid.NewGuid(), id, new PromptPatch(ExpectedVersion: 6, PlatformKeys: ["a"]), default);
         Assert.Empty(monitoring.InstantCalls);
     }
 
@@ -562,7 +563,7 @@ public sealed class PromptMonitoringTests
         public Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<MonitoringTargetsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, MonitoringTargetsEstimateRequest request,
+        public Task<PlatformsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, PlatformsEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         private Task<PromptMonitoringView> Execute(Guid tenantId, Guid siteId, bool start)
         {

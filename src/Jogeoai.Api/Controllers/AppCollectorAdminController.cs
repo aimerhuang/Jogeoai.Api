@@ -1,7 +1,7 @@
 namespace Jogeoai.Api.Controllers;
 
 /// <summary>
-/// 系统管理员运维 App 全局账号池（迁移 049，implement 8.3）：节点与令牌、绑定、平台、容量与队列、任务的尝试历史、提问的人工排除、审计事件、
+/// 系统管理员运维采集账号池（App 账号与网页端账号，迁移 049、090，implement 8.3）：节点与令牌、绑定、平台、容量与队列、任务的尝试历史、提问的人工排除、审计事件、
 /// 当前告警信息与每日汇报的历史。全部路由只限系统管理员：未登录 401，非系统管理员 403，授权在任何读写之前完成。
 /// 每个实际发生变化的写操作都追加一条 actor 为运营人员的审计事件。节点令牌的明文只出现在登记和轮换的响应里，库里只存哈希。
 /// </summary>
@@ -209,45 +209,62 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     // ---------------- 平台 ----------------
 
     /// <summary>
-    /// 列出平台的暂停及入口状态。旧平台间隔和每日上限固定为 0 和 null，均不参与派单。answerModeControl 是平台的深度思考开关，
+    /// 列出各平台在一个渠道上的暂停及入口状态。旧平台间隔和每日上限固定为 0 和 null，均不参与派单。answerModeControl 是平台的深度思考开关，
     /// answerModeCapableBindings 是该平台声明了回答模式切换、此刻可用的绑定数（开关打开后只有这些绑定领得到该平台的任务）；未执行迁移 075 时为 false 和 0。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="channel">渠道：app（默认）或 web。</param>
     /// <response code="200">平台列表，按平台顺序。</response>
+    /// <response code="400">渠道取值错误（INVALID_CHANNEL）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     [HttpGet("platforms"), ProducesResponseType<IReadOnlyList<AppPlatformStateView>>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
-    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
-    public Task<ActionResult<IReadOnlyList<AppPlatformStateView>>> ListPlatforms(CancellationToken cancellationToken)
-        => RunAsync(() => admin.ListPlatformsAsync(cancellationToken), cancellationToken);
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
+    public Task<ActionResult<IReadOnlyList<AppPlatformStateView>>> ListPlatforms(CancellationToken cancellationToken, [FromQuery] string? channel = null)
+        => RunAsync(() => admin.ListPlatformsAsync(cancellationToken, Channel(channel)), cancellationToken);
 
-    /// <summary>运营暂停平台：之后该平台的领取返回 platform_paused。已暂停（含验证熔断）时不做修改，保留原来的暂停原因。</summary>
+    /// <summary>
+    /// 运营暂停一个平台的一个渠道：App 与网页端分别暂停。之后该渠道的领取返回 platform_paused，新任务改用另一个可用的渠道，两个都不可用时不生成任务；
+    /// 正在采集的任务照常结束。已暂停（含 App 的验证熔断）时不做修改，保留原来的暂停原因。
+    /// </summary>
     /// <param name="platformCode">平台代码，例如 doubao。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="channel">渠道：app（默认）或 web。</param>
     /// <response code="200">是否发生了变化，以及操作之后的平台。</response>
-    /// <response code="400">不是 App 平台（INVALID_PLATFORM）。</response>
+    /// <response code="400">不是已知平台（INVALID_PLATFORM），或渠道取值错误（INVALID_CHANNEL）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
+    /// <response code="503">网页端的平台暂停所需的迁移 093 未部署（PLATFORM_ROUTE_SCHEMA_NOT_MIGRATED）。</response>
     [HttpPost("platforms/{platformCode}/pause"), ProducesResponseType<AppPlatformChange>(200)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
-    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
-    public Task<ActionResult<AppPlatformChange>> PausePlatform(string platformCode, CancellationToken cancellationToken)
-        => RunAsync(async () => new AppPlatformChange(await admin.PausePlatformAsync(platformCode, OperatorId(), cancellationToken),
-            await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    public Task<ActionResult<AppPlatformChange>> PausePlatform(string platformCode, CancellationToken cancellationToken, [FromQuery] string? channel = null)
+        => RunAsync(async () =>
+        {
+            var target = Channel(channel);
+            return new AppPlatformChange(await admin.PausePlatformAsync(platformCode, OperatorId(), cancellationToken, target),
+                await PlatformAsync(platformCode, cancellationToken, target));
+        }, cancellationToken);
 
-    /// <summary>解除平台的暂停（运营暂停或验证熔断）；验证熔断的计数从这一刻重新开始。未暂停时不做修改。</summary>
+    /// <summary>解除一个平台在一个渠道上的暂停（运营暂停，或 App 的验证熔断）；验证熔断的计数从这一刻重新开始。未暂停时不做修改。</summary>
     /// <param name="platformCode">平台代码。</param>
     /// <param name="cancellationToken">取消令牌。</param>
+    /// <param name="channel">渠道：app（默认）或 web。</param>
     /// <response code="200">是否发生了变化，以及操作之后的平台。</response>
-    /// <response code="400">不是 App 平台（INVALID_PLATFORM）。</response>
+    /// <response code="400">不是已知平台（INVALID_PLATFORM），或渠道取值错误（INVALID_CHANNEL）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
+    /// <response code="503">网页端的平台暂停所需的迁移 093 未部署（PLATFORM_ROUTE_SCHEMA_NOT_MIGRATED）。</response>
     [HttpPost("platforms/{platformCode}/resume"), ProducesResponseType<AppPlatformChange>(200)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
-    [ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
-    public Task<ActionResult<AppPlatformChange>> ResumePlatform(string platformCode, CancellationToken cancellationToken)
-        => RunAsync(async () => new AppPlatformChange(await pool.ResumePlatformAsync(platformCode, OperatorId(), cancellationToken),
-            await PlatformAsync(platformCode, cancellationToken)), cancellationToken);
+    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
+    public Task<ActionResult<AppPlatformChange>> ResumePlatform(string platformCode, CancellationToken cancellationToken, [FromQuery] string? channel = null)
+        => RunAsync(async () =>
+        {
+            var target = Channel(channel);
+            return new AppPlatformChange(await pool.ResumePlatformAsync(platformCode, OperatorId(), cancellationToken, target),
+                await PlatformAsync(platformCode, cancellationToken, target));
+        }, cancellationToken);
 
     /// <summary>
     /// 已退役的兼容接口。device-v1 不再修改平台领取间隔或每日上限。
@@ -316,18 +333,24 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
                 cancellationToken), await PlatformAsync(platformCode, cancellationToken));
         }, cancellationToken);
 
-    private async Task<AppPlatformStateView> PlatformAsync(string platformCode, CancellationToken cancellationToken)
+    private static CycleChannel Channel(string? channel)
+        => string.IsNullOrWhiteSpace(channel) ? CycleChannel.App
+            : PlatformRouteRules.TryParseChannel(channel.Trim().ToLowerInvariant(), out var parsed) ? parsed
+            : throw new CollectorStoreException("INVALID_CHANNEL", "channel 只能是 app 或 web。", 400);
+
+    private async Task<AppPlatformStateView> PlatformAsync(string platformCode, CancellationToken cancellationToken,
+        CycleChannel channel = CycleChannel.App)
     {
         var code = AppChannelDefinition.TryGetPlatform(platformCode)?.Code
-            ?? throw new CollectorStoreException("INVALID_PLATFORM", "platformCode 不是 App 渠道的平台。", 400);
-        return (await admin.ListPlatformsAsync(cancellationToken)).Single(platform => platform.PlatformCode == code);
+            ?? throw new CollectorStoreException("INVALID_PLATFORM", "platformCode 不是已知的国内平台。", 400);
+        return (await admin.ListPlatformsAsync(cancellationToken, channel)).Single(platform => platform.PlatformCode == code);
     }
 
     // ---------------- 容量与队列 ----------------
 
-    /// <summary>每个 App 平台的周容量（限速上限、实测产能、周容量、周需求、预计排不到）与当前队列（待领取数、进行中数）。</summary>
+    /// <summary>每个「平台 + 渠道」的周容量（限速上限、实测产能、周容量、周需求、预计排不到）、当前队列（待领取数、进行中数）与是否已暂停。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    /// <response code="200">每个平台一行，按平台顺序。</response>
+    /// <response code="200">每个平台的每个渠道一行：按平台顺序，同一平台先 App 后网页端。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
     [HttpGet("capacity"), ProducesResponseType<IReadOnlyList<AppPlatformCapacityQueueView>>(200)]
@@ -335,16 +358,23 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     public Task<ActionResult<IReadOnlyList<AppPlatformCapacityQueueView>>> Capacity(CancellationToken cancellationToken)
         => RunAsync<IReadOnlyList<AppPlatformCapacityQueueView>>(async () =>
         {
-            var capacities = await capacity.GetPlatformCapacitiesAsync(cancellationToken);
-            var queue = (await admin.GetQueueAsync(cancellationToken)).ToDictionary(item => item.PlatformCode, StringComparer.Ordinal);
-            return capacities.Select(item => new AppPlatformCapacityQueueView(item,
-                queue.GetValueOrDefault(item.Platform) ?? new AppPlatformQueueView(item.Platform, 0, 0))).ToArray();
+            var rows = new List<AppPlatformCapacityQueueView>();
+            foreach (var channel in new[] { CycleChannel.App, CycleChannel.Web })
+            {
+                var states = (await admin.ListPlatformsAsync(cancellationToken, channel)).ToDictionary(item => item.PlatformCode, StringComparer.Ordinal);
+                var queue = (await admin.GetQueueAsync(cancellationToken, channel)).ToDictionary(item => item.PlatformCode, StringComparer.Ordinal);
+                rows.AddRange((await capacity.GetPlatformCapacitiesAsync(cancellationToken, channel)).Select(item => new AppPlatformCapacityQueueView(
+                    item.Platform, channel == CycleChannel.Web ? PlatformRouteChannel.Web : PlatformRouteChannel.App, states.GetValueOrDefault(item.Platform)?.Paused == true,
+                    states.GetValueOrDefault(item.Platform)?.PauseReason, item,
+                    queue.GetValueOrDefault(item.Platform) ?? new AppPlatformQueueView(item.Platform, 0, 0))));
+            }
+            return AppChannelDefinition.Engines.SelectMany(platform => rows.Where(row => row.PlatformKey == platform)).ToArray();
         }, cancellationToken);
 
     // ---------------- 任务的尝试历史 ----------------
 
     /// <summary>
-    /// 按任务标识追溯一条 App 采集任务：任务当前的状态与最终结果，以及每一次尝试（按租约版本升序）所在的节点、设备、绑定与账号代号、
+    /// 按任务标识追溯一条 App 或网页端采集任务（转备用前后两个渠道的尝试都在）：任务当前的状态与最终结果，以及每一次尝试（按租约版本升序）所在的节点、设备、绑定与账号代号、
     /// 是否已发题与发题时间、失败原因，以及哪一次的结果被接受。只读；不含提问原文或回答内容。
     /// </summary>
     /// <param name="taskId">采集任务标识。</param>
@@ -352,7 +382,7 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     /// <response code="200">任务与它的全部尝试。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">不是系统管理员（ADMIN_REQUIRED）。</response>
-    /// <response code="404">任务不存在，或不是 App 渠道的任务（APP_TASK_NOT_FOUND）。</response>
+    /// <response code="404">任务不存在，或不是 App 与网页节点的采集任务（APP_TASK_NOT_FOUND）。</response>
     /// <response code="503">迁移 049 或 051 未部署（APP_CHANNEL_SCHEMA_NOT_MIGRATED）。</response>
     [HttpGet("tasks/{taskId:guid}/attempts"), ProducesResponseType<AppTaskAttemptsView>(200)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
@@ -363,7 +393,7 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
     // ---------------- 提问的人工排除 ----------------
 
     /// <summary>
-    /// 运营代表租户把一条提问排除出 App 渠道：从下一个尚未展开的周期起不再生成 App 任务，API 渠道不受影响。
+    /// 运营代表租户排除一条提问的国内平台采集：从下一个尚未展开的周期起，任何国内平台（App 与网页端）都不再生成它的任务，国外平台不受影响。
     /// 排除记录本身只追加、不删除；另外追加一条审计事件（只含标识，不含提问原文或原因）。
     /// </summary>
     /// <param name="request">租户、品牌、提问与排除原因。</param>
@@ -388,7 +418,7 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
             return view;
         }, cancellationToken, 201);
 
-    /// <summary>撤销一条提问生效中的 App 渠道排除；记录保留，只写入撤销人和撤销时间，另外追加一条审计事件。</summary>
+    /// <summary>撤销一条提问生效中的国内平台排除；记录保留，只写入撤销人和撤销时间，另外追加一条审计事件。</summary>
     /// <param name="request">租户、品牌与提问。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">撤销后的排除记录。</response>
@@ -531,14 +561,14 @@ public sealed record AppPlatformLimitsRequest(int? MinIntervalSeconds, int? Dail
 /// <param name="Enabled">必填，true 打开该平台的深度思考开关（任务带要求的回答模式），false 关闭。</param>
 public sealed record AppPlatformAnswerModeControlRequest(bool? Enabled);
 
-/// <summary>运营代表租户把一条提问排除出 App 渠道的请求。</summary>
+/// <summary>运营代表租户排除一条提问的国内平台采集的请求。</summary>
 /// <param name="TenantId">租户标识。</param>
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="PromptId">提问标识。</param>
 /// <param name="Reason">排除原因，1–500 个字符；只存在排除记录里，不进入审计事件。</param>
 public sealed record AppPromptExclusionRequest(Guid TenantId, Guid SiteId, Guid PromptId, string? Reason);
 
-/// <summary>撤销一条提问的 App 渠道排除的请求。</summary>
+/// <summary>撤销一条提问的国内平台排除的请求。</summary>
 /// <param name="TenantId">租户标识。</param>
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="PromptId">提问标识。</param>

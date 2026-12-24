@@ -23,7 +23,7 @@ public enum CollectionChannelSwitch
 /// <param name="UpdatedAt">最后修改时间（UTC）；从未有记录时为空（国内 API 与网页采集视同关闭，其余视同开启）。</param>
 /// <param name="UpdatedBy">最后修改的系统管理员用户标识；迁移种子行为空。</param>
 /// <param name="UpdatedByName">最后修改人的显示名（没有显示名时为邮箱）；用户不存在或从未修改时为空。</param>
-/// <param name="AffectedBrands">已启用该渠道目标的活动品牌数（API 渠道不计 Cloro 目标），用于关闭前的确认提示。</param>
+/// <param name="AffectedBrands">受该开关影响的活动品牌数，用于关闭前的确认提示：App 与网页采集为启用了以该渠道为主渠道或备用渠道的国内平台的品牌，其余为已启用该渠道目标的品牌（API 渠道不计 Cloro 目标）。</param>
 public sealed record CollectionChannelView(CollectionChannelSwitch Channel, string DisplayName, string Description, bool Enabled,
     DateTimeOffset? UpdatedAt, Guid? UpdatedBy, string? UpdatedByName, int AffectedBrands);
 

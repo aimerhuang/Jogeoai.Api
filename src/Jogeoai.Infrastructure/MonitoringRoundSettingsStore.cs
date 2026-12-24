@@ -150,12 +150,12 @@ public sealed class MonitoringRoundSettingsStore(MySqlDatabase database, AdminAu
             return (0, 0);
         }
         var now = DateTimeOffset.UtcNow;
-        // The only change left is the main round (12-16-monitoring-three-rounds): the main plan, the App plan and the web plan
-        // (12-21-web-channel-monitoring) follow it (D3).
+        // The only change left is the main round (12-16-monitoring-three-rounds): the main plan, the App plan, the web plan
+        // (12-21-web-channel-monitoring) and the domestic platform plan (12-23-domestic-channel-unify) follow it (D3).
         var plans = await AlignPlansAsync(connection, transaction, MonitoringRoundTimes.SystemScheduleNames, requested.Main, now, ct);
         // Moving deadlines needs every plan row whose slot can still create App tasks locked first: the Worker creates App tasks only
-        // in a slot transaction that holds its plan row (FOR SHARE) from before it reads the round time until it commits. The App plans
-        // are locked by the alignment above; the retired App evening plans are locked here too (an evening slot made before it was
+        // in a slot transaction that holds its plan row (FOR SHARE) from before it reads the round time until it commits. The App and
+        // domestic platform plans are locked by the alignment above; the retired App evening plans are locked here too (an evening slot made before it was
         // retired may still be expanded on the release day). Lock order as in the App reconcile: App plans before App evening plans.
         await LockPlansAsync(connection, transaction, PromptMonitoringIdentity.AppEveningScheduleName, ct);
         var tasks = await MoveAppDeadlinesAsync(connection, transaction, current, requested, ct);
@@ -252,22 +252,27 @@ public sealed class MonitoringRoundSettingsStore(MySqlDatabase database, AdminAu
     /// 其本地日期的旧每日监控时刻，改到同一本地日期的新时刻；截止为旧 App 晚间轮时刻（21:11 等）的任务不动，按原截止结束。next_attempt_at 等于原截止的（重试预算用尽、停到截止的任务）一并移动。
     /// 不看任务状态：覆盖判断（<see cref="AppCollectionStore.CoveredPairsAsync"/>）不看状态，已完成任务的截止也决定下一轮是否被视为已覆盖。
     /// 网页端计划的时隙所建的网页端任务（consumer_web，12-21-web-channel-monitoring）同样移动：截止正好是旧时刻前 30 分钟的，改为新时刻前 30 分钟。
+    /// 国内平台计划的时隙所建的任务（12-23-domestic-channel-unify）两个渠道都移动，记有主备设置（route_version 非空）的一律按提前 30 分钟计算。
+    /// 提前 30 分钟截止的任务看它所属的那一轮是否已到：轮次前最后 30 分钟内它们已截止但轮次还没开始，仍须移动，否则改晚时刻后不再算覆盖，会被重采、重复扣费。
     /// 免费体检、管理员发起的网页节点测试运行与其他渠道的任务没有计划时隙，不受影响。返回改动的任务数。
     /// </summary>
     internal static async Task<int> MoveAppDeadlinesAsync(MySqlConnection connection, MySqlTransaction transaction, MonitoringRoundTimes old,
         MonitoringRoundTimes requested, CancellationToken ct)
     {
         if (!await AppChannelSchema.IsMigratedAsync(connection, transaction, ct)) return 0;
-        var rows = new List<(string Id, DateTimeOffset Deadline, string Zone, bool Web)>();
-        // Same statement for both channels: an App task of the App plan (or the retired App evening plan), or a web task of the web
-        // plan (consumer_web; ordered by id across both, one FOR UPDATE pass).
-        await using (var query = new MySqlCommand("""
-            SELECT BIN_TO_UUID(task.id), task.deadline_at, plan.time_zone, task.channel = @web
+        var rows = new List<(string Id, DateTimeOffset Deadline, string Zone, bool Early)>();
+        // Same statement for every plan: an App task of the App plan (or the retired App evening plan), a web task of the web plan, or a
+        // task of either channel of the domestic platform plan (ordered by id across all, one FOR UPDATE pass). A web task and a task with
+        // a route end 30 minutes before the round; route_version exists from 093 on.
+        var routed = await PlatformRouteSchema.IsMigratedAsync(connection, transaction, ct) ? " OR task.route_version IS NOT NULL" : "";
+        await using (var query = new MySqlCommand($"""
+            SELECT BIN_TO_UUID(task.id), task.deadline_at, plan.time_zone, task.channel = @web{routed}
             FROM collector_tasks task
             JOIN schedule_slots slot ON slot.run_id = task.run_id
             JOIN collection_schedules plan ON plan.id = slot.schedule_id
-            WHERE ((task.channel = @channel AND plan.name IN (@app, @evening)) OR (task.channel = @web AND plan.name = @webPlan))
-              AND task.deadline_at > UTC_TIMESTAMP(6)
+            WHERE ((task.channel = @channel AND plan.name IN (@app, @evening, @domestic)) OR (task.channel = @web AND plan.name IN (@webPlan, @domestic)))
+              AND task.deadline_at > UTC_TIMESTAMP(6) - INTERVAL @lead MINUTE
+              AND (task.deadline_at > UTC_TIMESTAMP(6) OR task.channel = @web{routed})
             ORDER BY task.id
             FOR UPDATE OF task;
             """, connection, transaction))
@@ -276,16 +281,18 @@ public sealed class MonitoringRoundSettingsStore(MySqlDatabase database, AdminAu
             query.Parameters.AddWithValue("@app", PromptMonitoringIdentity.AppScheduleName);
             query.Parameters.AddWithValue("@evening", PromptMonitoringIdentity.AppEveningScheduleName);
             query.Parameters.AddWithValue("@web", WebChannelDefinition.CollectorChannel);
+            query.Parameters.AddWithValue("@lead", (int)CycleChannelProfile.WebDeadlineLead.TotalMinutes);
             query.Parameters.AddWithValue("@webPlan", PromptMonitoringIdentity.WebScheduleName);
+            query.Parameters.AddWithValue("@domestic", PromptMonitoringIdentity.DomesticScheduleName);
             await using var reader = await query.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
                 rows.Add((reader.GetString(0), Utc(reader.GetDateTime(1)), reader.GetString(2), Convert.ToInt32(reader.GetValue(3), CultureInfo.InvariantCulture) == 1));
         }
         var moves = new List<(string Id, DateTimeOffset Deadline)>();
-        foreach (var (id, deadline, zoneId, web) in rows)
+        foreach (var (id, deadline, zoneId, early) in rows)
         {
-            // A web task ends 30 minutes before the round: compare and move the round moment, then keep the lead.
-            var lead = web ? CycleChannelProfile.WebDeadlineLead : TimeSpan.Zero;
+            // Such a task ends 30 minutes before the round: compare and move the round moment, then keep the lead.
+            var lead = early ? CycleChannelProfile.WebDeadlineLead : TimeSpan.Zero;
             if (MovedDeadline(deadline + lead, zoneId, old, requested) is { } moved && moved - lead != deadline) moves.Add((id, moved - lead));
         }
         foreach (var batch in moves.Chunk(WriteBatch))

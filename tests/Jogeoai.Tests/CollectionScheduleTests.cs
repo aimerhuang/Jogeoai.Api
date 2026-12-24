@@ -460,7 +460,7 @@ public sealed class CollectionScheduleTests
     // they just wrote, in the column's own collation, and leave without committing when it is a reserved name. That needs a
     // database to exercise (ManualRunChargingSqlTests), so the order write → re-check → commit is pinned by source text.
     [Theory]
-    [InlineData("private async Task<CollectionScheduleView> CreateCoreAsync(", "public async Task<CursorPage<CollectionScheduleView>> ListAsync(",
+    [InlineData("private async Task<CollectionScheduleView> CreateCoreAsync(", "public Task<CursorPage<CollectionScheduleView>> ListAsync(",
         "INSERT INTO collection_schedules", "if (!automatic && await HasReservedNameAsync(")]
     [InlineData("public async Task<CollectionScheduleView?> UpdateAsync(", "public async Task<int> MaterializeDueSlotsAsync(",
         "UPDATE collection_schedules SET name=@name", "if (renamed && await HasReservedNameAsync(")]
@@ -587,6 +587,9 @@ public sealed class CollectionScheduleTests
         public Task<CollectionScheduleView> CreateAutomaticPlanAsync(CreateCollectionScheduleCommand command, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CursorPage<CollectionScheduleView>> ListAsync(Guid tenantId, Guid siteId, string? cursor, int limit, CancellationToken ct = default) => throw new NotSupportedException();
         public Task<CollectionScheduleView?> UpdateAsync(UpdateCollectionScheduleCommand command, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<CursorPage<PlatformScheduleView>> ListPlatformSchedulesAsync(Guid tenantId, Guid siteId, string? cursor, int limit, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<PlatformScheduleView> DescribeAsync(Guid tenantId, CollectionScheduleView schedule, CancellationToken ct = default) => throw new NotSupportedException();
+        public Task<CollectionScheduleSelection> ExpandSelectionAsync(Guid tenantId, Guid siteId, PlatformScheduleSelection selection, CancellationToken ct = default) => throw new NotSupportedException();
     }
 
     private sealed class FaultySchedules(int failingCount) : FakeSchedules

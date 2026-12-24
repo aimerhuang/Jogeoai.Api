@@ -4,13 +4,10 @@ namespace Jogeoai.Domain;
 /// <param name="From">起点（含）：带时区的 ISO 时间；默认最近 7 个当地自然日的起点。</param>
 /// <param name="To">终点（不含）：带时区的 ISO 时间；默认当前时间。</param>
 /// <param name="TimeZone">IANA 时区；省略时取最早创建的启用品牌时区，没有品牌时为 Asia/Shanghai。</param>
-/// <param name="Provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；省略时统计全部。</param>
-/// <param name="Engine">可选引擎；省略时统计全部。</param>
+/// <param name="Engine">可选平台标识；省略时统计全部。</param>
 /// <param name="SiteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
-/// <param name="Device">设备筛选，省略为全部；desktop 为网页端，android 为 Cloro 安卓。</param>
-/// <param name="CollectionScope">实际采集渠道 all、app、api 或 web；缺省为旧口径。</param>
 public sealed record TeamSummaryRequest(DateTimeOffset? From = null, DateTimeOffset? To = null, string? TimeZone = null,
-    string? Provider = null, string? Engine = null, Guid? SiteId = null, string? Device = null, string? CollectionScope = null);
+    string? Engine = null, Guid? SiteId = null);
 
 /// <summary>本期与上一期的指标及差值；任一侧不可用时差值为空。</summary>
 /// <param name="Current">本期值。</param>
@@ -25,11 +22,17 @@ public sealed record PeriodMetric(double? Current, double? Previous, double? Dif
 /// <param name="Cited">最近 30 天被引用的去重文章数；没有合格检测或分析不可用时为空。</param>
 public sealed record TeamBrandArticles(long Total, long Tracking, long? Cited);
 
-/// <summary>品牌已启用的监控目标。</summary>
-/// <param name="Provider">采集 Provider。</param>
-/// <param name="Engine">引擎。</param>
-/// <param name="DisplayName">目录中的展示名称。</param>
-public sealed record TeamBrandTarget(string Provider, string Engine, string DisplayName);
+/// <summary>团队汇总中的一个平台。</summary>
+/// <param name="PlatformKey">平台标识，例如 doubao、chatgpt。</param>
+/// <param name="DisplayName">平台名称。</param>
+public sealed record TeamBrandTarget(string PlatformKey, string DisplayName)
+{
+    /// <summary>按平台标识去重并按目录顺序排列。</summary>
+    /// <param name="engines">引擎代码。</param>
+    public static TeamBrandTarget[] Of(IEnumerable<string> engines)
+        => PlatformIdentity.InOrder(engines.Select(PlatformIdentity.Key).Distinct(StringComparer.Ordinal))
+            .Select(key => new TeamBrandTarget(key, PlatformIdentity.DisplayName(key))).ToArray();
+}
 
 /// <summary>团队汇总中的一行品牌。</summary>
 /// <param name="SiteId">品牌工作区标识。</param>
@@ -43,12 +46,12 @@ public sealed record TeamBrandTarget(string Provider, string Engine, string Disp
 /// <param name="PromptGroupCount">提问分组数。</param>
 /// <param name="CompetitorCount">启用的竞品数。</param>
 /// <param name="Articles">文章计数。</param>
-/// <param name="EnabledTargets">已启用的监控目标。</param>
+/// <param name="EnabledTargets">已启用的平台，每个平台一项。</param>
 /// <param name="IndustryRank">行业综合排名；暂未提供，恒为空。</param>
 /// <param name="ExposureIndustryRank">行业曝光排名；暂未提供，恒为空。</param>
 /// <param name="MentionIndustryRank">行业提及排名；暂未提供，恒为空。</param>
 /// <param name="RankingIndustryRank">行业平均排名名次；暂未提供，恒为空。</param>
-/// <param name="ObservedPlatforms">新版口径本期实际观测到的模型，含历史已停用模型。</param>
+/// <param name="ObservedPlatforms">本期实际有回答的平台，含已停用的历史平台；分析不可用时不返回。</param>
 public sealed record TeamBrandRow(Guid SiteId, string Name, string? PrimaryDomain,
     PeriodMetric MentionRate, PeriodMetric Exposure, PeriodMetric AverageRanking, PeriodMetric MonitoredPrompts,
     int EnabledPromptCount, int PromptGroupCount, int CompetitorCount, TeamBrandArticles Articles,
@@ -67,7 +70,7 @@ public sealed record TeamSummaryRange(DateTimeOffset From, DateTimeOffset To, Da
 
 /// <summary>团队合计。</summary>
 /// <param name="Brands">启用品牌数。</param>
-/// <param name="EnabledEngineCount">所有品牌启用目标按 Provider+引擎去重后的数量。</param>
+/// <param name="EnabledEngineCount">所有品牌已启用的平台去重后的数量。</param>
 /// <param name="PromptGroupCount">提问分组合计。</param>
 /// <param name="CompetitorCount">启用竞品合计。</param>
 public sealed record TeamSummaryTotals(int Brands, int EnabledEngineCount, int PromptGroupCount, int CompetitorCount);
@@ -75,7 +78,7 @@ public sealed record TeamSummaryTotals(int Brands, int EnabledEngineCount, int P
 /// <summary>团队级跨品牌汇总。</summary>
 /// <param name="Range">采用的时间范围。</param>
 /// <param name="Brands">按创建时间升序的启用品牌行。</param>
-/// <param name="EnabledEngines">所有品牌启用目标按 Provider+引擎去重，顺序按首次出现。</param>
+/// <param name="EnabledEngines">所有品牌已启用的平台，每个平台一项，顺序按首次出现。</param>
 /// <param name="Totals">团队合计。</param>
 public sealed record TeamSummaryView(TeamSummaryRange Range, IReadOnlyList<TeamBrandRow> Brands,
     IReadOnlyList<TeamBrandTarget> EnabledEngines, TeamSummaryTotals Totals);
@@ -89,7 +92,7 @@ public sealed record TeamSummaryView(TeamSummaryRange Range, IReadOnlyList<TeamB
 /// <param name="PreviousExposure">上一期曝光分数。</param>
 /// <param name="MonitoredPrompts">本期有合格回答的去重提问数。</param>
 /// <param name="PreviousMonitoredPrompts">上一期有合格回答的去重提问数。</param>
-/// <param name="ObservedPlatforms">本期实际有观测记录的模型，包括已停用的历史模型。</param>
+/// <param name="ObservedPlatforms">本期实际有回答的平台，包括已停用的历史平台。</param>
 public sealed record BrandPeriodMetrics(CoreMetrics Current, CoreMetrics? Previous, RankingMetric Ranking, RankingMetric? PreviousRanking,
     ExposureScore Exposure, ExposureScore? PreviousExposure, int MonitoredPrompts, int? PreviousMonitoredPrompts,
     IReadOnlyList<TeamBrandTarget>? ObservedPlatforms = null);
@@ -171,10 +174,10 @@ public static class TeamSummaryProjector
         => new(page.TotalCount - (page.StageCounts.TryGetValue("archived", out var archived) ? archived : 0),
             page.StageCounts.TryGetValue("tracking", out var tracking) ? tracking : 0, cited);
 
-    /// <summary>所有品牌的启用目标按 Provider+引擎去重，顺序按首次出现。</summary>
+    /// <summary>所有品牌已启用的平台去重，顺序按首次出现。</summary>
     public static IReadOnlyList<TeamBrandTarget> EnabledEngines(IEnumerable<TeamBrandRow> rows)
         => rows.SelectMany(r => r.EnabledTargets)
-            .DistinctBy(t => (t.Provider, t.Engine))
+            .DistinctBy(t => t.PlatformKey)
             .ToArray();
 
     /// <summary>组装汇总视图与合计。</summary>

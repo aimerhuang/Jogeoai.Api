@@ -81,13 +81,10 @@ public sealed class AdminMonitoringApiTests
         // No body: no reason.
         Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("global-backfill-0002", null, default)).Result);
         Assert.Equal((f.UserId, "global-backfill-0002", (string?)null), f.Backfill.Calls[1]);
-        // The JSON contract the admin page reads.
-        var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } });
-        foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"appRequeued\":2", "\"leased\":1",
-                     "\"creditInsufficient\":0", "\"skipped\":0", "\"replayed\":0", "\"requeuedCount\":2", "\"leasedCount\":1",
-                     "\"pausedPlatforms\":[\"kimi\"]", "\"status\":\"queued\"", "\"status\":\"started\"", "\"webQueued\":1", "\"webRequeued\":1",
-                     "\"web\":{" })
-            Assert.Contains(member, json, StringComparison.Ordinal);
+        // The JSON contract the admin page reads: one result per brand, no totals (12-23-domestic-channel-unify design §9.5).
+        var json = JsonSerializer.SerializeToElement(view, new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } });
+        Assert.Equal(["items"], json.EnumerateObject().Select(property => property.Name));
+        Assert.Equal("partial", Assert.Single(json.GetProperty("items").EnumerateArray()).GetProperty("result").GetProperty("status").GetString());
 
         f.Backfill.Failure = new CollectorStoreException("INVALID_REASON", "failure", 400);
         AssertError((await f.Controller.BackfillToday("global-backfill-0003", null, default)).Result!, 400, "INVALID_REASON");
@@ -240,13 +237,13 @@ public sealed class AdminMonitoringApiTests
 
             using (var response = await client.GetAsync($"{prefix}/runs?state=all&status=failed&status=partial_failed&tenantId={tenant}" +
                        $"&siteId={site}&provider=cloro&minFailureRate=0.25&from=2026-12-10T00:00:00Z&to=2026-12-11T00:00:00Z" +
-                       "&includeSystemTenants=true&cursor=abc&limit=10"))
+                       "&includeSystemTenants=true&cursor=abc&limit=10&platform=doubao&channel=web&backupOnly=true"))
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             var runs = Args<AdminMonitoringRunsQuery>(calls, nameof(IAdminMonitoringStore.ListRunsAsync));
             Assert.Equal(new[] { "failed", "partial_failed" }, runs.Status!.ToArray());
             Assert.Equal(new AdminMonitoringRunsQuery("all", runs.Status, tenant, site, "cloro", 0.25m, null,
                 new DateTimeOffset(2026, 12, 10, 0, 0, 0, TimeSpan.Zero), new DateTimeOffset(2026, 12, 11, 0, 0, 0, TimeSpan.Zero), true,
-                "abc", 10), runs);
+                "abc", 10, "doubao", "web", true), runs);
             using (var response = await client.GetAsync($"{prefix}/runs?stuckMinutes=45"))
                 Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             Assert.Equal(45, Args<AdminMonitoringRunsQuery>(calls, nameof(IAdminMonitoringStore.ListRunsAsync)).StuckMinutes);
@@ -284,7 +281,7 @@ public sealed class AdminMonitoringApiTests
             {
                 ($"{prefix}/overview", ["window", "includeSystemTenants", "part"]),
                 ($"{prefix}/runs", ["state", "status", "tenantId", "siteId", "provider", "minFailureRate", "stuckMinutes", "from", "to",
-                    "includeSystemTenants", "cursor", "limit"]),
+                    "includeSystemTenants", "cursor", "limit", "platform", "channel", "backupOnly"]),
                 ($"{prefix}/schedule-slots", ["date", "kind", "outcome", "skipCode", "problemOnly", "tenantId", "siteId",
                     "includeSystemTenants", "cursor", "limit"]),
                 ($"{prefix}/overdue-schedules", ["kind", "tenantId", "siteId", "includeSystemTenants", "cursor", "limit"]),
@@ -330,15 +327,16 @@ public sealed class AdminMonitoringApiTests
             var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
             var dtos = new[]
             {
-                nameof(AdminMonitoringOverview), nameof(AdminMonitoringLive), nameof(AdminMonitoringLiveGroup),
-                nameof(AdminMonitoringWindowSummary), nameof(AdminMonitoringWindowGroup), nameof(AdminMonitoringFailureReason),
+                nameof(AdminMonitoringOverview), nameof(AdminMonitoringLive), nameof(AdminMonitoringLivePlatform), nameof(AdminMonitoringLiveChannel),
+                nameof(AdminMonitoringWindowSummary), nameof(AdminMonitoringWindowPlatform), nameof(AdminMonitoringWindowChannel), nameof(AdminMonitoringFailureReason),
                 nameof(AdminMonitoringRunPage), nameof(AdminMonitoringRunItem), nameof(AdminMonitoringRunChecks),
                 nameof(AdminMonitoringTenantRef), nameof(AdminMonitoringSiteRef), nameof(AdminMonitoringSlotPage),
                 nameof(AdminMonitoringSlotSummary), nameof(AdminMonitoringSlotKindSummary), nameof(AdminMonitoringSlotOutcomeCounts),
                 nameof(AdminMonitoringSkipReason), nameof(AdminMonitoringProblemTenant), nameof(AdminMonitoringSlotItem),
                 nameof(AdminMonitoringScheduleRef), nameof(AdminMonitoringSlotRun), nameof(AdminMonitoringSlotRunChecks),
                 nameof(AdminMonitoringOverduePage), nameof(AdminMonitoringOverdueSchedule),
-                nameof(GlobalBackfillTodayView), nameof(GlobalBackfillTodayRequest), nameof(ModelBackfillTodayItem), nameof(ModelBackfillChannelResult),
+                nameof(GlobalBackfillTodayView), nameof(GlobalBackfillTodayRequest), nameof(ModelBackfillTodayItem), nameof(CollectionBackfillView),
+                nameof(CollectionBackfillPlatformView),
             };
             foreach (var dto in dtos)
             {
@@ -432,14 +430,7 @@ public sealed class AdminMonitoringApiTests
         {
             Calls.Add((actor.UserId, idempotencyKey, reason));
             if (Failure is not null) throw Failure;
-            var api = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Started, null, "已提交补采", 2, 20m, false);
-            var app = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已重新下发", 0, 0m, false)
-            {
-                RequeuedCount = 2, LeasedCount = 1, PausedPlatforms = ["kimi"],
-            };
-            var web = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已排入网页端补采", 1, 10m, false) { RequeuedCount = 1 };
-            return Task.FromResult(new GlobalBackfillTodayView(1, 1, 0, 2, 1, 0, 0, 0,
-                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", api, app, web)]) { WebQueued = 1, WebRequeued = 1 });
+            return Task.FromResult(new GlobalBackfillTodayView([new(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", ModelVisibilityApiTests.Partial())]));
         }
     }
 }

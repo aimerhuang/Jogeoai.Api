@@ -45,7 +45,7 @@ const resolved = () => resolveBindings(parseBindings(bindingsFixture()));
 const bindingOf = (device: string, platform: string) =>
   resolved().find((binding) => binding.device.id === device && binding.platformCode === platform)!;
 
-function taskFor(binding: ResolvedBinding): AppLeasedTask {
+function taskFor(binding: ResolvedBinding, overrides: Partial<AppLeasedTask> = {}): AppLeasedTask {
   return {
     id: randomUUID(),
     tenantId: "11111111-1111-4111-8111-111111111111",
@@ -64,6 +64,7 @@ function taskFor(binding: ResolvedBinding): AppLeasedTask {
     leaseVersion: 1,
     leaseExpiresAt: new Date(Date.now() + 180_000).toISOString(),
     bindingId: bindingIdOf(binding),
+    ...overrides,
   };
 }
 type Candidate = TaskWaitResponse["candidates"][number];
@@ -1256,6 +1257,39 @@ describe("failure detail (prd C7)", () => {
     const last = node.cp.routes("failures").at(-1);
     expect(last).toMatchObject({ failureCode: "collection_timeout" });
     expect(last).not.toHaveProperty("failureDetail");
+  });
+  it("names a source failure of a task with a citation rule even without the capability", async () => {
+    let lost = true;
+    const citationRule = { minUsablePercent: 80 };
+    const requests: AttemptRequest[] = [];
+    const node = await start({
+      dispatchMode: "legacy",
+      reportIntervalMs: 60_000,
+      attempt: async (request) => {
+        requests.push(request);
+        const outcome = await citationFailure("citation_incomplete", "no_citations")(request);
+        return { ...outcome, citationCounts: { displayed: 0, usable: 0 } };
+      },
+      cp: (cp) => {
+        cp.capabilities = undefined;
+        cp.failureError = () => (lost ? new AppControlPlaneError("unavailable") : undefined);
+      },
+    });
+    node.cp.queue.push(taskFor(target, { citationRule }));
+    await node.advance(1_000);
+    expect(requests[0]?.citationRule).toEqual(citationRule);
+    // Kept with the task, so a later delivery says the same.
+    lost = false;
+    await node.advance(60_000);
+    const sent = node.cp.routes("failures");
+    expect(sent.length).toBeGreaterThanOrEqual(2);
+    for (const body of sent)
+      expect(body).toMatchObject({
+        failureCode: "citation_incomplete",
+        failureDetail: "no_citations",
+        citationsDisplayed: 0,
+        citationsUsable: 0,
+      });
   });
   it("maps codes and cause words", () => {
     expect(controlPlaneFailureCode("citation_incomplete")).toBe("collection_timeout");

@@ -44,9 +44,9 @@ public sealed class PromptImportSqlTests
             new PromptImportRow("没有分组的问题", "zh-CN", Source: "manual"),
             new PromptImportRow("AI 写作工具哪个好用", "zh-CN", GroupName: "另一个分组", Source: "keyword_expand"), // 批内重复
         };
-        var request = new PromptBatchCreateRequest(rows, [ChatGptKey]);
+        var request = new PromptBatchCreateRequest(rows, ["chatgpt"]);
         var key = $"batch-{Guid.NewGuid():N}";
-        var result = await store.ImportAsync(tenant, site, request.Rows, key, default, request.TargetKeys);
+        var result = await store.ImportAsync(tenant, site, request.Rows, key, default, request.PlatformKeys);
         Assert.Equal((5, 1), (result.CreatedCount, result.DuplicateCount));
 
         // One new group for both spellings of "AI 写作工具"; "跑鞋" reused; the duplicate row's group is never created.
@@ -72,10 +72,10 @@ public sealed class PromptImportSqlTests
         Assert.Equal(5, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_target_scopes WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
 
         // Replay returns the stored result and writes nothing; a different body under the same key conflicts.
-        var replay = await store.ImportAsync(tenant, site, request.Rows, key, default, request.TargetKeys);
+        var replay = await store.ImportAsync(tenant, site, request.Rows, key, default, request.PlatformKeys);
         Assert.Equal(result.PromptIds, replay.PromptIds);
         Assert.Equal(1 + 5, (await store.SummarizePromptsAsync(tenant, site)).TotalCount);
-        var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ImportAsync(tenant, site, request.Rows, key, default, [GeminiKey]));
+        var conflict = await Assert.ThrowsAsync<CollectorStoreException>(() => store.ImportAsync(tenant, site, request.Rows, key, default, ["gemini"]));
         Assert.Equal(("IMPORT_IDEMPOTENCY_CONFLICT", 409), (conflict.Code, conflict.StatusCode));
     }
 
@@ -86,7 +86,7 @@ public sealed class PromptImportSqlTests
         var (tenant, site) = await SeedAsync(cs, plan: "pro");
         var store = new ManagementStore(new MySqlDatabase(cs));
         var result = await store.ImportAsync(tenant, site, [new("全选可监控的平台")], $"all-{Guid.NewGuid():N}",
-            targetKeys: [GeminiKey, ChatGptKey]);
+            platformKeys: ["gemini", "chatgpt"]);
         var prompt = (await store.GetPromptAsync(tenant, site, Assert.Single(result.PromptIds)))!;
         Assert.Equal("all", prompt.TargetScope);
         Assert.Null(prompt.TargetKeys);
@@ -107,7 +107,7 @@ public sealed class PromptImportSqlTests
             new PromptImportRow("第二条", "zh-CN", [Guid.NewGuid()], GroupName: "新核心词", Source: "keyword_expand"),
         };
         var error = await Assert.ThrowsAsync<CollectorStoreException>(() =>
-            store.ImportAsync(tenant, site, rows, $"fail-{Guid.NewGuid():N}", default, [GeminiKey]));
+            store.ImportAsync(tenant, site, rows, $"fail-{Guid.NewGuid():N}", default, ["gemini"]));
         Assert.Equal(404, error.StatusCode);
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_groups WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
         Assert.Equal(1, (await store.SummarizePromptsAsync(tenant, site)).TotalCount); // only the seeded prompt
@@ -145,15 +145,18 @@ public sealed class PromptImportSqlTests
         var cs = ConnectionString();
         var (tenant, site) = await SeedAsync(cs, plan: "pro");
         var store = new ManagementStore(new MySqlDatabase(cs));
-        // Disabled (copilot), not monitoring-eligible (domestic collector), unknown and empty scopes.
-        foreach (var keys in new IReadOnlyList<string>[] { [CopilotKey], [DomesticKey], [GeminiKey, new string('0', 64)], [] })
+        // Disabled (copilot), repeated and empty scopes; a target key is not a platform (design §9.5: 400 TARGET_NOT_ALLOWED), and a domestic one
+        // waits for the conversion of the configuration (503).
+        foreach (var (keys, code, status) in new (IReadOnlyList<string>, string, int)[] { (["copilot"], "PROMPT_TARGET_INVALID", 400),
+            (["gemini", "gemini"], "PROMPT_TARGET_INVALID", 400), ([], "PROMPT_TARGET_INVALID", 400), ([GeminiKey], "TARGET_NOT_ALLOWED", 400),
+            (["doubao"], "PLATFORM_CONVERSION_PENDING", 503) })
         {
             var batch = await Assert.ThrowsAsync<CollectorStoreException>(() =>
                 store.ImportAsync(tenant, site, [new PromptImportRow("q", "zh-CN")], $"bad-{Guid.NewGuid():N}", default, keys));
-            Assert.Equal(("PROMPT_TARGET_INVALID", 400), (batch.Code, batch.StatusCode));
+            Assert.Equal((code, status), (batch.Code, batch.StatusCode));
             var single = await Assert.ThrowsAsync<CollectorStoreException>(() =>
-                store.CreatePromptAsync(tenant, site, new PromptWrite("q2", "zh-CN", TargetKeys: keys)));
-            Assert.Equal(("PROMPT_TARGET_INVALID", 400), (single.Code, single.StatusCode));
+                store.CreatePromptAsync(tenant, site, new PromptWrite("q2", "zh-CN", PlatformKeys: keys)));
+            Assert.Equal((code, status), (single.Code, single.StatusCode));
         }
         Assert.Equal(1, (await store.SummarizePromptsAsync(tenant, site)).TotalCount);
     }
@@ -164,13 +167,14 @@ public sealed class PromptImportSqlTests
         var cs = ConnectionString();
         var (tenant, site) = await SeedAsync(cs, plan: "pro");
         var store = new ManagementStore(new MySqlDatabase(cs));
-        var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("单条带平台", "zh-CN", TargetKeys: [GeminiKey]));
+        var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("单条带平台", "zh-CN", PlatformKeys: ["gemini"]));
         Assert.Equal(("custom", 1, 1u), (prompt.TargetScope, prompt.Version, prompt.ConfigVersion));
         Assert.Equal([GeminiKey], prompt.TargetKeys);
+        Assert.Equal(["gemini"], prompt.PlatformKeys);
         Assert.Null(prompt.CreationSource);
 
         var widened = await store.UpdatePromptAsync(tenant, site, prompt.PromptId,
-            new PromptPatch(ExpectedVersion: 1, TargetKeys: [ChatGptKey, GeminiKey]));
+            new PromptPatch(ExpectedVersion: 1, PlatformKeys: ["chatgpt", "gemini"]));
         Assert.Equal(("custom", 1, 2u), (widened.TargetScope, widened.Version, widened.ConfigVersion));
         Assert.Equal(new[] { ChatGptKey, GeminiKey }.Order(StringComparer.Ordinal), widened.TargetKeys);
 
@@ -178,12 +182,12 @@ public sealed class PromptImportSqlTests
         var renamed = await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(Content: "单条带平台（改）", ExpectedVersion: 2));
         Assert.Equal(("custom", 2, 3u), (renamed.TargetScope, renamed.Version, renamed.ConfigVersion));
 
-        var reset = await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(ExpectedVersion: 3, TargetKeys: []));
+        var reset = await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(ExpectedVersion: 3, PlatformKeys: []));
         Assert.Equal(("all", 2, 4u), (reset.TargetScope, reset.Version, reset.ConfigVersion));
         Assert.Null(reset.TargetKeys);
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_target_scopes WHERE prompt_id=UUID_TO_BIN(@p);", ("@p", prompt.PromptId.ToString())));
 
-        await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(ExpectedVersion: 4, TargetKeys: [ChatGptKey]));
+        await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(ExpectedVersion: 4, PlatformKeys: ["chatgpt"]));
         var explicitReset = await store.UpdatePromptAsync(tenant, site, prompt.PromptId, new PromptPatch(ExpectedVersion: 5, ResetTargetScope: true));
         Assert.Equal(("all", 2, 6u), (explicitReset.TargetScope, explicitReset.Version, explicitReset.ConfigVersion));
         Assert.Equal(2, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_versions WHERE prompt_id=UUID_TO_BIN(@p);", ("@p", prompt.PromptId.ToString())));
@@ -247,15 +251,15 @@ public sealed class PromptImportSqlTests
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (tooMany.Code, tooMany.StatusCode));
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_groups WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
         // The same 50 prompts on Gemini only: 20 + 500 checks.
-        var scoped = await store.ImportAsync(tenant, site, Rows(50, "规模"), $"scoped-{Guid.NewGuid():N}", default, [GeminiKey]);
+        var scoped = await store.ImportAsync(tenant, site, Rows(50, "规模"), $"scoped-{Guid.NewGuid():N}", default, ["gemini"]);
         Assert.Equal(50, scoped.CreatedCount);
 
         // 200 enabled prompts per brand (separate brand, 1 sample): 1 + 199 = 200 fits (2 + 199 checks), one more is rejected.
         var (fullTenant, fullSite) = await SeedAsync(cs, plan: "pro");
-        var fill = await store.ImportAsync(fullTenant, fullSite, Rows(199, "填满"), $"fill-{Guid.NewGuid():N}", default, [GeminiKey]);
+        var fill = await store.ImportAsync(fullTenant, fullSite, Rows(199, "填满"), $"fill-{Guid.NewGuid():N}", default, ["gemini"]);
         Assert.Equal(199, fill.CreatedCount);
         var over = await Assert.ThrowsAsync<CollectorStoreException>(() =>
-            store.ImportAsync(fullTenant, fullSite, Rows(1, "超出"), $"over-{Guid.NewGuid():N}", default, [GeminiKey]));
+            store.ImportAsync(fullTenant, fullSite, Rows(1, "超出"), $"over-{Guid.NewGuid():N}", default, ["gemini"]));
         Assert.Equal(("MONITORING_TOO_LARGE", 400), (over.Code, over.StatusCode));
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_groups WHERE site_id=UUID_TO_BIN(@site) AND name='超出';",
             ("@site", fullSite.ToString())));
@@ -263,7 +267,7 @@ public sealed class PromptImportSqlTests
         // Plan limit first (free_trial: 20 prompts per tenant): 1 seeded + 20 new exceeds it with the upgrade details.
         var (limitedTenant, limitedSite) = await SeedAsync(cs, plan: null);
         var limit = await Assert.ThrowsAsync<PlanLimitExceededException>(() =>
-            store.ImportAsync(limitedTenant, limitedSite, Rows(20, "额度"), $"plan-{Guid.NewGuid():N}", default, [GeminiKey]));
+            store.ImportAsync(limitedTenant, limitedSite, Rows(20, "额度"), $"plan-{Guid.NewGuid():N}", default, ["gemini"]));
         Assert.Equal((PlanLimitKind.Prompts, 20, 1), (limit.Limit, limit.LimitValue, limit.CurrentValue));
         Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM prompt_groups WHERE site_id=UUID_TO_BIN(@site);", ("@site", limitedSite.ToString())));
     }
@@ -275,11 +279,14 @@ public sealed class PromptImportSqlTests
         var (tenant, site) = await SeedAsync(cs, plan: null, credits: 50m);
         var database = new MySqlDatabase(cs);
         var store = new ManagementStore(database);
-        await store.CreatePromptAsync(tenant, site, new PromptWrite("只在 Gemini", "zh-CN", TargetKeys: [GeminiKey]));
-        var service = new PromptMonitoringService(database, store, null!, null!);
+        await store.CreatePromptAsync(tenant, site, new PromptWrite("只在 Gemini", "zh-CN", PlatformKeys: ["gemini"]));
+        // The isolated database has no Cloro key: the proxy only marks the foreign platforms available.
+        var management = System.Reflection.DispatchProxy.Create<IManagementStore, TeamMonitoringConfigSqlTests.AvailableCatalogProxy>();
+        ((TeamMonitoringConfigSqlTests.AvailableCatalogProxy)(object)management).Inner = store;
+        var service = new PromptMonitoringService(database, management, null!, null!);
 
         // Current: 1 'all' prompt × 2 targets + 1 Gemini-only prompt = 3 checks (no plan yet → 1 sample).
-        var estimate = await service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(4, [ChatGptKey]));
+        var estimate = await service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(4, ["chatgpt"]));
         Assert.Equal((2, 1, 3L, 30m), (estimate.CurrentPromptCount, estimate.SampleCount, estimate.CurrentChecksPerRound, estimate.CurrentCreditsPerRound));
         Assert.Equal((4L, 40m, 7L, 70m), (estimate.AddedChecksPerRound, estimate.AddedCreditsPerRound, estimate.TotalChecksPerRound, estimate.TotalCreditsPerRound));
         Assert.Equal((50m, 20m), (estimate.AvailableCredits, estimate.Shortfall));
@@ -299,7 +306,7 @@ public sealed class PromptImportSqlTests
         Assert.Equal(["PLAN_LIMIT_EXCEEDED"], (await service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(19))).Blockers);
         Assert.Equal(["MONITORING_TARGETS_REQUIRED"], (await service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(1, []))).Blockers);
         var invalid = await Assert.ThrowsAsync<CollectorStoreException>(() =>
-            service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(1, [CopilotKey])));
+            service.EstimateAsync(tenant, site, new PromptMonitoringEstimateRequest(1, ["copilot"])));
         Assert.Equal(("PROMPT_TARGET_INVALID", 400), (invalid.Code, invalid.StatusCode));
     }
 

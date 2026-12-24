@@ -26,7 +26,6 @@ public sealed class ContentController(
     /// <param name="ownership">域名归属筛选：owned（存在官网域名有效链接）或 external（存在有效链接且其中没有官网域名链接）；不传则不筛选。</param>
     /// <param name="citationDays">引用统计区间：站点时区近 7、30 或 90 个自然日，默认 30；引用次数、引用平台、最早/最近被引、是否被引用、被引计数和按引用排序都使用该区间；其他取值返回 400 INVALID_FILTER。</param>
     /// <param name="cited">是否被引用：true 只返回区间内引用次数大于 0 的文章；false 只返回等于 0 的文章，包含没有发布链接的文章（待发布、生成中、生成失败）；不传则不筛选。被引计数不受此筛选影响。</param>
-    /// <param name="collectionScope">引用统计的实际采集渠道，all、app、api、web。</param>
     /// <param name="citationEngine">引用平台代码（如 chatgpt、doubao，规范化为小写，最长 64 字符）；设置后不过滤文章，但引用次数、引用平台、最早/最近被引、是否被引用、被引计数和按引用排序都只统计该平台的观测。</param>
     /// <param name="from">文章创建时间起点。</param>
     /// <param name="to">文章创建时间终点（不含）。</param>
@@ -44,14 +43,14 @@ public sealed class ContentController(
         [FromQuery] bool? cited = null, [FromQuery] string? citationEngine = null,
         [FromQuery] DateTimeOffset? from = null, [FromQuery] DateTimeOffset? to = null,
         [FromQuery] string sort = "created_desc", [FromQuery] string? cursor = null,
-        [FromQuery] int limit = 20, CancellationToken cancellationToken = default, [FromQuery] string? collectionScope = null)
+        [FromQuery] int limit = 20, CancellationToken cancellationToken = default)
         => AsUser(async user =>
         {
             ThrowIf(onlyMine && createdBy is not null && createdBy != user.UserId, "INVALID_FILTER", "仅看我的不能与其他创建人筛选同时使用。");
             return Ok(await store.ListArticlesAsync(user.TenantId, siteId,
                 new ArticleListFilter(q, status, sourceKind, monitorStatus, onlyMine ? user.UserId : createdBy, tagId, from, to, sort, cursor, limit,
                     promptId, targetId, Stage: stage, Language: language, OwnedOnly: ownedOnly, CitationDays: citationDays, Cited: cited,
-                    CitationEngine: citationEngine, Ownership: ownership, CollectionScope: collectionScope), cancellationToken));
+                    CitationEngine: citationEngine, Ownership: ownership, CollectionScope: AnalyticsCollectionScope.All), cancellationToken));
         });
 
     /// <summary>读取文章正文、版本和发布链接。</summary>

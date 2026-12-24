@@ -98,23 +98,11 @@ public sealed class CitationDomainApiDocumentationTests(ITestOutputHelper output
                 Assert.Contains(parameter.GetProperty("description").GetString()!, character => character is >= '一' and <= '鿿');
                 Assert.Equal(name != "engine", parameter.TryGetProperty("required", out var required) && required.GetBoolean());
             }
-            // URL 问题下钻同时接受渠道与设备筛选。
-            Assert.Equal(6, urlPrompts.GetProperty("parameters").EnumerateArray().Count(p => p.GetProperty("in").GetString() == "query"));
-            // 引用域名汇总一族的六个入口都有可选的 channel：枚举只有 api 与 app，带中文说明。
+            Assert.Equal(3, urlPrompts.GetProperty("parameters").EnumerateArray().Count(p => p.GetProperty("in").GetString() == "query"));
+            // 引用域名汇总一族固定合并全部平台的回答，不再有渠道、设备与范围参数（12-23-domestic-channel-unify design 9.1）。
             foreach (var suffix in new[] { "", "/domains", "/evidence", "/urls", "/domain-detail", "/url-prompts" })
-            {
-                var device = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
-                    .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "device");
-                Assert.Equal(["desktop", "android"], device.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(v => v.GetString()));
-                var scope = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
-                    .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "collectionScope");
-                Assert.Equal(["all", "app", "api", "web"], scope.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(v => v.GetString()));
-                var channel = swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get")
-                    .GetProperty("parameters").EnumerateArray().Single(p => p.GetProperty("name").GetString() == "channel");
-                Assert.False(channel.TryGetProperty("required", out var channelRequired) && channelRequired.GetBoolean());
-                Assert.Contains(channel.GetProperty("description").GetString()!, character => character is >= '一' and <= '鿿');
-                Assert.Equal(["api", "app"], channel.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-            }
+                Assert.DoesNotContain(swagger.RootElement.GetProperty("paths").GetProperty(prefix + suffix).GetProperty("get").GetProperty("parameters")
+                    .EnumerateArray(), p => p.GetProperty("name").GetString() is "device" or "collectionScope" or "channel" or "provider" or "captureMode");
             foreach (var status in new[] { "400", "404", "409", "503" })
                 Assert.True(urlPrompts.GetProperty("responses").TryGetProperty(status, out _), status);
             // 旧 analytics/citations/domains/{domain} 不得被新 domain-detail 的参数说明覆盖（两者曾同名 action）。
@@ -174,7 +162,8 @@ public sealed class CitationDomainApiDocumentationTests(ITestOutputHelper output
             foreach (var schema in new[] { "MonitoringRecordView", "MonitoringAnswerDetailView", "CloroVisibilityCheckView" })
             {
                 Assert.True(schemas.GetProperty(schema).GetProperty("properties").TryGetProperty("resultQuality", out _));
-                Assert.Contains("Cloro", swaggerSchemas.GetProperty(schema).GetProperty("properties").GetProperty("device").GetProperty("description").GetString());
+                // Neither the records nor the checks name the device (12-23-domestic-channel-unify design 9.3).
+                Assert.False(swaggerSchemas.GetProperty(schema).GetProperty("properties").TryGetProperty("device", out _));
                 var qualityProperty = swaggerSchemas.GetProperty(schema).GetProperty("properties").GetProperty("resultQuality");
                 Assert.Contains(qualityProperty.GetProperty("description").GetString()!, character => character is >= '\u4e00' and <= '\u9fff');
             }

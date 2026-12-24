@@ -177,6 +177,8 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             runTargets[platform.EntryCode] = targetId;
         }
 
+        // 093: web node test runs are judged by the same citation rule as monitoring; the old desktop web path is not.
+        var citationRule = webNode && await PlatformRouteSchema.IsMigratedAsync(connection, transaction, cancellationToken);
         var total = 0;
         for (var promptIndex = 0; promptIndex < promptRows.Count; promptIndex++)
         {
@@ -209,12 +211,12 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                     INSERT INTO collector_tasks
                         (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region,
                          language, channel, question_snapshot, status, next_attempt_at, created_at, updated_at
-                         {(webNode ? ", required_web_executor, deadline_at" : "")})
+                         {(webNode ? ", required_web_executor, deadline_at" : "")}{(citationRule ? ", citation_rule" : "")})
                     VALUES
                         (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant_id), UUID_TO_BIN(@run_id), UUID_TO_BIN(@check_id),
                          UUID_TO_BIN(@entry_id), @platform_code, 'cn', @language, @channel, @question,
                          'pending', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)
-                         {(webNode ? ", 'web_node', UTC_TIMESTAMP(6) + INTERVAL 24 HOUR" : "")});
+                         {(webNode ? ", 'web_node', UTC_TIMESTAMP(6) + INTERVAL 24 HOUR" : "")}{(citationRule ? $", {CitationQualityRules.Version}" : "")});
                     """, cancellationToken,
                     ("@id", taskId.ToString()), ("@tenant_id", command.TenantId.ToString()),
                     ("@run_id", runId.ToString()), ("@check_id", checkId.ToString()),
@@ -494,16 +496,21 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
             """, cancellationToken, ("@tenant_id", tenantId.ToString()), ("@run_id", runId.ToString()));
         if (row is null) return null;
         var run = new VisibilityRunSummary(Guid.Parse(row[0]), Guid.Parse(row[1]), row[2], int.Parse(row[3]),
-            int.Parse(row[4]), int.Parse(row[5]), ToUtc(row[6]), NullableUtc(row[7]), NullableUtc(row[8]), row[9], row[10], RequiredWebExecutor: string.IsNullOrEmpty(row[11]) ? null : row[11]);
+            int.Parse(row[4]), int.Parse(row[5]), ToUtc(row[6]), NullableUtc(row[7]), NullableUtc(row[8]), PublicReasonCodes.Code(row[9]),
+            PublicReasonCodes.Message(PublicReasonCodes.Code(row[9])), RequiredWebExecutor: string.IsNullOrEmpty(row[11]) ? null : row[11])
+        {
+            PlatformKeys = (await VisibilityRunQueryStore.PlatformKeysAsync(connection, [runId], cancellationToken)).GetValueOrDefault(runId, []),
+        };
         if (run.RequiredWebExecutor is null) return run;
         var analyzed = await VisibilityRunQueryStore.CountAndroidAnalyzedAsync(connection, tenantId, [runId], cancellationToken);
         return analyzed.TryGetValue(runId, out var work) ? VisibilityRunQueryStore.ApplyAndroidAnalysis(run, work) : run;
     }
 
     /// <inheritdoc />
-    public async Task<CursorPage<VisibilityCheckView>> GetChecksAsync(Guid tenantId, Guid runId, string? cursor, int limit, string? status, CancellationToken cancellationToken = default)
+    public async Task<CursorPage<VisibilityCheckView>> GetChecksAsync(Guid tenantId, Guid runId, string? cursor, int limit, string? status, string? engine = null, CancellationToken cancellationToken = default)
     {
         limit = Math.Clamp(limit, 1, 100);
+        engine = string.IsNullOrWhiteSpace(engine) ? null : engine.Trim().ToLowerInvariant();
         var cursorParts = DecodeCursor(cursor);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -536,19 +543,19 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                    c.collector_node_id, c.collector_region, c.egress_country, c.collector_build_revision,
                    c.captured_at, c.error_code, c.error_message, DATE_FORMAT(c.created_at,'%Y-%m-%dT%H:%i:%s.%f'),
                    BIN_TO_UUID(c.prompt_version_id), c.prompt_tags_snapshot, c.branded_status_snapshot,
-                   c.branded_source_snapshot, c.subject_config_version, c.snapshot_missing {androidProjection}
+                   c.branded_source_snapshot, c.subject_config_version, c.snapshot_missing {androidProjection}, c.result_metadata
             FROM visibility_checks c
             {androidJoins}
             WHERE c.tenant_id = UUID_TO_BIN(@tenant_id) AND c.run_id = UUID_TO_BIN(@run_id)
               AND (@cursor_created IS NULL OR c.created_at > @cursor_created
                    OR (c.created_at = @cursor_created AND c.id > UUID_TO_BIN(@cursor_id)))
-              AND (@status IS NULL OR c.status = @status)
+              AND (@status IS NULL OR c.status = @status) AND (@engine IS NULL OR c.engine = @engine)
             ORDER BY c.created_at, c.id
             LIMIT @limit;
             """, cancellationToken, ("@tenant_id", tenantId.ToString()), ("@run_id", runId.ToString()),
             ("@cursor_created", cursorParts is null ? (object)DBNull.Value : cursorParts.Value.CreatedAt.UtcDateTime),
             ("@cursor_id", cursorParts is null ? (object)DBNull.Value : cursorParts.Value.Id.ToString()),
-            ("@status", (object?)status ?? DBNull.Value), ("@limit", limit + 1));
+            ("@status", (object?)status ?? DBNull.Value), ("@engine", (object?)engine ?? DBNull.Value), ("@limit", limit + 1));
         var hasNext = rows.Count > limit;
         if (hasNext) rows.RemoveAt(rows.Count - 1);
         var items = new List<VisibilityCheckView>();
@@ -558,14 +565,16 @@ public sealed class DomesticCollectorStore(MySqlDatabase database) : IVisibility
                 SELECT BIN_TO_UUID(id), normalized_url, title, source_domain, position
                 FROM citations WHERE check_id = UUID_TO_BIN(@check_id) ORDER BY position, id;
                 """, cancellationToken, ("@check_id", row[0]));
+            var (errorCode, errorMessage) = PublicReasonCodes.Check(row[4], row[11]);
             items.Add(new VisibilityCheckView(Guid.Parse(row[0]), Guid.Parse(row[1]), row[2], row[3], row[4], row[5], androidRun ? null : row[6], row[7], row[8], row[9], NullableUtc(row[10]),
-                citations.Select(c => new VisibilityCitation(Guid.Parse(c[0]), c[1], c[2], c[3], int.Parse(c[4]))).ToArray(), row[11], row[12],
+                citations.Select(c => new VisibilityCitation(Guid.Parse(c[0]), c[1], c[2], c[3], int.Parse(c[4]))).ToArray(), errorCode, errorMessage,
                 Guid.TryParse(row[14], out var versionId) ? versionId : null,
                 string.IsNullOrEmpty(row[15]) ? null : JsonSerializer.Deserialize<string[]>(row[15]),
                 string.IsNullOrEmpty(row[16]) ? null : row[16], string.IsNullOrEmpty(row[17]) ? null : row[17],
                 uint.TryParse(row[18], out var configVersion) ? configVersion : null,
                 row[19] == "1" || bool.TryParse(row[19], out var missing) && missing, androidRun ? "android_browser" : null)
             {
+                CitationSummary = AppAnswerMetadataCodec.CitationSummary(MonitoringProviders.DomesticWebProvider, row[^1], citations.Count),
                 WebProgress = androidRun ? new WebCheckProgress(row[20], NullIfEmpty(row[21]), NullableUtc(row[22]), NullableUtc(row[23]),
                     NullableUtc(row[24]), NullableUtc(row[25]), NullIfEmpty(row[26]), NullIfEmpty(row[27]), NullIfEmpty(row[28]),
                     // 安卓网页采集已下线（2026-12-11），发布前已排空在途任务，历史详情不再计算排队等待原因。

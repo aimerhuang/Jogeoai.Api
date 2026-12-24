@@ -1,27 +1,24 @@
 namespace Jogeoai.Api.Controllers;
 
-/// <summary>品牌监控目标（模型 × 回答模式 × 采集频率）配置的积分预估。</summary>
+/// <summary>品牌监控配置（平台与采集频率）的积分预估。</summary>
 [ApiController, Route("api/v1/sites/{siteId:guid}/targets")]
 public sealed class MonitoringTargetsEstimateController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : JogeoaiController
 {
     /// <summary>
-    /// 预估监控目标草稿保存后的每周与下一轮检测次数、积分；只计算，不保存目标、不创建计划或任务。
-    /// 草稿校验与保存站点目标（PUT /targets）相同：回答模式不受支持返回 400 ANSWER_MODE_UNSUPPORTED，频率无效返回 400 FREQUENCY_INVALID，
-    /// 目标（含回答模式）重复返回 400 DUPLICATE_TARGET；启用单元格超过 20 个不返回 400，而是在 blockers 中报告 MONITORING_TOO_LARGE。
-    /// App 目标开启深度思考（answerMode=deep）的校验也与保存相同：平台未开放时新开启返回 400 ANSWER_MODE_UNSUPPORTED，
-    /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
-    /// 网页端目标（web_collector，只有快速回答）的校验也与保存相同：平台在目录中没有网页端行、或新启用网页入口不可用的平台返回 400 TARGET_NOT_ALLOWED，
-    /// 开启深度思考返回 400 ANSWER_MODE_UNSUPPORTED；「网页采集」渠道关闭时网页端目标被忽略（与保存时原样保留一致）。
-    /// 草稿含已启用的 App 或网页端目标时响应带 channels（api / app / web 三项），顶层每周数字是三项之和；只有网页端目标的草稿不报告 MONITORING_TARGETS_REQUIRED。
-    /// 只有已启用且可参与每日监控的目标计入预估，旧桌面网页采集目标（domestic_collector）与停用目标被忽略。
-    /// 下一轮取品牌时区下一个每日监控时刻（每天只有一轮，默认 12:01，可在后台系统设置修改；nextSlotKind 固定为 main），并按采集频率过滤；余额不足只体现在 shortfall。viewer 返回 403。
+    /// 预估监控配置草稿保存后的每周与下一轮检测次数、积分；只计算，不保存，也不创建计划或任务。
+    /// 请求与保存（PUT /targets）相同；暂不可用的平台不报错，也不计入，在 platforms 中 available 为 false、数量为 0。
+    /// 合计含国内与国外平台。因提问规则或人工排除而不采集国内平台的提问见 excludedPrompts，因各自的采集范围而少采平台的提问数见 scopeLimitedPrompts。
+    /// 下一轮取品牌监控时区下一个每日监控时刻，并按采集频率过滤；余额不足只体现在 shortfall。
+    /// blockers 只在没有启用任何平台（MONITORING_TARGETS_REQUIRED）或超过规模上限（MONITORING_TOO_LARGE）时有值。
+    /// 按旧格式提交（targets）返回 409 CONFIG_FORMAT_CHANGED；viewer 返回 403。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
-    /// <param name="request">监控目标草稿。</param>
+    /// <param name="request">监控配置草稿。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("estimate"), ProducesResponseType<MonitoringTargetsEstimateView>(200)]
+    [HttpPost("estimate"), ProducesResponseType<PlatformsEstimateView>(200)]
+    [RejectLegacyConfig("targets")]
     [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
-    public async Task<ActionResult<MonitoringTargetsEstimateView>> Estimate(Guid siteId, [FromBody] MonitoringTargetsEstimateRequest request,
+    public async Task<ActionResult<PlatformsEstimateView>> Estimate(Guid siteId, [FromBody] PlatformsEstimateRequest request,
         CancellationToken cancellationToken) => await Query(() =>
     {
         var tenantId = tenants.Resolve(HttpContext);

@@ -1,22 +1,37 @@
 # 全渠道统计与历史补算
 
-新版品牌报表默认合并原生 App、模型 API 和网页采集。只要租户和品牌授权有效，已经采到的回答在渠道关闭、模型停用或 App 名单变化后仍能统计和下钻。统计读路径复用现有分析、采集审计、口碑与快照表；历史补算批次另需迁移 064（`analytics_history_batches`、`analytics_history_batch_items`，应用账号可执行，回滚脚本在 `db/migrations/rollback/`）。部署时按目标库核对这些模块的既有迁移。
+> **2026-12-24（源码完成，未发布）**：客户报表固定按平台合并，不能再按渠道筛选，也不返回渠道。口径见下一节；与它不同的旧描述只适用于发布前的版本。发布与回滚见[国内平台主备渠道](platform-collection-routes.md)。
 
-## 统计与兼容
+品牌报表合并原生 App、模型 API 和网页采集的回答。只要租户和品牌授权有效，已经采到的回答在渠道关闭、模型停用或 App 名单变化后仍能统计和下钻。统计读路径复用现有分析、采集审计、口碑与快照表；历史补算批次另需迁移 064（`analytics_history_batches`、`analytics_history_batch_items`，应用账号可执行，回滚脚本在 `db/migrations/rollback/`）。部署时按目标库核对这些模块的既有迁移。
+
+## 平台口径（新版）
+
+- **平台就是模型代码**，例如 `doubao`、`chatgpt`。同一平台由 App、网页端、官方接口采到的回答合并为一项，历史回答同样合并，库内记录不改写。
+- **每个平台只出现一次**：概览、洞察矩阵、口碑、模型卡片、提问表现和团队汇总都按平台分组，返回 `platformKey`；`engine` 与它同值，并带 `displayName`。矩阵列按平台目录顺序，目录中没有的历史平台排在末尾。
+- **概览、可见性、声量和提问详情**的顶层指标是全部平台合并的结果，`engineGroups` 按平台给出各自的指标，取代 `sourceGroups`、`sourceTrends`、`evidenceBySource` 和 `competitorGapsBySource`。
+- **筛选**：平台用 `engine`。旧链接里的 `provider`、`captureMode`、`device`、`channel`、`collectionScope`、`evidenceClass` 被忽略，不报错。
+- **停用的平台和关闭的渠道**：历史回答始终计入，不再按开关剔除。
+- **不计入的回答**：管理员的网页节点测试运行，包括已有的；报表、回答记录、截图、任务透视、文章与信源、MCP 都不显示，按 ID 读取返回 404。旧桌面网页的历史回答照常计入。国内平台引用不合格的回答算失败，同样不计入。
+- **记录列表与详情**返回 `citationSummary`：`displayed` 为平台展示的来源总数，可为空；`usable` 为可用网址数；`status` 为 `read`、`absent`（平台没有给引用）、`unreadable`（有来源但没读到）或 `unknown`（没有记录，包括国外平台与部分历史回答）。
+- **失败与未采集原因**对外只有 `NOT_COLLECTED_*` 和 `PLATFORM_UNAVAILABLE`；库内旧码不改，后台任务监控仍显示原码。
+- **旧快照**：对外快照令牌前缀升为 `v3.`，发布前生成的令牌返回 409 `SNAPSHOT_EXPIRED`，重新打开报表即可。
+- **环比**：曾同时启用多个渠道的平台此后只采一份，切换后的首个环比主要反映口径变化，须告知客户。
+
+管理员的渠道视角见[后台任务监控](admin-monitoring-overview.md)和[国内平台主备渠道](platform-collection-routes.md) §8。
+
+## 统计规则
 
 | 场景 | 读取规则 |
 | --- | --- |
-| 新报表 | 显式传 `collectionScope=all\|app\|api\|web`。Cloro 桌面和安卓移动网页均为 web。来源不明的有效回答计入全部，并单列 unknown。模型、设备等明确筛选取交集。 |
 | 分母 | 每个独立、成功且有正文的 checkId 贡献一条回答。运行检测数还可包含失败检测。提及率按完成且具备配置的有效回答计算，口碑健康分按正中负已判定样本计算。缺少引用或搜索词的回答仍可参与这两项指标。 |
-| 快照 | 同一个报表的分页沿用 snapshotToken。带新条件的下钻或对比使用 parentSnapshotToken 派生同一版本和水位的范围。过期后重新打开报表。旧客户端省略 collectionScope 时沿用各端点原有默认值；旧引用接口的 channel=api 仍是原有非 App 范围。 |
+| 快照 | 同一个报表的分页沿用 snapshotToken。带新条件的下钻或对比使用 parentSnapshotToken 派生同一版本和水位的范围。过期后重新打开报表。 |
 | 证据 | 真实 URL 可贡献引用排行。只有标题或站点的来源可贡献来源覆盖，详情显示无链接材料。平台未公开、读取失败、旧数据未知、确认读取为空分别显示。旧 App 没有读取证明的空数组记为未知。 |
-| 只读 MCP | get_collection_analytics 按令牌的品牌范围返回同一快照的可见性、口碑、搜索词及来源汇总。旧工具继续按原范围读取。 |
 
-> 前端去除网页采集与精简筛选（2026-12-12，只在 `Jogeoai.web` 源码中实现，尚未发布）：新版 Web 只发送 `collectionScope=all`、不发送 `device`，页面上没有渠道与设备筛选；旧链接中的这两个参数被忽略。后端仍接受 app / api / web 与 device。见[源需求](frontend-remove-web-collection-filter-slim-prd.md)。
+发布前的版本按 `collectionScope=all|app|api|web` 选择渠道，省略时沿用各接口的旧默认值。补算命令仍按渠道输出对账，不受平台口径影响。
 
 ## 发布与抽样
 
-先在目标库执行 064，再同时发布 API 与 Worker，随后升级采集节点、为试点品牌发布新版 Web。报表和只读盘点 `audit` 使用既有分析表。批次操作 `repair`、`status`、`unrecoverable` 和 `publish` 需要 064，缺表时返回 `ANALYTICS_HISTORY_SCHEMA_NOT_MIGRATED`。先发 Web 时，旧 API 的首页等入口会对未知的 `collectionScope` 返回 400（2026-12-03 本机首页曾出现）。团队概览和内容引用等入口会忽略该参数、各自沿用旧默认。比如旧团队概览默认排除 App，即使页面选了 App 也会显示原口径的数字。统计口径变化会反映在历史趋势与对比期。用同一品牌、时区与窗口，核对各渠道的回答 ID、合格样本分母、提及数、已判定口碑数与来源覆盖。确认查询、分页、旧 token 和贡献回答一致后扩大范围。需要回退读取时切回旧客户端或重新签发省略 collectionScope 的旧版快照，保留已接受的原始提交及已发布分析版本。
+先在目标库执行 064，再同时发布 API 与 Worker，随后升级采集节点、为试点品牌发布新版 Web（2026-12 的步骤；平台口径的发布顺序见[国内平台主备渠道](platform-collection-routes.md) §9）。报表和只读盘点 `audit` 使用既有分析表。批次操作 `repair`、`status`、`unrecoverable` 和 `publish` 需要 064，缺表时返回 `ANALYTICS_HISTORY_SCHEMA_NOT_MIGRATED`。先发 Web 时，旧 API 的首页等入口会对未知的 `collectionScope` 返回 400（2026-12-03 本机首页曾出现）。团队概览和内容引用等入口会忽略该参数、各自沿用旧默认。比如旧团队概览默认排除 App，即使页面选了 App 也会显示原口径的数字。统计口径变化会反映在历史趋势与对比期。用同一品牌、时区与窗口，核对各渠道的回答 ID、合格样本分母、提及数、已判定口碑数与来源覆盖。确认查询、分页、旧 token 和贡献回答一致后扩大范围。回退只能随国内平台主备渠道一起回退 API 与前端，保留已接受的原始提交及已发布分析版本。
 
 ## 盘点、修复和核销
 

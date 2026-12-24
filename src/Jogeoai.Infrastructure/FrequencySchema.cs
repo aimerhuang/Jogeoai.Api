@@ -62,5 +62,5 @@ internal static class FrequencySchema
     }
 
     internal static CollectorStoreException Missing()
-        => new(NotMigratedCode, "采集频率「3天1次」（every_three_days）或手机 App 的非每周频率所需的迁移 055 尚未部署。", 503);
+        => new(NotMigratedCode, "采集频率「3天1次」（every_three_days）所需的迁移 055 尚未部署。", 503);
 }

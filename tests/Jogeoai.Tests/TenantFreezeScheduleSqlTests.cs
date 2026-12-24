@@ -13,7 +13,7 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// 租户冻结对自动任务的影响（M3 第 2 段，design §6，AC12–AC14），隔离库 jogeoai_admin_tenants_test：
 /// 到期计划的物化（冻结留下跳过时隙、计划不停用，恢复后从下一个时隙继续）、已落库的待处理时隙（API 与 App）、
-/// 建 Run 与冻结并发、对账在冻结时不改任何东西、恢复后不补建 App 即时时隙（手动 App 补采不受限）、国内网页采集建 Run；
+/// 建 Run 与冻结并发、对账在冻结时不改任何东西、恢复后不补建 App 即时时隙、国内网页采集建 Run；
 /// 另有一个用例钉住低频 App 目标恢复后采集一次当前周期的行为（AC13，2026-12-11 确认的口径）。
 /// 每个用例只用自己新建的租户，结束时删除该租户的全部行。物化是全库范围的：常规时隙用 2000 年的日期，排在库里其他到期计划之前，
 /// 断言只看本用例自己的计划。未设置 JOGEOAI_ADMIN_TENANTS_TEST_CONNECTION 时跳过，绝不使用业务库。
@@ -22,7 +22,7 @@ namespace Jogeoai.Tests;
 public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
 {
     private const string MainName = PromptMonitoringIdentity.ScheduleName;
-    private const string AppName = PromptMonitoringIdentity.AppScheduleName;
+    private const string DomesticName = PromptMonitoringIdentity.DomesticScheduleName;
     private const string CustomName = "tenant-freeze-custom";
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
@@ -43,6 +43,8 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
             tenants.Add(tenant);
             await F.ExecAsync("UPDATE credit_accounts SET available_credits = @credits, lifetime_granted = @credits WHERE tenant_id = UUID_TO_BIN(@tenant);",
                 ("@tenant", tenant.ToString()), ("@credits", credits));
+            // The cases collect foreign platforms too, which the trial plan of a new tenant does not include (PlanModelRules).
+            await F.ExecAsync("UPDATE tenant_subscriptions SET plan_code = 'pro', expires_at = UTC_TIMESTAMP(6) + INTERVAL 30 DAY WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
             return tenant;
         }
 
@@ -59,8 +61,14 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
     private static async Task IsolatedAsync(Func<Scope, Task> body)
     {
         var scope = new Scope();
+        // The domestic platforms have a plan of their own once the configuration is converted (12-23-domestic-channel-unify); it took the App plan's place.
+        var restore = await PlatformCycleSqlTests.ConvertAsync(scope.Cs);
         try { await body(scope); }
-        finally { await scope.CleanupAsync(); }
+        finally
+        {
+            await scope.CleanupAsync();
+            await restore();
+        }
     }
 
     private static DateTimeOffset Y2K(int day, int hour, int minute) => new(2000, 1, day, hour, minute, 0, TimeSpan.Zero);
@@ -142,7 +150,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
 
     // Saving an App target anchors it to today; whether its current cycle has started would then depend on the time of day.
     private static Task AnchorAppTargetsAsync(string cs, Guid site, DateOnly anchor)
-        => ExecAsync(cs, "UPDATE site_targets SET frequency_anchor = @anchor WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';",
+        => ExecAsync(cs, "UPDATE site_targets SET frequency_anchor = @anchor WHERE site_id = UUID_TO_BIN(@site) AND provider = 'domestic_platform';",
             ("@site", site.ToString()), ("@anchor", anchor.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
 
     // The cases that reconcile at the real clock must not depend on the time of day: a regular slot that becomes due while
@@ -197,7 +205,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
     private static readonly Due[] Calendar =
     [
         new(MainName, "2000-01-03 04:01:00", "20000103T1201", "2000-01-04 04:01:00", "20000104T1201", "2000-01-05 04:01:00"),
-        new(AppName, "2000-01-03 04:01:00", "20000103T1201", "2000-01-04 04:01:00", "20000104T1201", "2000-01-05 04:01:00"),
+        new(DomesticName, "2000-01-03 04:01:00", "20000103T1201", "2000-01-04 04:01:00", "20000104T1201", "2000-01-05 04:01:00"),
         new(CustomName, "2000-01-03 09:00:00", "20000103T0900", "2000-01-04 09:00:00", "20000104T0900", "2000-01-05 09:00:00"),
     ];
 
@@ -213,7 +221,8 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         var tenant = await scope.TenantAsync();
         var rig = AppCycleRunSqlTests.Build(cs, tenant);
         var site = await SeedBrandAsync(cs, tenant, "冻结物化", follows: false, locale: "zh-CN", created: "2026-06-10");
-        await rig.PutAsync(site, ChatGpt, GeminiDaily, AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
+        await rig.PutAsync(site, ChatGpt, GeminiDaily);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         var prompt = await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         await rig.Service.EnsureAsync(tenant, site);
         await rig.Schedules.CreateAsync(new CreateCollectionScheduleCommand(tenant, site, CustomName, "daily", null, "09:00", "UTC",
@@ -223,7 +232,6 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         // Every target was enabled long before the year-2000 slots, and the App target's cycle starts on 2000-01-03.
         await ExecAsync(cs, """
             UPDATE site_targets SET monitoring_enabled_at = '1999-01-01 00:00:00' WHERE site_id = UUID_TO_BIN(@site) AND enabled = TRUE;
-            UPDATE site_targets SET frequency_anchor = '2000-01-03' WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';
             """, ("@site", site.ToString()));
         var plans = await PlansAsync(cs, site);
         Assert.Equal(Calendar.Select(due => due.Name).Order(StringComparer.Ordinal), plans.Keys.Order(StringComparer.Ordinal));
@@ -275,9 +283,10 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
                 "SELECT idempotency_key FROM visibility_runs WHERE id = UUID_TO_BIN(@run);", ("@run", slots[1].RunId!.Value.ToString())))[0][0]);
             Assert.Equal(("skipped", TenantFreeze.Code, (Guid?)null), (slots[0].Status, slots[0].SkipCode, slots[0].RunId));
         }
-        // Three runs since the restore: two API runs with a reservation each, one App cycle run with its collector task.
+        // Three runs since the restore, each with its reservation: two foreign runs and the domestic one with its collector task (design §6: a domestic
+        // round reserves its whole run as well).
         Assert.Equal(3, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key LIKE 'schedule:%';", tenant));
-        Assert.Equal(2, await CountAsync(cs, """
+        Assert.Equal(3, await CountAsync(cs, """
             SELECT COUNT(*) FROM monitoring_credit_reservations r JOIN visibility_runs v ON v.tenant_id = r.tenant_id AND v.id = r.run_id
             WHERE v.tenant_id = UUID_TO_BIN(@tenant) AND v.idempotency_key LIKE 'schedule:%';
             """, tenant));
@@ -483,9 +492,11 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         var cs = scope.Cs;
         var tenant = await scope.TenantAsync();
         var rig = AppCycleRunSqlTests.Build(cs, tenant);
-        var site = await AppCycleRunSqlTests.SeedAppBrandAsync(rig, "冻结 App", AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
+        var site = await SeedBrandAsync(cs, tenant, "冻结国内平台", follows: false, locale: "zh-CN", created: "2026-06-20");
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
-        var plan = (await rig.Service.EnsureAsync(tenant, site)).AppSchedule!.Id;
+        await rig.Service.EnsureAsync(tenant, site);
+        var plan = (await PlansAsync(cs, site))[DomesticName].Id;
         await PostponeRegularSlotsAsync(cs, site);
         // Starting monitoring queued the brand's first cycle as an instant slot; nothing is collected yet.
         var instant = Assert.Single(await PendingAsync(rig.Schedules, plan));
@@ -505,7 +516,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
         var plansWhileFrozen = await PlanFingerprintsAsync(cs, site);
         await Task.Delay(1100); // instant keys are per second
-        await AppMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default);
+        await DomesticMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default);
         await rig.Service.SyncAppPlanAsync(tenant, site);
         await rig.Service.GetAsync(tenant, site);
         Assert.Equal(plansWhileFrozen, await PlanFingerprintsAsync(cs, site));
@@ -514,9 +525,9 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         // Restored: the reconcile runs again (both prompts are in the snapshot now) and still queues nothing, because the
         // plan's latest slot was skipped while the tenant was frozen.
         await scope.RestoreAsync(tenant);
-        var versionBefore = (await PlansAsync(cs, site))[AppName].Version;
+        var versionBefore = (await PlansAsync(cs, site))[DomesticName].Version;
         await rig.Service.SyncAppPlanAsync(tenant, site);
-        var refreshed = (await PlansAsync(cs, site))[AppName];
+        var refreshed = (await PlansAsync(cs, site))[DomesticName];
         Assert.NotEqual(versionBefore, refreshed.Version);
         Assert.Equal(2, JsonSerializer.Deserialize<CollectionScheduleSelection>(refreshed.Snapshot, Web)!.PromptIds.Count);
         Assert.Single(await SlotsAsync(cs, plan));
@@ -533,120 +544,6 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         Assert.StartsWith("runs=1|checks=2|providerTasks=0|collectorTasks=2|", await FootprintAsync(cs, tenant), StringComparison.Ordinal);
     });
 
-    /// <summary>
-    /// design §6.4（手动 App 补采不受冻结跳过的限制）：冻结跳过 App 时隙、恢复之后，自动对账仍不补建即时时隙，
-    /// 而用户手动发起的 App 补采被接受：插入一条补采时隙（排队时不建 Run、不动积分），由 Worker 展开成周期 Run（积分在领取时逐条预留）。
-    /// 补采时隙比冻结跳过的时隙新，自动对账的限制随之解除：补采排入的组合仍算覆盖，对账不会重复排队；之后新增的提问照常得到即时时隙。
-    /// </summary>
-    [AdminTenantsDatabaseFact]
-    public Task AfterRestoreAManualAppBackfillIsAcceptedWhileTheReconcileStillQueuesNothing() => IsolatedAsync(async scope =>
-    {
-        var cs = scope.Cs;
-        var tenant = await scope.TenantAsync();
-        var rig = AppCycleRunSqlTests.Build(cs, tenant);
-        var site = await AppCycleRunSqlTests.SeedAppBrandAsync(rig, "冻结后补采", AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
-        await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
-        await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
-        var plan = (await rig.Service.EnsureAsync(tenant, site)).AppSchedule!.Id;
-        await PostponeRegularSlotsAsync(cs, site);
-        // A backfill only queues platforms whose current cycle has started; with the anchor of a target saved today that would
-        // depend on whether the case runs before or after 09:11.
-        await AnchorAppTargetsAsync(cs, site, new DateOnly(2000, 1, 3));
-        var nothing = await FootprintAsync(cs, tenant);
-        Assert.StartsWith("runs=0|checks=0|providerTasks=0|collectorTasks=0|reservations=0|items=0|ledger=0|", nothing, StringComparison.Ordinal);
-
-        // Frozen: the brand's pending App slot (its first cycle) is skipped. Restored: the automatic reconcile queues nothing.
-        await scope.FreezeAsync(tenant);
-        Assert.False(await rig.Schedules.ProcessSlotAsync(Assert.Single(await PendingAsync(rig.Schedules, plan)), rig.Runs));
-        Assert.Equal(TenantFreeze.Code, Assert.Single(await SlotsAsync(cs, plan)).SkipCode);
-        await scope.RestoreAsync(tenant);
-        await Task.Delay(1100); // instant keys are per second
-        await rig.Service.SyncAppPlanAsync(tenant, site);
-        Assert.Single(await SlotsAsync(cs, plan));
-
-        // The manual backfill is accepted: both missing pairs in one backfill slot. Queueing creates no run and moves no credit.
-        var backfill = await AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, tenant, site, true,
-            CollectionCoverageRules.BackfillKeyDigest(tenant, $"tenant-freeze-{Guid.NewGuid():N}"), default);
-        Assert.NotNull(backfill);
-        Assert.Equal((CollectionBackfillAppStatus.Queued, (string?)null, 2, false),
-            (backfill.Status, backfill.ReasonCode, backfill.PairCount, backfill.Replayed));
-        var queued = Assert.Single(await PendingAsync(rig.Schedules, plan));
-        Assert.Equal(backfill.SlotId, queued.Id);
-        Assert.True(AppTestSlots.IsAppInstant(queued));
-        Assert.Equal(2, (await SlotsAsync(cs, plan)).Length);
-        Assert.Equal(nothing, await FootprintAsync(cs, tenant));
-        // While it is pending the reconcile adds nothing next to it.
-        await Task.Delay(1100);
-        await rig.Service.SyncAppPlanAsync(tenant, site);
-        Assert.Equal(2, (await SlotsAsync(cs, plan)).Length);
-
-        // The Worker expands the backfill slot: one cycle run, one task per prompt, nothing reserved before a task is leased.
-        Assert.True(await rig.Schedules.ProcessSlotAsync(queued, rig.Runs));
-        var collected = await FootprintAsync(cs, tenant);
-        Assert.StartsWith("runs=1|checks=2|providerTasks=0|collectorTasks=2|reservations=0|items=0|ledger=0|", collected, StringComparison.Ordinal);
-
-        // After the backfill slot the latest App slot is no longer the frozen one, so the automatic stop is over. The pairs the
-        // backfill queued are covered: neither the Worker's own reconcile after the slot nor this one queues them again.
-        await Task.Delay(1100);
-        await rig.Service.SyncAppPlanAsync(tenant, site);
-        Assert.Equal(2, (await SlotsAsync(cs, plan)).Length);
-        Assert.Equal(collected, await FootprintAsync(cs, tenant));
-        // A prompt added now gets its instant slot as usual, for that prompt only.
-        await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "家庭理财软件推荐？", 3);
-        await rig.Service.SyncAppPlanAsync(tenant, site);
-        var instant = Assert.Single(await PendingAsync(rig.Schedules, plan));
-        Assert.True(AppTestSlots.IsAppInstant(instant));
-        Assert.True(await rig.Schedules.ProcessSlotAsync(instant, rig.Runs));
-        Assert.StartsWith("runs=2|checks=3|providerTasks=0|collectorTasks=3|", await FootprintAsync(cs, tenant), StringComparison.Ordinal);
-    });
-
-    /// <summary>
-    /// 补采时隙排队之后、Worker 展开之前团队被冻结：时隙以 skipped + TENANT_FROZEN 结束，不建 Run（D6：没有 Run 的待处理时隙一律跳过）。
-    /// 同一幂等键的重放原样返回这条被跳过的时隙，原因码 TENANT_FROZEN（App 补采结果里这个原因码只有这一个来源）；
-    /// 恢复后换一个幂等键，补采照常排队，不受那条冻结跳过的时隙影响。
-    /// </summary>
-    [AdminTenantsDatabaseFact]
-    public Task ABackfillSlotFrozenBeforeItIsExpandedIsSkippedAndOnlyItsReplayReportsTenantFrozen() => IsolatedAsync(async scope =>
-    {
-        var cs = scope.Cs;
-        var tenant = await scope.TenantAsync();
-        var rig = AppCycleRunSqlTests.Build(cs, tenant);
-        var site = await AppCycleRunSqlTests.SeedAppBrandAsync(rig, "补采后冻结", AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
-        await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
-        var plan = (await rig.Service.EnsureAsync(tenant, site)).AppSchedule!.Id;
-        await PostponeRegularSlotsAsync(cs, site);
-        await AnchorAppTargetsAsync(cs, site, new DateOnly(2000, 1, 3));
-        // The first cycle's instant slot is not part of this case.
-        await ParkAndBackdateSlotsAsync(cs, site);
-        var nothing = await FootprintAsync(cs, tenant);
-
-        var digest = CollectionCoverageRules.BackfillKeyDigest(tenant, $"tenant-freeze-{Guid.NewGuid():N}");
-        var queued = await AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, tenant, site, true, digest, default);
-        Assert.Equal((CollectionBackfillAppStatus.Queued, 1, false), (queued!.Status, queued.PairCount, queued.Replayed));
-
-        await scope.FreezeAsync(tenant);
-        var pending = Assert.Single(await PendingAsync(rig.Schedules, plan));
-        Assert.Equal(queued.SlotId, pending.Id);
-        Assert.False(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
-        var skipped = Assert.Single(await SlotsAsync(cs, plan), slot => slot.Id == pending.Id);
-        Assert.Equal(("skipped", TenantFreeze.Code, TenantFreeze.SlotMessage, (Guid?)null),
-            (skipped.Status, skipped.SkipCode, skipped.SkipMessage, skipped.RunId));
-        Assert.Equal(nothing, await FootprintAsync(cs, tenant));
-
-        // Restored: the same key returns the skipped slot as it stands; a new key queues the pair again.
-        await scope.RestoreAsync(tenant);
-        var replay = await AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, tenant, site, true, digest, default);
-        Assert.Equal((CollectionBackfillAppStatus.Skipped, TenantFreeze.Code, queued.SlotId, true, TenantFreeze.SlotMessage),
-            (replay!.Status, replay.ReasonCode, replay.SlotId, replay.Replayed, replay.Message));
-        await Task.Delay(1100); // the skipped backfill slot holds the key of its second
-        var again = await AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, tenant, site, true,
-            CollectionCoverageRules.BackfillKeyDigest(tenant, $"tenant-freeze-{Guid.NewGuid():N}"), default);
-        Assert.Equal((CollectionBackfillAppStatus.Queued, (string?)null, 1, false), (again!.Status, again.ReasonCode, again.PairCount, again.Replayed));
-        Assert.NotEqual(queued.SlotId, again.SlotId);
-        Assert.Equal(again.SlotId, Assert.Single(await PendingAsync(rig.Schedules, plan)).Id);
-        Assert.Equal(nothing, await FootprintAsync(cs, tenant));
-    });
-
     // One brand on the real calendar of its App plan. "nextDay" is the latest 09:11 slot that has passed, "dueDay" the day before
     // it, a due day of every target; the cycle before that one started on the anchor, periodDays earlier. The anchor day is
     // collected, dueDay is materialized with the tenant frozen or not, the tenant is restored, and nextDay is materialized and
@@ -657,9 +554,11 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         var cs = scope.Cs;
         var tenant = await scope.TenantAsync();
         var rig = AppCycleRunSqlTests.Build(cs, tenant);
-        var site = await AppCycleRunSqlTests.SeedAppBrandAsync(rig, "冻结到期日", targets);
+        var site = await SeedBrandAsync(cs, tenant, "冻结到期日", follows: false, locale: "zh-CN", created: "2026-06-20");
+        foreach (var target in targets) await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, target.Frequency, "2000-01-03", target.Engine);
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
-        var plan = (await rig.Service.EnsureAsync(tenant, site)).AppSchedule!.Id;
+        await rig.Service.EnsureAsync(tenant, site);
+        var plan = (await PlansAsync(cs, site))[DomesticName].Id;
         // The instant slot of starting monitoring is not part of the case: the cycles below are driven by regular slots.
         await ParkAndBackdateSlotsAsync(cs, site);
 
@@ -711,8 +610,9 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
             await Task.Delay(1100);
             await rig.Service.SyncAppPlanAsync(tenant, site);
             Assert.Empty(await PendingAsync(rig.Schedules, plan));
-            // Creating the run reserved nothing: App credits are reserved per check when a collector leases its task.
-            Assert.Contains("|reservations=0|items=0|ledger=0|", await FootprintAsync(cs, tenant), StringComparison.Ordinal);
+            // A domestic slot reserves its whole run when it is expanded, the instant one included (design §6).
+            Assert.Equal(await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant),
+                await CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE tenant_id = UUID_TO_BIN(@tenant);", tenant));
         }
         return $"dueDay={due} nextDay={next} instantAfterWorkerPass={byWorker} instantAfterReconcile={byReconcile}";
     }
@@ -750,14 +650,16 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         await ObserveAsync("daily+weekly active", false, 7, Doubao(MonitoringFrequency.Daily), kimiWeekly);
         await ObserveAsync("daily+weekly frozen", true, 7, Doubao(MonitoringFrequency.Daily), kimiWeekly);
 
+        output.WriteLine(string.Join(Environment.NewLine, observed));
         Assert.Equal(new[]
         {
             // Never frozen: the due day is collected, the next day has nothing due, no instant slot follows.
-            // Frozen on the due day: nothing due the next day either, and the next reconcile collects the skipped cycle after all.
+            // Frozen on the due day: nothing due the next day either, and the skipped cycle is collected once after all. The Worker looks at the domestic
+            // plan again after every slot, one with nothing due included (design §7), so its own pass does it already.
             $"every_three_days active: dueDay=completed nextDay={notDue} instantAfterWorkerPass=- instantAfterReconcile=-",
-            $"every_three_days frozen: dueDay={frozen} nextDay={notDue} instantAfterWorkerPass=- instantAfterReconcile=doubao",
+            $"every_three_days frozen: dueDay={frozen} nextDay={notDue} instantAfterWorkerPass=doubao instantAfterReconcile=-",
             $"weekly active: dueDay=completed nextDay={notDue} instantAfterWorkerPass=- instantAfterReconcile=-",
-            $"weekly frozen: dueDay={frozen} nextDay={notDue} instantAfterWorkerPass=- instantAfterReconcile=doubao",
+            $"weekly frozen: dueDay={frozen} nextDay={notDue} instantAfterWorkerPass=doubao instantAfterReconcile=-",
             // A daily target: the skipped day is never collected; the next day is due and collected by its own slot.
             $"daily frozen: dueDay={frozen} nextDay=completed instantAfterWorkerPass=- instantAfterReconcile=-",
             // Daily and weekly on one brand: the Worker's reconcile after the next day's slot queues the weekly platform itself.
@@ -777,7 +679,8 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         var tenant = await scope.TenantAsync();
         var rig = AppCycleRunSqlTests.Build(cs, tenant);
         var site = await SeedBrandAsync(cs, tenant, "冻结对账", follows: false, locale: "zh-CN", created: "2026-06-10");
-        await rig.PutAsync(site, ChatGpt, AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
+        await rig.PutAsync(site, ChatGpt);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         await rig.Service.EnsureAsync(tenant, site);
 
@@ -793,7 +696,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
             var limit = TimeSpan.FromSeconds(10);
             await AutomaticMonitoringSelection.ReconcileAsync(rig.Database, tenant, site, default).WaitAsync(limit);
             await AutomaticMonitoringSelection.RetireNightScheduleAsync(rig.Database, tenant, site, default).WaitAsync(limit);
-            await AppMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default).WaitAsync(limit);
+            await DomesticMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default).WaitAsync(limit);
             await tx.RollbackAsync();
         }
 
@@ -814,7 +717,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
 
         await AutomaticMonitoringSelection.ReconcileAsync(rig.Database, tenant, site, default);
         await AutomaticMonitoringSelection.RetireNightScheduleAsync(rig.Database, tenant, site, default);
-        await AppMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default);
+        await DomesticMonitoringPlan.ReconcileAsync(rig.Database, tenant, site, true, false, default);
         await rig.Service.GetAsync(tenant, site);
         Assert.Equal(targets, await TargetRowsAsync(cs, site));
         Assert.Equal(plans, await PlanFingerprintsAsync(cs, site));
@@ -829,7 +732,7 @@ public sealed class TenantFreezeScheduleSqlTests(ITestOutputHelper output)
         Assert.DoesNotContain(await TargetRowsAsync(cs, site), row => row.StartsWith("cloro|gemini|on|-|", StringComparison.Ordinal));
         var after = await PlansAsync(cs, site);
         Assert.NotEqual(before[MainName].Version, after[MainName].Version);
-        Assert.NotEqual(before[AppName].Version, after[AppName].Version);
+        Assert.NotEqual(before[DomesticName].Version, after[DomesticName].Version);
     });
 
     /// <summary>

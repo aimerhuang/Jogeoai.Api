@@ -4,7 +4,10 @@ namespace Jogeoai.Api.Controllers;
 [ApiController, Route("api/v1/sites/{siteId:guid}/prompt-monitoring")]
 public sealed class PromptMonitoringController(IPromptMonitoringService monitoring, TenantContextResolver tenants) : JogeoaiController
 {
-    /// <summary>幂等启动首轮采集和每日计划；重复登录不会重复创建。</summary>
+    /// <summary>
+    /// 幂等启动首轮采集和每日计划；重复登录不会重复创建。本次有要立即采集的内容时响应附带 instantCollection：已开始多少、多少因积分不足未采；
+    /// 没有要采集的内容时不返回。
+    /// </summary>
     [HttpPost, ProducesResponseType<PromptMonitoringView>(200)]
     public Task<ActionResult<PromptMonitoringView>> Start(Guid siteId, CancellationToken cancellationToken)
         => Monitoring(siteId, true, cancellationToken);
@@ -18,12 +21,14 @@ public sealed class PromptMonitoringController(IPromptMonitoringService monitori
     /// <summary>
     /// 预估新增监测问题后每轮（每日）的检测次数与积分，口径与每日监控预留一致；只读，不创建计划或任务。
     /// 余额不足只体现在 shortfall，不作为阻断项；blockers 列出阻止创建的原因（MONITORING_TOO_LARGE、PLAN_LIMIT_EXCEEDED、
-    /// MONITORING_TARGETS_REQUIRED）。viewer 返回 403。
+    /// MONITORING_TARGETS_REQUIRED）。合计含国内与国外平台，暂不可用的平台不计入。domesticIneligibleCount 超出 0 到 newPromptCount 返回
+    /// 400 INVALID_ESTIMATE；按旧格式提交 targetKeys 返回 409 CONFIG_FORMAT_CHANGED；viewer 返回 403。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="request">新增问题数与平台范围。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("estimate"), ProducesResponseType<PromptMonitoringEstimateView>(200)]
+    [RejectLegacyConfig("targetKeys")]
     [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
     public async Task<ActionResult<PromptMonitoringEstimateView>> Estimate(Guid siteId, [FromBody] PromptMonitoringEstimateRequest request,
         CancellationToken cancellationToken) => await Query(() =>

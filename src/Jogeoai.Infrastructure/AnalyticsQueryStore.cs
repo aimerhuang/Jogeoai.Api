@@ -40,8 +40,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         RequireObserved(data.Snapshot.Filter);
-        var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var projection = TopLevelProjection(data, data.Facts, sourceGroups);
+        var projection = TopLevelProjection(data, data.Facts);
         var previousFilter = data.Snapshot.Filter with
         {
             From = data.Snapshot.Filter.From - (data.Snapshot.Filter.To - data.Snapshot.Filter.From),
@@ -52,13 +51,13 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             g => AnalyticsProjector.Compute(g.ToArray(), data.Configuration).Metrics);
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
-        var sourceTrends = SourceTrends(data.Facts, data.Configuration, from, to, data.Zone, "observed");
+        var multi = MixesSources(data, data.Facts);
         return new OverviewView(data.Meta, projection.Metrics,
-            data.Snapshot.Filter.CollectionScope is null && sourceGroups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(data.Facts, data.Configuration, from, to, data.Zone),
-            data.Snapshot.Filter.CollectionScope is null && sourceGroups.Count > 1 ? new Dictionary<string, CoreMetrics>() : engines,
+            multi ? [] : AnalyticsProjector.ObservedTrend(data.Facts, data.Configuration, from, to, data.Zone),
+            multi ? new Dictionary<string, CoreMetrics>() : engines,
             Compare(projection.Metrics.Visibility, previous.Visibility),
             Compare(projection.Metrics.ShareOfVoice, previous.ShareOfVoice),
-            Compare(projection.Metrics.OwnCitationRate, previous.OwnCitationRate), sourceGroups, sourceTrends);
+            Compare(projection.Metrics.OwnCitationRate, previous.OwnCitationRate), EngineGroups(data.Facts, data.Configuration));
     }
 
     /// <inheritdoc />
@@ -66,8 +65,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         string? snapshotToken, CancellationToken cancellationToken = default)
     {
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
-        var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var observed = TopLevelProjection(data, data.Facts, sourceGroups);
+        var observed = TopLevelProjection(data, data.Facts);
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         IReadOnlyList<AnalyticsDayPoint> trend;
@@ -91,15 +89,12 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         foreach (var tag in metricFacts.SelectMany(f => f.Tags).Distinct(StringComparer.OrdinalIgnoreCase))
             slices.Add(new VisibilitySlice("tag", tag, AnalyticsProjector.Compute(
                 metricFacts.Where(f => f.Tags.Contains(tag, StringComparer.OrdinalIgnoreCase)).ToArray(), data.Configuration).Metrics));
-        var groups = SourceGroups(metricFacts, data.Configuration);
-        var multi = data.Snapshot.Filter.CollectionScope is null && groups.Count > 1;
-        var sourceTrends = SourceTrends(data.Facts, data.Configuration, from, to, data.Zone,
-            data.Snapshot.Filter.AggregationMode);
+        var multi = MixesSources(data, metricFacts);
         return new VisibilityView(data.Meta, multi ? AnalyticsProjector.Compute([], data.Configuration).Metrics
             : AnalyticsProjector.Compute(metricFacts, data.Configuration).Metrics,
             multi ? [] : trend, multi ? [] : slices,
             multi ? AnalyticsProjector.Compute([], data.Configuration).Metrics : observed.Metrics,
-            groups, sourceTrends);
+            EngineGroups(metricFacts, data.Configuration));
     }
 
     /// <inheritdoc />
@@ -109,8 +104,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         if (topN is < 1 or > 100) throw Error("INVALID_LIMIT", "topN 必须在 1–100。", 400);
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
-        var sourceGroups = SourceGroups(data.Facts, data.Configuration);
-        var observed = TopLevelProjection(data, data.Facts, sourceGroups);
+        var observed = TopLevelProjection(data, data.Facts);
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
         IReadOnlyList<AnalyticsDayPoint> trend;
@@ -122,19 +116,16 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             trend = AnalyticsProjector.ObservedTrend(data.Facts, data.Configuration, from, to, data.Zone);
             metricFacts = data.Facts;
         }
-        var groups = SourceGroups(metricFacts, data.Configuration);
-        var multi = data.Snapshot.Filter.CollectionScope is null && groups.Count > 1;
+        var multi = MixesSources(data, metricFacts);
         var projection = multi ? AnalyticsProjector.Compute([], data.Configuration)
             : AnalyticsProjector.Compute(metricFacts, data.Configuration);
         var top = multi ? [] : projection.Entries.Take(topN).ToArray();
         var others = MetricRatio.Of(projection.Entries.Skip(topN).Sum(e => e.Mentions), projection.Metrics.TotalMentions);
-        var sourceTrends = SourceTrends(data.Facts, data.Configuration, from, to, data.Zone,
-            data.Snapshot.Filter.AggregationMode);
         return new ShareOfVoiceView(data.Meta, projection.Metrics,
             multi ? [] : projection.Entries,
             top, others, multi ? [] : trend,
             multi ? AnalyticsProjector.Compute([], data.Configuration).Metrics : observed.Metrics,
-            groups, sourceTrends);
+            EngineGroups(metricFacts, data.Configuration));
     }
 
     /// <inheritdoc />
@@ -144,7 +135,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     {
         ValidateLimit(limit);
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
-        if (data.Snapshot.Filter.CollectionScope is null && SourceGroups(data.Facts, data.Configuration).Count > 1)
+        if (MixesSources(data, data.Facts))
             throw Error("INVALID_FILTER", "跨来源全榜请分别选择单一来源。", 400);
         var scope = "leaderboard";
         var offset = DecodeCursor(cursor, data.Snapshot, "leaderboard", scope);
@@ -164,8 +155,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         var data = await PrepareAsync(tenantId, siteId, request, snapshotToken, cancellationToken);
         RequireObserved(data.Snapshot.Filter);
         var offset = DecodeCursor(cursor, data.Snapshot, "prompts", sort);
-        var entries = data.Facts.GroupBy(f => (f.PromptId, f.PromptVersionId,
-            Source: $"{f.Provider}|{f.CaptureMode}|{f.EvidenceClass}")).Select(group =>
+        var entries = data.Facts.GroupBy(f => (f.PromptId, f.PromptVersionId, PlatformKey: PlatformIdentity.Key(f.Engine))).Select(group =>
         {
             var projection = AnalyticsProjector.Compute(group.ToArray(), data.Configuration).Metrics;
             var content = group.OrderByDescending(f => f.CapturedAt).Select(f => f.PromptSnapshot).FirstOrDefault();
@@ -173,13 +163,13 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                 projection.EligibleChecks, projection.Visibility.Numerator, projection.Visibility,
                 projection.AnyCompetitorMentionRate, projection.OwnCitationRate,
                 projection.LastCapturedAt, projection.MissingSnapshotChecks, group.Key.PromptVersionId,
-                group.Key.Source);
+                group.Key.PlatformKey);
         });
         var sorted = sort switch
         {
-            "checkCount" => entries.OrderByDescending(e => e.CheckCount).ThenBy(e => e.PromptId).ToArray(),
-            "recent" => entries.OrderByDescending(e => e.LastCapturedAt).ThenBy(e => e.PromptId).ToArray(),
-            _ => entries.OrderByDescending(e => e.Visibility.Value).ThenBy(e => e.PromptId).ToArray()
+            "checkCount" => entries.OrderByDescending(e => e.CheckCount).ThenBy(e => e.PromptId).ThenBy(e => e.PlatformKey, StringComparer.Ordinal).ToArray(),
+            "recent" => entries.OrderByDescending(e => e.LastCapturedAt).ThenBy(e => e.PromptId).ThenBy(e => e.PlatformKey, StringComparer.Ordinal).ToArray(),
+            _ => entries.OrderByDescending(e => e.Visibility.Value).ThenBy(e => e.PromptId).ThenBy(e => e.PlatformKey, StringComparer.Ordinal).ToArray()
         };
         return Page(data.Meta, sorted, offset, limit, data.Snapshot, "prompts", sort);
     }
@@ -199,37 +189,22 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             throw Error("RESOURCE_NOT_FOUND", "Prompt 不在查询快照内。", 404);
 
         var facts = data.Facts.Where(f => f.PromptId == promptId).ToArray();
-        var groups = SourceGroups(facts, data.Configuration);
-        var metrics = TopLevelProjection(data, facts, groups).Metrics;
+        var metrics = TopLevelProjection(data, facts).Metrics;
         var from = LocalDate(data.Snapshot.Filter.From, data.Zone);
         var to = LocalDate(data.Snapshot.Filter.To.AddTicks(-1), data.Zone).AddDays(1);
-        var trends = SourceTrends(facts, data.Configuration, from, to, data.Zone, "observed");
-        var engines = facts.GroupBy(f => (Source: SourceKey(f), f.Engine))
-            .Select(g => new PromptEnginePerformanceView(g.Key.Source, g.Key.Engine,
-                AnalyticsProjector.Compute(g.ToArray(), data.Configuration).Metrics))
-            .OrderBy(e => e.Source, StringComparer.Ordinal).ThenBy(e => e.Engine, StringComparer.Ordinal).ToArray();
-        var runs = facts.GroupBy(f => (f.RunId, Source: SourceKey(f)))
-            .Select(g => new PromptRunHistoryView(g.Key.RunId, g.Key.Source,
+        var groups = EngineGroups(facts, data.Configuration);
+        var engines = groups.Select(g => new PromptEnginePerformanceView(g.Key, g.Key, PlatformIdentity.DisplayName(g.Key), g.Value.Metrics)).ToArray();
+        var runs = facts.GroupBy(f => (f.RunId, PlatformKey: PlatformIdentity.Key(f.Engine)))
+            .Select(g => new PromptRunHistoryView(g.Key.RunId, g.Key.PlatformKey,
                 AnalyticsProjector.Compute(g.ToArray(), data.Configuration).Metrics,
                 g.Select(f => f.CapturedAt).Max()))
-            .OrderByDescending(r => r.LastCapturedAt).ThenBy(r => r.RunId).ThenBy(r => r.Source, StringComparer.Ordinal)
+            .OrderByDescending(r => r.LastCapturedAt).ThenBy(r => r.RunId).ThenBy(r => r.PlatformKey, StringComparer.Ordinal)
             .ToArray();
-        var gaps = groups.ToDictionary(g => g.Key, g => (IReadOnlyList<PromptCompetitorGapView>)g.Value.Entries
-            .Where(e => !e.IsBrand).Select(e =>
-            {
-                var brand = g.Value.Metrics.Visibility;
-                var competitor = MetricRatio.Of(e.Mentions, g.Value.Metrics.EligibleChecks);
-                return new PromptCompetitorGapView(e.SubjectId, e.Name, brand.Numerator, e.Mentions,
-                    brand, competitor, brand.Numerator - e.Mentions,
-                    brand.Value is null || competitor.Value is null
-                        ? null : (brand.Value - competitor.Value) * 100);
-            }).ToArray());
-        var evidence = await LoadPromptEvidenceAsync(data.Snapshot, promptId, facts, cancellationToken);
         var historyPath = $"/api/v1/sites/{siteId}/prompts/{promptId}/checks?snapshotToken={data.Snapshot.Token}";
         return new PromptDetailView(data.Meta, promptId, versions, metrics, groups,
-            data.Snapshot.Filter.CollectionScope is null && groups.Count > 1 ? [] : AnalyticsProjector.ObservedTrend(facts, data.Configuration, from, to, data.Zone),
-            trends, engines, runs.Take(20).ToArray(), facts.Select(f => f.RunId).Distinct().LongCount(),
-            runs.Length > 20, historyPath, evidence, gaps);
+            MixesSources(data, facts) ? [] : AnalyticsProjector.ObservedTrend(facts, data.Configuration, from, to, data.Zone),
+            engines, runs.Take(20).ToArray(), facts.Select(f => f.RunId).Distinct().LongCount(),
+            runs.Length > 20, historyPath);
     }
 
     private async Task<IReadOnlyList<PromptVersionHistoryView>> LoadPromptVersionsAsync(Snapshot snapshot,
@@ -262,91 +237,6 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                     new PromptVersionTagView(Guid.Parse(reader.GetString(7)), reader.GetString(8)));
         }
         return versions;
-    }
-
-    private async Task<IReadOnlyList<PromptEvidenceSummaryView>> LoadPromptEvidenceAsync(Snapshot snapshot,
-        Guid promptId, IReadOnlyList<AnalyticsCheckFact> facts, CancellationToken cancellationToken)
-    {
-        if (facts.Count == 0) return [];
-        var included = facts.Select(f => f.CheckId).ToHashSet();
-        var queriesByCheck = new Dictionary<Guid, string[]>();
-        var citations = new List<(Guid CheckId, string Domain)>();
-        var urlsSeen = new HashSet<(Guid, string)>();
-        await using var connection = database.CreateConnection();
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new MySqlCommand($"""
-            SELECT BIN_TO_UUID(c.id), c.search_queries, ci.normalized_url
-            FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
-            LEFT JOIN citations ci ON ci.check_id = c.id {(snapshot.Filter.CollectionScope is null ? "" : "AND ci.created_at <= @evidenceAsOf")}
-            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
-              AND c.prompt_id = UUID_TO_BIN(@prompt) AND ar.id <= @arrival
-              AND c.captured_at >= @from AND c.captured_at < @to
-            ORDER BY c.id, ci.position, ci.id;
-            """, connection);
-        command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
-        command.Parameters.AddWithValue("@site", snapshot.SiteId.ToString());
-        command.Parameters.AddWithValue("@prompt", promptId.ToString());
-        command.Parameters.AddWithValue("@arrival", snapshot.ArrivalWatermark);
-        command.Parameters.AddWithValue("@from", snapshot.Filter.From.UtcDateTime);
-        command.Parameters.AddWithValue("@to", snapshot.Filter.To.UtcDateTime);
-        if (snapshot.Filter.CollectionScope is not null) command.Parameters.AddWithValue("@evidenceAsOf", snapshot.AsOf.UtcDateTime);
-        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
-        {
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var checkId = Guid.Parse(reader.GetString(0));
-                if (!included.Contains(checkId)) continue;
-                if (!queriesByCheck.ContainsKey(checkId))
-                    queriesByCheck[checkId] = ParseArray(NullString(reader, 1))
-                        .Where(q => !string.IsNullOrWhiteSpace(q)).Distinct(StringComparer.Ordinal).ToArray();
-                if (reader.IsDBNull(2)) continue;
-                var domain = Uri.TryCreate(reader.GetString(2), UriKind.Absolute, out var url)
-                    && url.Scheme is "http" or "https" ? url.IdnHost.ToLowerInvariant() : "unknown";
-                citations.Add((checkId, domain));
-                urlsSeen.Add((checkId, reader.GetString(2)));
-            }
-        }
-        if (snapshot.Filter.CollectionScope is not null)
-        {
-            await using var recovery = new MySqlCommand($"""
-                SELECT BIN_TO_UUID(c.id), c.provider, recovered.citations, CASE WHEN c.provider IN ('app_collector', 'web_collector')
-                         THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
-                FROM visibility_checks c JOIN analytics_check_arrivals ar ON ar.check_id = c.id
-                {CollectorEvidenceRecovery.AcceptedJoin}
-                WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
-                  AND c.prompt_id = UUID_TO_BIN(@prompt) AND ar.id <= @arrival AND c.captured_at >= @from AND c.captured_at < @to
-                  AND c.provider IN ('app_collector', 'domestic_collector', 'web_collector') AND recovered.id IS NOT NULL;
-                """, connection);
-            foreach (MySqlParameter parameter in command.Parameters) recovery.Parameters.AddWithValue(parameter.ParameterName, parameter.Value);
-            await using var reader = await recovery.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-            {
-                var id = Guid.Parse(reader.GetString(0));
-                if (!included.Contains(id)) continue;
-                var extra = CollectorEvidenceRecovery.Decode(reader.GetString(1), NullString(reader, 2), NullString(reader, 3));
-                queriesByCheck[id] = extra.CompleteQueries(queriesByCheck.GetValueOrDefault(id) ?? []).Distinct(StringComparer.Ordinal).ToArray();
-                foreach (var link in extra.LinkedSources)
-                    if (urlsSeen.Add((id, link.Url))) citations.Add((id, new Uri(link.Url).IdnHost.ToLowerInvariant()));
-            }
-        }
-        return facts.GroupBy(SourceKey).OrderBy(g => g.Key, StringComparer.Ordinal).Select(group =>
-        {
-            var checkIds = group.Select(f => f.CheckId).ToHashSet();
-            var queryGroups = checkIds.SelectMany(id => queriesByCheck.GetValueOrDefault(id) ?? [])
-                .GroupBy(q => q, StringComparer.Ordinal)
-                .Select(g => new PromptSearchQuerySummaryView(g.Key, g.LongCount()))
-                .OrderByDescending(q => q.CheckCount).ThenBy(q => q.Query, StringComparer.Ordinal).ToArray();
-            var cited = citations.Where(c => checkIds.Contains(c.CheckId)).ToArray();
-            var domains = cited.GroupBy(c => c.Domain, StringComparer.Ordinal)
-                .Select(g => new PromptCitationDomainSummaryView(g.Key, g.LongCount(),
-                    g.Select(c => c.CheckId).Distinct().LongCount()))
-                .OrderByDescending(d => d.CitationCount).ThenBy(d => d.Domain, StringComparer.Ordinal).ToArray();
-            return new PromptEvidenceSummaryView(group.Key,
-                checkIds.LongCount(id => queriesByCheck.TryGetValue(id, out var queries) && queries.Length > 0),
-                queryGroups.LongLength, queryGroups.Take(20).ToArray(),
-                cited.Select(c => c.CheckId).Distinct().LongCount(), cited.LongLength,
-                domains.LongLength, domains.Take(20).ToArray());
-        }).ToArray();
     }
 
     /// <inheritdoc />
@@ -384,8 +274,9 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                    c.prompt_snapshot, c.provider, c.engine, c.model_version, c.country, c.locale,
                    c.capture_mode, c.evidence_class, c.status, c.answer, c.captured_at,
                    c.search_queries, c.prompt_tags_snapshot, c.branded_status_snapshot, c.snapshot_missing,
-                   c.error_code, c.error_message, c.query_availability, {deviceColumn}
-            FROM visibility_checks c WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.id = UUID_TO_BIN(@check);
+                   c.error_code, c.result_metadata, c.query_availability, {deviceColumn}
+            FROM visibility_checks c WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.id = UUID_TO_BIN(@check)
+              AND {TestRunSql.Exclude("c")};
             """, connection);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
         command.Parameters.AddWithValue("@check", checkId.ToString());
@@ -394,7 +285,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         int sample;
         string prompt, provider, engine, status, queryAvailability;
         string? device;
-        string? model, country, locale, mode, evidenceClass, answer, branded, errorCode, errorMessage;
+        string? model, country, locale, mode, evidenceClass, answer, branded, storedError, metadata;
         DateTimeOffset? captured;
         IReadOnlyList<string> queries, tags;
         bool snapshotMissing;
@@ -422,8 +313,8 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             tags = ParseArray(NullString(reader, 18));
             branded = NullString(reader, 19);
             snapshotMissing = reader.GetBoolean(20);
-            errorCode = NullString(reader, 21);
-            errorMessage = NullString(reader, 22);
+            storedError = NullString(reader, 21);
+            metadata = NullString(reader, 22);
             queryAvailability = reader.GetString(23);
             device = NullString(reader, 24);
         }
@@ -475,10 +366,12 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
         }
         var analysis = await analysisStore.GetCheckAnalysisAsync(tenantId, checkId,
             snapshot?.ReleaseId, snapshot?.AnalysisWatermark, cancellationToken);
+        var (errorCode, errorMessage) = PublicReasonCodes.Check(status, storedError);
         return new AnalyticsCheckDetail(checkId, runId, promptId, versionId, targetId, sample,
             prompt, provider, engine, model, country, locale, mode, evidenceClass, status,
             answer, captured, queries, citations, analysis, tags, branded,
-            snapshotMissing, errorCode, errorMessage, queryAvailability, CloroDeviceRules.ViewDevice(provider, device));
+            snapshotMissing, errorCode, errorMessage, queryAvailability, CloroDeviceRules.ViewDevice(provider, device),
+            AppAnswerMetadataCodec.CitationSummary(provider, metadata, citations.Count));
     }
 
     private async Task<Prepared> PrepareAsync(Guid tenantId, Guid siteId, AnalyticsFilterRequest request,
@@ -504,7 +397,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                        AND id <= @analysis),
                    (SELECT COUNT(*) FROM analytics_check_arrivals a JOIN visibility_checks c ON c.id = a.check_id
                     WHERE a.tenant_id = UUID_TO_BIN(@tenant) AND a.site_id = UUID_TO_BIN(@site)
-                      AND a.id <= @arrival AND c.captured_at IS NULL
+                      AND a.id <= @arrival AND c.captured_at IS NULL AND {TestRunSql.Exclude("c")}
                       {(snapshot.Filter.CollectionScope is null or "all" ? "" : $"AND ({AnalyticsChannelSql.Classification("c")}) = @scope")}
                       AND CASE WHEN c.provider = 'cloro' AND {deviceColumn} = 'android' THEN @android ELSE @desktop END)
             """, connection);
@@ -533,13 +426,6 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             snapshot.SubjectConfigVersion < snapshot.CurrentConfigVersion,
             snapshot.AsOf, snapshot.ExpiresAt, facts.Select(f => f.CapturedAt).Max(),
             updated, snapshot.ArrivalWatermark, snapshot.AnalysisWatermark, pending, failed, missingTime);
-        if (snapshot.Filter.CollectionScope is not null)
-        {
-            var counts = new Dictionary<string, long> { ["app"] = 0, ["api"] = 0, ["web"] = 0, ["unknown"] = 0 };
-            foreach (var fact in facts.Where(f => f.Status == "succeeded" && f.AnswerPresent))
-                counts[AnalyticsCollectionScope.Classify(fact.Provider, fact.CaptureMode)]++;
-            meta = meta with { AnswerCountsByChannel = counts };
-        }
         var prepared = new Prepared(snapshot, configuration, facts, zone, meta, recordFacts);
         RememberPrepared(prepared);
         return prepared;
@@ -700,8 +586,10 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
                         OR JSON_VALUE(c.result_metadata, '$.app.citationsWithUrl' RETURNING UNSIGNED)
                            > (SELECT COUNT(*) FROM citations ci WHERE ci.check_id = c.id AND ci.created_at <= @evidenceAsOf)
                  THEN recovered.citations END,
-            CASE WHEN c.provider IN ('app_collector', 'web_collector') AND c.query_availability <> 'available'
-                 THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState')) END
+            CASE WHEN (c.provider IN ('app_collector', 'web_collector') AND c.query_availability <> 'available')
+                        OR JSON_VALUE(recovered.provider_metadata, '$.citationQuality.excludedList') IS NOT NULL
+                 THEN JSON_OBJECT('searchState', JSON_EXTRACT(recovered.provider_metadata, '$.searchState'),
+                                  'citationQuality', JSON_EXTRACT(recovered.provider_metadata, '$.citationQuality')) END
             """;
         await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(c.id), BIN_TO_UUID(c.run_id), BIN_TO_UUID(c.prompt_id),
@@ -718,6 +606,7 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
             LEFT JOIN check_analysis a ON a.check_id = c.id AND a.release_id = UUID_TO_BIN(@release)
             WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site)
               AND ar.id <= @watermark AND c.captured_at >= @from AND c.captured_at < @to
+              AND {TestRunSql.Exclude("c")}
             ORDER BY c.captured_at, c.id;
             """, connection);
         command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
@@ -1073,19 +962,18 @@ public sealed partial class AnalyticsQueryStore(MySqlDatabase database, IAnalysi
     }
     private static string SourceKey(AnalyticsCheckFact fact)
         => $"{fact.Provider}|{fact.CaptureMode}|{fact.EvidenceClass}";
-    private static IReadOnlyDictionary<string, VoiceProjection> SourceGroups(IReadOnlyList<AnalyticsCheckFact> facts,
-        SubjectConfiguration config) => facts.GroupBy(SourceKey)
-        .ToDictionary(g => g.Key, g => AnalyticsProjector.Compute(g.ToArray(), config));
-    private static IReadOnlyDictionary<string, IReadOnlyList<AnalyticsDayPoint>> SourceTrends(
-        IReadOnlyList<AnalyticsCheckFact> facts, SubjectConfiguration config, DateOnly from, DateOnly to,
-        TimeZoneInfo zone, string mode)
-        => facts.GroupBy(SourceKey)
-            .ToDictionary(g => g.Key, g => mode == "latest_observation"
-                ? AnalyticsProjector.LatestObservation(g.ToArray(), config, from, to, zone).Trend
-                : AnalyticsProjector.ObservedTrend(g.ToArray(), config, from, to, zone));
-    private static VoiceProjection TopLevelProjection(Prepared data, IReadOnlyList<AnalyticsCheckFact> facts,
-        IReadOnlyDictionary<string, VoiceProjection> groups) => groups.Count == 1 ? groups.Values.Single()
-        : AnalyticsProjector.Compute(data.Snapshot.Filter.CollectionScope is null ? [] : facts, data.Configuration);
+    // One projection per platform, in catalog order: every answer of a platform is one group, however it was collected.
+    private static IReadOnlyDictionary<string, VoiceProjection> EngineGroups(IReadOnlyList<AnalyticsCheckFact> facts,
+        SubjectConfiguration config)
+    {
+        var byPlatform = facts.GroupBy(f => PlatformIdentity.Key(f.Engine), StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
+        return PlatformIdentity.InOrder(byPlatform.Keys).ToDictionary(key => key, key => AnalyticsProjector.Compute(byPlatform[key], config), StringComparer.Ordinal);
+    }
+    // Internal callers without a collection scope (free check, public ranking) never merge several sources into one number.
+    private static bool MixesSources(Prepared data, IReadOnlyList<AnalyticsCheckFact> facts)
+        => data.Snapshot.Filter.CollectionScope is null && facts.Select(SourceKey).Distinct(StringComparer.Ordinal).Skip(1).Any();
+    private static VoiceProjection TopLevelProjection(Prepared data, IReadOnlyList<AnalyticsCheckFact> facts)
+        => AnalyticsProjector.Compute(MixesSources(data, facts) ? [] : facts, data.Configuration);
     private static RatioComparison Compare(MetricRatio current, MetricRatio previous)
         => new(current, previous, current.Value is null || previous.Value is null
             ? null : (current.Value - previous.Value) * 100,

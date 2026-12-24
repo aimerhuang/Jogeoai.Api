@@ -278,7 +278,9 @@ public sealed class AppAdminApiTests
         Assert.True(AppDailyReportRules.HasAlerts([], [], [], [], [], [streak]));
         var body = AppDailyReportRules.Render(new DateOnly(2026, 11, 18), quiet with { HasAlerts = true, PreSendFailures = [streak] });
         Assert.Contains("结论：有告警（连续发题前失败的绑定 1 条）。", body);
-        Assert.Contains("豆包（doubao） node-a / AI_Apps_4KB / doubao-a：最近一次 contract_changed，2026-11-18T02:25:00Z", body);
+        // Every platform line names its channel (12-23-domestic-channel-unify design 10): the report covers the App and the web channel.
+        Assert.StartsWith("采集渠道每日汇报：2026-11-18", body);
+        Assert.Contains("豆包（doubao） App node-a / AI_Apps_4KB / doubao-a：最近一次 contract_changed，2026-11-18T02:25:00Z", body);
 
         // The stored summary of an older report has no such member; the API shape always has the array.
         var stored = JsonSerializer.Serialize(quiet, AppCycleRunApi);
@@ -287,6 +289,62 @@ public sealed class AppAdminApiTests
         Assert.Empty(older.PreSendFailures);
         var round = JsonSerializer.Deserialize<AppAlertsView>(JsonSerializer.Serialize(quiet with { PreSendFailures = [streak] }, AppCycleRunApi), AppCycleRunApi)!;
         Assert.Equal(streak, Assert.Single(round.PreSendFailures));
+    }
+
+    // The new part of the report: the channel of every platform line, and the platforms whose answers mostly lack their sources (PRD 6).
+    [Fact]
+    public void TheReportNamesTheChannelAndListsLowCitationRates()
+    {
+        var now = new DateTimeOffset(2026, 12, 24, 1, 30, 0, TimeSpan.Zero);
+        var low = new AppLowCitationAlert("qwen", "web", 12, 5d / 12, 3, 4);
+        var capacity = new AppPlatformCapacity("qwen", true, 1, 100, null, 100, 150, 50);
+        var view = new AppAlertsView(now, true, [], [], [new("qwen", true, "operator_paused", now, false, null) { Channel = PlatformRouteChannel.Web }],
+            [new("qwen", "APP_NOT_COLLECTED_CAPACITY", 2) { Channel = "web" }], [new("qwen", 5, 3, 2, 1) { Channel = "web" }], [new(capacity, 150) { Channel = "web" }])
+        { LowCitationRates = [low] };
+        Assert.True(AppDailyReportRules.HasAlerts([], [], [], [], [], [], lowCitationRates: [low]));
+        var body = AppDailyReportRules.Render(new DateOnly(2026, 12, 24), view).ReplaceLineEndings("\n");
+        Assert.Contains("引用合格率过低的平台 1 个", body);
+        Assert.Contains("  - 千问（qwen） 网页端：已暂停（operator_paused）\n", body);
+        Assert.Contains("  - 千问（qwen） 网页端：APP_NOT_COLLECTED_CAPACITY 2\n", body);
+        Assert.Contains("  - 千问（qwen） 网页端：领取 5，成功 3，失败 2，租约过期 1\n", body);
+        Assert.Contains("  - 千问（qwen） 网页端：需求 150 / 容量 100（150%），可用绑定 1，预计排不到 50\n", body);
+        Assert.Contains("  - 千问（qwen） 网页端：合格率 42%（判定 12 次，无引用 3，不足 80% 4）", body);
+        // A report stored before the web channel was covered has neither member: its lines are the App's.
+        var stored = JsonSerializer.Serialize(view, AppCycleRunApi).Replace(",\"channel\":\"web\"", "").Replace("\"lowCitationRates\":[", "\"other\":[");
+        var older = JsonSerializer.Deserialize<AppAlertsView>(stored, AppCycleRunApi)!;
+        Assert.Empty(older.LowCitationRates);
+        Assert.Equal((PlatformRouteChannel.App, "app", "app"), (older.Platforms[0].Channel, older.ActivityLast24Hours[0].Channel, older.Capacity[0].Channel));
+    }
+
+    // Pausing, resuming and listing take the channel (default app); capacity has one row per platform and channel (design 9.5).
+    [Fact]
+    public async Task PlatformsArePausedPerChannelAndCapacityHasARowForEach()
+    {
+        var f = new Fixture();
+        await f.Controller.PausePlatform("doubao", default, " WEB ");
+        await f.Controller.PausePlatform("doubao", default);
+        await f.Controller.ResumePlatform("doubao", default, "web");
+        await f.Controller.ListPlatforms(default, "web");
+        Assert.Equal([CycleChannel.Web, CycleChannel.App], f.Admin.Calls.Where(call => call.Method == nameof(IAppCollectorAdminStore.PausePlatformAsync)).Select(call => (CycleChannel)call.Args[3]!));
+        Assert.Equal(CycleChannel.Web, f.Pool.Calls.Single(call => call.Method == nameof(IAppCollectorPoolStore.ResumePlatformAsync)).Args[3]);
+        Assert.Equal([CycleChannel.Web, CycleChannel.App, CycleChannel.Web, CycleChannel.Web],
+            f.Admin.Calls.Where(call => call.Method == nameof(IAppCollectorAdminStore.ListPlatformsAsync)).Select(call => (CycleChannel)call.Args[1]!));
+        var before = f.AllStoreCalls().Count();
+        foreach (var bad in new[] { "api", "platform", "consumer_web" })
+        {
+            AssertError((await f.Controller.PausePlatform("doubao", default, bad)).Result!, 400, "INVALID_CHANNEL");
+            AssertError((await f.Controller.ResumePlatform("doubao", default, bad)).Result!, 400, "INVALID_CHANNEL");
+            AssertError((await f.Controller.ListPlatforms(default, bad)).Result!, 400, "INVALID_CHANNEL");
+        }
+        Assert.Equal(before, f.AllStoreCalls().Count());
+
+        f.Admin.Handlers[nameof(IAppCollectorAdminStore.ListPlatformsAsync)] = args => Task.FromResult<IReadOnlyList<AppPlatformStateView>>(
+            AppChannelDefinition.Platforms.Select(p => new AppPlatformStateView(p.Code, p.DisplayName, 0, null, null, (CycleChannel)args[1]! == CycleChannel.Web && p.Code == "qwen", null,
+                (CycleChannel)args[1]! == CycleChannel.Web && p.Code == "qwen" ? "operator_paused" : null, true, null, false)).ToArray());
+        var rows = JsonSerializer.SerializeToNode(Assert.IsType<OkObjectResult>((await f.Controller.Capacity(default)).Result).Value, AppCycleRunApi)!.AsArray();
+        Assert.Equal(AppChannelDefinition.Engines.SelectMany(engine => new[] { $"{engine}:app", $"{engine}:web" }), rows.Select(row => $"{row!["platformKey"]}:{row["channel"]}"));
+        Assert.Equal(["qwen:web:operator_paused"], rows.Where(row => (bool)row!["paused"]!).Select(row => $"{row!["platformKey"]}:{row["channel"]}:{row["pauseReason"]}"));
+        Assert.All(rows, row => Assert.Equal((row!["platformKey"]!.ToString(), 1L), (row["capacity"]!["platform"]!.ToString(), (long)row["queue"]!["waiting"]!)));
     }
 
     [Fact]
@@ -360,7 +418,9 @@ public sealed class AppAdminApiTests
                 ("AppNodeCredential", "token"), ("AppNodeView", "offline"), ("AppNodeView", "lastActivityAt"), ("AppNodeChange", "changed"),
                 ("AppBindingAdminView", "stopReason"), ("AppBindingAdminView", "stoppedSeconds"), ("AppBindingAdminView", "dailyQuota"),
                 ("AppPlatformStateView", "entryRestorable"), ("AppPlatformStateView", "unavailableReason"),
-                ("AppPlatformCapacityQueueView", "queue"), ("AppPlatformQueueView", "waiting"), ("AppEventView", "actor"),
+                ("AppPlatformCapacityQueueView", "queue"), ("AppPlatformCapacityQueueView", "platformKey"),
+                ("AppPlatformCapacityQueueView", "channel"), ("AppPlatformCapacityQueueView", "paused"), ("AppPlatformCapacityQueueView", "pauseReason"),
+                ("AppPlatformStateView", "channel"), ("AppAlertsView", "lowCitationRates"), ("AppLowCitationAlert", "citationRate"), ("AppTaskAttemptView", "channel"), ("AppPlatformQueueView", "waiting"), ("AppEventView", "actor"),
                 ("AppAlertsView", "offlineNodes"), ("AppAlertsView", "hasAlerts"), ("AppStoppedBindingAlert", "stoppedSeconds"),
                 ("AppNotCollectedCount", "reasonCode"), ("AppPlatformActivity", "leaseExpirations"), ("AppCapacityUsage", "demandPercent"),
                 ("AppDailyReportView", "body"), ("AppDailyReportItem", "deliveryStatus"), ("AppBindingLimitsRequest", "dailyQuota"),

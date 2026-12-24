@@ -21,11 +21,12 @@ public sealed partial class AppLeaseSqlTests
         return binding;
     }
 
-    private static AppResultCommand WebResult(string node, string device, AppLeasedTask task, params AppResultCitation[] citations)
+    internal static AppResultCommand WebResult(string node, string device, AppLeasedTask task, params AppResultCitation[] citations)
     {
+        if (citations.Length == 0) citations = [AppCreditSqlTests.Source];
         var now = DateTimeOffset.UtcNow;
         return new AppResultCommand(node, task.Id, task.LeaseVersion, $"web-{task.Id:N}", "collector-rev-web", now.AddSeconds(-30), now,
-            "推荐中仪、施罗德等国产品牌。", citations, citations.Length > 0 ? AppCitationsStatus.Read : AppCitationsStatus.Absent, null,
+            "推荐中仪、施罗德等国产品牌。", citations, AppCitationsStatus.Read, null,
             AppVisibleState.On, AppVisibleState.Off, null, device, "macOS", null, "camoufox", "152.0.4", null, "not_exposed");
     }
 
@@ -84,9 +85,10 @@ public sealed partial class AppLeaseSqlTests
         Assert.Empty(await domestic.LeaseAsync(new CollectorLeaseCommand(rig.Tenant, "old-web", CollectorRegion.Cn, ["deepseek"], 5, 60, profile)));
         Assert.Empty(await domestic.LeaseAsync(new CollectorLeaseCommand(rig.Tenant, "old-web", CollectorRegion.Cn, ["deepseek"], 5, 60)));
 
-        // The result: accepted, stored as a web answer (scraped), citations with URLs written, nothing charged.
+        // The result: accepted, stored as a web answer (scraped), citations with URLs written, nothing charged. (DeepSeek's search
+        // results are no citations: the source without a link does not count against the answer.)
         var response = await store.SubmitResultAsync(WebResult(node, "deepseek-01", web,
-            new AppResultCitation("中仪股份", "zy-cam.com", "https://www.zy-cam.com/news/1.html", "search_results"),
+            new AppResultCitation("中仪股份", "zy-cam.com", "https://www.zy-cam.com/news/1.html", "inline"),
             new AppResultCitation("无链接来源", "某站", null, "search_results")));
         Assert.Equal(CollectorResultDisposition.Accepted, response.Disposition);
         Assert.Equal("succeeded|scraped|domestic_collector|1|consumer_web", await pool.RowAsync("""

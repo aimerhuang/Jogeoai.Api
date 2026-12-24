@@ -40,7 +40,7 @@ public sealed partial class AppCollectionStore
         // uq_prompt_app_exclusions_active: at most one active exclusion per prompt.
         catch (MySqlException exception) when (exception.ErrorCode == MySqlErrorCode.DuplicateKeyEntry)
         {
-            throw new CollectorStoreException(AlreadyExcludedCode, "该提问已被排除出 App 渠道；如需修改原因，请先撤销再重新排除。", 409);
+            throw new CollectorStoreException(AlreadyExcludedCode, "该提问已被排除出国内平台采集；如需修改原因，请先撤销再重新排除。", 409);
         }
         var view = await ReadExclusionAsync(connection, transaction, id, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -61,7 +61,7 @@ public sealed partial class AppCollectionStore
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND prompt_id = UUID_TO_BIN(@prompt)
               AND revoked_at IS NULL FOR UPDATE;
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@prompt", promptId.ToString()));
-        if (active is null) throw new CollectorStoreException(ExclusionNotFoundCode, "该提问没有生效中的 App 渠道排除。", 404);
+        if (active is null) throw new CollectorStoreException(ExclusionNotFoundCode, "该提问没有生效中的国内平台排除。", 404);
         // The row is kept: revoking only records who revoked it and when.
         await ExecuteAsync(connection, transaction, """
             UPDATE prompt_app_exclusions SET revoked_by = UUID_TO_BIN(@actor), revoked_at = UTC_TIMESTAMP(6)

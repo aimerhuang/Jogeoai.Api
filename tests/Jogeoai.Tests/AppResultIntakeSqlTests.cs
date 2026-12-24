@@ -107,6 +107,7 @@ public sealed partial class AppResultIntakeSqlTests
         var store = pool.Store(rig.Tenant);
         var (node, token) = await pool.NodeAsync("mac");
         var cycle = await CycleAsync(rig, "入库", 3, "doubao");
+        await WithoutCitationRuleAsync(pool, cycle.Run);
         var label = $"doubao-a-{Guid.NewGuid():N}";
         var binding = await pool.BindAsync(node, "AI_Apps_4KB", "doubao", label);
         var other = await pool.BindAsync(node, "AI_Apps_4KB_2", "doubao");
@@ -150,7 +151,8 @@ public sealed partial class AppResultIntakeSqlTests
             node, "cn", "collector-rev-7", task.Id.ToString(), hash, binding.ToString(), null, null, null, "app_collector", "doubao"];
         Assert.Equal(expected.AsEnumerable(), await CheckAsync(pool, task.CheckId));
         var app = await AppBlockAsync(pool, task.CheckId);
-        Assert.Equal(["accountLabel", "androidVersion", "appPackage", "appVersion", "citationsIssue", "citationsPartial", "citationsStatus", "citationsTotal", "citationsWithUrl",
+        Assert.Equal(["accountLabel", "androidVersion", "appPackage", "appVersion", "citationsDisplayed", "citationsIssue", "citationsPartial", "citationsStatus", "citationsTotal",
+            "citationsUsable", "citationsWithUrl",
             "deepThinking", "deviceId", "promptRuleVersion", "queryAvailability", "screenshotSha256", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "webSearch"],
             app.EnumerateObject().Select(member => member.Name).Order(StringComparer.Ordinal));
         // implement 7.2: all three sources without a URL are kept, and the block says so.
@@ -218,6 +220,7 @@ public sealed partial class AppResultIntakeSqlTests
         Assert.Equal(cycle.Prompts[1], second.PromptId);
         Assert.Equal(new CollectorResultResponse(CollectorResultDisposition.Accepted, second.CheckId), await store.SubmitResultAsync(Result(node, second) with
         {
+            Citations = [], CitationsStatus = AppCitationsStatus.Absent,
             WebSearch = AppVisibleState.Unknown, DeepThinking = AppVisibleState.Unknown, SearchQueries = null, ScreenshotSha256 = null,
         }));
         var plain = await CheckAsync(pool, second.CheckId);

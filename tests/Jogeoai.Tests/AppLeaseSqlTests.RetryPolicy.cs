@@ -231,13 +231,13 @@ public sealed partial class AppLeaseSqlTests
     });
 
     // failure-detail-v1: the two new codes are handled like collection_timeout and kept as they are; the detail is stored on the
-    // attempt and read back by the operator's attempt view.
+    // attempt and read back by the operator's attempt view. (A task created before 093: with a citation rule, citation_incomplete is final.)
     [AppChannelMySqlFact]
     public Task NewFailureCodesAreHandledLikeATimeoutAndTheDetailIsStoredAndReadable() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var (node, _) = await pool.NodeAsync("mac");
-        await CycleAsync(rig, "失败细因", 1, "doubao");
+        await AppCreditSqlTests.WithoutCitationRuleAsync(pool, (await CycleAsync(rig, "失败细因", 1, "doubao")).Run);
         var store = pool.Store(rig.Tenant);
         Guid? taskId = null;
         var version = 0;

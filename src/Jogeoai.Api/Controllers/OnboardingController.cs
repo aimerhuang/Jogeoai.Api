@@ -4,7 +4,7 @@ namespace Jogeoai.Api.Controllers;
 /// <param name="management">品牌、竞品与提问。</param>
 /// <param name="progress">引导进度。</param>
 /// <param name="tenantContext">租户解析。</param>
-/// <param name="monitoring">可选的每日监控服务；提供时，引导完成并新建了启用提问后立即启动监控、采集一轮并同步 App 计划。</param>
+/// <param name="monitoring">可选的每日监控服务；提供时，引导完成并新建了启用提问后立即启动监控、采集一轮并同步国内平台计划。</param>
 /// <param name="logger">可选日志；引导完成后监控未能启动时记录警告。</param>
 [ApiController, Route("api/v1/onboarding")]
 public sealed class OnboardingController(IManagementStore management, IOnboardingProgressStore progress,
@@ -67,8 +67,8 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
 
     /// <summary>
     /// 保存用户审核后的竞品和监控问题并完成引导。首次完成且新建了启用的提问时，提交后立即启动每日监控：品牌还没有监控目标时按默认规则
-    /// 启用团队目录中全部可用的 App 国内平台与 Cloro 模型，建立监控计划并采集首轮（与新建提问相同的立即采集，每次检测按每日监控计费），
-    /// 并把新提问排入 App 即时采集（仅限已开放 App 渠道的团队）。监控未能启动（例如没有可用模型、余额不足）不影响引导完成，响应不变；
+    /// 启用团队目录中全部可用的平台，建立监控计划并采集首轮（与新建提问相同的立即采集，每次检测按每日监控计费），
+    /// 国内平台由后台随后开始采集。监控未能启动（例如没有可用模型、余额不足）不影响引导完成，响应不变；
     /// 重复提交已完成的引导不会再次触发。
     /// </summary>
     /// <param name="siteId">品牌站点标识。</param>
@@ -97,7 +97,7 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
         {
             var instant = await monitoring.CollectNewPromptsAsync(tenantId, siteId, promptIds, cancellationToken);
             // Business refusals (no available model, credits, paused) come back as a skipped result, not as an exception. A brand
-            // that monitors through the App plan alone has no main plan to collect instantly: a normal state, not a warning.
+            // whose prompts name no foreign model has nothing to collect instantly there: a normal state, not a warning.
             if (instant is { Status: InstantCollectionStatus.Skipped })
                 logger?.Log(instant.ReasonCode == "MONITORING_TARGETS_REQUIRED" ? LogLevel.Information : LogLevel.Warning,
                     InstantCollectionFailedEvent, "OnboardingMonitoringNotStarted site={SiteId} reason={ReasonCode}", siteId, instant.ReasonCode);

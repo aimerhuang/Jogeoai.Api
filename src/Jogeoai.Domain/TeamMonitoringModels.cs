@@ -33,12 +33,18 @@ public sealed record TeamMonitoringCellView(string Provider, string Engine, stri
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="DisplayName">品牌名称。</param>
 /// <param name="FollowsTeamDefault">是否跟随团队默认监控配置：true = 跟随，false = 单独配置。</param>
-/// <param name="MonitoringStarted">品牌监控是否已开启：每日监控主计划存在且启用；对已开放 App 渠道的团队，只有 App 采集计划（存在且启用）的品牌也算已开启；
-/// 只有网页端采集计划（存在且启用）的品牌也算已开启（全部团队）。</param>
+/// <param name="MonitoringStarted">品牌监控是否已开启。</param>
 /// <param name="TargetConfigVersion">品牌目标配置版本；恢复跟随（follow-default）与保存品牌目标时作为 expectedVersion。</param>
-/// <param name="Cells">品牌当前启用的可监控单元格（同一模型多个地区时去重），按目录顺序排列。</param>
+/// <param name="Cells">品牌当前启用的存储单元格，只在服务内部使用，不对外返回。</param>
+/// <param name="Platforms">品牌当前启用的平台，每个平台一项，按目录顺序排列。</param>
 public sealed record TeamMonitoringBrandView(Guid SiteId, string DisplayName, bool FollowsTeamDefault, bool MonitoringStarted,
-    uint TargetConfigVersion, IReadOnlyList<TeamMonitoringCellView> Cells);
+    uint TargetConfigVersion, [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyList<TeamMonitoringCellView> Cells,
+    IReadOnlyList<TeamMonitoringPlatformView> Platforms = null!)
+{
+    /// <summary>品牌当前启用的平台，每个平台一项，按目录顺序排列。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public IReadOnlyList<TeamMonitoringPlatformView> Platforms { get; init; } = Platforms ?? [];
+}
 
 /// <summary>团队默认监控配置单元格的来源。</summary>
 public enum TeamMonitoringDefaultSource
@@ -47,27 +53,33 @@ public enum TeamMonitoringDefaultSource
     [System.Text.Json.Serialization.JsonStringEnumMemberName("saved")]
     Saved,
 
-    /// <summary>团队从未保存过默认配置，取主品牌（团队内最早创建的启用品牌）当前启用的监控单元格。</summary>
+    /// <summary>团队从未保存过默认配置，取主品牌（团队内最早创建的启用品牌）当前启用的平台。</summary>
     [System.Text.Json.Serialization.JsonStringEnumMemberName("main_brand")]
     MainBrand,
 
-    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的监控单元格：系统基线（团队目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 与网页端国内平台；没有可用模型时为空）。</summary>
+    /// <summary>团队从未保存过默认配置，且没有主品牌或主品牌没有启用的平台：系统基线（团队目录中全部可用的平台，1天1次；体验版只有国内平台；没有可用平台时为空）。</summary>
     [System.Text.Json.Serialization.JsonStringEnumMemberName("baseline")]
     Baseline,
 }
 
 /// <summary>团队默认监控配置及团队内各启用品牌的跟随状态。</summary>
-/// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 cells 为主品牌（团队内最早创建的启用品牌）当前启用的监控单元格，
-/// 主品牌不存在或没有启用的监控单元格时为系统基线（团队目录中全部可用的 App 国内平台、网页端国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 与网页端国内平台；没有可用模型时为空），见 defaultSource；保存时 expectedVersion 传 0。</param>
+/// <param name="ConfigVersion">团队默认配置版本；0 表示从未保存过，此时 platforms 为主品牌（团队内最早创建的启用品牌）当前启用的平台，
+/// 主品牌不存在或没有启用的平台时为系统基线，见 defaultSource；保存时 expectedVersion 传 0。</param>
 /// <param name="CanEdit">当前用户能否修改团队默认配置（团队所有者或管理员）。</param>
-/// <param name="Cells">团队默认配置的单元格，按目录顺序排列。从未保存过时与恢复跟随、新品牌首次开启监控使用的单元格相同。</param>
+/// <param name="Cells">团队默认配置的存储单元格，只在服务内部使用，不对外返回。</param>
 /// <param name="Brands">团队内的启用品牌，按创建时间排序。</param>
-/// <param name="DefaultSource">cells 的来源：saved = 已保存的团队默认配置；main_brand = 从未保存过，取主品牌的配置；baseline = 从未保存过且主品牌没有可用配置，取系统基线。</param>
+/// <param name="DefaultSource">platforms 的来源：saved = 已保存的团队默认配置；main_brand = 从未保存过，取主品牌的配置；baseline = 从未保存过且主品牌没有可用配置，取系统基线。</param>
 /// <param name="MainBrandSiteId">defaultSource 为 main_brand 时为主品牌的工作区标识，其他情况为空。</param>
 /// <param name="MainBrandDisplayName">defaultSource 为 main_brand 时为主品牌名称（用于提示「当前显示主品牌「X」的配置」），其他情况为空。</param>
-public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, IReadOnlyList<TeamMonitoringCellView> Cells,
+/// <param name="Platforms">团队默认配置启用的平台，每个平台一项，按目录顺序排列。</param>
+public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, [property: System.Text.Json.Serialization.JsonIgnore] IReadOnlyList<TeamMonitoringCellView> Cells,
     IReadOnlyList<TeamMonitoringBrandView> Brands, TeamMonitoringDefaultSource DefaultSource = TeamMonitoringDefaultSource.Saved,
-    Guid? MainBrandSiteId = null, string? MainBrandDisplayName = null);
+    Guid? MainBrandSiteId = null, string? MainBrandDisplayName = null, IReadOnlyList<TeamMonitoringPlatformView> Platforms = null!)
+{
+    /// <summary>团队默认配置启用的平台，每个平台一项，按目录顺序排列。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public IReadOnlyList<TeamMonitoringPlatformView> Platforms { get; init; } = Platforms ?? [];
+}
 
 /// <summary>保存团队默认监控配置的请求；保存后在同一事务内同步到所有跟随的启用品牌。</summary>
 /// <param name="ExpectedVersion">当前团队默认配置版本（从未保存过时为 0）；不一致返回 409 CONFIG_VERSION_CONFLICT。</param>
@@ -78,8 +90,8 @@ public sealed record TeamMonitoringConfigView(uint ConfigVersion, bool CanEdit, 
 public sealed record TeamMonitoringConfigWrite(uint ExpectedVersion, IReadOnlyList<TeamMonitoringCellWrite> Cells);
 
 /// <summary>团队默认监控配置草稿的影响预估请求；只计算，不保存。</summary>
-/// <param name="Cells">草稿单元格，校验与保存相同（不因超过 20 个返回 400，而在各品牌的 blockers 中报告；保存时会保留的已停用模型单元格同样计入 20 个）。</param>
-public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<TeamMonitoringCellWrite> Cells);
+/// <param name="Platforms">草稿平台，规则同保存；暂不可用的平台不报错，也不计入。</param>
+public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<SitePlatformWrite> Platforms);
 
 /// <summary>一个跟随品牌在草稿配置下的预估（与品牌目标预估 POST /sites/{siteId}/targets/estimate 的口径相同）。</summary>
 /// <param name="SiteId">品牌工作区标识。</param>
@@ -89,19 +101,15 @@ public sealed record TeamMonitoringEstimateRequest(IReadOnlyList<TeamMonitoringC
 /// <param name="WeeklyCredits">每周积分。</param>
 /// <param name="NextSlotChecks">下一轮时隙按采集频率过滤后的检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
-/// <param name="Blockers">阻止该品牌采集的原因码（MONITORING_TOO_LARGE、MONITORING_TARGETS_REQUIRED、ANSWER_MODE_UNSUPPORTED），见品牌目标预估。</param>
-/// <param name="Channels">该品牌的渠道分项（API、App 与网页端），与品牌目标预估的 channels 相同；只在该品牌的草稿含已启用的 App 或网页端单元格时出现，
-/// 此时 WeeklyChecks / WeeklyCredits 是 API、App 与网页端三部分之和。两种单元格都没有时不出现，响应与引入 App 渠道之前完全相同。</param>
+/// <param name="Blockers">阻止该品牌采集的原因码（MONITORING_TOO_LARGE、MONITORING_TARGETS_REQUIRED），见品牌监控配置预估。</param>
 public sealed record TeamMonitoringBrandEstimate(Guid SiteId, string DisplayName, int PromptCount, decimal WeeklyChecks,
-    decimal WeeklyCredits, long NextSlotChecks, decimal NextSlotCredits, IReadOnlyList<string> Blockers,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
-    MonitoringEstimateChannels? Channels = null);
+    decimal WeeklyCredits, long NextSlotChecks, decimal NextSlotCredits, IReadOnlyList<string> Blockers);
 
 /// <summary>团队默认监控配置草稿对所有跟随品牌的合计影响；余额不足只体现在 Shortfall，不阻止保存。</summary>
 /// <param name="UnitPrice">每次检测的积分单价。</param>
 /// <param name="Balance">团队当前可用积分。</param>
-/// <param name="WeeklyChecks">跟随品牌合计每周检测次数（品牌有 App 或网页端单元格时含这些渠道的部分）。</param>
-/// <param name="WeeklyCredits">跟随品牌合计每周积分（品牌有 App 或网页端单元格时含这些渠道的部分）。</param>
+/// <param name="WeeklyChecks">跟随品牌合计每周检测次数。</param>
+/// <param name="WeeklyCredits">跟随品牌合计每周积分。</param>
 /// <param name="NextSlotCredits">跟随品牌各自下一轮积分之和。</param>
 /// <param name="Shortfall">max(0, NextSlotCredits − Balance)；只提示，不阻止保存。</param>
 /// <param name="Brands">参与预估的跟随品牌（启用且跟随团队默认配置），按创建时间排序。</param>
@@ -129,20 +137,20 @@ public static class TeamMonitoringRules
 
     /// <summary>
     /// 系统基线（团队从未保存默认配置、且主品牌没有启用的监控单元格时的虚拟默认配置），按租户目录生成：目录中启用且可用
-    /// （availability = available）的全部 App 国内平台行、全部网页端（web_collector）国内平台行与全部 Cloro 行（安卓设备行只在其渠道开启、
-    /// 出现在目录中时纳入；网页端行只在「网页采集」渠道开启时出现在目录中），永不包含国内 API Provider 与旧桌面网页采集（domestic_collector）行。
-    /// 每个单元格为默认回答模式（App 与网页端为快速回答）、1次/天，按目录顺序排列。
-    /// 体验版的目录已剔除国外模型，因此只得到 App 与网页端国内平台；目录为空或没有可用行时为空列表。
+    /// （availability = available）的全部国内平台行与全部 Cloro 平台，永不包含国内 API Provider 与旧桌面网页采集（domestic_collector）行。
+    /// 每个平台只有一个单元格（父 PRD 3.1「每个平台只采一份」）：国外平台只取桌面行，不同时启用安卓行。
+    /// 每个单元格为默认回答模式、1次/天，按目录顺序排列。体验版的目录已剔除国外模型，因此只得到国内平台；目录为空或没有可用行时为空列表。
+    /// 旧配置还没有转换（迁移 094）时目录里没有国内平台行，只得到国外平台。
     /// 首次开启监控（<see cref="PromptMonitoringDefaults.Targets"/>）与团队默认配置的 baseline 来源都用这一个函数。
     /// </summary>
     /// <param name="catalog">租户的 Provider 目标目录。</param>
     public static IReadOnlyList<TeamMonitoringCellWrite> BaselineCells(IReadOnlyList<CollectionTargetView> catalog)
         => catalog
             .Where(row => row.Enabled && row.Availability == "available"
-                && (MonitoringProviders.IsPlatformChannel(row.Provider) || row.Provider == AnswerProviderDefinition.Cloro.Provider))
-            .Select(row => new TeamMonitoringCellWrite(row.Provider, row.Engine, null, MonitoringFrequency.Daily,
-                !MonitoringProviders.IsPlatformChannel(row.Provider) && CloroDeviceRules.IsAndroid(row.Device) ? CloroDeviceRules.Android : null))
-            .DistinctBy(cell => (cell.Provider, cell.Engine, cell.Device))
+                && (MonitoringProviders.IsPlatformChannel(row.Provider)
+                    || row.Provider == AnswerProviderDefinition.Cloro.Provider && !CloroDeviceRules.IsAndroid(row.Device)))
+            .Select(row => new TeamMonitoringCellWrite(row.Provider, row.Engine, null, MonitoringFrequency.Daily))
+            .DistinctBy(cell => (cell.Provider, cell.Engine))
             .OrderBy(cell => CatalogOrder(cell.Provider, cell.Engine, AnswerMode.Fast, cell.Device))
             .ToArray();
 
@@ -171,6 +179,8 @@ public static class TeamMonitoringRules
         // The App segment follows every registered API provider; App platforms keep the AppChannelDefinition.Platforms order.
         if (MonitoringProviders.IsApp(provider))
             return (AnswerProviderDefinition.All.Count, IndexOf(AppChannelDefinition.Engines, engine), (int)mode, 0);
+        if (MonitoringProviders.IsDomesticPlatform(provider))
+            return (AnswerProviderDefinition.All.Count, IndexOf(DomesticPlatformDefinition.Engines, engine), (int)mode, 0);
         if (MonitoringProviders.IsWeb(provider))
             return (AnswerProviderDefinition.All.Count + 1, IndexOf(WebChannelDefinition.Engines, engine), (int)mode, 0);
         var definition = AnswerProviderDefinition.TryGet(provider);

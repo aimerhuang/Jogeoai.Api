@@ -298,7 +298,11 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             FROM visibility_runs WHERE tenant_id = UUID_TO_BIN(@tenant) AND id = UUID_TO_BIN(@run);
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@run", runId.ToString()));
         return row is null ? null : new VisibilityRunSummary(Guid.Parse(row[0]), Guid.Parse(row[1]), row[2], int.Parse(row[3]), int.Parse(row[4]),
-            int.Parse(row[5]), ToUtc(row[6]), NullableUtc(row[7]), NullableUtc(row[8]), NullIfEmpty(row[9]), NullIfEmpty(row[10]));
+            int.Parse(row[5]), ToUtc(row[6]), NullableUtc(row[7]), NullableUtc(row[8]), PublicReasonCodes.Code(row[9]),
+            PublicReasonCodes.Message(PublicReasonCodes.Code(row[9])))
+        {
+            PlatformKeys = (await VisibilityRunQueryStore.PlatformKeysAsync(connection, [runId], cancellationToken)).GetValueOrDefault(runId, []),
+        };
     }
 
     /// <inheritdoc />
@@ -867,11 +871,11 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         ("@task", taskId.ToString()), ("@entry", definition.UsageEntryType), ("@reference", definition.UsageReference(taskId)));
 
     private static AnswerProviderDefinition RequireDefinition(string? provider) =>
-        AnswerProviderDefinition.TryGet(provider) ?? throw Error("TARGET_NOT_ALLOWED", "targets 只支持已注册的 API 回答 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao）。", 400);
+        AnswerProviderDefinition.TryGet(provider) ?? throw Error("TARGET_NOT_ALLOWED", "targets 包含不受支持的采集目标。", 400);
 
     private static string UnsupportedEngineMessage(AnswerProviderDefinition definition) =>
         definition.Provider == CloroDefinition.Provider
-            ? "Cloro 引擎不受支持。"
+            ? "所选平台不受支持。"
             : $"{definition.DisplayName}只支持 {string.Join(" / ", definition.Engines)} 引擎。";
 
     // Cloro submits then polls an external task; synchronous API providers invoke and complete in one call.
@@ -1085,18 +1089,22 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
             SELECT BIN_TO_UUID(id), normalized_url, source_domain, title, position FROM citations
             WHERE check_id = UUID_TO_BIN(@id) ORDER BY position, id;
             """, ct, ("@id", row[0]));
+        var (errorCode, errorMessage) = PublicReasonCodes.Check(row[10], row[20]);
         return new CloroVisibilityCheckView(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), row[3], row[4], row[5], row[6], row[7], row[8], row[9],
             row[10], ReadBool(row[11]), row[10] == "succeeded" ? ReadAnswer(row[12], row[36]) : null,
             string.IsNullOrEmpty(row[13]) ? [] : JsonSerializer.Deserialize<string[]>(row[13]) ?? [], NullIfEmpty(row[14]),
             citations.Select(c => new CloroCitationView(Guid.Parse(c[0]), c[1], NullIfEmpty(c[2]), NullIfEmpty(c[3]), int.Parse(c[4]))).ToArray(),
             NullableUtc(row[15]), int.TryParse(row[16], out var duration) ? duration : null, NullIfEmpty(row[17]), NullIfEmpty(row[18]),
-            NullIfEmpty(row[19]), NullIfEmpty(row[20]), NullIfEmpty(row[21]), NullIfEmpty(row[23]), NullIfEmpty(row[24]),
+            NullIfEmpty(row[19]), errorCode, errorMessage, NullIfEmpty(row[23]), NullIfEmpty(row[24]),
             Guid.TryParse(row[25], out var targetId) ? targetId : null, int.TryParse(row[26], out var sample) ? sample : 1,
             Guid.TryParse(row[27], out var promptVersionId) ? promptVersionId : null,
             string.IsNullOrEmpty(row[28]) ? null : JsonSerializer.Deserialize<string[]>(row[28]),
             NullIfEmpty(row[29]), int.TryParse(row[30], out var configVersion) ? configVersion : null,
             ReadBool(row[31]), QueryAvailability: row[32], ResultQuality: ResultQualityCodec.Decode(row[33]),
-            AnswerMode: AnswerModeSchema.ParseStored(NullIfEmpty(row[34])), Device: CloroDeviceRules.ViewDevice(row[4], row[35]));
+            AnswerMode: AnswerModeSchema.ParseStored(NullIfEmpty(row[34])), Device: CloroDeviceRules.ViewDevice(row[4], row[35]))
+        {
+            CitationSummary = AppAnswerMetadataCodec.CitationSummary(row[4], row[33], citations.Count),
+        };
     }
 
     private static CreateCloroVisibilityRunCommand ValidateAndNormalize(CreateCloroVisibilityRunCommand command)
@@ -1118,7 +1126,7 @@ public sealed class CloroVisibilityStore(MySqlDatabase database) : ICloroVisibil
         var targets = new List<CloroVisibilityTarget>();
         foreach (var target in command.Targets)
         {
-            if (target is null) throw Error("TARGET_NOT_ALLOWED", "targets 只支持已注册的 API 回答 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao）。", 400);
+            if (target is null) throw Error("TARGET_NOT_ALLOWED", "targets 包含不受支持的采集目标。", 400);
             var definition = RequireDefinition(target.Provider);
             var engine = target.Engine?.Trim().ToLowerInvariant() ?? "";
             if (!definition.SupportsEngine(engine)) throw Error("UNSUPPORTED_ENGINE", UnsupportedEngineMessage(definition), 400);

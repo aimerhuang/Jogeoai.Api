@@ -13,28 +13,35 @@ using Swashbuckle.AspNetCore.SwaggerGen;
 
 namespace Jogeoai.Tests;
 
-/// <summary>analytics/prompts 未显式筛选来源时与监控、品牌概览同一全来源母集。</summary>
+/// <summary>客户分析接口固定合并全部平台的回答，旧链接里的渠道参数忽略（12-23-domestic-channel-unify design 9.1、PRD 第 8 节）。</summary>
 public sealed class PromptAnalyticsSourceDefaultsTests
 {
     private static readonly Guid Tenant = Guid.NewGuid();
     private static readonly Guid Site = Guid.NewGuid();
 
+    private static void AssertMerged(AnalyticsFilterRequest filter)
+    {
+        Assert.Equal("all", filter.CollectionScope);
+        Assert.Null(filter.Providers);
+        Assert.Null(filter.CaptureModes);
+        Assert.Null(filter.EvidenceClasses);
+        Assert.Null(filter.Devices);
+    }
+
     [Fact]
-    public async Task PromptsDefaultToEveryProviderCaptureModeAndEvidenceClass()
+    public async Task PromptsMergeEveryAnswerAndKeepTheOtherFilters()
     {
         var page = new AnalyticsPage<PromptPerformanceView>(null!, [], null);
-        var controller = Controller("?snapshotToken=prompt-snapshot&cursor=next&limit=100&sort=visibility&engine=doubao",
+        var controller = Controller("?snapshotToken=v3.prompt-snapshot&cursor=next&limit=100&sort=visibility&engine=doubao",
             (method, args) =>
             {
                 Assert.Equal(nameof(IAnalyticsQueryStore.PromptsAsync), method.Name);
                 Assert.Equal(Tenant, args[0]);
                 Assert.Equal(Site, args[1]);
                 var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-                Assert.Equal(new[] { "cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector" }, filter.Providers);
-                Assert.Equal(new[] { "api", "scraped" }, filter.CaptureModes);
-                Assert.Equal(new[] { "api_response", "observed_surface", "unknown" }, filter.EvidenceClasses);
+                AssertMerged(filter);
                 Assert.Equal(new[] { "doubao" }, filter.Engines);
-                Assert.Equal(new object?[] { "prompt-snapshot", "next", 100, "visibility" }, args[3..7]);
+                Assert.Equal(new object?[] { "v3.prompt-snapshot", "next", 100, "visibility" }, args[3..7]);
                 return Task.FromResult(page);
             });
 
@@ -44,95 +51,60 @@ public sealed class PromptAnalyticsSourceDefaultsTests
         Assert.Same(page, result.Value);
     }
 
-    [Fact]
-    public async Task APageTokenRetainsItsOriginalSourceScope()
+    // Tokens issued before the platform merge (no prefix, or v2.) are expired, never read with another meaning.
+    [Theory]
+    [InlineData("?snapshotToken=v2.frozen&cursor=next")]
+    [InlineData("?snapshotToken=0123456789abcdef0123456789abcdef")]
+    [InlineData("?parentSnapshotToken=v2.frozen")]
+    public async Task ASnapshotIssuedBeforeTheMergeIsExpired(string query)
     {
-        var page = new AnalyticsPage<PromptPerformanceView>(null!, [], null);
-        var controller = Controller("?snapshotToken=v2.frozen&cursor=next", (_, args) =>
-        {
-            var request = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            Assert.Null(request.Providers);
-            Assert.Null(request.CaptureModes);
-            Assert.Null(request.EvidenceClasses);
-            Assert.Equal("v2.frozen", args[3]);
-            Assert.Equal("next", args[4]);
-            return Task.FromResult(page);
-        });
-        Assert.Equal(200, Assert.IsType<ObjectResult>(await controller.Prompts(Site, default)).StatusCode);
+        var controller = Controller(query, (method, _) => throw new InvalidOperationException(method.Name));
+        var result = Assert.IsAssignableFrom<ObjectResult>(await controller.Prompts(Site, default));
+        Assert.Equal(409, result.StatusCode);
+        Assert.Contains("SNAPSHOT_EXPIRED", System.Text.Json.JsonSerializer.Serialize(result.Value));
     }
 
     [Theory]
-    // 单一 Provider 时采集模式与证据类别仍取全集，豆包 API 的 api/api_response 不会被旧的 scraped 默认排除。
-    [InlineData("?provider=doubao_api", new[] { "doubao_api" }, new[] { "api", "scraped" },
-        new[] { "api_response", "observed_surface", "unknown" })]
-    [InlineData("?provider=domestic_collector&captureMode=scraped", new[] { "domestic_collector" }, new[] { "scraped" },
-        new[] { "api_response", "observed_surface", "unknown" })]
-    [InlineData("?provider=cloro&captureMode=scraped&evidenceClass=observed_surface", new[] { "cloro" },
-        new[] { "scraped" }, new[] { "observed_surface" })]
-    public async Task ExplicitSourceFiltersAreForwardedUnchanged(string query, string[] providers,
-        string[] modes, string[] classes)
+    [InlineData("?provider=doubao_api")]
+    [InlineData("?provider=app_collector&captureMode=app")]
+    [InlineData("?captureMode=&provider=")]
+    [InlineData("?captureMode=nonsense&evidenceClass=nonsense&device=nonsense&channel=nonsense")]
+    [InlineData("?collectionScope=app&device=android")]
+    [InlineData("?collectionScope=desktop")]
+    [InlineData("")]
+    public async Task ChannelParametersOfOldLinksAreIgnoredWithoutAnError(string query)
     {
+        var filters = new List<AnalyticsFilterRequest>();
         var controller = Controller(query, (method, args) =>
         {
-            Assert.Equal(nameof(IAnalyticsQueryStore.PromptsAsync), method.Name);
-            var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            Assert.Equal(providers, filter.Providers);
-            Assert.Equal(modes, filter.CaptureModes);
-            Assert.Equal(classes, filter.EvidenceClasses);
-            return Task.FromResult(new AnalyticsPage<PromptPerformanceView>(null!, [], null));
+            filters.Add(Assert.IsType<AnalyticsFilterRequest>(args[2]));
+            return method.Name switch
+            {
+                nameof(IAnalyticsQueryStore.PromptsAsync) => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(null!, [], null)),
+                nameof(IAnalyticsQueryStore.OverviewAsync) => Task.FromResult<OverviewView>(null!),
+                nameof(IAnalyticsQueryStore.CitationDomainSummaryAsync) => Task.FromResult<CitationDomainSummaryView>(null!),
+                _ => throw new InvalidOperationException(method.Name),
+            };
         });
-
-        var result = Assert.IsType<ObjectResult>(await controller.Prompts(Site, CancellationToken.None));
-        Assert.Equal(200, result.StatusCode);
+        Assert.Equal(200, Assert.IsType<ObjectResult>(await controller.Prompts(Site, default)).StatusCode);
+        await controller.Overview(Site, default);
+        await controller.CitationDomainSummary(Site, default);
+        Assert.Equal(3, filters.Count);
+        Assert.All(filters, AssertMerged);
     }
 
     [Fact]
-    public async Task LegacyOverviewKeepsTheStoreCloroDefault()
+    public void SwaggerDeclaresNoChannelParameterOnAnyAnalyticsAction()
     {
-        AnalyticsFilterRequest? forwarded = null;
-        var controller = Controller("", (method, args) =>
+        var actions = typeof(AnalyticsController).GetMethods(BindingFlags.Public | BindingFlags.Instance | BindingFlags.DeclaredOnly);
+        Assert.NotEmpty(actions);
+        foreach (var action in actions)
         {
-            Assert.Equal(nameof(IAnalyticsQueryStore.OverviewAsync), method.Name);
-            forwarded = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-            return Task.FromResult<OverviewView>(null!);
-        });
-
-        await controller.Overview(Site, CancellationToken.None);
-
-        Assert.NotNull(forwarded);
-        Assert.Null(forwarded.Providers);
-        Assert.Null(forwarded.CaptureModes);
-        Assert.Null(forwarded.EvidenceClasses);
-    }
-
-    [Theory]
-    [InlineData(nameof(AnalyticsController.Prompts), true)]
-    [InlineData(nameof(AnalyticsController.BrandDashboard), true)]
-    [InlineData(nameof(AnalyticsController.MonitoringRecords), true)]
-    [InlineData(nameof(AnalyticsController.Overview), false)]
-    [InlineData(nameof(AnalyticsController.PromptDetail), false)]
-    public void SwaggerDescribesTheActualSourceDefaults(string action, bool allSources)
-    {
-        var operation = new OpenApiOperation
-        {
-            Parameters = [new OpenApiParameter { Name = "siteId", In = ParameterLocation.Path, Required = true }]
-        };
-        new AnalyticsOpenApiOperationFilter().Apply(operation, new OperationFilterContext(new ApiDescription(), null!,
-            new SchemaRepository(), new OpenApiDocument(), typeof(AnalyticsController).GetMethod(action)!));
-        string Description(string name) => operation.Parameters!.Single(p => p.Name == name).Description!;
-
-        if (allSources)
-        {
-            Assert.Contains("默认全部八个", Description("provider"));
-            Assert.Contains("deepseek_api", Description("provider"));
-            Assert.Contains("默认 api 与 scraped", Description("captureMode"));
-            Assert.Contains("默认 api_response、observed_surface 与 unknown", Description("evidenceClass"));
-        }
-        else
-        {
-            Assert.Contains("默认 cloro", Description("provider"));
-            Assert.Contains("默认 scraped", Description("captureMode"));
-            Assert.Contains("默认 observed_surface", Description("evidenceClass"));
+            var operation = new OpenApiOperation { Parameters = [new OpenApiParameter { Name = "siteId", In = ParameterLocation.Path, Required = true }] };
+            new AnalyticsOpenApiOperationFilter().Apply(operation, new OperationFilterContext(new ApiDescription(), null!,
+                new SchemaRepository(), new OpenApiDocument(), action));
+            Assert.DoesNotContain(operation.Parameters!, p => p.Name is "provider" or "captureMode" or "device" or "channel" or "collectionScope" or "evidenceClass");
+            Assert.All(operation.Parameters!, p => Assert.DoesNotMatch("App|Cloro|渠道|网页端|官方接口|Provider", p.Description ?? ""));
         }
     }
 

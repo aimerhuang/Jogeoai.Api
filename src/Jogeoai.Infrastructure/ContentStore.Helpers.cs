@@ -50,7 +50,7 @@ public sealed partial class ContentStore
         + " ELSE 'publishing' END";
 
     /// <summary>列表、计数与详情共用的 FROM/JOIN：当前版本、最新一次生成任务（LATERAL）及其积分预占、最早的自动发现链接（LATERAL）。</summary>
-    private const string ArticleJoinsSql = """
+    private static readonly string ArticleJoinsSql = $"""
         FROM content_articles a
         LEFT JOIN content_article_versions v ON v.tenant_id=a.tenant_id AND v.id=a.current_version_id
         LEFT JOIN LATERAL (
@@ -63,10 +63,11 @@ public sealed partial class ContentStore
         ) AS lt ON TRUE
         LEFT JOIN credit_reservations lr ON lr.tenant_id=a.tenant_id AND lr.id=lt.reservation_id
         LEFT JOIN LATERAL (
-            SELECT dp.discovered_check_id,dp.discovered_at,dc.provider,dc.engine,dc.capture_mode
+            SELECT dp.discovered_check_id,dp.discovered_at,dc.engine
             FROM content_publication_links dp
             LEFT JOIN visibility_checks dc ON dc.tenant_id=dp.tenant_id AND dc.site_id=dp.site_id AND dc.id=dp.discovered_check_id
             WHERE dp.tenant_id=a.tenant_id AND dp.site_id=a.site_id AND dp.article_id=a.id AND dp.discovered_check_id IS NOT NULL
+              AND {TestRunSql.Exclude("dc")}
             ORDER BY dp.discovered_at, dp.id
             LIMIT 1
         ) AS dl ON TRUE
@@ -87,10 +88,10 @@ public sealed partial class ContentStore
         + "JSON_UNQUOTE(JSON_EXTRACT(lt.prompt_snapshot,'" + PromptLocaleJsonPath + "')),"
         + "JSON_UNQUOTE(JSON_EXTRACT(lt.prompt_snapshot,'" + PromptGroupIdJsonPath + "')),"
         + ArticleOwnedSql + ","
-        + "BIN_TO_UUID(dl.discovered_check_id),dl.discovered_at,COALESCE(dl.provider,''),COALESCE(dl.engine,''),COALESCE(dl.capture_mode,'')";
+        + "BIN_TO_UUID(dl.discovered_check_id),dl.discovered_at,COALESCE(dl.engine,'')";
 
     /// <summary><see cref="ArticleColumnsSql"/> 的列数；列表额外追加的排序列从此索引开始。</summary>
-    private const int ArticleColumnCount = 35;
+    private const int ArticleColumnCount = 33;
 
     /// <summary>按被引时间排序时，没有被引时间的文章使用的排序下限（排在最后）；真实观测时间不会早于该值。</summary>
     private const string CitationSortFloorSql = "CAST('1000-01-01 00:00:00' AS DATETIME(6))";
@@ -145,8 +146,10 @@ public sealed partial class ContentStore
 
     private static string CitationCollectionCondition(string? scope)
     {
-        if (scope is null) return "";
-        var accepted = $"AND vc.status='succeeded' AND {AnalyticsChannelSql.AnswerPresent("vc", scope)}";
+        // The administrator's web node test answers are not the brand's citations, whatever the scope.
+        var customer = $"AND {TestRunSql.Exclude("vc")}";
+        if (scope is null) return customer;
+        var accepted = customer + $" AND vc.status='succeeded' AND {AnalyticsChannelSql.AnswerPresent("vc", scope)}";
         return scope == "all" ? accepted : accepted + $" AND ({AnalyticsChannelSql.Classification("vc")}) = @citation_scope";
     }
 
@@ -269,7 +272,7 @@ public sealed partial class ContentStore
             int.Parse(row[9], CultureInfo.InvariantCulture), tags, int.Parse(row[13], CultureInfo.InvariantCulture), new ArticleCitationSummary(null, [], null, "NO_ARTICLE_MONITOR_DATA", []), ParseDate(row[10]), ParseDate(row[11]), string.IsNullOrWhiteSpace(row[12]) ? null : ParseDate(row[12]),
             stage, prompt, generation, ParseBool(row[29]),
             ParseGuid(row[30]) is { } discoveredCheck
-                ? new ArticleDiscoverySummary(discoveredCheck, ParseDate(row[31]), row[32], row[33], Null(row[34]))
+                ? new ArticleDiscoverySummary(discoveredCheck, ParseDate(row[31]), row[32])
                 : null);
     }
 
@@ -312,10 +315,7 @@ public sealed partial class ContentStore
         if (string.IsNullOrWhiteSpace(targetSnapshot)) return [];
         try
         {
-            return (JsonSerializer.Deserialize<CollectionTargetView[]>(targetSnapshot, JsonOptions) ?? [])
-                .Select(target => new ArticleTargetSummary(target.TargetId, target.Provider, target.Engine,
-                    target.DisplayName, target.Country, target.Locale))
-                .ToArray();
+            return ArticleTargetSummary.Of(JsonSerializer.Deserialize<CollectionTargetView[]>(targetSnapshot, JsonOptions) ?? []);
         }
         catch (JsonException) { return []; }
     }

@@ -28,13 +28,10 @@ internal sealed record CreditGrantAfterAuditSummary(Guid LedgerEntryId, decimal 
 /// <summary>两个功能开关（模型显示、采集渠道）的 before / after。</summary>
 internal sealed record FeatureFlagAuditSummary(bool Enabled);
 
-/// <summary>collection.model_backfill_today 的 after：只含计数，不含品牌或团队名单。</summary>
-internal sealed record ModelBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int AppRequeued, int CreditInsufficient,
-    int Skipped, int WebQueued, int WebRequeued);
-
-/// <summary>collection.global_backfill_today 的 after：只含计数，不含品牌、团队名单或提问正文。</summary>
-internal sealed record GlobalBackfillTodayAuditSummary(int BrandCount, int ApiStarted, int AppQueued, int AppRequeued, int Leased,
-    int CreditInsufficient, int Skipped, int WebQueued, int WebRequeued);
+/// <summary>collection.model_backfill_today 与 collection.global_backfill_today 的 after：只含计数，不含品牌、团队名单或提问正文。
+/// 除 BrandCount 与 ReplayedCount 外都不含同一幂等键重试返回的部分；SkippedCount 为未补采或没有可补组合的品牌数，ReplayedCount 为重试返回的品牌数。</summary>
+internal sealed record BackfillTodayAuditSummary(int BrandCount, int QueuedCount, int RequeuedCount, int LeasedCount, int SkippedForCredits,
+    int SkippedCount, int ReplayedCount);
 
 // User management (Trellis 12-10-admin-user-management, design §8). Never put an email, email hash, password (hash), any token or
 // token hash, a reset link or a password-reset row id in these summaries. A session id is not a credential and may be recorded.
@@ -114,3 +111,12 @@ internal sealed record MonitoringRoundTimesAuditSummary(string MainLocalTime);
 
 /// <summary>monitoring_round_times.update 的 after：新的每日监控时刻（HH:mm）、本次对齐的系统计划数与截止移到新时刻的 App 任务数。</summary>
 internal sealed record MonitoringRoundTimesAfterAuditSummary(string MainLocalTime, int AlignedPlanCount, int AdjustedTaskCount);
+
+// Domestic platform routes (Trellis 12-23-domestic-channel-unify-api, design §10). Target type feature_flag; the target id is the platform code or
+// collection_route_settings.
+
+/// <summary>collection_route.set 的 before / after：一版主备设置。</summary>
+internal sealed record PlatformRouteAuditSummary(int Version, string PrimaryChannel, string? BackupChannel, bool Trial);
+
+/// <summary>collection_route_settings.set 的 before / after：一版切换时刻。</summary>
+internal sealed record PlatformRouteSettingsAuditSummary(int Version, int SwitchAfterHours);

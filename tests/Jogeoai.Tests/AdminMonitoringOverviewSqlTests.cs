@@ -61,8 +61,8 @@ public sealed class AdminMonitoringOverviewSqlTests
             Assert.Equal((2L * brands - (include ? 2 : 0), 2L * brands, 1L * brands, 3L * brands, 3L * brands),
                 (window.Completed, window.Failed, window.NotCollected, overview.Live.Queued, overview.Live.Running));
             // 合计等于各组之和。
-            Assert.Equal(window.Completed, window.Groups.Sum(group => group.Completed));
-            Assert.Equal(overview.Live.Queued, overview.Live.Groups.Sum(group => group.Queued));
+            Assert.Equal(window.Completed, window.Platforms.SelectMany(platform => platform.Channels).Sum(row => row.Completed));
+            Assert.Equal(overview.Live.Queued, overview.Live.Platforms.SelectMany(platform => platform.Channels).Sum(row => row.Queued));
         }
         // 进行中的轮次与租户：已删除租户不计，系统租户只在开关打开时计入。
         var closed = (await s.Store(Now).ReadLiveAsync(new(true), CancellationToken.None));
@@ -130,7 +130,7 @@ public sealed class AdminMonitoringOverviewSqlTests
         // 什么都没有：合计成功率为空，没有分组。
         var empty = await s.Store(Now).ReadWindowAsync(range, new(true, tenant), CancellationToken.None);
         Assert.Equal((0L, 0L, 0L, (double?)null), (empty.Completed, empty.Failed, empty.NotCollected, empty.SuccessRate));
-        Assert.Empty(empty.Groups);
+        Assert.Empty(empty.Platforms);
         Assert.Empty(empty.FailureReasons);
 
         // 只有桌面网页采集器的失败：web 分组出现，但三个计数都是 0，成功率为空；合计也为空。
@@ -138,9 +138,10 @@ public sealed class AdminMonitoringOverviewSqlTests
         var webCheck = await s.CheckAsync(tenant, site, web, webTargets[0], prompt, AdminMonitoringScope.Web, "pending", Midnight.AddHours(1), null);
         await s.CollectorTaskAsync(tenant, web, webCheck, "deepseek", "consumer_web", "terminal_failed", Midnight.AddHours(2), "LOGIN_REQUIRED");
         var onlyCollector = await s.Store(Now).ReadWindowAsync(range, new(true, tenant), CancellationToken.None);
-        var group = Assert.Single(onlyCollector.Groups);
-        Assert.Equal(("domestic_collector", "deepseek", "web", 0L, 0L, 0L, (double?)null, (long?)1),
-            (group.Provider, group.Engine, group.Channel, group.Completed, group.Failed, group.NotCollected, group.SuccessRate, group.CollectorFailedTasks));
+        var platform = Assert.Single(onlyCollector.Platforms);
+        var row = Assert.Single(platform.Channels);
+        Assert.Equal(("deepseek", AdminMonitoringChannel.Web, 0L, 0L, 0L, (double?)null, (long?)1),
+            (platform.PlatformKey, row.Channel, row.Completed, row.Failed, row.NotCollected, row.SuccessRate, row.CollectorFailedTasks));
         Assert.Equal(((double?)null, 1L), (onlyCollector.SuccessRate, onlyCollector.CollectorFailedTasks));
 
         // 加上 API 的 3 条成功、1 条失败：API 分组 0.75，合计 0.75（采集器失败不进分母）；web 分组仍为空。
@@ -150,18 +151,20 @@ public sealed class AdminMonitoringOverviewSqlTests
         await s.CheckAsync(tenant, site, api, apiTargets[0], prompt, AdminMonitoringScope.Api, "failed", Midnight.AddHours(1), Midnight.AddHours(2));
         var mixed = await s.Store(Now).ReadWindowAsync(range, new(true, tenant), CancellationToken.None);
         Assert.Equal(0.75, mixed.SuccessRate);
-        Assert.Equal(0.75, mixed.Groups.Single(g => g.Channel == "api").SuccessRate);
-        Assert.Null(mixed.Groups.Single(g => g.Channel == "web").SuccessRate);
-        Assert.Null(mixed.Groups.Single(g => g.Channel == "api").CollectorFailedTasks);
+        AdminMonitoringWindowChannel Row(string channel) => mixed.Platforms.SelectMany(item => item.Channels).Single(item => item.Channel == AdminMonitoringChannels.Of(channel));
+        Assert.Equal(0.75, Row("api").SuccessRate);
+        Assert.Null(Row("web").SuccessRate);
+        Assert.Null(Row("api").CollectorFailedTasks);
 
         // 公开接口（全平台，只有本用例的租户有数据）得到同样的成功率。
         var overview = await s.Store(Now).GetOverviewAsync(new(Window: "today"));
         Assert.Equal(0.75, overview.Window!.SuccessRate);
     }
 
-    // 分组：同一个引擎分属不同 Provider 时是不同的组；Provider 为空归到 unknown（api）；渠道标签与排序（渠道 → 模型目录顺序 → Provider）。
+    // 分组（12-23-domestic-channel-unify design 9.5「任务监控」，取代原来按 Provider 的分组）：先按平台（模型目录顺序）、再按渠道（api、app、web）；
+    // 同一渠道的多个 Provider（web_collector 与 domestic_collector）合并成一行；Provider 为空归到 api。
     [AdminMonitoringDatabaseFact]
-    public async Task GroupsAreKeyedByProviderAndEngineWithChannelTags()
+    public async Task GroupsAreKeyedByPlatformThenChannel()
     {
         await using var s = await AdminMonitoringScope.CreateAsync();
         var tenant = await s.TenantAsync("分组");
@@ -170,7 +173,8 @@ public sealed class AdminMonitoringOverviewSqlTests
         var deepseekApi = new AdminMonitoringScope.Source("deepseek_api", "deepseek", "api", "api_response");
         var noProvider = new AdminMonitoringScope.Source(null, "doubao", "api", "api_response");
         var appDeepseek = new AdminMonitoringScope.Source(AppChannelDefinition.Provider, "deepseek", AppChannelDefinition.CaptureMode, "observed_surface");
-        var sources = new[] { AdminMonitoringScope.Web, appDeepseek, AdminMonitoringScope.Cloro, deepseekApi, noProvider };
+        var webNode = new AdminMonitoringScope.Source(WebChannelDefinition.Provider, "deepseek", "scraped", "observed_surface");
+        var sources = new[] { AdminMonitoringScope.Web, appDeepseek, AdminMonitoringScope.Cloro, deepseekApi, noProvider, webNode };
         var (done, doneTargets) = await s.RunAsync(tenant, site, "succeeded", Midnight.AddHours(1), sources);
         var (active, activeTargets) = await s.RunAsync(tenant, site, "running", Midnight.AddHours(1), sources);
         for (var index = 0; index < sources.Length; index++)
@@ -179,23 +183,50 @@ public sealed class AdminMonitoringOverviewSqlTests
             await s.CheckAsync(tenant, site, active, activeTargets[index], prompt, sources[index], "pending", Midnight.AddHours(1).AddMinutes(index), null);
         }
 
-        var expected = new[]
-        {
-            ("unknown", "doubao", "豆包", "api"), ("deepseek_api", "deepseek", "DeepSeek", "api"), ("cloro", "chatgpt", "ChatGPT", "api"),
-            ("app_collector", "deepseek", "DeepSeek", "app"), ("domestic_collector", "deepseek", "DeepSeek", "web"),
-        };
+        var expected = new[] { ("doubao", AdminMonitoringChannel.Api, 1L), ("deepseek", AdminMonitoringChannel.Api, 1L), ("deepseek", AdminMonitoringChannel.App, 1L), ("deepseek", AdminMonitoringChannel.Web, 2L), ("chatgpt", AdminMonitoringChannel.Api, 1L) };
         var window = await s.Store(Now).ReadWindowAsync(AdminMonitoringRules.ResolveWindow("today", Now), new(true, tenant), CancellationToken.None);
-        Assert.Equal(expected, window.Groups.Select(g => (g.Provider, g.Engine, g.EngineName, g.Channel)));
-        Assert.All(window.Groups, g => Assert.Equal((1L, 1.0), (g.Completed, g.SuccessRate!.Value)));
-        Assert.Equal([null, null, null, null, 0L], window.Groups.Select(g => g.CollectorFailedTasks));
+        Assert.Equal(["doubao", "deepseek", "chatgpt"], window.Platforms.Select(platform => platform.PlatformKey));
+        Assert.Equal(expected, window.Platforms.SelectMany(platform => platform.Channels.Select(row => (platform.PlatformKey, row.Channel, row.Completed))));
+        var rows = window.Platforms.SelectMany(platform => platform.Channels).ToArray();
+        Assert.All(rows, row => Assert.Equal((1.0, 0L), (row.SuccessRate!.Value, row.BackupTasks)));
+        Assert.Equal([null, null, null, 0L, null], rows.Select(row => row.CollectorFailedTasks));
 
         var live = await s.Store(Now).ReadLiveAsync(new(true, tenant), CancellationToken.None);
-        Assert.Equal(expected, live.Groups.Select(g => (g.Provider, g.Engine, g.EngineName, g.Channel)));
-        Assert.All(live.Groups, g => Assert.Equal(1L, g.Queued));
-        // 每组的最早排队时间是该组检测的创建时间；合计取最早的一个。
-        Assert.Equal(Midnight.AddHours(1).AddMinutes(4), live.Groups[0].OldestQueuedAt);
-        Assert.Equal(Midnight.AddHours(1), live.Groups[4].OldestQueuedAt);
+        Assert.Equal(expected, live.Platforms.SelectMany(platform => platform.Channels.Select(row => (platform.PlatformKey, row.Channel, row.Queued))));
+        // 每行的最早排队时间是该渠道检测的创建时间（web 两个 Provider 取早的一个）；合计取最早的一个。
+        Assert.Equal(Midnight.AddHours(1).AddMinutes(4), live.Platforms[0].Channels[0].OldestQueuedAt);
+        Assert.Equal(Midnight.AddHours(1), live.Platforms[1].Channels[2].OldestQueuedAt);
         Assert.Equal(Midnight.AddHours(1), live.OldestQueuedAt);
+    }
+
+    // 国内平台的任务转备用后只计在最终渠道上；backupTasks 只数已完成、失败与未采集的检测里由备用渠道补采的（12-23-domestic-channel-unify PRD 5.2）。
+    [AdminMonitoringDatabaseFact]
+    public async Task BackupTasksAreCountedOnTheChannelTheyEndedOn()
+    {
+        await using var s = await AdminMonitoringScope.CreateAsync();
+        var tenant = await s.TenantAsync("备用补采");
+        var site = await s.BrandAsync(tenant, "备用品牌");
+        var prompt = await s.PromptAsync(site);
+        var (run, targets) = await s.RunAsync(tenant, site, "running", Midnight.AddHours(1), [AdminMonitoringScope.Platform("doubao")]);
+        async Task Check(string provider, string status, string? role)
+        {
+            var app = provider == AppChannelDefinition.Provider;
+            var check = await s.CheckAsync(tenant, site, run, targets[0], prompt, new(provider, "doubao", app ? "app" : "scraped", "observed_surface"), status,
+                Midnight.AddHours(1), status == "pending" ? null : Midnight.AddHours(2));
+            await s.CollectorTaskAsync(tenant, run, check, "doubao", app ? "consumer_app" : "consumer_web", status == "succeeded" ? "succeeded" : status == "pending" ? "pending" : "terminal_failed",
+                Midnight.AddHours(2), routeRole: role);
+        }
+        await Check("app_collector", "succeeded", "primary");
+        await Check("app_collector", "cancelled", "primary");
+        await Check("web_collector", "succeeded", "backup");
+        await Check("web_collector", "cancelled", "backup");
+        await Check("web_collector", "pending", "backup");
+        var window = await s.Store(Now).ReadWindowAsync(AdminMonitoringRules.ResolveWindow("today", Now), new(true, tenant), CancellationToken.None);
+        var doubao = Assert.Single(window.Platforms);
+        Assert.Equal([(AdminMonitoringChannel.App, 1L, 1L, 0L), (AdminMonitoringChannel.Web, 1L, 1L, 2L)], doubao.Channels.Select(row => (row.Channel, row.Completed, row.NotCollected, row.BackupTasks)));
+        // 网页节点任务终态失败时检测已记为未采集，不再算桌面网页采集器的失败。
+        Assert.Equal(0L, window.CollectorFailedTasks);
+        Assert.Equal([(AdminMonitoringChannel.Web, 1L)], (await s.Store(Now).ReadLiveAsync(new(true, tenant), CancellationToken.None)).Platforms.Single().Channels.Select(row => (row.Channel, row.Queued)));
     }
 
     // 24h 与 7d 的边界：窗口外的检测不计；轮次创建于窗口前 9 天内、检测落在窗口内的失败与未采集要计入，更早的轮次不再是候选。
@@ -296,9 +327,8 @@ public sealed class AdminMonitoringOverviewSqlTests
         await s.CollectorTaskAsync(tenant, app, appCheck, "qwen", "consumer_app", "terminal_failed", Midnight.AddHours(1), "APP_FAILED");
 
         var window = await s.Store(Now).ReadWindowAsync(AdminMonitoringRules.ResolveWindow("today", Now), new(true, tenant), CancellationToken.None);
-        var group = Assert.Single(window.Groups);
-        Assert.Equal(("domestic_collector", "web", 1L, 0L, 1.0, (long?)2), (group.Provider, group.Channel, group.Completed, group.Failed,
-            group.SuccessRate!.Value, group.CollectorFailedTasks));
+        var row = Assert.Single(Assert.Single(window.Platforms).Channels);
+        Assert.Equal((AdminMonitoringChannel.Web, 1L, 0L, 1.0, (long?)2), (row.Channel, row.Completed, row.Failed, row.SuccessRate!.Value, row.CollectorFailedTasks));
         Assert.Equal((1L, 0L, 0L, 1.0, 2L), (window.Completed, window.Failed, window.NotCollected, window.SuccessRate!.Value, window.CollectorFailedTasks));
         Assert.Empty(window.FailureReasons);
         // 实时：检测仍是 pending，终态失败的任务按任务透视的规则算排队中（与租户侧相同）。
@@ -347,10 +377,11 @@ public sealed class AdminMonitoringOverviewSqlTests
         Assert.Null(live.Window);
         Assert.Equal(Now, live.GeneratedAt);
         Assert.Equal((3L, 3L), (live.Live.Queued, live.Live.Running));
-        var queuedGroups = live.Live.Groups.Where(group => group.Queued > 0).ToArray();
+        var channels = live.Live.Platforms.SelectMany(platform => platform.Channels).ToArray();
+        var queuedGroups = channels.Where(row => row.Queued > 0).ToArray();
         Assert.NotEmpty(queuedGroups);
         Assert.All(queuedGroups, group => Assert.NotNull(group.OldestQueuedAt));
-        Assert.All(live.Live.Groups.Where(group => group.Queued == 0), group => Assert.Null(group.OldestQueuedAt));
+        Assert.All(channels.Where(row => row.Queued == 0), group => Assert.Null(group.OldestQueuedAt));
         Assert.Equal(queuedGroups.Min(group => group.OldestQueuedAt), live.Live.OldestQueuedAt);
 
         var all = await store.GetOverviewAsync(new(Window: " 7D ", Part: "ALL"));
@@ -560,6 +591,9 @@ internal sealed class AdminMonitoringScope : IAsyncDisposable
     internal static readonly Source App = new(AppChannelDefinition.Provider, "qwen", AppChannelDefinition.CaptureMode, "observed_surface");
     internal static readonly Source Web = new(MonitoringProviders.DomesticWebProvider, "deepseek", "scraped", "observed_surface");
 
+    /// <summary>国内平台计划的轮次目标：只到平台，实际渠道写在检测上。</summary>
+    internal static Source Platform(string engine) => new(DomesticPlatformDefinition.Provider, engine, DomesticPlatformDefinition.CaptureMode, "observed_surface");
+
     private readonly Dictionary<(Guid Run, Guid Target), int> samples = [];
 
     private AdminMonitoringScope(string connection)
@@ -687,16 +721,17 @@ internal sealed class AdminMonitoringScope : IAsyncDisposable
     }
 
     internal async Task CollectorTaskAsync(Guid tenant, Guid run, Guid check, string platform, string channel, string status,
-        DateTimeOffset updatedAt, string? errorCode = null)
+        DateTimeOffset updatedAt, string? errorCode = null, string? routeRole = null)
     {
         var leased = status is "leased" or "collecting";
         await using var connection = new MySqlConnection(Cs);
         await connection.OpenAsync();
         await using var command = new MySqlCommand("""
             INSERT INTO collector_tasks (id, tenant_id, run_id, check_id, platform_entry_id, platform_code, region, language, channel,
-                question_snapshot, status, lease_owner, lease_until, next_attempt_at, last_error_code, created_at, updated_at)
+                question_snapshot, status, lease_owner, lease_until, next_attempt_at, last_error_code, created_at, updated_at,
+                route_role, required_web_executor)
             SELECT UUID_TO_BIN(@task), UUID_TO_BIN(@tenant), UUID_TO_BIN(@run), UUID_TO_BIN(@check), e.id, @platform, 'cn', 'zh-CN',
-                @channel, '测试提问', @status, @owner, @until, @updated, @error, @updated, @updated
+                @channel, '测试提问', @status, @owner, @until, @updated, @error, @updated, @updated, @role, IF(@role IS NOT NULL AND @channel = 'consumer_web', 'web_node', NULL)
             FROM collector_platform_entries e
             WHERE e.platform_code = @platform AND e.channel = @channel
             ORDER BY e.version DESC LIMIT 1;
@@ -705,7 +740,7 @@ internal sealed class AdminMonitoringScope : IAsyncDisposable
         {
             ("@task", Guid.NewGuid().ToString()), ("@tenant", tenant.ToString()), ("@run", run.ToString()), ("@check", check.ToString()),
             ("@platform", platform), ("@channel", channel), ("@status", status), ("@owner", leased ? "admin-monitoring-test" : null),
-            ("@until", leased ? updatedAt.UtcDateTime.AddHours(1) : null), ("@updated", updatedAt.UtcDateTime), ("@error", errorCode),
+            ("@until", leased ? updatedAt.UtcDateTime.AddHours(1) : null), ("@updated", updatedAt.UtcDateTime), ("@error", errorCode), ("@role", routeRole),
         })
             command.Parameters.AddWithValue(name, value ?? DBNull.Value);
         Assert.Equal(1, await command.ExecuteNonQueryAsync());

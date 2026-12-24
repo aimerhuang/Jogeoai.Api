@@ -133,8 +133,8 @@ public sealed class AdminMonitoringSlotsSqlTests
         Assert.Equal(27, items.Count);
         Assert.Equal(items.Count, items.Select(item => item.SlotId).Distinct().Count());
 
-        // byKind：固定四行，与 items 自行统计一致。
-        Assert.Equal(["daily", "app", "web", "custom"], summary!.ByKind.Select(row => row.Kind));
+        // byKind：固定五行（12-23-domestic-channel-unify design 10 新增 domestic），与 items 自行统计一致。
+        Assert.Equal(["daily", "domestic", "app", "web", "custom"], summary!.ByKind.Select(row => row.Kind));
         foreach (var row in summary.ByKind)
         {
             var mine = items.Where(item => item.Schedule.Kind == row.Kind).ToArray();
@@ -143,7 +143,7 @@ public sealed class AdminMonitoringSlotsSqlTests
             Assert.Equal(new AdminMonitoringSlotOutcomeCounts(Count("pending"), Count("overdue"), Count("skipped"), Count("running"),
                 Count("succeeded"), Count("partial_failed"), Count("failed"), Count("not_collected"), Count("completed")), row.Outcomes);
         }
-        Assert.Equal((21L, 4L, 0L, 2L), (summary.ByKind[0].Total, summary.ByKind[1].Total, summary.ByKind[2].Total, summary.ByKind[3].Total));
+        Assert.Equal([21L, 0L, 4L, 0L, 2L], summary.ByKind.Select(row => row.Total));
 
         // skipReasons：只统计被跳过的时隙，空码为 UNKNOWN，normal 只对名单内的 4 个码为真。
         var reasons = items.Where(item => item.Outcome == "skipped")
@@ -200,6 +200,7 @@ public sealed class AdminMonitoringSlotsSqlTests
         var evening = await s.ScheduleAsync(b.Tenant, b.Site, AppEvening);
         var shouting = await s.ScheduleAsync(b.Tenant, b.Site, Main.ToUpperInvariant());
         var web = await s.ScheduleAsync(b.Tenant, b.Site, WebPlan);
+        var domestic = await s.ScheduleAsync(b.Tenant, b.Site, PromptMonitoringIdentity.DomesticScheduleName);
         var webShouting = await s.ScheduleAsync(b.Tenant, b.Site, WebPlan.ToUpperInvariant());
         var mainSlot = await a.SlotAsync(main, "completed", Midnight.AddHours(1), run: "succeeded", key: "20260820T0901");
         var nightSlot = await a.SlotAsync(night, "skipped", Midnight.AddHours(2), code: "SCHEDULE_DISABLED", key: "20260820T0005");
@@ -211,9 +212,13 @@ public sealed class AdminMonitoringSlotsSqlTests
         var webSlot = await b.SlotAsync(web, "completed", Midnight.AddHours(7), run: "succeeded", key: "20260820T0901");
         var webInstant = await b.SlotAsync(web, "completed", Midnight.AddHours(8), run: "succeeded", key: "20260820T101530");
         var webCustom = await b.SlotAsync(webShouting, "completed", Midnight.AddHours(9), run: "succeeded", key: "20260820T0901");
+        // 12-23-domestic-channel-unify：国内平台计划为 domestic，15 位键是即时 / 补采时隙。
+        var domesticSlot = await b.SlotAsync(domestic, "completed", Midnight.AddHours(10), run: "succeeded", key: "20260820T1201");
+        var domesticInstant = await b.SlotAsync(domestic, "completed", Midnight.AddHours(11), run: "succeeded", key: "20260820T121530");
         var store = s.Store(Now);
         async Task<Guid[]> Ids(AdminMonitoringSlotsQuery query) => (await store.ListScheduleSlotsAsync(query)).Items.Select(item => item.SlotId).ToArray();
 
+        Assert.Equal([domesticInstant, domesticSlot], await Ids(new(Kind: "domestic")));
         Assert.Equal([nightSlot, mainSlot], await Ids(new(Kind: "daily")));
         Assert.Equal([catchUp, instant, appSlot], await Ids(new(Kind: " APP ")));
         Assert.Equal([webCustom, custom], await Ids(new(Kind: "custom")));
@@ -237,6 +242,8 @@ public sealed class AdminMonitoringSlotsSqlTests
             (rows[custom].Schedule.Kind, rows[custom].Schedule.Variant, rows[custom].Instant, rows[custom].Schedule.Name));
         Assert.Equal(("web", "web", false), (rows[webSlot].Schedule.Kind, rows[webSlot].Schedule.Variant, rows[webSlot].Instant));
         Assert.Equal(("web", "web", true), (rows[webInstant].Schedule.Kind, rows[webInstant].Schedule.Variant, rows[webInstant].Instant));
+        Assert.Equal(("domestic", "domestic", false), (rows[domesticSlot].Schedule.Kind, rows[domesticSlot].Schedule.Variant, rows[domesticSlot].Instant));
+        Assert.Equal(("domestic", "domestic", true), (rows[domesticInstant].Schedule.Kind, rows[domesticInstant].Schedule.Variant, rows[domesticInstant].Instant));
         Assert.Equal(("custom", "custom", false), (rows[webCustom].Schedule.Kind, rows[webCustom].Schedule.Variant, rows[webCustom].Instant));
         // 其余字段。
         var item = rows[appSlot];
@@ -246,7 +253,7 @@ public sealed class AdminMonitoringSlotsSqlTests
         // 汇总不受筛选影响（D7）。
         var whole = (await store.ListScheduleSlotsAsync(new())).Summary;
         Assert.Equal(whole, (await store.ListScheduleSlotsAsync(new(Kind: "daily", TenantId: a.Tenant, SiteId: aSecond, ProblemOnly: true))).Summary);
-        Assert.Equal((2L, 3L, 2L, 2L), (whole.ByKind[0].Total, whole.ByKind[1].Total, whole.ByKind[2].Total, whole.ByKind[3].Total));
+        Assert.Equal([2L, 2L, 3L, 2L, 2L], whole.ByKind.Select(row => row.Total));
     }
 
     // 日期：北京时间 0 点前后各一条时隙分属两天；最早 30 天前；晚于今天、格式不对报错；缺省为今天。

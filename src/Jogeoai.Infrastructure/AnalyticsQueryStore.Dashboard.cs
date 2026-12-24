@@ -9,8 +9,8 @@ public sealed partial class AnalyticsQueryStore
     // same counter; they cannot be reported as retry counts without an
     // operation snapshot. Keep this nullable until that snapshot is available.
     private sealed record DashboardOps(string PromptLocale, long CitationCount, long? ProviderRetries);
-    private sealed record TargetIdentity(string Provider, string Engine, string Country, string Locale,
-        string CaptureMode, bool Enabled);
+    // One row per platform of the brand's targets: enabled when any of them is.
+    private sealed record TargetIdentity(string PlatformKey, string Country, string Locale, bool Enabled);
 
     public async Task<MonitoringSummaryView> MonitoringSummaryAsync(Guid tenantId, Guid siteId,
         AnalyticsFilterRequest request, string? snapshotToken, CancellationToken cancellationToken = default)
@@ -131,7 +131,7 @@ public sealed partial class AnalyticsQueryStore
             {
                 var op = ops.GetValueOrDefault(f.CheckId);
                 var visible = (data.Snapshot.Filter.CollectionScope is null || f.AnswerPresent) && f.MentionedSubjects.Contains(data.Configuration.BrandId);
-                return new MonitoringRecordView(f.CheckId, f.CapturedAt, f.Engine, f.Provider, f.Engine,
+                return new MonitoringRecordView(f.CheckId, f.CapturedAt, PlatformIdentity.DisplayName(f.Engine), f.Provider, f.Engine,
                     f.ModelVersion, ModelVersionUnavailable(f), f.Country, f.Locale, f.PromptId.ToString(),
                     f.PromptSnapshot ?? "", "", false, f.AnswerPresent, visible,
                     visible ? "mentioned" : f.AnswerPresent ? "not_mentioned" : "no_answer",
@@ -160,19 +160,21 @@ public sealed partial class AnalyticsQueryStore
             var answer = answers.GetValueOrDefault(row.CheckId);
             var summary = string.IsNullOrWhiteSpace(answer) ? "" : answer.Trim();
             var truncated = summary.Length > 240;
+            var stored = quality.GetValueOrDefault(row.CheckId);
             if (truncated) summary = summary[..240];
             return row with
             {
                 AnswerSummary = summary,
                 AnswerSummaryTruncated = truncated,
-                ResultQuality = quality.GetValueOrDefault(row.CheckId),
-                ModelVersionUnavailable = row.ModelVersionUnavailable || quality.GetValueOrDefault(row.CheckId)?.ModelVersionProvided == false,
+                ResultQuality = stored.Quality,
+                CitationSummary = AppAnswerMetadataCodec.CitationSummary(row.Provider, stored.Metadata, row.CitationCount),
+                ModelVersionUnavailable = row.ModelVersionUnavailable || stored.Quality?.ModelVersionProvided == false,
                 BrandMetrics = DashboardAnalyticsProjector.CheckBrandMetrics(factsById[row.CheckId], data.Configuration,
                     stats.GetValueOrDefault(row.CheckId)),
                 ReputationSentiment = reputation is null ? null : RecordReputationSentiment(factsById[row.CheckId],
                     data.Configuration.BrandId, reputation),
                 AnswerMode = answerModes.GetValueOrDefault(row.CheckId),
-                ErrorCode = errorCodes.GetValueOrDefault(row.CheckId)
+                ErrorCode = PublicReasonCodes.Check(row.CheckStatus, errorCodes.GetValueOrDefault(row.CheckId)).Code
             };
         }).ToArray();
         return new MonitoringRecordPage(page.Meta, items, page.NextCursor, filtered.LongLength);
@@ -204,10 +206,11 @@ public sealed partial class AnalyticsQueryStore
         return result;
     }
 
-    private async Task<Dictionary<Guid, ResultQualityView?>> LoadResultQualityAsync(Snapshot snapshot,
+    // The page's answer metadata: the decoded result quality, and the raw JSON the citation summary is read from.
+    private async Task<Dictionary<Guid, (ResultQualityView? Quality, string? Metadata)>> LoadResultQualityAsync(Snapshot snapshot,
         IReadOnlyList<Guid> checkIds, CancellationToken ct)
     {
-        var result = new Dictionary<Guid, ResultQualityView?>();
+        var result = new Dictionary<Guid, (ResultQualityView? Quality, string? Metadata)>();
         if (checkIds.Count == 0) return result;
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(ct);
@@ -227,7 +230,11 @@ public sealed partial class AnalyticsQueryStore
         command.Parameters.AddWithValue("@arrival", snapshot.ArrivalWatermark);
         for (var i = 0; i < checkIds.Count; i++) command.Parameters.AddWithValue($"@id{i}", checkIds[i].ToString());
         await using var reader = await command.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) result.Add(Guid.Parse(reader.GetString(0)), ResultQualityCodec.Decode(NullString(reader, 1)));
+        while (await reader.ReadAsync(ct))
+        {
+            var metadata = NullString(reader, 1);
+            result.Add(Guid.Parse(reader.GetString(0)), (ResultQualityCodec.Decode(metadata), metadata));
+        }
         return result;
     }
 
@@ -379,9 +386,6 @@ public sealed partial class AnalyticsQueryStore
         { throw Error("INVALID_CURSOR", "游标与当前快照或筛选不匹配。", 400); }
     }
 
-    private static string ModelIdentity(AnalyticsCheckFact f)
-        => string.Join('|', f.Provider, f.Engine, CanonicalModelVersion(f), f.Country, f.Locale, f.CaptureMode);
-
     private static string CanonicalModelVersion(AnalyticsCheckFact fact)
         => string.IsNullOrWhiteSpace(fact.ModelVersion)
             || string.Equals(fact.ModelVersion, fact.Engine, StringComparison.OrdinalIgnoreCase)
@@ -407,34 +411,19 @@ public sealed partial class AnalyticsQueryStore
         SubjectConfiguration configuration, TimeZoneInfo zone, DateTimeOffset asOf, Guid siteId,
         IReadOnlyList<TargetIdentity>? targetIdentities = null)
     {
+        // One card per platform: every answer of it counts, whatever collected it and whichever model version answered.
         var today = LocalDate(asOf, zone);
-        var grouped = facts.GroupBy(ModelIdentity, StringComparer.Ordinal)
+        var grouped = facts.GroupBy(f => PlatformIdentity.Key(f.Engine), StringComparer.Ordinal)
             .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
-        var identities = grouped.Select(group =>
+        var targets = (targetIdentities ?? []).ToDictionary(t => t.PlatformKey, StringComparer.Ordinal);
+        return PlatformIdentity.InOrder(grouped.Keys.Union(targets.Keys, StringComparer.Ordinal)).Select(key =>
         {
-            var first = group.Value[0];
-            var target = (targetIdentities ?? []).FirstOrDefault(t =>
-                t.Provider == first.Provider && t.Engine == first.Engine
-                && t.Country.Equals(first.Country, StringComparison.OrdinalIgnoreCase)
-                && t.Locale.Equals(first.Locale, StringComparison.OrdinalIgnoreCase)
-                && t.CaptureMode == first.CaptureMode);
-            return (Key: group.Key, Provider: first.Provider, Engine: first.Engine,
-                Country: first.Country, Locale: first.Locale, CaptureMode: first.CaptureMode,
-                Enabled: target is null || target.Enabled);
-        }).ToList();
-        foreach (var target in targetIdentities ?? [])
-            if (!facts.Any(f => f.Provider == target.Provider && f.Engine == target.Engine
-                && f.Country == target.Country && f.Locale == target.Locale && f.CaptureMode == target.CaptureMode))
-                identities.Add((string.Join('|', target.Provider, target.Engine, "<unavailable>", target.Country,
-                    target.Locale, target.CaptureMode), target.Provider, target.Engine, target.Country,
-                    target.Locale, target.CaptureMode, target.Enabled));
-        return identities.Select(identity =>
-        {
-            var group = grouped.TryGetValue(identity.Key, out var rows) ? rows : [];
-            var first = group.FirstOrDefault();
+            var group = grouped.GetValueOrDefault(key) ?? [];
+            var target = targets.GetValueOrDefault(key);
+            var latest = group.OrderByDescending(f => f.CapturedAt).ThenByDescending(f => f.CheckId).FirstOrDefault();
             var metrics = AnalyticsProjector.Compute(group, configuration).Metrics;
             var failedRate = group.Length == 0 ? 0 : group.Count(f => f.Status == "failed") / (double)group.Length;
-            var status = !identity.Enabled ? "disabled" : group.Length == 0 ? "idle"
+            var status = target is { Enabled: false } ? "disabled" : group.Length == 0 ? "idle"
                 : group.Any(f => f.Status is "pending" or "processing") ? "running"
                 : failedRate >= .5 ? "degraded" : group.Length < 5 ? "insufficient_data" : "healthy";
             var reason = status switch
@@ -446,20 +435,16 @@ public sealed partial class AnalyticsQueryStore
                 "insufficient_data" => "SAMPLE_COUNT_BELOW_MINIMUM",
                 _ => "HEALTHY_SAMPLE"
             };
-            // 显示名与口碑平台卡片共用 PlatformIdentity.DisplayName（当前为引擎名）。
-            return new MonitoringModelView(PlatformIdentity.DisplayName(first?.Provider ?? identity.Provider,
-                    first?.Engine ?? identity.Engine, first?.CaptureMode ?? identity.CaptureMode),
-                first?.Provider ?? identity.Provider,
-                first?.Engine ?? identity.Engine, first?.ModelVersion,
-                first is null || ModelVersionUnavailable(first), first?.Country ?? identity.Country,
-                first?.Locale ?? identity.Locale, first?.CaptureMode ?? identity.CaptureMode,
+            return new MonitoringModelView(key, PlatformIdentity.DisplayName(key), key, latest?.ModelVersion,
+                latest is null || ModelVersionUnavailable(latest), latest?.Country ?? target?.Country ?? "unknown",
+                latest?.Locale ?? target?.Locale ?? "unknown",
                 group.LongCount(f => f.CapturedAt is not null && LocalDate(f.CapturedAt.Value, zone) == today),
                 group.LongCount(), metrics.Visibility, DashboardAnalyticsProjector.Latency(group),
                 group.LongCount(f => f.Status == "succeeded"), group.LongCount(f => f.Status == "failed"),
                 group.LongCount(f => f.Status == "succeeded" && !f.AnswerPresent), null,
                 group.Select(f => f.CapturedAt).Max(), status, reason, "model-health-v1",
                 $"/api/v1/sites/{siteId}/targets", group.LongCount());
-        }).OrderBy(m => m.DisplayName, StringComparer.Ordinal).ToArray();
+        }).ToArray();
     }
 
     // prompts 没有 tenant_id 列：租户范围经 sites 约束（与其他 Prompt 查询相同）。
@@ -490,13 +475,12 @@ public sealed partial class AnalyticsQueryStore
         return map;
     }
 
-    // 国内采集目标在 site_targets 中登记为 consumer_web，但其回答落库为 scraped；口碑平台候选需按回答口径对齐，
-    // 否则尚无回答的国内平台进不了 platformsWithoutData。模型监控卡片沿用原行为，不传该开关。
+    // 旧国内网页目标在 site_targets 中登记为 consumer_web，但其回答落库为 scraped；按采集模式筛选目标时要与回答口径对齐。
     internal static string AnswerCaptureMode(string targetCaptureMode)
         => targetCaptureMode == "consumer_web" ? "scraped" : targetCaptureMode;
 
     private async Task<IReadOnlyList<TargetIdentity>> LoadTargetIdentitiesAsync(Snapshot snapshot,
-        CancellationToken cancellationToken, bool alignCaptureModeWithAnswers = false)
+        CancellationToken cancellationToken)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
@@ -507,31 +491,30 @@ public sealed partial class AnalyticsQueryStore
             """, connection);
         command.Parameters.AddWithValue("@tenant", snapshot.TenantId.ToString());
         command.Parameters.AddWithValue("@site", snapshot.SiteId.ToString());
+        var filter = snapshot.Filter;
         var targets = new List<TargetIdentity>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
+            var (provider, engine, country, locale) = (reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetString(3));
+            var captureMode = AnswerCaptureMode(reader.GetString(4));
             var device = NullString(reader, 6);
-            var provider = reader.GetString(0);
-            if (!MatchesDevice(provider, device, snapshot.Filter) || IsExcludedChannel(provider, device, snapshot.Filter)) continue;
-            targets.Add(new TargetIdentity(provider, reader.GetString(1), reader.GetString(2),
-                reader.GetString(3), alignCaptureModeWithAnswers ? AnswerCaptureMode(reader.GetString(4)) : reader.GetString(4),
-                reader.GetBoolean(5)));
+            if (!MatchesDevice(provider, device, filter) || IsExcludedChannel(provider, device, filter)
+                || !AnalyticsCollectionScope.Matches(filter.CollectionScope, provider, captureMode)
+                || filter.Providers.Count > 0 && !filter.Providers.Contains(provider)
+                || filter.Engines.Count > 0 && !filter.Engines.Contains(engine)
+                // 057 / 060: model cards and reputation platforms leave out the models the snapshot froze as disabled and the targets
+                // of the channels it froze as closed (the API channel never covers Cloro).
+                || filter.ExcludedEngines is { Count: > 0 } excluded && excluded.Contains(engine, StringComparer.Ordinal)
+                || filter.Countries.Count > 0 && !filter.Countries.Contains(country, StringComparer.OrdinalIgnoreCase)
+                || filter.Locales.Count > 0 && !filter.Locales.Contains(locale, StringComparer.OrdinalIgnoreCase)
+                || filter.CaptureModes.Count > 0 && !filter.CaptureModes.Contains(captureMode)) continue;
+            // The per-channel domestic rows are history since the conversion (094): they are never collected again, whatever their flag.
+            targets.Add(new TargetIdentity(PlatformIdentity.Key(engine), country, locale,
+                reader.GetBoolean(5) && !MonitoringProviders.IsLegacyDomestic(provider)));
         }
-        // 同一模型的快速 / 深度两种模式是两行站点目标，但模型卡片与口碑平台按 Provider + 引擎 + 地区计；合并为一行，任一启用即启用。
-        targets = targets.GroupBy(t => t with { Enabled = false })
-            .Select(g => g.First() with { Enabled = g.Any(t => t.Enabled) }).ToList();
-        return targets.Where(target =>
-            AnalyticsCollectionScope.Matches(snapshot.Filter.CollectionScope, target.Provider, target.CaptureMode)
-            && (snapshot.Filter.Providers.Count == 0 || snapshot.Filter.Providers.Contains(target.Provider))
-            && (snapshot.Filter.Engines.Count == 0 || snapshot.Filter.Engines.Contains(target.Engine))
-            // 057 / 060: model cards and reputation platforms leave out the models the snapshot froze as disabled and the targets
-            // of the channels it froze as closed (the API channel never covers Cloro).
-            && (snapshot.Filter.ExcludedEngines is not { Count: > 0 } || !snapshot.Filter.ExcludedEngines.Contains(target.Engine, StringComparer.Ordinal))
-            && (snapshot.Filter.Countries.Count == 0 || snapshot.Filter.Countries.Contains(target.Country, StringComparer.OrdinalIgnoreCase))
-            && (snapshot.Filter.Locales.Count == 0 || snapshot.Filter.Locales.Contains(target.Locale, StringComparer.OrdinalIgnoreCase))
-            && (snapshot.Filter.CaptureModes.Count == 0 || snapshot.Filter.CaptureModes.Contains(target.CaptureMode)))
-            .ToArray();
+        return targets.GroupBy(t => t.PlatformKey, StringComparer.Ordinal)
+            .Select(g => g.FirstOrDefault(t => t.Enabled) ?? g.First()).ToArray();
     }
 
     // Count citations by Check without expanding/sorting the potentially 1 MiB answer.

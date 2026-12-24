@@ -173,6 +173,14 @@ public sealed class ModelVisibilityStore(MySqlDatabase database, AdminAuditWrite
             if (exclusion.IsModelDisabled(platform.Code)) byModel.Add(key);
             if (exclusion.IsPlanExcluded(platform.Code)) byPlan.Add(key);
         }
+        // So do the domestic platform keys; only a model disabled system-wide or not in the plan hides one, never a single channel switch.
+        foreach (var engine in DomesticPlatformDefinition.Engines.Where(exclusion.IsModelDisabled))
+        {
+            var key = CollectionIdentity.PlatformTargetKey(engine);
+            keys.Add(key);
+            byModel.Add(key);
+            if (exclusion.IsPlanExcluded(engine)) byPlan.Add(key);
+        }
         return new(keys, byModel, byPlan);
     }
 

@@ -66,9 +66,11 @@ public sealed partial class AppAnalyticsSqlTests
             { ControllerContext = new ControllerContext { HttpContext = context } };
     }
 
-    private static async Task<IReadOnlyList<VisibilityRunSummary>> RunsAsync(World w, string? provider)
+    private static async Task<IReadOnlyList<VisibilityRunSummary>> RunsAsync(World w)
         => Assert.IsType<CursorPage<VisibilityRunSummary>>(Assert.IsType<OkObjectResult>(
-            (await RunsController(w).ListSiteRuns(w.Site, null, provider, null, null, null)).Result).Value).Items;
+            (await RunsController(w).ListSiteRuns(w.Site, null, null, null, null)).Result).Value).Items;
+
+    private static async Task<VisibilityRunSummary> RunOfAsync(World w, string provider) => Assert.Single(await RunsAsync(w), run => run.Provider == provider);
 
     private static async Task<VisibilityRunSummary> RunAsync(World w, Guid run)
         => Assert.IsType<VisibilityRunSummary>(Assert.IsType<OkObjectResult>((await RunsController(w).Get(run, default)).Result).Value);
@@ -89,7 +91,6 @@ public sealed partial class AppAnalyticsSqlTests
             await w.Content.AddPublicationLinkAsync(t, s, tracked, user, new ArticlePublicationLinkWrite(appOnly, PublishedAt: DateTimeOffset.UtcNow.AddDays(-2)));
             var none = await w.Monitoring.SummaryAsync(t, s, null, w.From, w.To, null);
             Assert.Equal(((long?)0, (long?)0), (none.CitationEvents, none.CitedArticleCount));
-            Assert.Empty(none.SourceGroups);
 
             var store = pool.Store(t);
             var (node, _) = await pool.NodeAsync("mac");
@@ -104,15 +105,14 @@ public sealed partial class AppAnalyticsSqlTests
                 new AppResultCitation("没有链接的自有页面", Brand, null, "cited"));
             await AnalyzeAsync(w);
 
-            // ---- Article monitoring: the App answer counts, as its own source group. ----
+            // ---- Article monitoring: the App answer counts. ----
             var summary = await w.Monitoring.SummaryAsync(t, s, null, w.From, w.To, null);
             Assert.Equal(((long?)1, (long?)1, (long?)1), (summary.CitationEvents, summary.ArticleCitationCount, summary.CitedArticleCount));
-            Assert.Equal([$"{AppSource}=1"], summary.SourceGroups.Select(group => $"{group.Key}={group.Value}"));
             var evidence = Assert.Single((await w.Monitoring.EvidenceAsync(t, s, tracked, w.From, w.To, null, 20)).Items);
-            Assert.Equal((tracked, first.CheckId, w.Prompts[0], AppProvider, "doubao", "app", CollectionChannel.App, appOnly),
-                (evidence.ArticleId, evidence.CheckId, evidence.PromptId, evidence.Provider, evidence.Engine, evidence.CaptureMode, evidence.Channel, evidence.Url));
-            var evidenceJson = JsonSerializer.SerializeToNode(evidence, Api)!;
-            Assert.Equal(("app", "app"), (evidenceJson["captureMode"]!.GetValue<string>(), evidenceJson["channel"]!.GetValue<string>()));
+            Assert.Equal((tracked, first.CheckId, w.Prompts[0], "doubao", "doubao", appOnly),
+                (evidence.ArticleId, evidence.CheckId, evidence.PromptId, evidence.PlatformKey, evidence.Engine, evidence.Url));
+            // Customer views name the platform only (12-23-domestic-channel-unify design 9.3).
+            Assert.DoesNotContain(AppProvider, JsonSerializer.Serialize(evidence, Api));
             // From the evidence row to the question and the answer.
             var traced = (await a.MonitoringAnswerDetailAsync(t, s, evidence.CheckId, summary.SnapshotToken, null))!;
             Assert.Equal((evidence.PromptSnapshot, "哪个记账工具好用？", answer, CollectionChannel.App),
@@ -136,13 +136,11 @@ public sealed partial class AppAnalyticsSqlTests
             var discovered = (await w.Content.ListArticlesAsync(t, s, new ArticleListFilter(SourceKind: ArticleSourceKind.CitationDiscovered))).Items;
             Assert.Equal(2, discovered.Count);
             var fromApp = discovered.Single(article => article.Discovery!.CheckId == second.CheckId);
-            Assert.Equal((AppProvider, "doubao", "app", CollectionChannel.App, ArticleMonitorStatus.Active, owner),
-                (fromApp.Discovery!.Provider, fromApp.Discovery.Engine, fromApp.Discovery.CaptureMode, fromApp.Discovery.Channel, fromApp.MonitorStatus, fromApp.CreatedBy));
+            Assert.Equal(("doubao", "doubao", ArticleMonitorStatus.Active, owner),
+                (fromApp.Discovery!.PlatformKey, fromApp.Discovery.Engine, fromApp.MonitorStatus, fromApp.CreatedBy));
             var fromApi = discovered.Single(article => article.Discovery!.CheckId == api[0]);
-            Assert.Equal(("cloro", "chatgpt", "scraped", CollectionChannel.Api),
-                (fromApi.Discovery!.Provider, fromApi.Discovery.Engine, fromApi.Discovery.CaptureMode, fromApi.Discovery.Channel));
-            var discoveryJson = JsonSerializer.SerializeToNode(fromApp.Discovery, Api)!;
-            Assert.Equal(("app", "app"), (discoveryJson["captureMode"]!.GetValue<string>(), discoveryJson["channel"]!.GetValue<string>()));
+            Assert.Equal("chatgpt", fromApi.Discovery!.PlatformKey);
+            Assert.DoesNotContain(AppProvider, JsonSerializer.Serialize(fromApp.Discovery, Api));
             // The new article keeps the check that first cited the link, and the detail returns it.
             var link = Assert.Single((await w.Content.GetArticleAsync(t, s, fromApp.ArticleId))!.PublicationLinks);
             Assert.Equal(((Guid?)second.CheckId, $"https://{OwnDomain}/blog/discovered"), (link.DiscoveredCheckId, link.UrlNormalized));
@@ -153,27 +151,21 @@ public sealed partial class AppAnalyticsSqlTests
             // A second pass creates nothing.
             Assert.Equal(0, (await links.DiscoverAsync(t, s, DateTimeOffset.UtcNow)).Created);
 
-            // ---- 7.5a: the run list accepts the App provider. ----
-            var appRuns = await RunsAsync(w, AppProvider);
-            var open = Assert.Single(appRuns);
-            Assert.Equal((appRun, AppProvider, "running", 4, 2, 0, 0, 2),
-                (open.RunId, open.Provider, open.Status, open.TotalChecks, open.SucceededChecks, open.FailedChecks, open.CancelledChecks, open.CollectionCompletedChecks));
-            Assert.Equal([appRun], (await RunsAsync(w, " APP_Collector ")).Select(run => run.RunId));
-            // The other providers list what they listed before, and the unfiltered list has every run.
-            Assert.Equal(new[] { api[0], api[1] }.Order(), (await RunsAsync(w, "cloro")).Select(run => CheckOfRun(w, run.RunId)).Order());
-            Assert.Equal(1, (await RunsAsync(w, "doubao_api")).Count);
-            Assert.Equal(1, (await RunsAsync(w, "domestic_collector")).Count);
-            Assert.Equal(5, (await RunsAsync(w, null)).Count);
-            Assert.All((await RunsAsync(w, null)).Where(run => run.Provider != AppProvider), run => Assert.Equal(0, run.CancelledChecks));
-            var refused = Assert.IsType<ObjectResult>((await RunsController(w).ListSiteRuns(s, null, "app", null, null, null)).Result);
-            Assert.Equal((400, "INVALID_PROVIDER"), (refused.StatusCode,
-                JsonSerializer.SerializeToElement(refused.Value).GetProperty("error").GetProperty("code").GetString()));
+            // ---- 7.5a: the run list names platforms; the old provider filter is gone (12-23-domestic-channel-unify design 9.3). ----
+            var open = await RunOfAsync(w, AppProvider);
+            Assert.Equal((appRun, "running", 4, 2, 0, 0, 2),
+                (open.RunId, open.Status, open.TotalChecks, open.SucceededChecks, open.FailedChecks, open.CancelledChecks, open.CollectionCompletedChecks));
+            Assert.Equal(["doubao", "kimi"], open.PlatformKeys);
+            Assert.Equal(5, (await RunsAsync(w)).Count);
+            Assert.Equal(new[] { api[0], api[1] }.Order(), (await RunsAsync(w)).Where(run => run.Provider == "cloro").Select(run => CheckOfRun(w, run.RunId)).Order());
+            Assert.All((await RunsAsync(w)).Where(run => run.Provider != AppProvider), run => Assert.Equal((0, 1), (run.CancelledChecks, run.PlatformKeys.Count)));
+            Assert.DoesNotContain("provider", JsonSerializer.Serialize(await RunsAsync(w), Api), StringComparison.OrdinalIgnoreCase);
 
             // The cycle ends: the two kimi checks were never collected.
             await ExecAsync(w.Cs, "UPDATE collector_tasks SET deadline_at = UTC_TIMESTAMP(6) - INTERVAL 1 MINUTE WHERE run_id = UUID_TO_BIN(@run) AND status = 'pending';",
                 ("@run", appRun.ToString()));
             Assert.Equal(2, await w.Rig.App.ExpireOverdueTasksAsync());
-            var closed = Assert.Single(await RunsAsync(w, AppProvider));
+            var closed = await RunOfAsync(w, AppProvider);
             // Not collected is not failed, and collection is finished for all four checks.
             Assert.Equal((appRun, "partial_failed", 4, 2, 0, 2, 4),
                 (closed.RunId, closed.Status, closed.TotalChecks, closed.SucceededChecks, closed.FailedChecks, closed.CancelledChecks, closed.CollectionCompletedChecks));
@@ -184,7 +176,7 @@ public sealed partial class AppAnalyticsSqlTests
             Assert.Equal([(appRun, 2)], notCollected.Select(pair => (pair.Key, pair.Value)));
             Assert.Empty(await w.Rig.App.CountNotCollectedAsync(Guid.NewGuid(), [appRun]));
             // A run of another provider reports what it reported before.
-            var cloroRun = (await RunsAsync(w, "cloro")).First(run => run.Status == "failed");
+            var cloroRun = (await RunsAsync(w)).First(run => run is { Provider: "cloro", Status: "failed" });
             Assert.Equal((0, 1, 1), (cloroRun.CancelledChecks, cloroRun.FailedChecks, cloroRun.CollectionCompletedChecks));
             Assert.Equal((0, 1), ((await RunAsync(w, cloroRun.RunId)).CancelledChecks, (await RunAsync(w, cloroRun.RunId)).CollectionCompletedChecks));
 
@@ -194,7 +186,7 @@ public sealed partial class AppAnalyticsSqlTests
             var token = (await a.MonitoringRecordsAsync(t, s, w.AppView, null, null, 20)).Meta.SnapshotToken;
             var missing = (await a.MonitoringAnswerDetailAsync(t, s, cancelled, token, null))!;
             Assert.Equal(("cancelled", "kimi", "app", CollectionChannel.App, false), (missing.Status, missing.Engine, missing.CaptureMode, missing.Channel, missing.AnswerPresent));
-            Assert.StartsWith("APP_NOT_COLLECTED", missing.ErrorCode);
+            Assert.Equal((PublicReasonCodes.Capacity, PublicReasonCodes.Message(PublicReasonCodes.Capacity)), (missing.ErrorCode, missing.ErrorMessage));
             Assert.Null(missing.Answer);
             Assert.Null(missing.App);
         }

@@ -129,7 +129,7 @@ public sealed record AdminTenantBrandsView(IReadOnlyList<AdminTenantBrandView> I
 /// <param name="Host">主域名；未填写时为空。</param>
 /// <param name="Status">品牌状态：active 或 archived。</param>
 /// <param name="ActivePrompts">活跃提问数（启用且未归档）。</param>
-/// <param name="EnabledTargets">启用的监控目标数（配置值，不扣除被全局开关隐藏或因 App 渠道未开放而不生效的目标）。</param>
+/// <param name="EnabledTargets">启用的监控平台数（配置值，每个平台只计一次，不扣除暂不可用的平台）。</param>
 /// <param name="MonitoringState">每日监控状态：enabled（开启）、paused（已暂停）、none（未建立）之一。</param>
 /// <param name="CreatedAt">创建时间（UTC）。</param>
 public sealed record AdminTenantBrandView(Guid SiteId, string Name, string? Host, string Status, int ActivePrompts,
@@ -208,7 +208,7 @@ public sealed record AdminSitePage(IReadOnlyList<AdminSiteListItem> Items, strin
 /// <param name="TenantName">所属租户名称。</param>
 /// <param name="TenantStatus">所属租户状态：active（正常）或 frozen（已冻结）；历史数据可能出现其他值。</param>
 /// <param name="ActivePrompts">活跃提问数（启用且未归档）。</param>
-/// <param name="EnabledTargets">启用的监控目标数（配置值，不扣除被全局开关隐藏或因 App 渠道未开放而不生效的目标）。</param>
+/// <param name="EnabledTargets">启用的监控平台数（配置值，每个平台只计一次，不扣除暂不可用的平台）。</param>
 /// <param name="MonitoringState">每日监控状态：enabled（开启）、paused（已暂停）、none（未建立）之一。</param>
 /// <param name="LastCollectedAt">最近一条成功检测的完成时间（UTC）；没有时为空。</param>
 /// <param name="Today">今日检测数（北京时间自然日），与租户侧「任务透视」同口径；不套用模型显示开关。</param>

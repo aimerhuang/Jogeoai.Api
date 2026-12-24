@@ -216,8 +216,9 @@ public sealed class MonitoringTargetsEstimateTests
         Assert.Equal("MONITORING_TOO_LARGE", limit.Code);
     }
 
+    // Platform-level drafts (12-23-domestic-channel-unify design §9.5): platforms carry no answer mode, and the format is checked before any read.
     [Theory]
-    [InlineData("mode", "ANSWER_MODE_UNSUPPORTED")]
+    [InlineData("unknown", "TARGET_NOT_ALLOWED")]
     [InlineData("frequency", "FREQUENCY_INVALID")]
     [InlineData("duplicate", "DUPLICATE_TARGET")]
     [InlineData("null", "INVALID_TARGETS")]
@@ -226,9 +227,9 @@ public sealed class MonitoringTargetsEstimateTests
         var service = new PromptMonitoringService(null!, null!, null!, null!);
         var request = kind switch
         {
-            "mode" => new MonitoringTargetsEstimateRequest([ChatGpt with { AnswerMode = AnswerMode.Deep }]),
-            "frequency" => new MonitoringTargetsEstimateRequest([ChatGpt with { Frequency = (MonitoringFrequency)99 }]),
-            "duplicate" => new MonitoringTargetsEstimateRequest([DeepSeek, DeepSeek with { AnswerMode = AnswerMode.Fast }]),
+            "unknown" => new PlatformsEstimateRequest([new("app_collector")]),
+            "frequency" => new PlatformsEstimateRequest([new("chatgpt", true, (MonitoringFrequency)99)]),
+            "duplicate" => new PlatformsEstimateRequest([new("deepseek"), new(" DeepSeek ", false)]),
             _ => null!,
         };
         var error = await Assert.ThrowsAsync<CollectorStoreException>(() => service.EstimateTargetsAsync(Guid.NewGuid(), Guid.NewGuid(), request));
@@ -236,24 +237,10 @@ public sealed class MonitoringTargetsEstimateTests
     }
 
     [Fact]
-    public void ResponseUsesTheFrontendFieldNames()
-    {
-        var estimate = PromptMonitoringScale.EstimateTargets(Snapshot(1, All()), Cells(Monday, ChatGpt), new HashSet<string>(), BeforeMain, Shanghai, 5m);
-        var json = JsonSerializer.SerializeToElement(estimate, new JsonSerializerOptions(JsonSerializerDefaults.Web));
-        foreach (var name in new[] { "promptCount", "weeklyChecks", "weeklyCredits", "nextSlotChecks", "nextSlotCredits", "cells",
-                     "balance", "shortfall", "blockers", "unitPrice", "sampleCount", "nextSlotAt", "nextSlotKind" })
-            Assert.True(json.TryGetProperty(name, out _), name);
-        Assert.Equal(13, json.EnumerateObject().Count());
-        var cell = json.GetProperty("cells")[0];
-        foreach (var name in new[] { "targetKey", "engine", "answerMode", "frequency", "weeklyRuns", "promptCount" })
-            Assert.True(cell.TryGetProperty(name, out _), name);
-    }
-
-    [Fact]
     public async Task ViewerGetsForbiddenWithoutReachingTheService()
     {
         var service = new StubEstimate();
-        var result = await Controller(service, "viewer", out _).Estimate(Guid.NewGuid(), new MonitoringTargetsEstimateRequest([ChatGpt]), default);
+        var result = await Controller(service, "viewer", out _).Estimate(Guid.NewGuid(), new PlatformsEstimateRequest([new("chatgpt")]), default);
         Assert.Equal(403, Assert.IsType<ObjectResult>(result.Result).StatusCode);
         Assert.Null(service.Last);
     }
@@ -264,9 +251,9 @@ public sealed class MonitoringTargetsEstimateTests
         var service = new StubEstimate();
         var site = Guid.NewGuid();
         var controller = Controller(service, "member", out var tenant);
-        var request = new MonitoringTargetsEstimateRequest([ChatGpt]);
+        var request = new PlatformsEstimateRequest([new("chatgpt")]);
         var ok = Assert.IsType<OkObjectResult>((await controller.Estimate(site, request, default)).Result);
-        Assert.IsType<MonitoringTargetsEstimateView>(ok.Value);
+        Assert.IsType<PlatformsEstimateView>(ok.Value);
         Assert.Equal((tenant, site, request), service.Last);
         service.Failure = new CollectorStoreException("FREQUENCY_INVALID", "频率无效", 400);
         Assert.Equal(400, Assert.IsType<ObjectResult>((await controller.Estimate(site, request, default)).Result).StatusCode);
@@ -286,20 +273,19 @@ public sealed class MonitoringTargetsEstimateTests
     {
         public Task<TeamMonitoringEstimateView> EstimateTeamMonitoringAsync(Guid tenantId, TeamMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public (Guid Tenant, Guid Site, MonitoringTargetsEstimateRequest Request)? Last;
+        public (Guid Tenant, Guid Site, PlatformsEstimateRequest Request)? Last;
         public CollectorStoreException? Failure;
         public Task<PromptMonitoringView> EnsureAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringView> GetAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<MonitoringTargetsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, MonitoringTargetsEstimateRequest request,
+        public Task<PlatformsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, PlatformsEstimateRequest request,
             CancellationToken cancellationToken = default)
         {
             Last = (tenantId, siteId, request);
             if (Failure is not null) throw Failure;
-            return Task.FromResult(new MonitoringTargetsEstimateView(1, 7m, 70m, 1, 10m, [], 100m, 0m, [], 10m, 1,
-                DateTimeOffset.UnixEpoch, MonitoringSlotKind.Main));
+            return Task.FromResult(new PlatformsEstimateView(1, 7m, 70m, DateTimeOffset.UnixEpoch, 1, 10m, 100m, 0m, [], new(0, []), 0, []));
         }
         public Task<InstantCollectionView?> CollectNewPromptsAsync(Guid tenantId, Guid siteId, IReadOnlyList<Guid> promptIds,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();

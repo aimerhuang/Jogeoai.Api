@@ -5,6 +5,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import {
   APP_SCREENSHOT_LIMITS,
   appAnswerModeSchema,
+  appCitationRuleSchema,
   appControlPlaneFailureCodeSchema,
   appFailureDetailSchema,
   appQueryAvailabilitySchema,
@@ -190,6 +191,9 @@ export const citationListSchema = z
     status: citationsStatusSchema.exclude(["not_declared"]),
     issue: citationsIssueSchema.optional(),
     count: z.number().int().nonnegative(),
+    // Only for a task with a `citationRule`, of a list that was not read to its end: the number
+    // of sources the App itself states for it.
+    stated: z.number().int().nonnegative().optional(),
   })
   .strict();
 export type CitationList = z.infer<typeof citationListSchema>;
@@ -202,6 +206,10 @@ export function overallCitations(
   const failed = lists.find((list) => list.status === "unreadable");
   return failed ? { status: "unreadable", issue: failed.issue } : { status: "absent" };
 }
+
+const citationCountsSchema = z
+  .object({ displayed: z.number().int().nonnegative(), usable: z.number().int().nonnegative() })
+  .strict();
 
 export const appRecordSchema = z
   .object({
@@ -264,6 +272,12 @@ export const appRecordSchema = z
     // Available after reading the lists, including on citation_incomplete diagnoses.
     citationsStatus: citationsStatusSchema.optional(),
     citationsPartial: z.boolean().optional(),
+    // As `stated` of a list, where the contract declares a single one.
+    citationsStated: z.number().int().nonnegative().optional(),
+    // The rule the leased task named, kept so that a replay judges and submits the same way.
+    citationRule: appCitationRuleSchema.optional(),
+    // Shown and usable sources of an answer that did not meet that rule.
+    citationCounts: citationCountsSchema.optional(),
     // Only with `unreadable`: the fixed cause word of the check that failed.
     citationsIssue: citationsIssueSchema.optional(),
     // When the contract declares several lists: one entry per list, in the order they were
@@ -346,6 +360,8 @@ export const appRecordSchema = z
       issue("scheduledAt", "requires a local trial");
     if (record.citationFailureCause !== undefined && record.failureCode !== "citation_incomplete")
       issue("citationFailureCause", "requires a citation_incomplete failure");
+    if (record.citationCounts !== undefined && record.failureCode !== "citation_incomplete")
+      issue("citationCounts", "requires a citation_incomplete failure");
     // A question is never sent in a mode that was asked for and not confirmed.
     if (record.answerMode && !record.answerMode.confirmed && record.sentAt !== null)
       issue("answerMode", "must be confirmed before the question is sent");
@@ -594,9 +610,13 @@ export const taskStateSchema = z
         // Only written while `failure-detail-v1` was negotiated, so files of a node without it
         // stay as they were. Sent only if the capability is still there at delivery.
         detail: appFailureDetailSchema.optional(),
+        // Counts of an answer whose sources did not meet the task's `citationRule`.
+        citations: citationCountsSchema.optional(),
       })
       .strict()
       .optional(),
+    // The leased task named a `citationRule`: its source failures are reported by their own name.
+    citationRule: z.literal(true).optional(),
     updatedAt: z.iso.datetime(),
   })
   .strict()

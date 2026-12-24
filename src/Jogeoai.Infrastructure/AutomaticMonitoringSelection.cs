@@ -274,7 +274,8 @@ internal static class AutomaticMonitoringSelection
     internal static async Task<IReadOnlyList<Target>> Targets(MySqlConnection connection, MySqlTransaction? tx,
         Guid tenant, Guid site, bool forUpdate, CancellationToken ct)
     {
-        // Every registered API answer provider (cloro, doubao_api, deepseek_api) takes part in automatic monitoring.
+        // The main plan collects the foreign platforms only (MonitoringProviders.IsMainPlan): domestic platforms have their own plan, and the
+        // domestic API targets they replaced are never scheduled again, converted or not (12-23-domestic-channel-unify, design §7 / §11.1).
         // The stored non-default answer mode is part of the target (and its key); NULL is the provider default.
         var migrated = await AnswerModeSchema.IsMigratedAsync(connection, tx, ct);
         var hasDevice = await DeviceSchema.IsMigratedAsync(connection, tx, ct);
@@ -282,10 +283,9 @@ internal static class AutomaticMonitoringSelection
             SELECT BIN_TO_UUID(id), provider, engine, locale, country, monitoring_enabled_at,
                    {(migrated ? "answer_mode, frequency, DATE_FORMAT(frequency_anchor, '%Y-%m-%d')" : "NULL, 'daily', NULL")}, {(hasDevice ? "device" : "NULL")}
             FROM site_targets WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site)
-              AND enabled=TRUE AND provider IN ({string.Join(", ", AnswerProviderDefinition.All.Select((_, i) => $"@provider{i}"))}) ORDER BY id
+              AND enabled=TRUE AND provider=@provider ORDER BY id
             """ + (forUpdate ? " FOR UPDATE;" : ";"), tenant, site);
-        for (var i = 0; i < AnswerProviderDefinition.All.Count; i++)
-            query.Parameters.AddWithValue($"@provider{i}", AnswerProviderDefinition.All[i].Provider);
+        query.Parameters.AddWithValue("@provider", AnswerProviderDefinition.Cloro.Provider);
         var result = new List<Target>();
         await using var reader = await query.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) result.Add(new(Guid.Parse(reader.GetString(0)),
@@ -365,7 +365,7 @@ internal static class AutomaticMonitoringSelection
     private sealed record MainPlan(Guid Id, CollectionScheduleSelection Selection, bool Enabled, string TimeZone);
 
     /// <summary>
-    /// Time zone of the brand's main plan, or null before daily monitoring exists. Slot local dates (and therefore
+    /// Time zone of the brand's main plan (without one: of its domestic platform plan, which then keeps its own), or null before daily monitoring exists. Slot local dates (and therefore
     /// <see cref="MonitoringFrequencyRules.IsDue"/>) use the plan's zone, which does not follow later brand time-zone edits,
     /// so frequency anchors and target estimates must use the same zone. Plain read, no lock.
     /// </summary>
@@ -374,9 +374,10 @@ internal static class AutomaticMonitoringSelection
     {
         await using var plan = Scoped(connection, tx, """
             SELECT time_zone FROM collection_schedules
-            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name=@name LIMIT 1;
+            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND name IN (@name, @domestic) ORDER BY name=@name DESC LIMIT 1;
             """, tenant, site);
         plan.Parameters.AddWithValue("@name", PromptMonitoringIdentity.ScheduleName);
+        plan.Parameters.AddWithValue("@domestic", PromptMonitoringIdentity.DomesticScheduleName);
         return await plan.ExecuteScalarAsync(ct) as string;
     }
 

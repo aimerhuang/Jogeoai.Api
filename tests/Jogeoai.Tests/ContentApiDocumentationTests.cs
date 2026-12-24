@@ -355,8 +355,7 @@ public sealed class ContentApiDocumentationTests
             }
             var listParameters = paths.GetProperty(sourcesPath).GetProperty("get").GetProperty("parameters").EnumerateArray()
                 .Select(parameter => parameter.GetProperty("name").GetString()!).ToArray();
-            Assert.Equal(["siteId", "q", "cited", "engine", "lastCitedDays", "ownership", "sourceKind", "sort", "cursor", "limit",
-                "collectionScope"], listParameters);
+            Assert.Equal(["siteId", "q", "cited", "engine", "lastCitedDays", "ownership", "sourceKind", "sort", "cursor", "limit"], listParameters);
             var template = paths.GetProperty(importsPath + "/template").GetProperty("get").GetProperty("responses").GetProperty("200");
             Assert.True(template.GetProperty("content").TryGetProperty(SourceImportExcelContentType, out _));
 

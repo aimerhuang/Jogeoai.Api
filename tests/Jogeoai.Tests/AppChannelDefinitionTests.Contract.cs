@@ -33,7 +33,7 @@ public sealed partial class AppChannelDefinitionTests
     [Fact]
     public void ContractEnumsUseTheDocumentedWireNames()
     {
-        AssertNames<CollectionChannel>("api", "app", "web");
+        AssertNames<CollectionChannel>("api", "app", "web", "platform");
         AssertNames<AppNodeStatus>("active", "disabled");
         AssertNames<AppBindingStatus>("active", "stopped");
         AssertNames<AppBindingStopReason>("login_required", "challenge_required", "device_offline", "contract_changed",
@@ -57,11 +57,11 @@ public sealed partial class AppChannelDefinitionTests
     public void NotCollectedAndUnavailableCodesArePinned()
     {
         Assert.Equal(["APP_NOT_COLLECTED_CAPACITY", "APP_NOT_COLLECTED_CREDIT", "APP_NOT_COLLECTED_BINDING",
-            "APP_NOT_COLLECTED_PLATFORM", "APP_NOT_COLLECTED_FAILED"], AppNotCollectedCodes.All);
+            "APP_NOT_COLLECTED_PLATFORM", "APP_NOT_COLLECTED_FAILED", "APP_NOT_COLLECTED_CITATIONS"], AppNotCollectedCodes.All);
         Assert.Equal(("APP_NOT_COLLECTED_CAPACITY", "APP_NOT_COLLECTED_CREDIT", "APP_NOT_COLLECTED_BINDING",
-                "APP_NOT_COLLECTED_PLATFORM", "APP_NOT_COLLECTED_FAILED"),
+                "APP_NOT_COLLECTED_PLATFORM", "APP_NOT_COLLECTED_FAILED", "APP_NOT_COLLECTED_CITATIONS"),
             (AppNotCollectedCodes.Capacity, AppNotCollectedCodes.Credit, AppNotCollectedCodes.Binding,
-                AppNotCollectedCodes.Platform, AppNotCollectedCodes.Failed));
+                AppNotCollectedCodes.Platform, AppNotCollectedCodes.Failed, AppNotCollectedCodes.Citations));
         Assert.All(AppNotCollectedCodes.All, code => Assert.True(AppNotCollectedCodes.IsNotCollected(code)));
         foreach (var other in new[] { null, "", "app_not_collected_capacity", "APP_NOT_COLLECTED", "CLORO_TIMEOUT", "MONITORING_NOT_DUE" })
             Assert.False(AppNotCollectedCodes.IsNotCollected(other));

@@ -131,10 +131,12 @@ public sealed class AppDailyReportSqlTests
             var platform = Assert.Single(report.Alerts.Platforms);
             Assert.Equal(("qwen", true, AppAdminRules.OperatorPauseReason, false), (platform.PlatformCode, platform.Paused, platform.PauseReason, platform.Unavailable));
             Assert.Equal([new AppNotCollectedCount("doubao", AppNotCollectedCodes.Capacity, 2)], report.Alerts.NotCollectedLast24Hours);
-            Assert.Equal(new AppPlatformActivity("doubao", 1, 0, 0, 0), report.Alerts.ActivityLast24Hours.Single(item => item.PlatformCode == "doubao"));
-            Assert.Equal(AppChannelDefinition.Engines, report.Alerts.ActivityLast24Hours.Select(item => item.PlatformCode));
-            Assert.Equal(AppChannelDefinition.Engines, report.Alerts.Capacity.Select(item => item.Capacity.Platform));
-            Assert.Equal(3, report.Alerts.Capacity.Single(item => item.Capacity.Platform == "doubao").Capacity.WeeklyDemand);
+            // One row per platform and channel (12-23-domestic-channel-unify design 10): the App and the web channel are watched alike.
+            Assert.Equal(new AppPlatformActivity("doubao", 1, 0, 0, 0), report.Alerts.ActivityLast24Hours.Single(item => item is { PlatformCode: "doubao", Channel: "app" }));
+            var rows = AppChannelDefinition.Engines.SelectMany(engine => new[] { (engine, "app"), (engine, "web") }).ToArray();
+            Assert.Equal(rows, report.Alerts.ActivityLast24Hours.Select(item => (item.PlatformCode, item.Channel)));
+            Assert.Equal(rows, report.Alerts.Capacity.Select(item => (item.Capacity.Platform, item.Channel)));
+            Assert.Equal(3, report.Alerts.Capacity.Single(item => item is { Capacity.Platform: "doubao", Channel: "app" }).Capacity.WeeklyDemand);
             Assert.Empty(report.Alerts.OfflineNodes);
             Assert.Contains("结论：有告警", report.Body);
             Assert.Contains("login_required", report.Body);
@@ -384,8 +386,8 @@ public sealed class AppDailyReportSqlTests
             var report = (await ops.Reports.GenerateAsync(dates[0])).Report;
             // The case is not vacuous: the report does describe this tenant's work.
             Assert.Equal(6, report.Alerts.NotCollectedLast24Hours.Sum(item => item.Count));
-            Assert.Equal(new AppPlatformActivity("doubao", 1, 0, 1, 0), report.Alerts.ActivityLast24Hours.Single(item => item.PlatformCode == "doubao"));
-            Assert.Equal(3, report.Alerts.Capacity.Single(item => item.Capacity.Platform == "kimi").Capacity.WeeklyDemand);
+            Assert.Equal(new AppPlatformActivity("doubao", 1, 0, 1, 0), report.Alerts.ActivityLast24Hours.Single(item => item is { PlatformCode: "doubao", Channel: "app" }));
+            Assert.Equal(3, report.Alerts.Capacity.Single(item => item is { Capacity.Platform: "kimi", Channel: "app" }).Capacity.WeeklyDemand);
 
             var stored = Assert.Single(await TeamMonitoringConfigSqlTests.RowsAsync(pool.Cs,
                 "SELECT CAST(summary AS CHAR), body FROM collector_app_daily_reports WHERE report_date = @date;", ("@date", dates[0].ToString("yyyy-MM-dd"))));

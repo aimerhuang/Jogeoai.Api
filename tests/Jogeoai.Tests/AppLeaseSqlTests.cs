@@ -116,6 +116,14 @@ public sealed partial class AppLeaseSqlTests
         public Task EndTaskBackoffAsync(Guid task)
             => ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id);", ("@id", task.ToString()));
 
+        /// <summary>Takes a node's accounts out of the way of the next round of a case: its bindings, devices and attempts are removed.</summary>
+        public Task FreeDevicesAsync(string node)
+            => ExecAsync("""
+                DELETE FROM collector_app_device_attempts WHERE node_id = @node;
+                DELETE FROM collector_app_bindings WHERE node_id = @node;
+                DELETE FROM collector_app_devices WHERE node_id = @node;
+                """, ("@node", node));
+
         public Task AgePlatformAsync(string platform, int seconds = 31)
             => ExecAsync("UPDATE collector_app_platform_states SET last_dispatched_at = last_dispatched_at - INTERVAL @s SECOND WHERE platform_code = @p;",
                 ("@s", seconds), ("@p", platform));

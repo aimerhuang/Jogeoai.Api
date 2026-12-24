@@ -57,7 +57,7 @@ public static class AppScreenshotRules
     public static IReadOnlyList<string> ContentTypes { get; } = ["image/png", "image/jpeg", "image/webp"];
 
     /// <summary>迁移 086 未执行时抛出的异常。</summary>
-    public static CollectorStoreException NotMigrated() => new(SchemaNotMigratedCode, "App 长截图存证所需的迁移 086 尚未部署。", 503);
+    public static CollectorStoreException NotMigrated() => new(SchemaNotMigratedCode, "长截图存证所需的迁移 086 尚未部署。", 503);
 
     /// <summary>64 位十六进制（大小写不限）转成小写；其他取值（含 null、空白）返回 null。</summary>
     /// <param name="value">待校验的哈希。</param>
@@ -108,7 +108,7 @@ public static class AppScreenshotRules
     public static string ReadUrl(Guid siteId, Guid checkId) => $"/api/v1/sites/{siteId:D}/monitoring/records/{checkId:D}/screenshot";
 }
 
-/// <summary>App 回答长截图存证的状态（不落库，由回答声明的哈希与存证行推导）。</summary>
+/// <summary>回答长截图存证的状态（不落库，由回答声明的哈希与存证行推导）。</summary>
 [JsonConverter(typeof(JsonStringEnumConverter<AppScreenshotStatus>))]
 public enum AppScreenshotStatus
 {
@@ -125,7 +125,7 @@ public enum AppScreenshotStatus
     Stored,
 }
 
-/// <summary>回答详情里的长截图存证。只有 App 回答且已执行迁移 086 时出现。</summary>
+/// <summary>回答详情里的长截图存证；没有截图存证的回答不返回。</summary>
 /// <param name="Status">存证状态：none（没有截图）、pending（已声明哈希、文件未到）、stored（已保存）。</param>
 /// <param name="ContentType">图片格式（image/png、image/jpeg 或 image/webp）；stored 以外为 null。</param>
 /// <param name="ByteSize">文件字节数；stored 以外为 null。</param>

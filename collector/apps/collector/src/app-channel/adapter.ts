@@ -1,4 +1,4 @@
-import type { AppAnswerMode, AppQueryAvailability } from "@aivc/contracts";
+import type { AppAnswerMode, AppCitationRule, AppQueryAvailability } from "@aivc/contracts";
 import { LongScreenshot, screenshotIssue } from "./long-screenshot.ts";
 import { QWEN_FOLLOW_UPS, QwenTurn, isQwenBusyNotice, type QwenFollowUp } from "./qwen-busy.ts";
 import { WenxinReader } from "./wenxin.ts";
@@ -10,9 +10,12 @@ import { join } from "node:path";
 import type { ResolvedBinding } from "./bindings.ts";
 import { checkBindings, type CheckReason, type LoginProbe } from "./check.ts";
 import {
+  citationCountsOf,
   isStorableCitationUrl,
+  judgeAppCitations,
   prepareAppCitations,
   storableCitationUrl,
+  type CitationCounts,
 } from "./citation-completeness.ts";
 import {
   isQuestionBubble,
@@ -83,8 +86,9 @@ import type { AppReadOptions } from "./env.ts";
 //
 // The text sent is the approved question as it is (design §16.1); the Web channel's prefix is
 // not used here. The answer is what makes a sample: its sources are read as far as the App lets
-// them be read. A Doubao result also needs an address for each reported citation. The recording
-// step does nothing when recording is switched off (design §16.3).
+// them be read. A Doubao result also needs an address for each reported citation, and a task with
+// a `citationRule` needs shown sources with enough usable addresses on every platform. The
+// recording step does nothing when recording is switched off (design §16.3).
 
 type Log = (line: Record<string, unknown>) => void;
 
@@ -116,6 +120,8 @@ export interface AttemptRequest {
   // screen before the question is sent; an attempt that cannot confirm it fails
   // `answer_mode_unconfirmed` with nothing sent. Absent: the mode is not looked at or touched.
   answerMode?: AppAnswerMode;
+  // The source requirement the leased task names. Absent: the rules as they were before it.
+  citationRule?: AppCitationRule;
 }
 export interface AttemptOutcome {
   // null: the pre-check failed, so no attempt was made and no record exists.
@@ -127,6 +133,8 @@ export interface AttemptOutcome {
   // The fixed word of the check that gave `failureCode` (as in `app_attempt_failure_cause` and
   // `app_attempt_skipped`), never screen text. Absent where the class has no cause word.
   failureCause?: string;
+  // Only where the sources did not meet the task's `citationRule`.
+  citationCounts?: CitationCounts;
 }
 export type AttemptRunner = (request: AttemptRequest) => Promise<AttemptOutcome>;
 
@@ -291,6 +299,10 @@ interface Sources {
   status: CitationList["status"];
   issue?: string;
   links?: LinkRead;
+  // Only for a task with a `citationRule`, of a list that was not read to its end: the number of
+  // sources the App states. `interrupted`: rows were kept although the read ended on an error.
+  stated?: number;
+  interrupted?: true;
 }
 
 // The answer text views of one hierarchy export.
@@ -493,6 +505,9 @@ class Screen {
   private sourceRowSeen = false;
   // Independent evidence from the current path, retained if its source list later fails.
   observedQueries: string[] | null = null;
+  // Of the leased task; without one nothing below is recorded or decided differently.
+  citationRule?: AppCitationRule;
+  statedSources?: number;
   private queryStates: AppQueryAvailability[] = [];
 
   get observedAvailability(): AppQueryAvailability {
@@ -1223,6 +1238,7 @@ class Screen {
     sheetRows: Citation[] = [],
     answerSnapshots: readonly UiNode[] = [],
   ): Promise<Sources> {
+    this.statedSources = undefined;
     if (this.sourceTabUnclosed) throw changed("source_tab_not_closed");
     this.observedQueries = null;
     this.queryStates = [];
@@ -1281,6 +1297,7 @@ class Screen {
     // No source entry: this answer shows no sources.
     if (!entry) return { ...none, status: "absent" };
     const entryText = shown(entry);
+    if (contract.count?.from === "entry") this.noteStated(contract, entryText);
     if (contract.inlineFootnotes)
       return this.readInlineFootnotes(contract, contract.inlineFootnotes, sheetRows);
     const opened = await this.openSourcePanel(contract, contract.via?.panel ?? contract.panel, () =>
@@ -1314,6 +1331,14 @@ class Screen {
     if (!(await this.waitGone(contract.panel, this.timings.stepTimeoutMs)))
       throw changed("source_panel_not_closed");
     return read;
+  }
+
+  // The number of sources the App states for the list being read, for a task with a
+  // `citationRule`: a list that was not read to its end is then judged by it.
+  private noteStated(contract: SourcePath, text: string): void {
+    if (!this.citationRule || contract.searchResultsOnly || !contract.count) return;
+    const stated = new RegExp(contract.count.pattern, "u").exec(text)?.[1];
+    if (stated && Number.isSafeInteger(Number(stated))) this.statedSources = Number(stated);
   }
 
   private reopenRule(links: SourceLinks): { backIf?: Selector } | undefined {
@@ -1355,7 +1380,7 @@ class Screen {
     entryText: string,
     restorePanel?: () => Promise<boolean>,
   ): Promise<Sources> {
-    const { items } = await this.readOpenList(contract, entryText);
+    const { items, partial } = await this.readOpenList(contract, entryText);
     // Only open rows after the source list has passed its count check.
     const linked =
       contract.links && items.length
@@ -1366,6 +1391,7 @@ class Screen {
       searchQueries: this.observedQueries,
       queryAvailability: this.observedAvailability,
       status: items.length ? "read" : "absent",
+      ...(partial ? { partial, stated: this.statedSources } : {}),
       ...(linked ? { links: linked.read } : {}),
     };
   }
@@ -2528,7 +2554,7 @@ class Screen {
   private async readOpenList(
     contract: SourcePath,
     entryText: string,
-  ): Promise<{ items: Citation[] }> {
+  ): Promise<{ items: Citation[]; partial?: true }> {
     // A newly opened sheet may expose all titles before its slide-in animation ends.
     let root =
       this.longScreenshot && !contract.searchResultsOnly
@@ -2567,6 +2593,7 @@ class Screen {
     };
     const statedAtTop =
       contract.count?.from === "panel" ? statedIn(root, contract.count.selector) : "";
+    if (statedAtTop) this.noteStated(contract, statedAtTop);
     // The normal list reader owns all movement. Screenshot errors never change citation
     // completeness or trigger another visit to the list. A real blocker still stops input.
     let covered: Citation[] = [];
@@ -2619,6 +2646,14 @@ class Screen {
         await capturePanel(later, false);
       }
       root = later;
+    }
+    // A task with a `citationRule` keeps the part that was read: the App's own number says how
+    // much of the list it is. More rows than that number is still a list read wrongly.
+    if (contract.count?.from === "panel" && !statedAtTop)
+      this.noteStated(contract, statedIn(root, contract.count.selector));
+    if (this.statedSources !== undefined && items.length > 0) {
+      if (items.length === this.statedSources) complete = true;
+      else if (items.length < this.statedSources) return { items, partial: true };
     }
     // A list that is still growing after the allowed swipes is not saved as if it were whole.
     if (!complete) throw changed("source_list_still_moving");
@@ -3189,6 +3224,8 @@ interface Progress {
     status: NonNullable<AppRecord["citationsStatus"]>;
     issue?: string;
     lists?: CitationList[];
+    // One path of a task with a `citationRule` that was not read to its end.
+    stated?: number;
     failed: boolean;
   } | null;
   snapshots: UiNode[];
@@ -3426,6 +3463,7 @@ export class AppAdapter {
             sampleClass: "control_plane" as const,
             task: request.task,
             leasedAt: timestampPair(request.assignedAt),
+            ...(request.citationRule ? { citationRule: request.citationRule } : {}),
           }
         : { sampleClass: "local_trial" as const, scheduledAt: timestampPair(request.assignedAt) }),
       channel: "consumer_app",
@@ -3472,6 +3510,7 @@ export class AppAdapter {
         phase: record.phase,
         ...(record.evidenceIssue ? { evidenceIssue: record.evidenceIssue } : {}),
         ...(record.failureCode !== null && failureCause !== null ? { failureCause } : {}),
+        ...(record.citationCounts ? { citationCounts: record.citationCounts } : {}),
       };
     };
 
@@ -3513,6 +3552,7 @@ export class AppAdapter {
     let failure: AppFailureCode | null = null;
     try {
       let citationFailureCause: string | undefined;
+      let citationCounts: CitationCounts | undefined;
       let fatal: { error: unknown } | undefined;
       try {
         await retryBeforeSend(
@@ -3522,7 +3562,10 @@ export class AppAdapter {
       } catch (error) {
         if (error instanceof AppChannelError) {
           failure = error.code;
-          if (failure === "citation_incomplete") citationFailureCause = error.cause;
+          if (failure === "citation_incomplete") {
+            citationFailureCause = error.cause;
+            citationCounts = request.citationRule && citationCountsOf(error);
+          }
         } else if (error instanceof DriverError) failure = await screen.classifyDriverFailure();
         else fatal = { error };
         // A contract change is what is left when the screen shows no state with its own class.
@@ -3620,6 +3663,7 @@ export class AppAdapter {
         status,
         failureCode: failure,
         ...(citationFailureCause ? { citationFailureCause } : {}),
+        ...(citationCounts && failure === "citation_incomplete" ? { citationCounts } : {}),
         phase: status === "valid" ? null : progress.attemptedTap ? "post_send" : "pre_send",
         answerText: progress.answerText,
         citations: progress.citations,
@@ -3640,6 +3684,9 @@ export class AppAdapter {
               ...(progress.citationsPartial ? { citationsPartial: true } : {}),
               ...(progress.sources.issue !== undefined
                 ? { citationsIssue: progress.sources.issue }
+                : {}),
+              ...(progress.sources.stated !== undefined
+                ? { citationsStated: progress.sources.stated }
                 : {}),
               ...(progress.sources.lists ? { citationLists: progress.sources.lists } : {}),
             }
@@ -3885,6 +3932,7 @@ export class AppAdapter {
     // Retain the observed rows even if returning from a source page later fails.
     const collectedCitations: Citation[] = [];
     progress.citations = collectedCitations;
+    screen.citationRule = request.citationRule;
 
     // Record the reason for an unreadable list and restore the conversation before reading
     // the answer. Evaluate every required list once the local evidence is complete.
@@ -3933,17 +3981,22 @@ export class AppAdapter {
         // are still in the hierarchy: nothing is tapped or copied through it, no further path
         // is started under it, and no sample is saved with it on screen.
         if (await screen.sourcePanelOpen()) throw changed("answer_end_not_visible");
+        // Kept rows of a list whose size the App states are judged by that size (`citationRule`).
+        const stated = path.searchResultsOnly ? undefined : screen.statedSources;
+        const kept = stated !== undefined && sheetRows.length > 0;
         return {
           citations: sheetRows,
           ...(sheetRows.length ? { partial: true } : {}),
+          ...(stated !== undefined ? { stated } : {}),
           searchQueries: screen.observedQueries,
           queryAvailability:
             screen.observedAvailability === "unknown" &&
             (path.searchQueries || path.via?.queryPrefix)
               ? "unreadable"
               : screen.observedAvailability,
-          status: "unreadable",
-          issue,
+          ...(kept
+            ? { status: "read" as const, interrupted: true as const }
+            : { status: "unreadable" as const, issue }),
         };
       }
       retain(sources.citations);
@@ -4033,6 +4086,7 @@ export class AppAdapter {
           // before the sample is saved.
           if (
             (lists.at(-1)!.status === "unreadable" ||
+              lists.at(-1)!.interrupted ||
               screen.sourceStepsOpened ||
               screen.linkPageLeftOpen) &&
             !(await screen.revealEnd()) &&
@@ -4100,10 +4154,13 @@ export class AppAdapter {
                 status: list.status,
                 ...(list.issue !== undefined ? { issue: list.issue } : {}),
                 count: list.citations.length,
+                ...(list.stated !== undefined ? { stated: list.stated } : {}),
               })),
             }
-          : {}),
-        failed: lists.some((list) => list.status === "unreadable"),
+          : lists[0]?.stated !== undefined
+            ? { stated: lists[0].stated }
+            : {}),
+        failed: lists.some((list) => list.status === "unreadable" || list.interrupted),
       };
       // The copy control and the final screenshot need the end of the answer on screen.
       return screen.revealEnd();
@@ -4160,13 +4217,25 @@ export class AppAdapter {
     // does a read of links that had to be cleaned up its page.
     if ((progress.sources?.failed || screen.linkPageLeftOpen) && (await screen.sourcePanelOpen()))
       throw changed("answer_end_not_visible");
-    prepareAppCitations(
-      progress.citations,
-      progress.sources?.lists,
-      progress.sources?.status,
-      progress.citationsPartial,
-      contract.platformCode,
-    );
+    if (request.citationRule)
+      judgeAppCitations(
+        {
+          citations: progress.citations,
+          citationLists: progress.sources?.lists,
+          citationsStatus: progress.sources?.status,
+          citationsPartial: progress.citationsPartial,
+          citationsStated: progress.sources?.stated,
+        },
+        request.citationRule,
+      );
+    else
+      prepareAppCitations(
+        progress.citations,
+        progress.sources?.lists,
+        progress.sources?.status,
+        progress.citationsPartial,
+        contract.platformCode,
+      );
     // Only after the complete answer and its real citations are safe. A missing tool
     // row must not change either; a blocker or a lost conversation still fails closed.
     if (contract.searchState?.processPanel && !progress.searchQueries?.length) {

@@ -89,11 +89,11 @@ public sealed class CollectionCoverageApiTests(ITestOutputHelper output)
             var result = await fixture.GetAsync();
             Assert.Equal(StatusCodes.Status200OK, Status(result));
             var view = Assert.IsType<CollectionCoverageView>(Assert.IsAssignableFrom<ObjectResult>(result).Value);
-            var credits = (view.Api!.EstimatedBackfillCredits, view.App!.EstimatedBackfillCredits);
-            Assert.Equal(role == "viewer" ? ((decimal?)null, (decimal?)null) : (20m, 30m), credits);
+            Assert.Equal(role == "viewer" ? (decimal?)null : 20m, view.EstimatedBackfillCredits);
             // Everything else is unchanged for a viewer.
-            Assert.Single(view.Api.Missing);
-            Assert.Equal(new CollectionCoverageCounts(6, 4, 0, 1, 1, 0), view.Api.Counts);
+            var platform = Assert.Single(view.Platforms);
+            Assert.Single(platform.Missing);
+            Assert.Equal(new CollectionCoverageCounts(6, 4, 0, 1, 1, 0), platform.Counts);
             Assert.Single(fixture.Service.Calls);
         }
     }
@@ -129,17 +129,15 @@ public sealed class CollectionCoverageApiTests(ITestOutputHelper output)
         Assert.Contains(swaggerPaths.GetProperty(RunsPath).GetProperty("post").GetProperty("parameters").EnumerateArray(),
             parameter => parameter.GetProperty("name").GetString() == "Idempotency-Key" && parameter.GetProperty("in").GetString() == "header");
         // Every DTO and enum of the contract was reached and each enum is described in Chinese with its wire values.
-        foreach (var type in new[] { "CollectionCoverageView", "CollectionCoverageApiView", "CollectionCoverageAppView", "CollectionCoverageAppPlatformView",
-            "CollectionCoverageCounts", "CollectionCoverageMissingItem", "CollectionCoverageAppMissingItem", "CollectionCoverageSlotView",
-            "CollectionBackfillView", "CollectionBackfillApiResult", "CollectionBackfillAppResult", "CollectionBackfillPlatformSkip" })
+        foreach (var type in new[] { "CollectionCoverageView", "CollectionCoveragePlatformView", "CollectionCoverageCounts", "CollectionCoverageMissingPrompt", "ExcludedPromptReason",
+            "CollectionBackfillView", "CollectionBackfillPlatformView" })
             Assert.Contains(type, visited);
         var enums = new Dictionary<string, string[]>
         {
             ["CollectionCoverageStatus"] = ["succeeded", "in_progress", "failed", "not_generated", "not_yet_scheduled"],
-            ["CollectionCoverageApiState"] = ["active", "not_started", "paused"],
-            ["CollectionCoverageSlotStatus"] = ["not_generated", "pending", "completed", "skipped"],
-            ["CollectionBackfillApiStatus"] = ["started", "nothing_to_backfill", "skipped"],
-            ["CollectionBackfillAppStatus"] = ["queued", "nothing_to_backfill", "skipped"],
+            ["CollectionCoverageState"] = ["active", "not_started", "paused"],
+            ["PlatformGroup"] = ["domestic", "global"],
+            ["CollectionBackfillStatus"] = ["queued", "partial", "nothing_to_backfill", "skipped", "not_applicable"],
         };
         foreach (var (name, values) in enums)
         {
@@ -147,6 +145,19 @@ public sealed class CollectionCoverageApiTests(ITestOutputHelper output)
             Assert.Equal(values, schema.GetProperty("enum").EnumerateArray().Where(v => v.ValueKind != JsonValueKind.Null).Select(v => v.GetString()));
             if (!IsChinese(Description(schema))) missing.Add($"{name} (enum)");
         }
+        // The contract of both (12-23-domestic-channel-unify design §9.5): platforms only, nothing about the channel that collects.
+        foreach (var (type, members) in new Dictionary<string, string[]>
+        {
+            ["CollectionCoverageView"] = ["estimatedBackfillCredits", "generatedAt", "localDate", "platforms", "state", "timeZone"],
+            ["CollectionCoveragePlatformView"] = ["available", "counts", "cycleEndsAt", "cycleStartsAt", "excludedPrompts", "group", "missing", "platformKey"],
+            ["CollectionCoverageCounts"] = ["expected", "failed", "inProgress", "notGenerated", "notYetScheduled", "succeeded"],
+            ["ExcludedPromptReason"] = ["count", "reasonCode"],
+            ["CollectionCoverageMissingPrompt"] = ["promptId", "reasonCode", "status"],
+            ["CollectionBackfillView"] = ["deadlineAt", "estimatedCredits", "leasedCount", "message", "platforms", "queuedCount", "reasonCode", "replayed", "requeuedCount",
+                "skippedForCredits", "status"],
+            ["CollectionBackfillPlatformView"] = ["leasedCount", "platformKey", "queuedCount", "reasonCode", "requeuedCount", "skippedForCredits"],
+        })
+            Assert.Equal(members, schemas.GetProperty(type).GetProperty("properties").EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
         foreach (var item in missing) output.WriteLine("Missing Chinese documentation: " + item);
         Assert.Empty(missing);
     }
@@ -176,18 +187,16 @@ public sealed class CollectionCoverageApiTests(ITestOutputHelper output)
             Calls.Add(("Get", tenantId, siteId, null));
             if (Failure is not null) throw Failure;
             var counts = new CollectionCoverageCounts(6, 4, 0, 1, 1, 0);
-            return Task.FromResult(new CollectionCoverageView(DateTimeOffset.UnixEpoch,
-                new CollectionCoverageApiView(CollectionCoverageApiState.Active, new DateOnly(2026, 12, 7), "Asia/Shanghai",
-                    new(CollectionCoverageSlotStatus.Completed, null), counts,
-                    [new(Guid.NewGuid(), "k", "cloro", "chatgpt", null, CollectionCoverageStatus.Failed, "E")], 20m),
-                new CollectionCoverageAppView([], 30m)));
+            return Task.FromResult(new CollectionCoverageView(DateTimeOffset.UnixEpoch, CollectionCoverageState.Active, new DateOnly(2026, 12, 7),
+                "Asia/Shanghai", 20m, [new("chatgpt", PlatformGroup.Global, true, null, null, counts, [],
+                    [new(Guid.NewGuid(), CollectionCoverageStatus.Failed, PublicReasonCodes.Failed)])]));
         }
 
         public Task<CollectionBackfillView> BackfillAsync(Guid tenantId, Guid siteId, string? idempotencyKey, CancellationToken cancellationToken = default)
         {
             Calls.Add(("Backfill", tenantId, siteId, idempotencyKey));
             if (Failure is not null) throw Failure;
-            return Task.FromResult(new CollectionBackfillView(null, null));
+            return Task.FromResult(CollectionBackfillRules.Combine(null, null, admin: false));
         }
     }
 

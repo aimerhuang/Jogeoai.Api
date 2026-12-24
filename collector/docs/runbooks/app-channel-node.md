@@ -237,6 +237,8 @@ only to explicit or negotiated **legacy** operation.
   it or forwarding login parameters. The original copy stays in local evidence. The product
   URL must pass the same storage checks. Unrecognized redirects and unreadable lists still
   fail if the required evidence is incomplete. This does not resubmit previously failed tasks.
+- The next two points describe a task without a `citationRule`. For a task with one, see
+  [Source requirement](#source-requirement-citationrule).
 - All App platforms require storable URLs on at least 80% of the cited rows in an answer,
   without rounding. The node keeps all local evidence and sends the usable rows in order,
   setting `citationsPartial: true` if it dropped any cited rows. Search-only rows count
@@ -267,9 +269,9 @@ Look for `app_qwen_follow_up_wait` and `app_qwen_follow_up_sent`.
 
 Only the latest turn supplies the answer and footnotes. There is one task, one original
 question, one `sentAt` report and at most one accepted result. Persistent busy replies
-use `platform_declined` and the existing platform backoff. A completed answer with no
-citations is valid (`citationsStatus: "absent"`, `citations: []`), including when the App
-shows a search summary but no inline citations. Missing required URLs, unresolved footnotes
+use `platform_declined` and the existing platform backoff. For a task without a
+`citationRule`, a completed answer with no citations is valid (`citationsStatus: "absent"`,
+`citations: []`), including when the App shows a search summary but no inline citations. Missing required URLs, unresolved footnotes
 and incomplete lists are not evidence of zero citations.
 
 ### Doubao answer and source checks
@@ -287,13 +289,70 @@ the list is `unreadable` (`citation_entry_disappeared`), not `absent`. For a cle
 waits one completion poll, rechecks App health, search markers and the live entry on the same
 answer (`app_doubao_citation_recheck`). Search-only results are not citations. If no cited rows
 remain, record `citation_incomplete / doubao_no_citations` after the send, also on replay of
-older pending results. A missing marker is not evidence that search was off. Keep the original
-answer and its sources together. A later trial cannot replace an accepted sample or reuse its lease.
+older pending results (`no_citations` for a task with a `citationRule`). A missing marker is not
+evidence that search was off. Keep the original answer and its sources together. A later trial cannot replace an accepted sample or reuse its lease.
 
 To verify a deployed node on an authorized App run, find the accepted sample ID in
 `app_result_submitted`. Compare the citation count in that sample with the usable cited
 rows in its local record, and confirm each saved row has a URL. This checks the path through
 storage even when a destination page is unavailable.
+
+### Source requirement (`citationRule`)
+
+Status 2026-12-23: implemented and covered by unit tests with synthetic screens and a fake control
+plane. Not tried on a real device, nor against an API that sends the field.
+
+The lease of a task can carry `citationRule: { "minUsablePercent": 80 }`. The task then counts only
+if the App shows at least one source **and** the sources with a storable URL are at least that share
+of the sources shown. Whole numbers are compared, nothing is rounded: 8 of 10 passes, 7 of 10 fails.
+The rule holds on every App platform. A task without the field, or with `null`, keeps the rules above
+and sends none of the new fields. The local trial has no lease and so never applies it.
+
+How sources are counted:
+
+- Each source counts once: a storable URL by its stored form, another web address by itself, the
+  rest by title and site.
+- Rows of a list marked `searchResultsOnly: true` count on neither side. Every other source counts,
+  however its address was read. **DeepSeek App sources count as usual**; do not mark its source list
+  `searchResultsOnly`, or those sources stop counting. A contract with only such lists is rejected.
+- A list that was not read to its end is judged by the number the App states, where the contract
+  declares `citations.count`: 4 rows with URLs of 5 stated pass, 3 of 5 fail. Without a stated number
+  the attempt fails `citation_list_partial` or `citation_list_unreadable`.
+- Usable sources beyond the size limits of a result are left out of the submission, not counted as
+  unread. Such an answer no longer fails `citation_limit`.
+- A contract without a source section finds no sources, so every task with the rule fails.
+
+What is sent:
+
+| Outcome      | Request                                                                                                                                                                                       |
+| ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Rule met     | The result, with `citationsDisplayed` (sources shown, each once) and `citationsOmitted` (usable ones left out by the limits). `citationsPartial: true` if fewer were sent than shown.         |
+| Rule not met | A failure `citation_incomplete` with its `failureDetail` (`no_citations` when nothing was shown) and, where the number shown is known, `citationsDisplayed` and `citationsUsable`. No result. |
+
+`citation_incomplete` of such a task keeps its own code even when the API has not offered
+`failure-detail-v1`: sent as `collection_timeout`, the question could be asked again on the same
+channel. The rule is stored with the record and the task state, so a replay after a restart is judged
+and sent the same way.
+
+The API judges every result again and has the last word. An answer it turns down comes back `stale`
+with `reason: "citation_unqualified"`; `app_result_submitted` logs the reason, and the node neither
+sends the answer again nor asks the question again. Whether the task then moves to the other channel
+is the API's decision.
+
+**Upgrade order: the Jogeoai API and Worker first, then the nodes.** Until the API sends the field an
+upgraded node works as before. A node that was not upgraded ignores the field and submits as it
+always did; the API judges those results too.
+
+**Before a rollback, empty the outbox**, whichever side is rolled back. Stop issuing new leases and
+let the node deliver until no file in `<evidence>/control-plane/tasks/` has `pendingSent`,
+`pendingSubmit` or `failure.pending` set.
+
+- API: an older one refuses the `no_citations` detail with HTTP 400, and the report stays pending. The
+  node itself can stay on the new build.
+- Node: delivering is necessary but **not sufficient**. Task states and records of tasks with the rule
+  keep the new fields after delivery, and an older build stops with `evidence_corrupt` on them, as
+  described under [Wait mode](#wait-mode), Rollback. Do not start an older build on that evidence
+  directory. Do not delete the files to get around it: they are the record of what was asked.
 
 ## Wait mode
 
@@ -359,7 +418,8 @@ send interval.
 - Answers and failures are reported as in legacy mode. With `failure-detail-v1`,
   `citation_incomplete` and `recording_failed` keep their own codes instead of
   `collection_timeout`, and a failure carries `failureDetail`, a word from a closed list derived
-  from the local cause (`other` when the cause is not on the list).
+  from the local cause (`other` when the cause is not on the list). `citation_incomplete` of a task
+  with a [`citationRule`](#source-requirement-citationrule) does so without `failure-detail-v1` too.
 
 **Idle log.** After `app_node_started`, `app_bindings_reported` and `app_dispatch_mode`, an idle
 terminal writes one `app_terminal_heartbeat` line per interval and nothing else. Repeated
@@ -628,6 +688,8 @@ New App results require a storable public URL for each submitted citation. A req
 partial or unreadable stays in local failure evidence with the recorded cause. The node
 checks pending records against the same rule before sending them. A list explicitly marked
 `searchResultsOnly: true` supplies search evidence and is excluded from the citation count.
+For a task with a `citationRule`, a partial list can pass when the App states its size; see
+[Source requirement](#source-requirement-citationrule).
 
 On a Windows LDPlayer host, the App node was checked on-device with a local article and
 a local connection that returned an empty response. In both cases it read the destination

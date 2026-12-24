@@ -35,7 +35,7 @@ public sealed class PromptMatrixProjectorTests
         var stats = Stats((first, [(Brand, 1), (Rival, 9)]), (second, [(Rival, 1), (Brand, 9)]), (third, [(Rival, 1)]));
 
         var view = PromptMatrixProjector.Build(null!, [first, second, third], Configuration, stats, Shanghai,
-            [new PromptMatrixTarget("app_collector", "doubao", "app", true)], [],
+            [new PromptMatrixTarget("doubao", true)], [],
             new Dictionary<Guid, PromptGroupAssignment>());
 
         var row = Assert.Single(view.Rows);
@@ -72,25 +72,46 @@ public sealed class PromptMatrixProjectorTests
         var view = PromptMatrixProjector.Build(null!, [api, history], Configuration,
             Stats((api, []), (history, [(Rival, 1)])), Shanghai,
             [
-                new PromptMatrixTarget("app_collector", "doubao", "app", true),
-                new PromptMatrixTarget("deepseek_api", "deepseek", "api", true),
-                new PromptMatrixTarget("cloro", "chatgpt", "scraped", false),
+                new PromptMatrixTarget("chatgpt", false),
+                new PromptMatrixTarget("deepseek", false),
+                new PromptMatrixTarget("deepseek", true),
+                new PromptMatrixTarget("doubao", true),
             ],
-            [new PromptMatrixLiveCheck(runningOnly, "app_collector|doubao|app"), new PromptMatrixLiveCheck(answered, "unknown|x|y")],
+            [new PromptMatrixLiveCheck(runningOnly, "doubao"), new PromptMatrixLiveCheck(answered, "unknown")],
             new Dictionary<Guid, PromptGroupAssignment>());
 
-        // App 在前，再按引擎；停用目标只因有历史回答才成为列，且标为未配置。
-        Assert.Equal(["app_collector|doubao|app", "cloro|chatgpt|scraped", "deepseek_api|deepseek|api"],
-            view.Platforms.Select(p => p.Key));
-        Assert.Equal([true, false, true], view.Platforms.Select(p => p.Configured));
-        Assert.Equal(CollectionChannel.App, view.Platforms[0].Channel);
+        // 目录顺序（design 9.5）；停用的平台只因有历史回答才成为列，且标为未配置；同一平台任一目标启用即为已配置。
+        Assert.Equal(["doubao", "deepseek", "chatgpt"], view.Platforms.Select(p => p.PlatformKey));
+        Assert.Equal(["豆包", "DeepSeek", "ChatGPT"], view.Platforms.Select(p => p.DisplayName));
+        Assert.Equal([true, true, false], view.Platforms.Select(p => p.Configured));
 
         var answeredRow = view.Rows.Single(r => r.PromptId == answered);
-        Assert.Equal(["no_data", "not_mentioned", "pending"], answeredRow.Cells.Select(c => c.State));
+        Assert.Equal(["no_data", "pending", "not_mentioned"], answeredRow.Cells.Select(c => c.State));
         Assert.All(answeredRow.Cells, c => Assert.False(c.Running));
         var runningRow = view.Rows.Single(r => r.PromptId == runningOnly);
-        Assert.Equal(["running", "not_configured", "no_data"], runningRow.Cells.Select(c => c.State));
+        Assert.Equal(["running", "no_data", "not_configured"], runningRow.Cells.Select(c => c.State));
         Assert.True(runningRow.Cells[0].Running);
+    }
+
+    // PRD 3.3 / AC2: App, web, API and old desktop answers of one platform are one column; a platform that left the catalog is last.
+    [Fact]
+    public void Build_MergesEveryChannelOfAPlatformIntoOneColumn()
+    {
+        var prompt = Guid.NewGuid();
+        var at = new DateTimeOffset(2026, 12, 12, 2, 0, 0, TimeSpan.Zero);
+        AnalyticsCheckFact[] facts =
+        [
+            Fact(prompt, "app_collector", "qwen", "app", at, [Brand]), Fact(prompt, "web_collector", "qwen", "scraped", at.AddMinutes(1), []),
+            Fact(prompt, "packy_qwen", "qwen", "api", at.AddMinutes(2), []), Fact(prompt, "domestic_collector", "qwen", "scraped", at.AddMinutes(3), []),
+            Fact(prompt, "retired", "old-engine", "scraped", at, []), Fact(prompt, "cloro", "gemini", "scraped", at, []),
+        ];
+        var view = PromptMatrixProjector.Build(null!, facts, Configuration, Stats([.. facts.Select(f => (f, new (Guid, int)[] { (Brand, 1) }))]),
+            Shanghai, [new PromptMatrixTarget("qwen", true)], [], new Dictionary<Guid, PromptGroupAssignment>());
+
+        Assert.Equal([("qwen", true), ("gemini", false), ("old-engine", false)], view.Platforms.Select(p => (p.PlatformKey, p.Configured)));
+        var cells = Assert.Single(view.Rows).Cells;
+        Assert.Equal([4L, 1L, 1L], cells.Select(c => c.AnswerCount));
+        Assert.Equal(("mentioned", 1L), (cells[0].State, cells[0].MentionedCount));
     }
 
     [Fact]

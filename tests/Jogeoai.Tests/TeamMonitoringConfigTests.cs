@@ -82,16 +82,16 @@ public sealed class TeamMonitoringConfigTests
             ("cloro", "chatgpt", "", "weekly", null),                   // GB: same model and mode, another frequency → dropped
             ("domestic_collector", "doubao", "", "daily", null),        // not a monitoring provider
             ("retired_provider", "x", "", "daily", null),               // no longer registered
-            ("app_collector", "doubao", "", "weekly", null),
+            ("app_collector", "doubao", "", "weekly", null),            // per-channel domestic rows are history
+            ("domestic_platform", "doubao", "", "weekly", null),
         ];
-        var open = ManagementStore.MainBrandCells(rows, appOpen: true);
+        var open = ManagementStore.MainBrandCells(rows);
         Assert.Equal(["cloro|chatgpt||daily", "doubao_api|doubao|fast|daily", "doubao_api|doubao||every_three_days", "packy_kimi|kimi||weekly",
-            "app_collector|doubao||weekly"], open.Select(c => c.Signature));
+            "domestic_platform|doubao||weekly"], open.Select(c => c.Signature));
         Assert.Equal([AnswerMode.Fast, AnswerMode.Fast, AnswerMode.Deep, AnswerMode.Fast, AnswerMode.Fast], open.Select(c => c.Mode));
-        // A tenant the App channel is not open for never gets App cells; nothing usable → empty (the caller falls back to the baseline).
-        Assert.DoesNotContain(ManagementStore.MainBrandCells(rows, appOpen: false), c => c.Provider == "app_collector");
-        Assert.Empty(ManagementStore.MainBrandCells([("domestic_collector", "doubao", null, "daily", null)], appOpen: true));
-        Assert.Empty(ManagementStore.MainBrandCells([("app_collector", "kimi", null, "weekly", null)], appOpen: false));
+        // Nothing usable → empty (the caller falls back to the baseline).
+        Assert.Empty(ManagementStore.MainBrandCells([("domestic_collector", "doubao", null, "daily", null), ("app_collector", "kimi", null, "weekly", null),
+            ("web_collector", "ernie", null, "daily", null)]));
         // The result is a valid team default: it passes the save validation unchanged and materializes without duplicates.
         var writes = open.Select(c => new TeamMonitoringCellWrite(c.Provider, c.Engine, c.Mode, c.Frequency)).ToArray();
         Assert.Equal(open.Select(c => c.Signature), ManagementStore.ValidateTeamCells(writes).Select(c => c.Signature));
@@ -148,13 +148,13 @@ public sealed class TeamMonitoringConfigTests
     [Fact]
     public void BaselineIsGeneratedFromTheTenantCatalogWithTheFirstMonitoringRule()
     {
-        // Trial catalog (no foreign model): the App platforms only; paid catalog: Cloro models and App platforms.
+        // Trial catalog (no foreign model): the domestic platforms only; paid catalog: foreign and domestic platforms, one cell each (PRD 3.1).
         var trial = ManagementStore.BaselineCells(PromptMonitoringTests.MixedCatalog(foreignModels: false));
-        Assert.Equal(["app_collector|doubao||daily", "app_collector|deepseek||daily", "app_collector|kimi||daily"], trial.Select(c => c.Signature));
+        Assert.Equal(["domestic_platform|doubao||daily", "domestic_platform|deepseek||daily", "domestic_platform|kimi||daily"], trial.Select(c => c.Signature));
         var paidCatalog = PromptMonitoringTests.MixedCatalog(foreignModels: true);
         var paid = ManagementStore.BaselineCells(paidCatalog);
-        Assert.Equal(["cloro|chatgpt||daily", "cloro|gemini||daily", "cloro|google-ai-mode||daily", "cloro|google-ai-mode||daily|device=android",
-                "app_collector|doubao||daily", "app_collector|deepseek||daily", "app_collector|kimi||daily"],
+        Assert.Equal(["cloro|chatgpt||daily", "cloro|gemini||daily", "cloro|google-ai-mode||daily",
+                "domestic_platform|doubao||daily", "domestic_platform|deepseek||daily", "domestic_platform|kimi||daily"],
             paid.Select(c => c.Signature));
         Assert.DoesNotContain(paid, c => c.Provider is "doubao_api" or "deepseek_api" or "domestic_collector");
         Assert.Empty(ManagementStore.BaselineCells([]));
@@ -183,18 +183,21 @@ public sealed class TeamMonitoringConfigTests
     [Fact]
     public void WireShapesUseCamelCaseAndStorageEnumNames()
     {
-        var write = JsonSerializer.Deserialize<TeamMonitoringConfigWrite>(
-            """{"expectedVersion":0,"cells":[{"provider":"cloro","engine":"chatgpt"},{"provider":"deepseek_api","engine":"deepseek","answerMode":"deep","frequency":"every_three_days"}]}""", Api)!;
+        var write = JsonSerializer.Deserialize<TeamMonitoringPlatformsWrite>(
+            """{"expectedVersion":0,"platforms":[{"platformKey":"chatgpt","enabled":true,"frequency":"daily"},{"platformKey":"deepseek","enabled":false,"frequency":"every_three_days"}]}""", Api)!;
         Assert.Equal(0u, write.ExpectedVersion);
-        Assert.Equal((null, MonitoringFrequency.Daily), (write.Cells[0].AnswerMode, write.Cells[0].Frequency));
-        Assert.Equal((AnswerMode.Deep, MonitoringFrequency.EveryThreeDays), (write.Cells[1].AnswerMode, write.Cells[1].Frequency));
+        Assert.Equal((true, MonitoringFrequency.Daily), (write.Platforms[0].Enabled, write.Platforms[0].Frequency));
+        Assert.Equal((false, MonitoringFrequency.EveryThreeDays), (write.Platforms[1].Enabled, write.Platforms[1].Frequency));
 
         var view = new TeamMonitoringConfigView(3, true, [new("cloro", "chatgpt", "chatgpt", AnswerMode.Fast, MonitoringFrequency.Weekly)],
-            [new(Guid.Empty, "优联", false, true, 12, [])]);
+            [new(Guid.Empty, "优联", false, true, 12, [])],
+            Platforms: [new("chatgpt", "ChatGPT", PlatformGroup.Global, true, true, MonitoringFrequency.Weekly)]);
         var json = JsonSerializer.Serialize(view, Api);
         Assert.Contains("\"configVersion\":3", json);
         Assert.Contains("\"canEdit\":true", json);
-        Assert.Contains("\"answerMode\":\"fast\"", json);
+        // The platform form only (design §9.5): the stored cells, their provider and answer mode never leave the service.
+        Assert.Contains("\"platforms\":[{\"platformKey\":\"chatgpt\",\"displayName\":\"ChatGPT\",\"group\":\"global\",\"available\":true,\"enabled\":true,", json);
+        foreach (var name in new[] { "cells", "provider", "answerMode", "device" }) Assert.DoesNotContain($"\"{name}\"", json, StringComparison.Ordinal);
         Assert.Contains("\"frequency\":\"weekly\"", json);
         Assert.Contains("\"followsTeamDefault\":false", json);
         Assert.Contains("\"monitoringStarted\":true", json);
@@ -206,7 +209,7 @@ public sealed class TeamMonitoringConfigTests
         var site = Guid.NewGuid();
         var unsaved = JsonSerializer.Serialize(new TeamMonitoringConfigView(0, false,
             [new("doubao_api", "doubao", "豆包", AnswerMode.Fast, MonitoringFrequency.EveryThreeDays)], [],
-            TeamMonitoringDefaultSource.MainBrand, site, "Main brand"), Api);
+            TeamMonitoringDefaultSource.MainBrand, site, "Main brand", [new("doubao", "豆包", PlatformGroup.Domestic, false, true, MonitoringFrequency.EveryThreeDays)]), Api);
         Assert.Contains("\"defaultSource\":\"main_brand\"", unsaved);
         Assert.Contains($"\"mainBrandSiteId\":\"{site}\"", unsaved);
         Assert.Contains("\"mainBrandDisplayName\":\"Main brand\"", unsaved);

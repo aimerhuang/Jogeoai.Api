@@ -730,6 +730,14 @@ A hidden search marker remains unknown. A citation failure
 ends attempts for that question and platform in the current local run. If an operator
 resumes the batch later, cells without a valid sample are eligible again.
 
+These are the rules of the local trial, and of leased tasks without a `citationRule`. A leased task
+with one also fails on every platform when no source is shown (`no_citations`), counts repeated
+sources once, and judges a partly read list by the number the App states. For such tasks the
+contract matters in two ways: declare `citations.count` where the App states a number, and set
+`searchResultsOnly: true` only on lists that are search results. The source list of the DeepSeek
+App is not one; its sources count as usual. See
+[Source requirement](app-channel-node.md#source-requirement-citationrule).
+
 In a Kimi 3.2.0 device review on 2026-12-04 (Beijing time), the cited list showed six
 title-and-site cards. On one source, the article displayed an error while the App's native
 share control still offered “复制链接”. Selecting it replaced a different clipboard value

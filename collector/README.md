@@ -14,6 +14,11 @@ A new backfill task counts once as new work, even if an earlier task for that qu
 All App platforms [check citation links per answer](docs/runbooks/app-channel-local.md#links-read-by-opening-sources).
 At least 80% of cited rows must have storable URLs. The collector retains all local rows,
 submits only usable links and flags a reduced submission as partial. Missing lists still fail.
+A leased task that carries a `citationRule` is stricter, on the App and the Web channel: the
+platform must show at least one source, and the counts are reported. See
+[Source requirement](docs/runbooks/app-channel-node.md#source-requirement-citationrule) (App) and
+[the Web PRD](docs/12-19-web-camoufox-cn/prd.md) section 3.1. Upgrade the Jogeoai API first.
+This is covered by unit tests only, not by a run on a real device or page.
 Doubao rechecks the search state and source entry on the same answer. Zero cited rows fail
 both live collection and outbox replay. The [App node](docs/runbooks/app-channel-node.md#stopping)
 keeps renewing through result delivery and retries the original payload, not the question.
@@ -52,7 +57,8 @@ Playwright is pinned to 1.62.1; no browser is launched by the Mock Collector. Do
 
 The Web and App collectors send the approved question verbatim, including whitespace.
 Only the resident Qwen App node may [continue a busy conversation](docs/runbooks/app-channel-node.md#qwen-busy-replies)
-on the original lease. A complete answer without citations is submitted with an empty list.
+on the original lease. For a task without a `citationRule`, a complete answer without citations is
+submitted with an empty list (except from Doubao on the App channel, where it fails).
 A platform can answer without searching. For recovery of older Web results, questions
 sent between the introduction of the prefix on 2026-10-23 and its removal on 2026-11-16
 included a fixed instruction to clear context, treat the question independently and search

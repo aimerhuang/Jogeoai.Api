@@ -97,12 +97,12 @@ public sealed class TeamSummaryTests
 
         var rows = new[]
         {
-            Row("A", [new("cloro", "chatgpt", "chatgpt"), new("domestic_collector", "doubao", "豆包")]),
-            Row("B", [new("domestic_collector", "doubao", "豆包"), new("cloro", "gemini", "gemini"), new("cloro", "chatgpt", "ChatGPT")]),
+            Row("A", [new("chatgpt", "ChatGPT"), new("doubao", "豆包")]),
+            Row("B", [new("doubao", "豆包"), new("gemini", "Gemini"), new("chatgpt", "ChatGPT")]),
         };
         var engines = TeamSummaryProjector.EnabledEngines(rows);
-        Assert.Equal(["cloro:chatgpt", "domestic_collector:doubao", "cloro:gemini"], engines.Select(e => $"{e.Provider}:{e.Engine}"));
-        Assert.Equal("chatgpt", engines[0].DisplayName);
+        Assert.Equal(["chatgpt", "doubao", "gemini"], engines.Select(e => e.PlatformKey));
+        Assert.Equal("ChatGPT", engines[0].DisplayName);
         var view = TeamSummaryProjector.View(new TeamSummaryRange(DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, DateTimeOffset.UtcNow, "UTC"), rows);
         Assert.Equal(new TeamSummaryTotals(2, 3, 4, 6), view.Totals);
     }
@@ -132,7 +132,8 @@ public sealed class TeamSummaryTests
         Assert.Equal(-10d, ok.Exposure.Difference);
         Assert.Equal((7, 2, 1), (ok.EnabledPromptCount, ok.PromptGroupCount, ok.CompetitorCount));
         Assert.Equal(new TeamBrandArticles(10, 4, 3), ok.Articles);
-        Assert.Equal(["cloro:chatgpt", "domestic_collector:doubao"], ok.EnabledTargets.Select(t => $"{t.Provider}:{t.Engine}"));
+        // One entry per platform in catalog order; a platform of several rows is listed once, a legacy per-channel row (12-23-domestic-channel-unify) not at all.
+        Assert.Equal(["doubao:豆包", "chatgpt:ChatGPT"], ok.EnabledTargets.Select(t => $"{t.PlatformKey}:{t.DisplayName}"));
         var failed = view.Brands[1];
         foreach (var metric in new[] { failed.MentionRate, failed.Exposure, failed.AverageRanking, failed.MonitoredPrompts })
         {
@@ -148,17 +149,19 @@ public sealed class TeamSummaryTests
         Assert.All(view.Brands, b => Assert.Null(b.RankingIndustryRank));
         Assert.Equal(new TeamSummaryTotals(2, 2, 4, 2), view.Totals);
         Assert.Equal("Asia/Shanghai", view.Range.TimeZone);
-        // 默认筛选与品牌概览一致：三个 Provider、api+scraped、三类证据。
+        // 与品牌概览同一母集：固定为全部平台的全部回答（12-23-domestic-channel-unify design 9.1、9.5）。
         var filter = Assert.Single(f.Filters.Values.Distinct());
-        Assert.Equal(["cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector", "web_collector"], filter.Providers);
-        Assert.Equal(["api", "scraped"], filter.CaptureModes);
-        Assert.Equal(["api_response", "observed_surface", "unknown"], filter.EvidenceClasses);
+        Assert.Equal("all", filter.CollectionScope);
+        Assert.Null(filter.Providers);
+        Assert.Null(filter.CaptureModes);
+        Assert.Null(filter.EvidenceClasses);
+        Assert.Null(filter.Devices);
         Assert.Null(filter.Engines);
         Assert.Equal("Asia/Shanghai", filter.TimeZone);
     }
 
     [Fact]
-    public async Task SiteFilterProviderAndEngineAreValidatedAndForwarded()
+    public async Task SiteFilterAndEngineAreValidatedAndForwarded()
     {
         var brand = Brand("Only", DateTimeOffset.UtcNow, zone: "UTC");
         var other = Brand("Other", DateTimeOffset.UtcNow);
@@ -168,17 +171,14 @@ public sealed class TeamSummaryTests
         f.Metrics[other.SiteId] = f.Metrics[brand.SiteId];
 
         var view = await f.Query.SummaryAsync(f.TenantId, Guid.NewGuid(),
-            new TeamSummaryRequest(Provider: "Cloro", Engine: "ChatGPT", SiteId: brand.SiteId));
+            new TeamSummaryRequest(Engine: "ChatGPT", SiteId: brand.SiteId));
         var row = Assert.Single(view.Brands);
         Assert.Equal(brand.SiteId, row.SiteId);
         Assert.Equal("UTC", view.Range.TimeZone);
         var filter = f.Filters[brand.SiteId];
-        Assert.Equal(["cloro"], filter.Providers);
+        Assert.Equal("all", filter.CollectionScope);
         Assert.Equal(["chatgpt"], filter.Engines);
 
-        var unknownProvider = await Assert.ThrowsAsync<CollectorStoreException>(() => f.Query.SummaryAsync(f.TenantId, Guid.NewGuid(),
-            new TeamSummaryRequest(Provider: "bing")));
-        Assert.Equal(("INVALID_FILTER", 400), (unknownProvider.Code, unknownProvider.StatusCode));
         var missing = await Assert.ThrowsAsync<CollectorStoreException>(() => f.Query.SummaryAsync(f.TenantId, Guid.NewGuid(),
             new TeamSummaryRequest(SiteId: Guid.NewGuid())));
         Assert.Equal(404, missing.StatusCode);
@@ -208,7 +208,7 @@ public sealed class TeamSummaryTests
     }
 
     [Fact]
-    public async Task AllChannelTeamSummaryIncludesBrandsAfterTheFirstHundred()
+    public async Task TeamSummaryIncludesBrandsAfterTheFirstHundred()
     {
         var created = DateTimeOffset.UtcNow.AddYears(-1);
         BrandView Brand(int index) => new(Guid.NewGuid(), $"Brand {index}", null, [], [], "CN", "zh-CN", "UTC",
@@ -218,13 +218,11 @@ public sealed class TeamSummaryTests
         var fixture = new Fixture(firstPage, [last]);
         fixture.Metrics[last.SiteId] = new(Core(4, 5), null, new RankingMetric(null, 0, 0, null),
             null, Exposure(80), null, 1, null);
-        var request = new TeamSummaryRequest(CollectionScope: "all");
+        var request = new TeamSummaryRequest();
         var result = await fixture.Query.SummaryAsync(fixture.TenantId, Guid.NewGuid(), request);
         Assert.Equal(101, result.Totals.Brands);
         Assert.Equal(last.SiteId, result.Brands[^1].SiteId);
         Assert.NotNull(result.Brands[^1].MentionRate.Current);
-        var legacy = await fixture.Query.SummaryAsync(fixture.TenantId, Guid.NewGuid(), new TeamSummaryRequest());
-        Assert.Equal(100, legacy.Totals.Brands);
     }
 
     [Fact]
@@ -264,7 +262,8 @@ public sealed class TeamSummaryTests
                 nameof(IManagementStore.GetSiteTargetsAsync) => Task.FromResult(new SiteTargetsView(1,
                 [
                     Target("cloro", "chatgpt", "chatgpt", true), Target("cloro", "gemini", "gemini", false),
-                    Target("domestic_collector", "doubao", "豆包", true),
+                    Target("cloro", "chatgpt", "chatgpt", true), Target("domestic_platform", "doubao", "豆包", true),
+                    Target("domestic_collector", "kimi", "Kimi", true), Target("app_collector", "doubao", "豆包", true),
                 ])),
                 _ => throw new InvalidOperationException($"Unexpected management call: {method}"),
             });
@@ -291,7 +290,7 @@ public sealed class TeamSummaryTests
                 var to = (DateTimeOffset)args[4]!;
                 Assert.Equal(TimeSpan.FromDays(30), to - from);
                 return Task.FromResult(new ArticleMonitoringSummaryView((Guid)args[1]!, null, from, to, "READY", null, null, 5, 4, 3, 2, 2,
-                    [], new Dictionary<string, long>(), [], 3));
+                    [], [], 3));
             });
             Query = new TeamSummaryQuery(management, analytics, content, monitoring);
         }

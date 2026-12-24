@@ -22,7 +22,13 @@ import {
 import type { AttemptRunner } from "./adapter.ts";
 import { rejectUnrequestedDoubaoPricing } from "./answer-quality.ts";
 import type { ResolvedBinding } from "./bindings.ts";
-import { prepareAppCitations } from "./citation-completeness.ts";
+import {
+  cappedCount,
+  citationCountsOf,
+  judgeAppCitations,
+  prepareAppCitations,
+  type CitationCounts,
+} from "./citation-completeness.ts";
 import {
   AppControlPlaneError,
   type AppControlPlane,
@@ -186,6 +192,9 @@ const wireFailureCode = (
   !detail && (code === "citation_incomplete" || code === "recording_failed")
     ? "collection_timeout"
     : code;
+// A source failure of a task whose lease named a `citationRule`.
+const reportsCitationRule = (state: TaskState): boolean =>
+  state.citationRule === true && state.failure?.failureCode === "citation_incomplete";
 // `failure-detail-v1`: the cause word of a failure (a fixed word from the check that produced
 // it) as the control plane's closed list; a word outside it is `other`, no word is no detail.
 export function failureDetailFor(cause: string | null | undefined): AppFailureDetail | undefined {
@@ -250,19 +259,27 @@ export function resultSubmission(
     citedLists.length !== lists.length
       ? overallCitations(citedLists)
       : { status: record.citationsStatus, issue: record.citationsIssue };
-  const citations = prepareAppCitations(
-    record.citations,
-    record.citationLists,
-    record.citationsStatus,
-    record.citationsPartial,
-    record.platformCode,
-  );
+  const judged = record.citationRule && judgeAppCitations(record, record.citationRule);
+  const citations = judged
+    ? judged.citations
+    : prepareAppCitations(
+        record.citations,
+        record.citationLists,
+        record.citationsStatus,
+        record.citationsPartial,
+        record.platformCode,
+      );
   // Local list counts include the rows with missing URLs. Mark only the wire subset
   // partial; the local record still describes a fully enumerated list for replay.
-  const citedCount = lists.length
-    ? citedLists.reduce((total, list) => total + list.count, 0)
-    : record.citations.length;
-  const status = reported.status ?? (citations.length > 0 ? "read" : "not_declared");
+  const citedCount = judged
+    ? judged.displayed
+    : lists.length
+      ? citedLists.reduce((total, list) => total + list.count, 0)
+      : record.citations.length;
+  // An answer that met the rule has at least one source read.
+  const status = judged
+    ? "read"
+    : (reported.status ?? (citations.length > 0 ? "read" : "not_declared"));
   const queries = record.searchState?.searchQueries
     ?.map((query) => query.trim().slice(0, APP_RESULT_LIMITS.searchQueryChars))
     .filter((query) => query.length > 0)
@@ -280,6 +297,12 @@ export function resultSubmission(
     answerText: record.answerText ?? "",
     citations,
     ...(citations.length < citedCount ? { citationsPartial: true } : {}),
+    ...(judged
+      ? {
+          citationsDisplayed: cappedCount(judged.displayed),
+          citationsOmitted: cappedCount(judged.omitted),
+        }
+      : {}),
     citationsStatus: status,
     citationsIssue: null,
     searchState: record.searchState
@@ -391,7 +414,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     workingPlatforms.has(code)
       ? Infinity
       : Math.max(platformNextAt.get(code) ?? 0, pacing.platformAt(code));
-  let stopping = options.stop.aborted;
+  // Stopped from outside, or by an unexpected error in one of the loops below.
+  const failed = new AbortController();
+  const stopSignal = AbortSignal.any([options.stop, failed.signal]);
+  let stopping = stopSignal.aborted;
   let reported = false;
   // Failed terminal reports must not invalidate the binding snapshot needed by an
   // already leased task. Pause only admission until the terminal can be heard again.
@@ -461,8 +487,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   // Ends the candidate wait in flight: stop request, lost capability or a fatal error.
   const waitEnd = new AbortController();
   const detailNegotiated = () => capabilities.has(APP_CAPABILITY.failureDetail);
-  const localFailure = (code: AppFailureCode) =>
-    controlPlaneFailureCode(code, { detail: detailNegotiated() });
+  const localFailure = (code: AppFailureCode, state: Pick<TaskState, "citationRule">) =>
+    controlPlaneFailureCode(code, {
+      detail: detailNegotiated() || (state.citationRule === true && code === "citation_incomplete"),
+    });
   const waitOffered = () =>
     capabilities.has(APP_CAPABILITY.candidateWait) &&
     capabilities.has(APP_CAPABILITY.terminalHeartbeat) &&
@@ -512,7 +540,21 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     void sleep(settings.graceMs, graceTimer.signal).then(() => graceOver.abort());
   };
   if (stopping) modeDecided.resolve(undefined);
-  else options.stop.addEventListener("abort", onStop, { once: true });
+  else stopSignal.addEventListener("abort", onStop, { once: true });
+  // An unexpected error in one loop stops the others like a stop request, and is thrown once they have all ended: a node
+  // that was given up must not go on reporting and asking for tasks while its caller releases the evidence store.
+  const runAll = async (loops: Promise<void>[]) => {
+    let first: { error: unknown } | undefined;
+    await Promise.all(
+      loops.map((loop) =>
+        loop.catch((error: unknown) => {
+          first ??= { error };
+          failed.abort();
+        }),
+      ),
+    );
+    if (first) throw first.error;
+  };
   // Requests are not cut short by a stop request: the answer in flight still gets submitted.
   const requestSignal = graceOver.signal;
 
@@ -579,10 +621,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       } else if (blockedAtStart.length) wake();
       // A slow/unavailable first report is not permission to resume legacy polling.
       if (mode === undefined && (await modeDecided.promise) !== "legacy") return;
-      await sleep(
-        Math.max(0, start + settings.devicePollIntervalMs - monotonicNow()),
-        options.stop,
-      );
+      await sleep(Math.max(0, start + settings.devicePollIntervalMs - monotonicNow()), stopSignal);
     }
   };
   const reportBindings = async () => {
@@ -710,7 +749,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         client: cp,
         store,
         allowed: () => reported && requestsAllowed() && !stopping,
-        signal: AbortSignal.any([options.stop, requestSignal]),
+        signal: AbortSignal.any([stopSignal, requestSignal]),
         now,
         log,
         forTask,
@@ -784,8 +823,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           finishedAt: record.finishedAt?.utc ?? state.finishedAt,
         },
         slot.remote.bindingId,
-        localFailure(error.code),
+        localFailure(error.code, state),
         error.cause,
+        citationCountsOf(error),
       );
       return;
     }
@@ -834,6 +874,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         ...identity,
         disposition: response.disposition,
         sampleId: response.sampleId,
+        ...(response.reason ? { reason: response.reason } : {}),
       });
       // A replay of a stale submission also returns duplicate, but without a sample ID.
       const accepted =
@@ -952,10 +993,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   };
   const deliverFailure = async (state: TaskState): Promise<boolean> => {
     if (!reported || !requestsAllowed()) return false;
-    const { bindingId, phase, detail } = state.failure!;
+    const { bindingId, phase, detail, citations } = state.failure!;
     // As negotiated now: a failure kept from before a server lost `failure-detail-v1` goes out
-    // the old way.
-    const withDetail = detailNegotiated();
+    // the old way. A server that names a `citationRule` tells a source failure from a timeout
+    // whatever its last report offered; folded, the question would be asked again.
+    const withDetail = detailNegotiated() || reportsCitationRule(state);
     const failureCode = wireFailureCode(state.failure!.failureCode, withDetail);
     const identity = {
       task: state.taskId,
@@ -973,6 +1015,12 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
           ...(state.sentAt && state.sendState === "sent" ? { sentAt: state.sentAt } : {}),
           task: { taskId: state.taskId, leaseVersion: state.leaseVersion },
           ...(withDetail && detail ? { failureDetail: detail } : {}),
+          ...(reportsCitationRule(state) && citations
+            ? {
+                citationsDisplayed: cappedCount(citations.displayed),
+                citationsUsable: cappedCount(citations.usable),
+              }
+            : {}),
         },
         requestSignal,
       );
@@ -1039,8 +1087,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     failureCode: AppControlPlaneFailureCode,
     // The cause word of the failure, kept as `failure-detail-v1` detail while negotiated.
     cause?: string | null,
+    counts?: CitationCounts,
   ) => {
-    const detail = detailNegotiated() ? failureDetailFor(cause) : undefined;
+    const ruled = state.citationRule === true && failureCode === "citation_incomplete";
+    const detail = detailNegotiated() || ruled ? failureDetailFor(cause) : undefined;
     const queued: TaskState = {
       ...state,
       state: "started",
@@ -1051,6 +1101,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         phase: state.sendState === "not_sent" ? "pre_send" : "post_send",
         pending: true,
         ...(detail ? { detail } : {}),
+        ...(ruled && counts ? { citations: counts } : {}),
       },
       updatedAt: now().toISOString(),
     };
@@ -1095,8 +1146,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     await reportFailure(
       { ...state, sendState, finishedAt: record?.finishedAt?.utc ?? state.finishedAt },
       originalId,
-      record?.failureCode ? localFailure(record.failureCode) : "app_crashed",
+      record?.failureCode ? localFailure(record.failureCode, state) : "app_crashed",
       record?.citationFailureCause,
+      record?.citationCounts,
     );
   };
   // The evidence store has one writer. Once drained, no idle heartbeat needs to
@@ -1148,6 +1200,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       state: "started",
       pendingSubmit: false,
       sendState: "not_sent",
+      ...(task.citationRule ? { citationRule: true } : {}),
       updatedAt: now().toISOString(),
     };
     const existing = await store.readTaskState(task.id, task.leaseVersion);
@@ -1314,7 +1367,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         current.sendState !== "sent" ||
         current.pendingSent ||
         current.deliveryConflicts ||
-        options.stop.aborted ||
+        stopSignal.aborted ||
         !reported ||
         !requestsAllowed() ||
         capabilityLost ||
@@ -1335,7 +1388,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         questionText: task.questionText,
         signal: AbortSignal.any([attemptAbort.signal, graceOver.signal]),
         // Block new sends immediately, but allow required source reads to drain.
-        stopping: options.stop,
+        stopping: stopSignal,
         onSendIntent: async () => {
           assertCanSend();
           current = { ...current, sendState: "unknown", updatedAt: now().toISOString() };
@@ -1386,7 +1439,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
                     });
                     await sleep(
                       delay,
-                      AbortSignal.any([options.stop, attemptAbort.signal, graceOver.signal]),
+                      AbortSignal.any([stopSignal, attemptAbort.signal, graceOver.signal]),
                     );
                   }
                   assertCanSend();
@@ -1402,6 +1455,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         task: { taskId: task.id, leaseVersion: task.leaseVersion },
         // Null or absent: the control plane does not ask for a mode.
         ...(task.answerMode ? { answerMode: task.answerMode } : {}),
+        ...(task.citationRule ? { citationRule: task.citationRule } : {}),
       });
       // A temporary queue notice is not a daily quota. Slow down this platform on this
       // terminal before reporting the failure, so another device cannot immediately re-ask.
@@ -1475,7 +1529,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         await store.writeTaskState(state);
         await submit(state, {
           until: () => leaseUntil,
-          signal: AbortSignal.any([attemptAbort.signal, requestSignal, options.stop]),
+          signal: AbortSignal.any([attemptAbort.signal, requestSignal, stopSignal]),
         });
         return;
       }
@@ -1494,8 +1548,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       await reportFailure(
         { ...current, finishedAt: record?.finishedAt?.utc ?? now().toISOString() },
         task.bindingId,
-        localFailure(outcome.failureCode ?? record?.failureCode ?? "collection_timeout"),
+        localFailure(outcome.failureCode ?? record?.failureCode ?? "collection_timeout", current),
         outcome.failureCause ?? record?.citationFailureCause,
+        outcome.citationCounts ?? record?.citationCounts,
       );
     } finally {
       // Keep renewing through the durable write and the last result acknowledgement.
@@ -1706,7 +1761,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       // The host-specific build formerly qualified every App on every report. Keep
       // its version/contract gate on legacy servers, but never release a local hold.
       if (options.manualStops && options.preflight) {
-        const checked = await options.preflight(slot.binding, freshSerial, options.stop);
+        const checked = await options.preflight(slot.binding, freshSerial, stopSignal);
         if (!checked.ok) {
           slot.nextLeaseAt = now().getTime() + settings.unavailableBackoffMs;
           log({
@@ -1980,7 +2035,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       return;
     }
     if (options.preflight) {
-      const checked = await options.preflight(slot.binding, serial, options.stop);
+      const checked = await options.preflight(slot.binding, serial, stopSignal);
       if (!checked.ok) {
         if (checked.code === "device_offline") {
           deviceOffline(deviceId, "not_running");
@@ -2020,6 +2075,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
     const work: Promise<void> = runCandidate(slot, kind, expiresAt)
       .catch((error: unknown) => {
         fatal ??= { error };
+        failed.abort();
         waitEnd.abort();
       })
       .finally(() => {
@@ -2032,7 +2088,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   // The single candidate wait of this terminal. While idle it is the only request besides the
   // heartbeat: no device is scanned, locked or leased until a hint names it.
   const waitLoop = async () => {
-    const waitSignal = AbortSignal.any([options.stop, waitEnd.signal]);
+    const waitSignal = AbortSignal.any([stopSignal, waitEnd.signal]);
     const waitSeconds = Math.min(25, Math.max(1, Math.round(settings.waitSeconds)));
     let streak = 0;
     while (!stopping && !capabilityLost && !fatal) {
@@ -2163,13 +2219,13 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   // the mode; the per-device loops only if the control plane does not offer wait mode.
   const dispatch = async () => {
     if (options.dispatchMode !== "wait") {
-      await Promise.all(deviceIds.map(deviceLoop));
+      await runAll(deviceIds.map(deviceLoop));
       return;
     }
     await modeDecided.promise;
     if (stopping || mode === undefined) return;
-    if (mode === "wait") await Promise.all([heartbeatLoop(), waitLoop()]);
-    else await Promise.all(deviceIds.map(deviceLoop));
+    if (mode === "wait") await runAll([heartbeatLoop(), waitLoop()]);
+    else await runAll(deviceIds.map(deviceLoop));
   };
 
   log({
@@ -2195,12 +2251,12 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         });
     }
     if (pending.length) scheduleOutbox();
-    await Promise.all([monitorDevices(), reportLoop(), outboxLoop(), dispatch()]);
+    await runAll([monitorDevices(), reportLoop(), outboxLoop(), dispatch()]);
     if (reported && requestsAllowed()) await flushPending();
   } finally {
     await screenshots?.settled();
     graceTimer.abort();
-    options.stop.removeEventListener("abort", onStop);
+    stopSignal.removeEventListener("abort", onStop);
   }
   log({ event: "app_node_stopped", ...result });
   return result;

@@ -72,7 +72,7 @@ public sealed partial class AppAnalyticsSqlTests
             var detail = await a.MonitoringAnswerDetailAsync(t, s, check, listed.Meta.SnapshotToken, null);
             if (detail is null) { problems.Add($"(4) detail of {check} not found"); continue; }
             if ((detail.Status, detail.ErrorCode, detail.Channel, detail.Answer, detail.App, detail.MatchesListFilters)
-                != ("cancelled", code, CollectionChannel.App, (VisibilityAnswer?)null, (AppAnswerView?)null, true))
+                != ("cancelled", PublicReasonCodes.Code(code), CollectionChannel.App, (VisibilityAnswer?)null, (AppAnswerView?)null, true))
                 problems.Add($"(4) detail of {check}: {detail.Status}|{detail.ErrorCode}|{detail.Channel}|answer={detail.Answer is not null}|"
                     + $"app={detail.App is not null}|matches={detail.MatchesListFilters}");
         }

@@ -5,7 +5,7 @@ namespace Jogeoai.Infrastructure;
 
 public sealed partial class AnalyticsQueryStore
 {
-    /// <summary>提问来源的采集口径。新版按实际渠道筛选，省略时沿用旧版来源集合。</summary>
+    /// <summary>提问来源的统计口径：all 合并全部回答；省略时沿用旧版来源集合。</summary>
     internal static AnalyticsFilterRequest AllSourcesRequest(DateTimeOffset from, DateTimeOffset to, IReadOnlyList<Guid>? promptIds, string? scope = null)
         => scope is not null ? new(From: from, To: to, PromptIds: promptIds, CollectionScope: scope)
             : new(From: from, To: to, Providers: DefaultProviders, CaptureModes: ["api", "scraped"],

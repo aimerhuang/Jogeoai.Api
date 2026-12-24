@@ -107,14 +107,14 @@ public sealed class ArticleStudioPrepareTests
     }
 
     [Fact]
-    public async Task MultiSourceMentionsAreSummedForGoalAndTopCompetitorsWithNoRecentDataReason()
+    public async Task MergedMentionsOfEveryPlatformDecideTheGoalAndTopCompetitors()
     {
         var site = Guid.NewGuid(); var prompt = Guid.NewGuid();
         var brand = Guid.NewGuid(); var rival = Guid.NewGuid(); var other = Guid.NewGuid();
         var service = Service(site, prompt, Hits(prompt, 3), competitors: [Competitor(rival, "竞品甲"), Competitor(other, "竞品乙")],
             analytics: (method, args) => method switch
             {
-                // Two sources: brand 1+1=2, rival 2+1=3, other 0 → brand mentioned but not first → ranking.
+                // Two platforms: brand 1+1=2, rival 2+1=3, other 0 → brand mentioned but not first → ranking.
                 nameof(IAnalyticsQueryStore.ShareOfVoiceAsync) => Task.FromResult(StudioFakes.Sov(
                     StudioFakes.Group(4, (brand, "本品牌", true, 1), (rival, "竞品甲", false, 2), (other, "竞品乙", false, 0)),
                     StudioFakes.Group(3, (brand, "本品牌", true, 1), (rival, "竞品甲", false, 1)))),

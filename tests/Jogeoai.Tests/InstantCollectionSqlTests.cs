@@ -109,12 +109,12 @@ public sealed class InstantCollectionSqlTests
         await CreatePlanAsync(database, tenant, site, seeded);
         try
         {
-            var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("只在 ChatGPT 监测", "zh-CN", TargetKeys: [ChatGptKey]));
+            var prompt = await store.CreatePromptAsync(tenant, site, new PromptWrite("只在 ChatGPT 监测", "zh-CN", PlatformKeys: ["chatgpt"]));
             var first = Assert.IsType<InstantCollectionView>(await service.CollectNewPromptsAsync(tenant, site, [prompt.PromptId]));
             Assert.Equal((InstantCollectionStatus.Started, 1), (first.Status, first.CheckCount));
 
             // + Gemini: exactly prompt × Gemini.
-            var (before, after) = await PatchAsync(store, tenant, site, prompt.PromptId, new PromptPatch(TargetKeys: [ChatGptKey, GeminiKey]));
+            var (before, after) = await PatchAsync(store, tenant, site, prompt.PromptId, new PromptPatch(PlatformKeys: ["chatgpt", "gemini"]));
             var added = Assert.IsType<InstantCollectionView>(await service.CollectAddedTargetsAsync(tenant, site, before, after));
             Assert.Equal((InstantCollectionStatus.Started, 1, 10m), (added.Status, added.CheckCount, added.EstimatedCredits));
             Assert.Equal(new string?[] { prompt.PromptId.ToString(), GeminiKey }, Assert.Single(await RowsAsync(cs, """
@@ -123,7 +123,7 @@ public sealed class InstantCollectionSqlTests
                 """, ("@run", added.RunId!.Value.ToString()))));
 
             // − ChatGPT only: nothing to collect.
-            (before, after) = await PatchAsync(store, tenant, site, prompt.PromptId, new PromptPatch(TargetKeys: [GeminiKey]));
+            (before, after) = await PatchAsync(store, tenant, site, prompt.PromptId, new PromptPatch(PlatformKeys: ["gemini"]));
             Assert.Null(await service.CollectAddedTargetsAsync(tenant, site, before, after));
 
             // ChatGPT back the same day (reset to all): its check from the first run is still pending → already collected.
@@ -156,7 +156,8 @@ public sealed class InstantCollectionSqlTests
             var created = await store.CreatePromptAsync(tenant, site, new PromptWrite("余额不足时新增", "zh-CN"));
             var instant = Assert.IsType<InstantCollectionView>(await service.CollectNewPromptsAsync(tenant, site, [created.PromptId]));
             Assert.Equal((InstantCollectionStatus.Skipped, "CREDIT_INSUFFICIENT", (Guid?)null), (instant.Status, instant.ReasonCode, instant.RunId));
-            Assert.Equal((2, 20m, (decimal?)5m), (instant.CheckCount, instant.EstimatedCredits, instant.Shortfall));
+            // design §9.5 of 12-23-domestic-channel-unify: what the balance does not cover is counted apart from what starts.
+            Assert.Equal((0, 2, 20m, (decimal?)5m), (instant.CheckCount, instant.SkippedForCredits, instant.EstimatedCredits, instant.Shortfall));
             Assert.False(string.IsNullOrWhiteSpace(instant.Message));
 
             Assert.Equal(0, await CountAsync(cs, "SELECT COUNT(*) FROM visibility_runs WHERE site_id=UUID_TO_BIN(@site);", ("@site", site.ToString())));
@@ -406,98 +407,6 @@ public sealed class InstantCollectionSqlTests
         }
     }
 
-    [AnswerModeMySqlFact]
-    public async Task MissingDomesticProviderKeepsFullPlanAndOnlyReservesAvailableChecksAcrossAllThreePaths()
-    {
-        var cs = ConnectionString();
-        var (tenant, site, seeded) = await SeedAsync(cs);
-        var database = new MySqlDatabase(cs);
-        var settings = new DeepSeekProviderOrchestrationTests.FakeSettings();
-        var store = new ManagementStore(database);
-        var management = DispatchProxy.Create<IManagementStore, AvailableCatalogProxy>();
-        ((AvailableCatalogProxy)(object)management).Inner = store;
-        var log = new SlotLog();
-        var schedules = new CollectionScheduleStore(database, providerSettings: settings, logger: log);
-        var runs = new CloroVisibilityStore(database);
-        var service = new PromptMonitoringService(database, management, schedules, runs, settings);
-        var doubao = new CloroVisibilityTarget("doubao_api", "doubao", "zh-CN", "CN", "{}");
-        await ExecAsync(cs, """
-            INSERT INTO site_targets (id,tenant_id,site_id,provider,engine,capture_mode,country,locale,target_key,enabled,created_at,updated_at)
-            VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),'doubao_api','doubao','api','CN','zh-CN',@key,TRUE,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6));
-            """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@key", CollectionIdentity.TargetKey(doubao)));
-        try
-        {
-            // The brand has healthy Cloro targets, but they cannot rescue a selection covering only an unavailable provider.
-            var scoped = await store.GetPromptAsync(tenant, site, seeded);
-            await store.UpdatePromptAsync(tenant, site, seeded, new PromptPatch(ExpectedVersion: (int)scoped!.ConfigVersion,
-                TargetKeys: [CollectionIdentity.TargetKey(doubao)]));
-            var rejected = await Assert.ThrowsAsync<CollectorStoreException>(() => service.EnsureAsync(tenant, site));
-            Assert.Equal("MONITORING_PROVIDER_UNAVAILABLE", rejected.Code);
-            Assert.Empty((await schedules.ListAsync(tenant, site, null, 10)).Items);
-            await PatchAsync(store, tenant, site, seeded, new PromptPatch(ResetTargetScope: true));
-            var initial = await service.EnsureAsync(tenant, site);
-            var plan = Assert.IsType<CollectionScheduleView>(initial.Schedule);
-            Assert.Equal(3, plan.Selection.Targets.Count);
-            Assert.Contains(plan.Selection.Targets, t => t.Provider == "doubao_api");
-            await AssertCloroOnly(initial.Run!.RunId);
-
-            var added = await store.CreatePromptAsync(tenant, site, new PromptWrite("测试部分采集", "zh-CN"));
-            var instant = await service.CollectNewPromptsAsync(tenant, site, [added.PromptId]);
-            Assert.Equal((InstantCollectionStatus.Started, 2, 20m), (instant!.Status, instant.CheckCount, instant.EstimatedCredits));
-            Assert.Contains("豆包", instant.Message);
-            await AssertCloroOnly(instant.RunId!.Value);
-
-            var slotId = Guid.NewGuid();
-            const string localKey = "20990101T1201";
-            var frozen = plan.Selection;
-            var pending = new PendingCollectionSlot(slotId, plan.Id, tenant, site, localKey, frozen, 0);
-            await ExecAsync(cs, """
-                INSERT INTO schedule_slots (id, schedule_id, local_slot_key, selection_snapshot, status, missed_slots, created_at)
-                VALUES (UUID_TO_BIN(@id),UUID_TO_BIN(@plan),@key,@selection,'pending',0,UTC_TIMESTAMP(6));
-                """, ("@id", slotId.ToString()), ("@plan", plan.Id.ToString()), ("@key", localKey), ("@selection", JsonSerializer.Serialize(frozen, Web)));
-            Assert.True(await schedules.ProcessSlotAsync(pending, runs));
-            var result = await SlotAsync(cs, plan.Id, localKey);
-            Assert.Equal(("completed", CollectionScheduleStore.ProviderTargetsSkippedCode), (result.Status, result.SkipCode));
-            Assert.Contains("豆包", result.SkipMessage);
-            var completed = Assert.Single(log.Events);
-            Assert.Equal(LogLevel.Information, completed.Level);
-            Assert.Equal(CollectionScheduleStore.ProviderTargetsSkippedCode, completed.Fields["ReasonCode"]);
-            Assert.Equal("doubao_api", completed.Fields["Providers"]);
-            Assert.Contains("剔除目标 1 个、提问 0 个、检测 1 次", result.SkipMessage);
-            await AssertCloroOnly(Guid.Parse(result.RunId!));
-
-            // Model a crash immediately after the run committed, then retry with all providers available.
-            await ExecAsync(cs, "UPDATE schedule_slots SET status='pending',run_id=NULL,skip_code=NULL,skip_message=NULL WHERE id=UUID_TO_BIN(@id);",
-                ("@id", slotId.ToString()));
-            Assert.True(await new CollectionScheduleStore(database).ProcessSlotAsync(pending, runs));
-            var recovered = await SlotAsync(cs, plan.Id, localKey);
-            Assert.Equal(result.RunId, recovered.RunId);
-            Assert.Contains("doubao_api", recovered.SkipMessage);
-            Assert.Equal(1, await CountRunsAsync(cs, site, $"schedule:{plan.Id:N}"));
-            Assert.Equal(940, await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
-                ("@tenant", tenant.ToString())));
-
-            // An instant request covering only the unconfigured provider is skipped, reports its size and reserves nothing.
-            var only = await store.CreatePromptAsync(tenant, site, new PromptWrite("只选未配置的平台", "zh-CN"));
-            await store.UpdatePromptAsync(tenant, site, only.PromptId, new PromptPatch(ExpectedVersion: (int)only.ConfigVersion,
-                TargetKeys: [CollectionIdentity.TargetKey(doubao)]));
-            var stopped = await service.CollectNewPromptsAsync(tenant, site, [only.PromptId]);
-            Assert.Equal((InstantCollectionStatus.Skipped, "TARGET_UNAVAILABLE", (Guid?)null, 1, 10m),
-                (stopped!.Status, stopped.ReasonCode, stopped.RunId, stopped.CheckCount, stopped.EstimatedCredits));
-            Assert.Equal(940, await CountAsync(cs, "SELECT CAST(available_credits AS SIGNED) FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
-                ("@tenant", tenant.ToString())));
-        }
-        finally { await ParkAsync(cs, site); }
-
-        async Task AssertCloroOnly(Guid id)
-        {
-            var checks = await RowsAsync(cs, "SELECT provider FROM visibility_checks WHERE run_id=UUID_TO_BIN(@run);", ("@run", id.ToString()));
-            Assert.Equal(new[] { "cloro", "cloro" }, checks.Select(c => c[0]));
-            Assert.Equal(20, await CountAsync(cs,
-                "SELECT CAST(held_credits AS SIGNED) FROM monitoring_credit_reservations WHERE run_id=UUID_TO_BIN(@run);", ("@run", id.ToString())));
-        }
-    }
-
     public class AvailableCatalogProxy : DispatchProxy
     {
         internal IManagementStore Inner { get; set; } = null!;
@@ -506,6 +415,7 @@ public sealed class InstantCollectionSqlTests
         {
             if (targetMethod!.Name == nameof(IManagementStore.GetTargetCatalogAsync))
                 return AvailableCatalogAsync(args is { Length: > 0 } && args[0] is CancellationToken ct ? ct : default);
+            if (targetMethod.Name == nameof(IManagementStore.GetPlatformCatalogAsync)) return TeamMonitoringConfigSqlTests.AvailableCatalogProxy.PlatformsAsync(Inner, (Guid)args![0]!);
             try { return targetMethod.Invoke(Inner, args); }
             catch (TargetInvocationException exception) when (exception.InnerException is not null)
             {

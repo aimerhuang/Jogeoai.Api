@@ -20,12 +20,6 @@ public static class AppChannelDefinition
     /// <summary>App 渠道面向用户的显示名（错误信息中代替 Provider 标识）。</summary>
     public const string DisplayName = "App 采集";
 
-    /// <summary>手动采集、立即采集、采集预览中显式指定 App 目标时返回的错误码（400）：App 目标只由 App 采集计划展开。</summary>
-    public const string TargetNotAllowedCode = "APP_TARGET_NOT_ALLOWED";
-
-    /// <summary><see cref="TargetNotAllowedCode"/> 的说明文字。</summary>
-    public const string TargetNotAllowedMessage = "App 目标只按 App 采集计划定时采集，不支持手动采集、立即采集或采集预览；请从所选目标中移除 App 目标。";
-
     /// <summary>App 目标、Run 目标与回答三处统一使用的采集模式。</summary>
     public const string CaptureMode = "app";
 

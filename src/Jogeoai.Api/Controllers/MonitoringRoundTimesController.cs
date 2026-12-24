@@ -75,7 +75,7 @@ public sealed class MonitoringRoundTimesController(IMonitoringRoundSettingsStore
 }
 
 /// <summary>每日监控时刻（<c>HH:mm</c>）。每天只有一轮监控。</summary>
-/// <param name="MainLocalTime">每日监控时刻：每日监控主计划（官方接口与国外大模型）与 App 计划共用。</param>
+/// <param name="MainLocalTime">每日监控时刻（<c>HH:mm</c>，按品牌监控时区），国内与国外平台共用。</param>
 public sealed record MonitoringRoundTimesPublicView(string MainLocalTime)
 {
     internal static MonitoringRoundTimesPublicView From(MonitoringRoundTimes times) => new(MonitoringRoundTimes.Format(times.Main));

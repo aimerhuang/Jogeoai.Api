@@ -31,17 +31,19 @@ public sealed partial class AppCollectorPoolStore
     /// <summary>
     /// 任务预算：该任务（跨设备）累计的发题前 contract_changed 达到 <see cref="AppRetryPolicy.TaskContractBudget"/> 时，任务停到截止
     /// （next_attempt_at = deadline_at，last_block_reason = contract_retry_paused），写事件 task_contract_retry_paused。
-    /// 截止时由现有的截止处理记为未采集并释放积分。首版没有截止前的恢复入口。
+    /// 截止时由现有的截止处理记为未采集并释放积分。首版没有截止前的恢复入口。返回任务是否因此停到截止：不会再在本渠道重试，
+    /// 由调用方尝试转备用渠道。转备用之后只统计备用渠道上的尝试。
     /// </summary>
-    private static async Task ApplyTaskContractBudgetAsync(MySqlConnection c, MySqlTransaction t, string nodeId, BindingRow binding,
+    private static async Task<bool> ApplyTaskContractBudgetAsync(MySqlConnection c, MySqlTransaction t, string nodeId, BindingRow binding,
         ReportedTaskRow task, AppRetryPolicy policy, CancellationToken ct)
     {
-        if (policy.TaskContractBudget <= 0) return;
-        var count = (int)(await QuerySingleAsync(c, t, """
-            SELECT COUNT(*) FROM collector_app_device_attempts
-            WHERE task_id = UUID_TO_BIN(@task) AND failure_code = 'contract_changed' AND failure_phase = 'pre_send';
+        if (policy.TaskContractBudget <= 0) return false;
+        var sinceTransfer = await PlatformRouteSchema.IsMigratedAsync(c, t, ct) ? $" AND {PlatformTaskTransfer.SinceTransferSql("attempt")}" : "";
+        var count = (int)(await QuerySingleAsync(c, t, $"""
+            SELECT COUNT(*) FROM collector_app_device_attempts attempt
+            WHERE task_id = UUID_TO_BIN(@task) AND failure_code = 'contract_changed' AND failure_phase = 'pre_send'{sinceTransfer};
             """, ct, ("@task", task.Id.ToString())) is { } row ? long.Parse(row[0], System.Globalization.CultureInfo.InvariantCulture) : 0);
-        if (!policy.TaskBudgetExhausted(count)) return;
+        if (!policy.TaskBudgetExhausted(count)) return false;
         await ExecuteAsync(c, t, $"""
             UPDATE collector_tasks SET next_attempt_at = GREATEST(next_attempt_at, deadline_at), last_block_reason = '{AppTaskBlockReasons.ContractRetryPaused}',
                 updated_at = UTC_TIMESTAMP(6)
@@ -49,6 +51,7 @@ public sealed partial class AppCollectorPoolStore
             """, ct, ("@task", task.Id.ToString()));
         await InsertEventAsync(c, t, new AppEvent("task_contract_retry_paused", NodeActor(nodeId), nodeId, binding.Id, binding.PlatformCode, task.Id,
             new { preSendContractFailures = count, budget = policy.TaskContractBudget }), ct);
+        return true;
     }
 
     /// <summary>

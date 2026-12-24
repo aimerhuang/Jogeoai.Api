@@ -41,6 +41,7 @@ public interface IVisibilityCollectorStore
         string? cursor,
         int limit,
         string? status,
+        string? engine = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>回收已经过期的租约并安排重试。</summary>

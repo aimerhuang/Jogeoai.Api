@@ -75,7 +75,7 @@ public sealed partial class AppCollectorPoolStore
 
     /// <summary>
     /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；平台的 consumer_web 入口必须启用
-    /// （否则返回 platform_unavailable）；只领 pending / retryable_failed、到了下次尝试时间、未过截止时间的网页节点任务，
+    /// （否则返回 platform_unavailable），且该平台的网页端没有被运营暂停（否则返回 platform_paused）；只领 pending / retryable_failed、到了下次尝试时间、未过截止时间的网页节点任务，
     /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。租约已过期的任务不会被重新派给别的账号
     /// （无法证明它没有发出），到截止时由截止扫尾按未采集收尾（PRD 4.5）。领取时不预留积分：网页端监控任务在时隙展开时已整批预留，
     /// 管理员测试运行不计费。
@@ -93,6 +93,11 @@ public sealed partial class AppCollectorPoolStore
         if (busy is not null && ParseDouble(busy[0]) > 0) return Empty(AppLeaseEmptyReason.DeviceBusy, ParseDouble(busy[0]));
         // The platform's web entry must be enabled (12-21-web-channel-monitoring), as the App lease requires its consumer_app entry.
         if (!await EntryEnabledAsync(c, t, binding.PlatformCode, ct, WebNodeTaskChannel)) return Empty(AppLeaseEmptyReason.PlatformUnavailable, null);
+        // Paused by an operator (093). A plain read: the pause need not wait for a lease that is under way, the next one sees it.
+        if (await PlatformRouteSchema.IsMigratedAsync(c, t, ct) && await QuerySingleAsync(c, t,
+                "SELECT 1 FROM collector_web_platform_states WHERE platform_code = @platform AND paused_at IS NOT NULL;", ct,
+                ("@platform", binding.PlatformCode)) is not null)
+            return Empty(AppLeaseEmptyReason.PlatformPaused, null);
 
         var pick = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(id) FROM collector_tasks

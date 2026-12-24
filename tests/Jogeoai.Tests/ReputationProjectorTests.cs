@@ -22,7 +22,7 @@ public sealed class ReputationProjectorTests
             ReputationRules.LevelThresholds, 0, 0);
 
     private static ReputationSummaryView Build(IReadOnlyList<ReputationFact> current, IReadOnlyList<ReputationFact>? previous = null,
-        IReadOnlyList<ReputationPlatformCandidate>? configured = null, ReputationMeta? meta = null)
+        IReadOnlyList<string>? configured = null, ReputationMeta? meta = null)
         => ReputationProjector.Build(meta ?? Meta(), current, previous ?? [], configured ?? [],
             DateTimeOffset.UnixEpoch, DateTimeOffset.UnixEpoch.AddDays(7));
 
@@ -30,26 +30,25 @@ public sealed class ReputationProjectorTests
     private const ReputationSentimentState N = ReputationSentimentState.Neutral;
     private const ReputationSentimentState Neg = ReputationSentimentState.Negative;
 
+    // 12-23-domestic-channel-unify PRD 3.3 / AC2: the answers of one platform are one card, whatever collected them (they were one card per channel).
     [Fact]
-    public void WebAndAppOfSameEngineAreSeparatePlatformsAndHeatmapColumnsMatch()
+    public void AnswersOfOnePlatformFromEveryChannelAreOneCardAndHeatmapColumnsMatch()
     {
         var facts = new[]
         {
-            Fact(P, "doubao_api", "doubao", "api"), Fact(P, "doubao_api", "doubao", "api"), Fact(N, "doubao_api", "doubao", "api"),
-            Fact(Neg, "domestic_collector", "doubao", "scraped"),
+            Fact(P, "doubao_api", "doubao", "api"), Fact(P, "app_collector", "doubao", "app"), Fact(N, "web_collector", "doubao", "scraped"),
+            Fact(Neg, "domestic_collector", "doubao", "scraped"), Fact(P, "app_collector", "kimi", "app"),
         };
-        var view = Build(facts, configured: [new("cloro", "chatgpt", "scraped")]);
+        var view = Build(facts, configured: ["chatgpt", "doubao"]);
 
-        Assert.Equal(new[] { "doubao_api|doubao|api", "domestic_collector|doubao|scraped" },
-            view.Platforms.Select(p => p.PlatformKey));
+        Assert.Equal(new[] { "doubao", "kimi" }, view.Platforms.Select(p => p.PlatformKey));
         Assert.Equal(view.Platforms.Select(p => p.PlatformKey), view.Heatmap.Columns);
         Assert.All(view.Heatmap.Rows, row => Assert.Equal(view.Heatmap.Columns, row.Cells.Select(c => c.PlatformKey)));
-        Assert.Equal(83.333333, view.Platforms[0].Score.Health!.Value, 5);
-        Assert.Equal(0, view.Platforms[1].Score.Health);
-        Assert.Equal("doubao", view.Platforms[0].DisplayName);
-        Assert.Equal(PlatformIdentity.DisplayName("doubao_api", "doubao", "api"), view.Platforms[0].DisplayName);
+        Assert.Equal(4, view.Platforms[0].Score.Classified);
+        Assert.Equal(62.5, view.Platforms[0].Score.Health!.Value, 5);
+        Assert.Equal(("doubao", "豆包"), (view.Platforms[0].Engine, view.Platforms[0].DisplayName));
         var without = Assert.Single(view.PlatformsWithoutData);
-        Assert.Equal("cloro|chatgpt|scraped", without.PlatformKey);
+        Assert.Equal(("chatgpt", "ChatGPT"), (without.PlatformKey, without.DisplayName));
         Assert.Equal("NO_ANSWERS", without.Reason);
         Assert.Equal(2, view.Quality.PlatformsWithData);
     }
@@ -142,11 +141,11 @@ public sealed class ReputationProjectorTests
         var view = Build(facts);
         var rowA = view.Heatmap.Rows.Single(r => r.PromptId == PromptA);
         var rowB = view.Heatmap.Rows.Single(r => r.PromptId == PromptB);
-        Assert.Equal(ReputationCellState.Ok, rowA.Cells.Single(c => c.PlatformKey == "cloro|chatgpt|scraped").State);
-        Assert.Equal(ReputationCellState.Pending, rowA.Cells.Single(c => c.PlatformKey == "doubao_api|doubao|api").State);
-        Assert.Equal(ReputationCellState.NoData, rowB.Cells.Single(c => c.PlatformKey == "cloro|chatgpt|scraped").State);
-        Assert.Equal(ReputationCellState.LowSample, rowB.Cells.Single(c => c.PlatformKey == "doubao_api|doubao|api").State);
-        Assert.Null(rowB.Cells.Single(c => c.PlatformKey == "cloro|chatgpt|scraped").Score.Health);
+        Assert.Equal(ReputationCellState.Ok, rowA.Cells.Single(c => c.PlatformKey == "chatgpt").State);
+        Assert.Equal(ReputationCellState.Pending, rowA.Cells.Single(c => c.PlatformKey == "doubao").State);
+        Assert.Equal(ReputationCellState.NoData, rowB.Cells.Single(c => c.PlatformKey == "chatgpt").State);
+        Assert.Equal(ReputationCellState.LowSample, rowB.Cells.Single(c => c.PlatformKey == "doubao").State);
+        Assert.Null(rowB.Cells.Single(c => c.PlatformKey == "chatgpt").Score.Health);
     }
 
     [Fact]
@@ -160,12 +159,12 @@ public sealed class ReputationProjectorTests
             Fact(ReputationSentimentState.NotApplicable, "cloro", "gemini", "scraped"),
         };
         var view = Build(facts);
-        Assert.Equal(new[] { "cloro|chatgpt|scraped" }, view.Platforms.Select(p => p.PlatformKey));
+        Assert.Equal(new[] { "chatgpt" }, view.Platforms.Select(p => p.PlatformKey));
         Assert.Equal(new Dictionary<string, string>
         {
-            ["cloro|copilot|scraped"] = "NOT_CLASSIFIED",
-            ["cloro|gemini|scraped"] = "NO_ANSWERS",
-            ["cloro|perplexity|scraped"] = "NO_MENTIONS"
+            ["copilot"] = "NOT_CLASSIFIED",
+            ["gemini"] = "NO_ANSWERS",
+            ["perplexity"] = "NO_MENTIONS"
         }, view.PlatformsWithoutData.ToDictionary(p => p.PlatformKey, p => p.Reason));
     }
 

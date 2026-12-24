@@ -25,20 +25,17 @@ public sealed class ReputationApiTests
     private static readonly Guid Site = Guid.NewGuid();
 
     [Fact]
-    public async Task ReputationForwardsViewSnapshotAndAllSourceDefaults()
+    public async Task ReputationForwardsViewAndSnapshotAndMergesEveryAnswer()
     {
-        var controller = Controller("?view=day&snapshotToken=snap&from=2026-10-29T00:00:00%2B08:00&to=2026-10-30T00:00:00%2B08:00",
+        var controller = Controller("?view=day&snapshotToken=v3.snap&from=2026-10-29T00:00:00%2B08:00&to=2026-10-30T00:00:00%2B08:00",
             (method, args) =>
             {
                 Assert.Equal(nameof(IAnalyticsQueryStore.ReputationAsync), method.Name);
                 Assert.Equal(Tenant, args[0]);
                 Assert.Equal(Site, args[1]);
                 var filter = Assert.IsType<AnalyticsFilterRequest>(args[2]);
-                Assert.Equal(new[] { "cloro", "doubao_api", "deepseek_api", "packy_qwen", "packy_glm", "packy_kimi", "packy_yuanbao", "domestic_collector" },
-                    filter.Providers);
-                Assert.Equal(new[] { "api", "scraped" }, filter.CaptureModes);
-                Assert.Equal(new[] { "api_response", "observed_surface", "unknown" }, filter.EvidenceClasses);
-                Assert.Equal("snap", args[3]);
+                Assert.Equal(("all", null, null, null), (filter.CollectionScope, filter.Providers, filter.CaptureModes, filter.EvidenceClasses));
+                Assert.Equal("v3.snap", args[3]);
                 Assert.Equal("day", args[4]);
                 return Task.FromResult<ReputationSummaryView>(null!);
             });
@@ -56,7 +53,7 @@ public sealed class ReputationApiTests
     public async Task RecordsWithSentimentOrTermUseTheReputationOverload()
     {
         var page = new MonitoringRecordPage(null!, [], null, 0);
-        var controller = Controller("?snapshotToken=snap&sentiment=negative&term=%E4%BB%B7%E6%A0%BC%E9%AB%98&termPolarity=negative",
+        var controller = Controller("?snapshotToken=v3.snap&sentiment=negative&term=%E4%BB%B7%E6%A0%BC%E9%AB%98&termPolarity=negative",
             (method, args) =>
             {
                 Assert.Equal(nameof(IAnalyticsQueryStore.MonitoringRecordsAsync), method.Name);
@@ -74,7 +71,7 @@ public sealed class ReputationApiTests
     public async Task LoneTermPolarityStillReachesTheReputationOverloadSoItIsNotSilentlyIgnored()
     {
         var page = new MonitoringRecordPage(null!, [], null, 0);
-        var controller = Controller("?snapshotToken=snap&termPolarity=positive", (_, args) =>
+        var controller = Controller("?snapshotToken=v3.snap&termPolarity=positive", (_, args) =>
         {
             Assert.Equal(13, args.Length);
             Assert.Null(args[10]);
@@ -106,7 +103,7 @@ public sealed class ReputationApiTests
     public async Task RecordsWithoutReputationFiltersKeepTheOriginalOverload()
     {
         var page = new MonitoringRecordPage(null!, [], null, 0);
-        var controller = Controller("?snapshotToken=snap", (method, args) =>
+        var controller = Controller("?snapshotToken=v3.snap", (method, args) =>
         {
             Assert.Equal(10, args.Length);
             return Task.FromResult(page);
@@ -119,14 +116,14 @@ public sealed class ReputationApiTests
     {
         var detail = new MonitoringAnswerDetailView(Site, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "q", "cloro",
             "chatgpt", null, null, null, "succeeded", false, null, [], "unknown", [], null, null, null, null, null, false);
-        var ok = Controller("?snapshotToken=snap&sentiment=positive&term=x", (_, _) => Task.FromResult<MonitoringAnswerDetailView?>(detail));
+        var ok = Controller("?snapshotToken=v3.snap&sentiment=positive&term=x", (_, _) => Task.FromResult<MonitoringAnswerDetailView?>(detail));
         Assert.Equal(200, Assert.IsType<ObjectResult>(await ok.MonitoringAnswerDetail(Site, detail.CheckId, CancellationToken.None)).StatusCode);
-        AssertError(await Controller("?snapshotToken=snap&sentiment=great", Unexpected)
+        AssertError(await Controller("?snapshotToken=v3.snap&sentiment=great", Unexpected)
             .MonitoringAnswerDetail(Site, detail.CheckId, CancellationToken.None), 400, "INVALID_FILTER");
-        var polarity = Controller("?snapshotToken=snap&term=x&termPolarity=negative",
+        var polarity = Controller("?snapshotToken=v3.snap&term=x&termPolarity=negative",
             (_, _) => Task.FromResult<MonitoringAnswerDetailView?>(detail));
         Assert.Equal(200, Assert.IsType<ObjectResult>(await polarity.MonitoringAnswerDetail(Site, detail.CheckId, CancellationToken.None)).StatusCode);
-        foreach (var query in new[] { "?snapshotToken=snap&termPolarity=negative", "?snapshotToken=snap&term=x&termPolarity=mixed" })
+        foreach (var query in new[] { "?snapshotToken=v3.snap&termPolarity=negative", "?snapshotToken=v3.snap&term=x&termPolarity=mixed" })
             AssertError(await Controller(query, Unexpected).MonitoringAnswerDetail(Site, detail.CheckId, CancellationToken.None),
                 400, "INVALID_FILTER");
     }
@@ -166,11 +163,14 @@ public sealed class ReputationApiTests
             var reputation = paths.GetProperty("/api/v1/sites/{siteId}/analytics/reputation").GetProperty("get");
             Assert.True(HasChinese(reputation.GetProperty("summary").GetString()));
             var parameters = reputation.GetProperty("parameters").EnumerateArray().ToArray();
-            foreach (var name in new[] { "view", "from", "to", "timeZone", "provider", "engine", "captureMode", "promptId", "snapshotToken" })
+            foreach (var name in new[] { "view", "from", "to", "timeZone", "engine", "promptId", "snapshotToken" })
                 Assert.True(HasChinese(parameters.Single(p => p.GetProperty("name").GetString() == name)
                     .GetProperty("description").GetString()), name);
-            Assert.Contains("默认全部", parameters.Single(p => p.GetProperty("name").GetString() == "provider")
-                .GetProperty("description").GetString());
+            // The collection channel is no customer filter (12-23-domestic-channel-unify design 9.1).
+            Assert.DoesNotContain(parameters, p => p.GetProperty("name").GetString() is "provider" or "captureMode" or "device" or "collectionScope" or "evidenceClass");
+            foreach (var schemaName in new[] { "ReputationPlatformView", "ReputationPlatformWithoutData", "PublicAnalyticsFilter" })
+                Assert.DoesNotContain(swagger.RootElement.GetProperty("components").GetProperty("schemas").GetProperty(schemaName).GetProperty("properties")
+                    .EnumerateObject(), property => property.Name is "provider" or "captureMode" or "channel" or "providers" or "captureModes" or "collectionScope");
             var records = paths.GetProperty("/api/v1/sites/{siteId}/monitoring/records").GetProperty("get")
                 .GetProperty("parameters").EnumerateArray().ToArray();
             foreach (var name in new[] { "sentiment", "term", "termPolarity" })

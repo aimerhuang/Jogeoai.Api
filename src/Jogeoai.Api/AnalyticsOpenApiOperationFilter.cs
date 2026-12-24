@@ -5,7 +5,6 @@ namespace Jogeoai.Api;
 /// <summary>公开分析 Controller 手工解析的实际查询参数。</summary>
 public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
 {
-    private const string DeviceDescription = "设备筛选：省略时合并全部设备，android 只统计 Cloro 安卓移动网页，desktop 统计同口径其余回答。";
     private static readonly HashSet<string> PagedActions =
     [
         nameof(Analytics.Leaderboard), nameof(Analytics.Prompts), nameof(Analytics.Evidence), nameof(Analytics.PromptChecks),
@@ -15,22 +14,7 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         nameof(Analytics.BrandDashboardBreakdowns)
     ];
 
-    // 与 AnalyticsController.AllSourcesFilter 一致：未显式筛选时覆盖全部来源。
-    private static readonly HashSet<string> AllSourceActions =
-    [
-        nameof(Analytics.MonitoringSummary), nameof(Analytics.MonitoringModels), nameof(Analytics.MonitoringRecords),
-        nameof(Analytics.BrandDashboard), nameof(Analytics.BrandDashboardBreakdowns), nameof(Analytics.Prompts), nameof(Analytics.Reputation)
-    ];
-
-    private static readonly Dictionary<string, string> AllSourceDescriptions = new()
-    {
-        ["provider"] = "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；可重复或用逗号分隔，默认全部九个。App 口径须显式传 app_collector，它不在默认集合里。",
-        ["captureMode"] = "采集模式筛选；可重复或用逗号分隔，默认 api 与 scraped。App 口径须显式传 app（同时 provider=app_collector）；app 不能与其他采集模式一起传，否则返回 INVALID_FILTER。",
-        ["evidenceClass"] = "证据类别筛选；可重复或用逗号分隔，默认 api_response、observed_surface 与 unknown。"
-    };
-
     // 回答记录列表恒排除 failed / cancelled；其他分析接口继续使用 Common 中的通用状态说明。
-    private const string CollectionScopeDescription = "按实际采集面统计：all 全部、app 原生 App、api 模型接口、web 网页（含 Cloro 安卓）。历史样本保留，省略沿用原接口口径。";
     private const string MonitoringRecordsStatusDescription =
         "Check 状态筛选；可重复或用逗号分隔。回答记录列表永不包含采集失败（failed）与未采集/已取消（cancelled）的检测，只筛这两种状态时返回空列表，总数也不计入；按 id 读取详情不受影响。";
 
@@ -39,14 +23,9 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         ("from", "包含的起点：带时区的 ISO 时间；默认最近三十个当地自然日。", JsonSchemaType.String, "date-time"),
         ("to", "不包含的终点：带时区的 ISO 时间；默认当前时间，最长三百六十六个当地自然日。", JsonSchemaType.String, "date-time"),
         ("timeZone", "用于按日统计的 IANA 时区；默认工作区时区。", JsonSchemaType.String, null),
-        ("provider", "Provider 筛选（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；可重复或用逗号分隔，默认 cloro。App 口径须显式传 app_collector。", JsonSchemaType.String, null),
-        ("collectionScope", CollectionScopeDescription, JsonSchemaType.String, null),
-        ("device", DeviceDescription, JsonSchemaType.String, null),
-        ("engine", "引擎筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
+        ("engine", "平台标识筛选，例如 doubao、chatgpt；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("country", "两位国家代码筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("locale", "语言地区筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
-        ("captureMode", "采集模式筛选；可重复或用逗号分隔，默认 scraped。App 口径须显式传 app（同时 provider=app_collector）；app 不能与其他采集模式一起传，否则返回 INVALID_FILTER。", JsonSchemaType.String, null),
-        ("evidenceClass", "证据类别筛选；可重复或用逗号分隔，默认 observed_surface。", JsonSchemaType.String, null),
         ("promptId", "Prompt 标识筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("promptVersionId", "Prompt 版本标识筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
         ("tag", "采集时标签名称筛选；可重复或用逗号分隔。", JsonSchemaType.String, null),
@@ -83,15 +62,11 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         if (action is nameof(Analytics.GetJob) or nameof(Analytics.MonitoringAnswerScreenshot)) return;
         if (action == nameof(Analytics.MonitoringTaskStatus))
         {
-            // 任务透视只接受来源维度与时间窗口，不接受快照及其他分析维度。
-            Add("from", "区间计数（已完成、采集失败、App 未采集）的包含起点：带时区的 ISO 时间；默认最近三十个当地自然日。不影响实时计数。", format: "date-time");
+            // 任务透视只接受平台与时间窗口，不接受快照及其他分析维度。
+            Add("from", "区间计数（已完成、采集失败、未采集）的包含起点：带时区的 ISO 时间；默认最近三十个当地自然日。不影响实时计数。", format: "date-time");
             Add("to", "区间计数的不包含终点：带时区的 ISO 时间；默认当前时间，最长三百六十六个当地自然日。不影响实时计数。", format: "date-time");
             Add("timeZone", "区间默认窗口使用的 IANA 时区；默认工作区时区。");
-            foreach (var name in new[] { "provider", "captureMode", "evidenceClass" })
-                Add(name, AllSourceDescriptions[name]);
-            Add("engine", "引擎筛选；可重复或用逗号分隔。实时计数与区间计数都只统计这些模型。");
-            Add("device", DeviceDescription, values: ["desktop", "android"]);
-            Add("collectionScope", CollectionScopeDescription + " 省略时不计入系统停用的模型与关闭的采集渠道；显式传入时与回答记录列表一致。", values: ["all", "app", "api", "web"]);
+            Add("engine", "平台标识筛选；可重复或用逗号分隔。实时计数与区间计数都只统计这些平台。");
             return;
         }
         if (action is nameof(Analytics.MonitoringRecords) or nameof(Analytics.MonitoringAnswerDetail))
@@ -124,12 +99,7 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
             or nameof(Analytics.CitationDomainSummaryDetail) or nameof(Analytics.CitationDomainSummaryUrlPrompts))
         {
             var summary = action == nameof(Analytics.CitationDomainSummary);
-            Add("collectionScope", CollectionScopeDescription, values: ["all", "app", "api", "web"]);
             Add("snapshotToken", "统一母集快照；缺少返回 SNAPSHOT_REQUIRED，过期返回 SNAPSHOT_EXPIRED，规则不支持返回 SNAPSHOT_REFRESH_REQUIRED。", required: !summary);
-            Add("channel", summary
-                ? "采集渠道，默认 api：全来源口径，与不传时相同；app 只统计 App 渠道的回答。两个渠道不会合并统计。其他取值返回 INVALID_FILTER。"
-                : "采集渠道，默认 api；必须与生成 snapshotToken 的摘要请求相同，不一致返回 INVALID_FILTER。", values: ["api", "app"]);
-            Add("device", DeviceDescription + " 与摘要快照不一致时返回 INVALID_FILTER。", values: ["desktop", "android"]);
             if (action == nameof(Analytics.CitationDomainSummaryUrlPrompts))
             {
                 Add("urlHash", "必填的 URL 摘要（取自引用文章榜行的 urlHash，六十四位十六进制，忽略大小写）；格式错误返回 INVALID_FILTER，快照内没有该 URL 返回 RESOURCE_NOT_FOUND。", required: true);
@@ -170,15 +140,11 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
         }
 
         if (action is nameof(Analytics.BrandDashboard) or nameof(Analytics.Prompts) or nameof(Analytics.MonitoringRecords))
-            Add("parentSnapshotToken", "从当前品牌已冻结的新版快照创建下钻或对比快照；继承版本及取数水位。");
+            Add("parentSnapshotToken", "从当前品牌已冻结的快照创建下钻或对比快照；继承版本及取数水位。");
         if (action is nameof(Analytics.BrandDashboard) or nameof(Analytics.Prompts))
             Add("compareWindow", "previous 表示父快照之前等长的对比期。");
-        var allSources = AllSourceActions.Contains(action);
         foreach (var (name, description, type, format) in Common)
-            Add(name, action == nameof(Analytics.MonitoringRecords) && name == "status" ? MonitoringRecordsStatusDescription
-                : allSources && AllSourceDescriptions.TryGetValue(name, out var defaults) ? defaults : description, type, format);
-        SetEnum("device", ["desktop", "android"]);
-        SetEnum("collectionScope", ["all", "app", "api", "web"]);
+            Add(name, action == nameof(Analytics.MonitoringRecords) && name == "status" ? MonitoringRecordsStatusDescription : description, type, format);
         if (action == nameof(Analytics.FanOut))
             SetSuccessExample(operation, FanOutExample(), "成功：四个有效回答的搜索词固定算例。", "搜索词指标示例");
         else if (action == nameof(Analytics.Citations))
@@ -245,7 +211,6 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
                         "from" => JsonValue.Create("2026-09-07T00:00:00+08:00"),
                         "to" => JsonValue.Create("2026-09-08T00:00:00+08:00"),
                         "timeZone" => JsonValue.Create("Asia/Shanghai"),
-                        "provider" => JsonValue.Create("cloro"),
                         "engine" => JsonValue.Create("chatgpt"),
                         "aggregationMode" => JsonValue.Create("observed"),
                         "limit" => JsonValue.Create(50),
@@ -272,12 +237,11 @@ public sealed class AnalyticsOpenApiOperationFilter : IOperationFilter
 
     private static JsonNode MetaExample() => JsonNode.Parse("""
         {
-          "snapshotToken": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "snapshotToken": "v3.aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
           "filters": {
             "from": "2026-09-06T16:00:00Z", "to": "2026-09-07T16:00:00Z",
-            "timeZone": "Asia/Shanghai", "providers": ["cloro", "doubao_api"], "engines": ["chatgpt", "doubao"],
-            "countries": [], "locales": [], "captureModes": ["api", "scraped"],
-            "evidenceClasses": ["api_response", "observed_surface"], "promptIds": [], "promptVersionIds": [],
+            "timeZone": "Asia/Shanghai", "engines": ["chatgpt", "doubao"],
+            "countries": [], "locales": [], "promptIds": [], "promptVersionIds": [],
             "tags": [], "tagMode": "any", "brandedStatus": null, "aggregationMode": "observed"
           },
           "metricVersion": "mentions-v1", "analysisVersion": 2, "subjectConfigVersion": 1,

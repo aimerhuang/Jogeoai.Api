@@ -87,23 +87,46 @@ public sealed class CollectionCoverageRulesTests
         => Assert.Equal(CollectionCoverageStatus.InProgress,
             CollectionCoverageRules.Classify([Pair(1, "a")], [Check(Pair(1, "a"), "something_new")], true).Pairs[0].Status);
 
+    // 12-23-domestic-channel-unify design 9.4 / 9.5: only NOT_COLLECTED_*, PLATFORM_UNAVAILABLE or nothing leaves the service. (Was: the slot's own code,
+    // NOT_IN_SLOT and NOT_IN_CYCLE.)
     [Theory]
-    [InlineData(CollectionCoverageSlotStatus.Skipped, "CREDIT_INSUFFICIENT", "CREDIT_INSUFFICIENT")]
-    [InlineData(CollectionCoverageSlotStatus.Skipped, "CLORO_KEY_POOL_EXHAUSTED", "CLORO_KEY_POOL_EXHAUSTED")]
-    [InlineData(CollectionCoverageSlotStatus.Completed, "PROVIDER_TARGETS_SKIPPED", "PROVIDER_TARGETS_SKIPPED")]
-    [InlineData(CollectionCoverageSlotStatus.Completed, null, CollectionCoverageCodes.NotInSlot)]
-    [InlineData(CollectionCoverageSlotStatus.Pending, null, CollectionCoverageCodes.SlotPending)]
-    [InlineData(CollectionCoverageSlotStatus.NotGenerated, null, CollectionCoverageCodes.NotInSlot)]
-    [InlineData(CollectionCoverageSlotStatus.Skipped, null, CollectionCoverageCodes.NotInSlot)]
-    public void ApiNotGeneratedReasonComesFromTheMainSlot(CollectionCoverageSlotStatus status, string? code, string reason)
-        => Assert.Equal(reason, CollectionCoverageRules.ApiNotGeneratedReason(status, code));
+    [InlineData(true, "CREDIT_INSUFFICIENT", 1000, "NOT_COLLECTED_CREDIT")]
+    [InlineData(true, "CREDIT_PARTIAL", 1000, "NOT_COLLECTED_CREDIT")]
+    [InlineData(true, "CLORO_KEY_POOL_EXHAUSTED", 0, "PLATFORM_UNAVAILABLE")]
+    [InlineData(true, "APP_PLATFORM_UNAVAILABLE", 0, "PLATFORM_UNAVAILABLE")]
+    [InlineData(true, "APP_CHANNEL_NOT_OPEN", 0, "PLATFORM_UNAVAILABLE")]
+    [InlineData(true, "MONITORING_ALREADY_COLLECTED", 0, null)]
+    [InlineData(true, null, 0, null)]
+    [InlineData(false, null, 9.999, "NOT_COLLECTED_CREDIT")]
+    [InlineData(false, null, 10, null)]
+    public void ThePairWithoutATaskIsExplainedByItsSlotOrByTheBalance(bool hasSlot, string? code, double credits, string? reason)
+        => Assert.Equal(reason, CollectionCoverageRules.NotGeneratedReason(hasSlot, code, (decimal)credits));
 
     [Fact]
-    public void AppNotGeneratedReasonIsTheLatestSkipCodeOrNotInCycle()
+    public void AScheduledPairIsNotMissingUnlessItIsCollectedOrBeingCollected()
     {
-        Assert.Equal("APP_CHANNEL_NOT_OPEN", CollectionCoverageRules.AppNotGeneratedReason("APP_CHANNEL_NOT_OPEN"));
-        Assert.Equal(CollectionCoverageCodes.NotInCycle, CollectionCoverageRules.AppNotGeneratedReason(null));
-        Assert.Equal(CollectionCoverageCodes.NotInCycle, CollectionCoverageRules.AppNotGeneratedReason(""));
+        var pairs = Enumerable.Range(1, 5).Select(n => Pair(n, "doubao")).ToArray();
+        var result = CollectionCoverageRules.Classify(pairs,
+            [Check(pairs[0], "succeeded"), Check(pairs[1], "running"), Check(pairs[2], "cancelled", "E")], true, _ => "R",
+            pair => pair != pairs[4]);
+        // The written-off pair waits for its backfill slot, the pair without a task for its round; nothing plans the last one.
+        Assert.Equal([CollectionCoverageStatus.Succeeded, CollectionCoverageStatus.InProgress, CollectionCoverageStatus.NotYetScheduled,
+            CollectionCoverageStatus.NotYetScheduled, CollectionCoverageStatus.NotGenerated], result.Pairs.OrderBy(state => state.Pair.PromptId).Select(state => state.Status));
+    }
+
+    // A foreign platform may be asked on two devices: the prompt counts once, by what is still missing.
+    [Fact]
+    public void TheDevicesOfAPlatformCountAsOnePromptByTheWorseState()
+    {
+        CollectionCoveragePairState State(int prompt, string key, CollectionCoverageStatus status, string? reason = null) => new(Pair(prompt, key), status, reason);
+        var merged = CollectionCoverageRules.ByPrompt(
+        [
+            State(1, "desktop", CollectionCoverageStatus.Succeeded), State(1, "android", CollectionCoverageStatus.Succeeded),
+            State(2, "desktop", CollectionCoverageStatus.Succeeded), State(2, "android", CollectionCoverageStatus.Failed, "E"),
+            State(3, "desktop", CollectionCoverageStatus.InProgress), State(3, "android", CollectionCoverageStatus.NotYetScheduled),
+        ], "google");
+        Assert.Equal([State(1, "google", CollectionCoverageStatus.Succeeded), State(2, "google", CollectionCoverageStatus.Failed, "E"),
+            State(3, "google", CollectionCoverageStatus.InProgress)], merged);
     }
 
     [Fact]
@@ -146,9 +169,7 @@ public sealed class CollectionCoverageRulesTests
         var options = new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
         Assert.Equal("""["succeeded","in_progress","failed","not_generated","not_yet_scheduled"]""",
             JsonSerializer.Serialize(Enum.GetValues<CollectionCoverageStatus>(), options));
-        Assert.Equal("""["active","not_started","paused"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionCoverageApiState>(), options));
-        Assert.Equal("""["not_generated","pending","completed","skipped"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionCoverageSlotStatus>(), options));
-        Assert.Equal("""["started","nothing_to_backfill","skipped"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionBackfillApiStatus>(), options));
-        Assert.Equal("""["queued","nothing_to_backfill","skipped"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionBackfillAppStatus>(), options));
+        Assert.Equal("""["active","not_started","paused"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionCoverageState>(), options));
+        Assert.Equal("""["queued","partial","nothing_to_backfill","skipped","not_applicable"]""", JsonSerializer.Serialize(Enum.GetValues<CollectionBackfillStatus>(), options));
     }
 }

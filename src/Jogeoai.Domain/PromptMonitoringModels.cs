@@ -1,3 +1,4 @@
+using System.ComponentModel.DataAnnotations;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -12,7 +13,7 @@ public enum InstantCollectionStatus
     [JsonStringEnumMemberName("started")]
     Started,
 
-    /// <summary>当天已采集：要采集的「提问 × 模型单元格」当天都已有排队、进行中或成功的监控检测，未重复建立运行。</summary>
+    /// <summary>本周期已处理过：要采集的「提问 × 平台」都已排队、进行中、已采集，或本周期已结束而未采到（由下一轮继续采集），未重复建立运行。</summary>
     [JsonStringEnumMemberName("already_collected")]
     AlreadyCollected,
 
@@ -21,38 +22,36 @@ public enum InstantCollectionStatus
     Skipped,
 }
 
-/// <summary>新增提问或给提问新增模型后的立即采集结果；只附在写接口响应中，立即采集失败不影响写操作本身。</summary>
+/// <summary>新增提问、给提问新增平台、保存监控配置或开启监控后的立即采集结果；只附在写接口响应中，立即采集失败不影响写操作本身。提问的写入只统计本次的提问，不含品牌此前未采到的。国外与国内平台合成一个结果，是写入那一刻的判断，不预留国内平台的积分。</summary>
 /// <param name="Status">处理状态：started（已开始采集）、already_collected（当天已采集）或 skipped（未立即采集）。</param>
-/// <param name="RunId">已建立的采集运行标识；未建立运行时为空。</param>
-/// <param name="CheckCount">本次立即采集的检测次数（提问 × 模型单元格 × 采样数）；未建立运行时为本次预计的检测次数，无法计算时为 0。</param>
-/// <param name="EstimatedCredits">本次立即采集预计积分（每次检测 10 积分，与每日监控同价）。</param>
-/// <param name="ReasonCode">未立即采集的原因码：CREDIT_INSUFFICIENT（余额不足）、TARGET_UNAVAILABLE / CLORO_KEY_POOL_EXHAUSTED（采集服务未配置或 Key 池耗尽）、
+/// <param name="RunId">已建立的国外平台采集运行标识；没有建立时为空（只开始了国内平台时也为空，国内平台由后台随后建立运行）。</param>
+/// <param name="CheckCount">本次开始采集的检测次数，合计国外与国内平台；大于 0 时状态一定是 started。余额一条都不够时为 0；因服务不可用等其他原因未采集时为原本要采的次数，无法计算时为 0。</param>
+/// <param name="EstimatedCredits">本次开始采集的预计积分（每次检测 10 积分）；余额一条都不够时为全部所需积分。</param>
+/// <param name="ReasonCode">未立即采集的原因码：CREDIT_INSUFFICIENT（余额不足）、
 /// MONITORING_PAUSED（监控计划已暂停）、MONITORING_TARGETS_REQUIRED（提问没有有效模型）、MONITORING_BUSY（品牌监控正忙）、
-/// MONITORING_TOO_LARGE（超过每轮 1000 次检测）、INSTANT_COLLECTION_FAILED（未预期的错误）或其他业务错误码；已开始或当天已采集时为空。</param>
+/// MONITORING_TOO_LARGE（超过每轮 1000 次检测）、SCHEDULED_SLOT_PENDING（定时采集即将开始或正在进行，之后自动补上）、PLATFORM_UNAVAILABLE（所选平台暂不可用）、
+/// MONITORING_SELECTION_EMPTY（没有可在国内平台采集的提问）、INSTANT_COLLECTION_FAILED（未预期的错误）或其他业务错误码；已开始或当天已采集时为空。</param>
 /// <param name="Message">面向用户的中文说明。</param>
-/// <param name="Shortfall">余额不足时的积分缺口（预计积分 − 可用积分）；其他情况为空。</param>
-public sealed record InstantCollectionView(InstantCollectionStatus Status, Guid? RunId, int CheckCount,
-    decimal EstimatedCredits, string? ReasonCode = null, string? Message = null, decimal? Shortfall = null);
+/// <param name="Shortfall">因积分不足未采的部分还差多少积分；没有这样的部分时为空。</param>
+/// <param name="SkippedForCredits">因积分不足未采的检测次数，合计国外与国内平台；国内平台按提问创建顺序够几条采几条，国外平台不够则整批不采。</param>
+public sealed record InstantCollectionView(InstantCollectionStatus Status, [property: JsonIgnore] Guid? RunId, int CheckCount,
+    decimal EstimatedCredits, [property: Required] string? ReasonCode = null, [property: Required] string? Message = null,
+    [property: Required] decimal? Shortfall = null, [property: Required] int SkippedForCredits = 0);
 
-/// <summary>所选问题的每日监控状态；任务状态由真实采集运行提供。</summary>
-/// <param name="PromptIds">每日监控计划（Schedule）覆盖的问题标识；没有每日监控计划时为空列表。</param>
-/// <param name="Schedule">每日监控计划（API 渠道的主计划，在每日监控时刻执行：默认 12:01，可在后台系统设置修改）；尚未启动、或品牌只启用了 App 目标时为空。</param>
-/// <param name="Run">当前正在执行或最近结束的监控运行（只含 API 渠道的运行）。</param>
-/// <param name="Billing">当前轮次的服务端费用估算与结算摘要（只含 API 渠道的每日监控，不含 App 检测）。</param>
-/// <param name="AppSchedule">App 渠道的采集计划（每天每日监控时刻检查按各自采集频率到期的 App 目标，默认 12:01，可在后台系统设置修改）；品牌没有 App 采集计划、
-/// 或团队未开放 App 渠道时为空。只启用了 App 目标的品牌 Schedule 为空而本字段有值，表示监控已开启。
-/// 暂停与恢复：品牌有 Schedule 时操作 Schedule，App 计划与网页端计划随之暂停或恢复；没有 Schedule 而有 AppSchedule 时操作 AppSchedule，网页端计划随之暂停或恢复；
-/// 两者都没有、只有 WebSchedule 时操作 WebSchedule。</param>
-/// <param name="WebSchedule">网页端的采集计划（国内大模型网页版，由网页节点采集；每天每日监控时刻检查按各自采集频率到期的网页端目标）；品牌没有网页端采集计划时为空。
-/// 网页端面向全部租户，不受 App 开放名单影响。只启用了网页端目标（例如只有文心网页端）的品牌 Schedule 与 AppSchedule 都为空而本字段有值，表示监控已开启。
-/// 启停状态跟随 Schedule（没有 Schedule 时跟随 AppSchedule）。</param>
+/// <summary>品牌的每日监控状态，含国内与国外平台；任务状态由真实采集运行提供。</summary>
+/// <param name="PromptIds">每日监控覆盖的问题标识；尚未启动时为空列表。</param>
+/// <param name="Schedule">每日监控计划（在每日监控时刻执行：默认 12:01，可在后台系统设置修改），国内与国外平台合成一条；尚未启动时为空。暂停与恢复对全部平台同时生效。</param>
+/// <param name="Run">当前正在执行或最近结束的监控运行。</param>
+/// <param name="Billing">下一轮的费用估算与最近一次运行的结算摘要。</param>
+/// <param name="InstantCollection">开启监控这次请求立即采集的结果；只在 POST 响应中、且本次有要立即采集的内容时返回。</param>
 public sealed record PromptMonitoringView(IReadOnlyList<Guid> PromptIds,
-    CollectionScheduleView? Schedule, VisibilityRunSummary? Run,
-    PromptMonitoringBillingView? Billing = null, CollectionScheduleView? AppSchedule = null, CollectionScheduleView? WebSchedule = null);
+    PlatformScheduleView? Schedule, VisibilityRunSummary? Run,
+    PromptMonitoringBillingView? Billing = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] InstantCollectionView? InstantCollection = null);
 
 /// <summary>每日监控积分摘要。每个问题、目标模型和采样占用 10 积分。</summary>
 /// <param name="ActivePromptCount">本轮有效问题数。</param>
-/// <param name="TargetCount">本轮目标模型数。</param>
+/// <param name="TargetCount">本轮目标平台数。</param>
 /// <param name="SampleCount">每个模型的采样数。</param>
 /// <param name="UnitPrice">每个 Check 的积分单价。</param>
 /// <param name="EstimatedCredits">本轮预计积分。</param>
@@ -70,11 +69,13 @@ public sealed record PromptMonitoringBillingView(
 
 /// <summary>新增监测问题的每轮检测与积分预估请求。</summary>
 /// <param name="NewPromptCount">本次准备新增的启用问题数，范围 0–200。</param>
-/// <param name="TargetKeys">新增问题使用的 AI 平台范围（采集目标键）；省略表示全部平台（all），非空时须为品牌当前启用且可监控的 1–20 个不重复目标键。
-/// 已开放 App 渠道的团队还可以带上该品牌已启用的 App 目标键；它们不计入本预估的任何检测数。</param>
-public sealed record PromptMonitoringEstimateRequest(int NewPromptCount, IReadOnlyList<string>? TargetKeys = null);
+/// <param name="PlatformKeys">新增问题使用的 AI 平台范围（平台标识）；省略表示全部平台（all），空数组表示没有选择平台，非空时须为品牌已启用的平台。</param>
+/// <param name="DomesticIneligibleCount">新增问题中不能在国内平台采集的条数（0 到 newPromptCount，否则返回 400 INVALID_ESTIMATE）；省略为 0。
+/// 国内平台按扣除后的条数计算，国外平台按全部计算。</param>
+public sealed record PromptMonitoringEstimateRequest(int NewPromptCount, IReadOnlyList<string>? PlatformKeys = null,
+    int DomesticIneligibleCount = 0);
 
-/// <summary>新增监测问题的每轮检测与积分预估；计算与每日监控预留使用同一检测矩阵。余额不足只体现在 Shortfall，不作为阻断项。</summary>
+/// <summary>新增监测问题的每轮检测与积分预估；计算与每日监控预留使用同一口径，含国内与国外平台，暂不可用的平台不计入。余额不足只体现在 Shortfall，不作为阻断项。</summary>
 /// <param name="UnitPrice">每次检测的积分单价。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="CurrentPromptCount">品牌当前启用且未归档的问题数。</param>
@@ -87,62 +88,43 @@ public sealed record PromptMonitoringEstimateRequest(int NewPromptCount, IReadOn
 /// <param name="AvailableCredits">团队当前可用积分。</param>
 /// <param name="Shortfall">创建后下一轮的积分差额，max(0, TotalCreditsPerRound − AvailableCredits)；只提示，不阻止创建。</param>
 /// <param name="Blockers">阻止创建的原因码：MONITORING_TOO_LARGE（每品牌超过 200 个问题、每轮超过 1000 次检测或超过 20 个目标）、
-/// PLAN_LIMIT_EXCEEDED（超出套餐提问额度）、MONITORING_TARGETS_REQUIRED（没有可用于每日监控的平台；品牌没有 API 目标但已启用 App 目标时不报告）。</param>
+/// PLAN_LIMIT_EXCEEDED（超出套餐提问额度）、MONITORING_TARGETS_REQUIRED（品牌没有启用任何平台，或没有选择平台；平台暂不可用或提问不能采集时不报告）。</param>
+/// <param name="DomesticIneligibleCount">请求中的 domesticIneligibleCount。</param>
 public sealed record PromptMonitoringEstimateView(decimal UnitPrice, int SampleCount,
     int CurrentPromptCount, long CurrentChecksPerRound, decimal CurrentCreditsPerRound,
     long AddedChecksPerRound, decimal AddedCreditsPerRound,
     long TotalChecksPerRound, decimal TotalCreditsPerRound,
-    decimal AvailableCredits, decimal Shortfall, IReadOnlyList<string> Blockers);
+    decimal AvailableCredits, decimal Shortfall, IReadOnlyList<string> Blockers, [property: Required] int DomesticIneligibleCount = 0);
 
-/// <summary>品牌监控目标草稿（模型 × 回答模式 × 采集频率）的预估请求；只计算，不保存。</summary>
-/// <param name="Targets">草稿目标集合，校验规则与保存站点目标（PUT）相同；只有已启用且可参与每日监控的目标计入预估，
-/// 国内网页采集等不参与每日监控的目标与停用目标被忽略。</param>
-public sealed record MonitoringTargetsEstimateRequest(IReadOnlyList<SiteTargetWrite> Targets);
-
-/// <summary>预估中的一个已启用监控单元格（模型 × 回答模式）。</summary>
-/// <param name="TargetKey">目标键（含回答模式段；默认模式与旧键一致）。</param>
-/// <param name="Engine">模型（引擎）标识。</param>
-/// <param name="AnswerMode">实际回答模式（省略时为 Provider 默认模式）。</param>
+/// <summary>国外平台预估中的一个已启用单元格（只在服务内部使用）。</summary>
+/// <param name="TargetKey">目标键。</param>
+/// <param name="Engine">平台标识。</param>
+/// <param name="AnswerMode">实际回答模式。</param>
 /// <param name="Frequency">采集频率。</param>
 /// <param name="WeeklyRuns">每周采集轮数：1天1次 7、3天1次 7/3（约 2.33）、1周1次 1。</param>
-/// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。App 单元格只数通过进入 App 渠道检查的提问；
-/// 网页端单元格只数通过同一静态检查的提问（App 的人工排除不作用于网页端）。</param>
-/// <param name="Channel">单元格所属渠道：api、app 或 web（网页端）。只在草稿含已启用的 App 或网页端单元格时出现（此时每个单元格都带）；两种都没有时不出现，
-/// 响应与引入 App 渠道之前完全相同。</param>
-/// <param name="Device">Cloro 采集设备，desktop 表示网页端，android 表示安卓手机移动版网页。其他来源省略。</param>
+/// <param name="PromptCount">按提问平台范围取交集后，会采集该单元格的启用提问数。</param>
+/// <param name="Device">采集设备；桌面为 desktop。</param>
 public sealed record MonitoringTargetCellEstimate(string TargetKey, string Engine, AnswerMode AnswerMode,
-    MonitoringFrequency Frequency, decimal WeeklyRuns, int PromptCount,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] CollectionChannel? Channel = null,
-    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Device = null);
+    MonitoringFrequency Frequency, decimal WeeklyRuns, int PromptCount, string? Device = null);
 
-/// <summary>
-/// 品牌监控目标草稿的每周与下一轮检测、积分预估；与每日监控使用同一检测矩阵、提问平台范围交集与积分单价。
-/// 余额不足只体现在 Shortfall，不作为阻断项。
-/// </summary>
+/// <summary>国外平台（每日监控主计划）部分的预估，合并进 <see cref="PlatformsEstimateView"/>；只在服务内部使用。</summary>
 /// <param name="PromptCount">品牌当前启用且未归档的提问数。</param>
-/// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（3天1次按 7/3，可能带小数；合计保留 2 位小数）。</param>
-/// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价；草稿含开启深度思考的 App 单元格时，这些单元格的检测按每次 15 积分计
-/// （见 Channels 中 App 的 weeklyCredits）。网页端单元格每次 10 积分。</param>
-/// <param name="NextSlotChecks">下一轮时隙（下一个每日监控时刻，品牌时区；默认 12:01，可在后台系统设置修改）按采集频率过滤后的实际检测次数。</param>
+/// <param name="WeeklyChecks">每周检测次数：Σ 提问 × 有效单元格 × 采样数 × 每周轮数（3天1次按 7/3；合计保留 2 位小数）。</param>
+/// <param name="WeeklyCredits">每周积分：WeeklyChecks × 单价。</param>
+/// <param name="NextSlotChecks">下一个每日监控时刻按采集频率过滤后的检测次数。</param>
 /// <param name="NextSlotCredits">下一轮时隙的积分。</param>
-/// <param name="Cells">已启用且可参与每日监控的单元格明细，按目标键排序。</param>
+/// <param name="Cells">已启用的单元格明细，按目标键排序。</param>
 /// <param name="Balance">团队当前可用积分。</param>
-/// <param name="Shortfall">下一轮的积分差额 max(0, NextSlotCredits − Balance)；只提示，不阻止保存。</param>
-/// <param name="Blockers">阻止保存或采集的原因码：MONITORING_TOO_LARGE（启用单元格超过 20 个、提问超过 200 个或一轮全部单元格到期时超过 1000 次检测）、
-/// MONITORING_TARGETS_REQUIRED（没有启用可监控的单元格，或提问平台范围与启用单元格没有交集；草稿启用了 App 或网页端目标且这些渠道会采集到提问时不报告）、
-/// ANSWER_MODE_UNSUPPORTED（Provider 当前全局配置无法按该回答模式采集，例如豆包非 messages 模式下的快速回答）。</param>
-/// <param name="UnitPrice">每次检测的基础积分单价（10）；App 开启深度思考的检测每次另加 5，不体现在这个字段。</param>
+/// <param name="Shortfall">下一轮的积分差额 max(0, NextSlotCredits − Balance)。</param>
+/// <param name="Blockers">阻断项：MONITORING_TOO_LARGE、MONITORING_TARGETS_REQUIRED、ANSWER_MODE_UNSUPPORTED。</param>
+/// <param name="UnitPrice">每次检测的积分单价（10）。</param>
 /// <param name="SampleCount">每日监控每个检测对的采样数。</param>
 /// <param name="NextSlotAt">下一轮时隙的 UTC 时间。</param>
-/// <param name="NextSlotKind">下一轮时隙种类：每天只有一轮，固定为 main（每日监控时刻）。</param>
-/// <param name="Channels">渠道分项（API、App 与网页端）。只在草稿含已启用的 App 或网页端单元格时出现，此时顶层 WeeklyChecks / WeeklyCredits 是 API、App
-/// 与网页端三部分之和，Cells 在 API 单元格之后按目录顺序依次列出 App 单元格与网页端单元格；NextSlot*、Shortfall、Blockers 仍只指 API 的每日监控
-/// （App 与网页端的积分在各自时隙展开时单独判断）。两种单元格都没有时不出现，响应与引入 App 渠道之前完全相同。</param>
+/// <param name="NextSlotKind">下一轮时隙种类：固定为 main（每日监控时刻）。</param>
 public sealed record MonitoringTargetsEstimateView(int PromptCount, decimal WeeklyChecks, decimal WeeklyCredits,
     long NextSlotChecks, decimal NextSlotCredits, IReadOnlyList<MonitoringTargetCellEstimate> Cells,
     decimal Balance, decimal Shortfall, IReadOnlyList<string> Blockers,
-    decimal UnitPrice, int SampleCount, DateTimeOffset NextSlotAt, MonitoringSlotKind NextSlotKind,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] MonitoringEstimateChannels? Channels = null);
+    decimal UnitPrice, int SampleCount, DateTimeOffset NextSlotAt, MonitoringSlotKind NextSlotKind);
 
 /// <summary>监控每个 Check 的固定积分单价。</summary>
 public static class PromptMonitoringPricing
@@ -184,18 +166,35 @@ public static class PromptMonitoringIdentity
 
     /// <summary>
     /// 保留给网页端计划（只包含网页端目标 web_collector，每天每日监控时刻一个时隙，目标按各自频率到期）的计划名称。
-    /// 与 App 计划平行、互不影响：时隙、覆盖、积分判断（单独判断并让位于同轮主计划与 App）、补采都按网页端渠道处理。
+    /// 与 App 计划平行、互不影响：时隙、覆盖、积分判断（单独判断，不等待也不让位于同轮的其他时隙）、补采都按网页端渠道处理。
     /// </summary>
     public const string WebScheduleName = "jogeoai:auto-prompt-monitoring:web:v1";
+
+    /// <summary>
+    /// 保留给国内平台计划（只包含国内平台目标 domestic_platform，每天每日监控时刻一个时隙，目标按各自频率到期）的计划名称。
+    /// 旧配置转换后它取代 App 计划与网页端计划：每个品牌一个，采集渠道在展开时按主备设置逐平台决定。
+    /// </summary>
+    public const string DomesticScheduleName = "jogeoai:auto-prompt-monitoring:domestic:v1";
 
     /// <summary>已停用的系统计划名称（凌晨计划、App 晚间计划）。</summary>
     public static IReadOnlyList<string> RetiredScheduleNames { get; } = [NightScheduleName, AppEveningScheduleName];
 
     /// <summary>
-    /// 全部系统保留的计划名称（主计划、凌晨计划、App 计划、App 晚间计划、网页端计划，含已停用的两个）。按名称识别自定义计划、拒绝租户占用保留名称的 SQL
+    /// 全部系统保留的计划名称（主计划、凌晨计划、App 计划、App 晚间计划、网页端计划、国内平台计划，含已停用的两个）。按名称识别自定义计划、拒绝租户占用保留名称的 SQL
     /// 都从这里取参数，不再各自写死。
     /// </summary>
-    public static IReadOnlyList<string> ReservedScheduleNames { get; } = [ScheduleName, NightScheduleName, AppScheduleName, AppEveningScheduleName, WebScheduleName];
+    public static IReadOnlyList<string> ReservedScheduleNames { get; } =
+        [ScheduleName, NightScheduleName, AppScheduleName, AppEveningScheduleName, WebScheduleName, DomesticScheduleName];
+
+    /// <summary>是否为国内平台计划。它有自己的时隙处理路径，主计划、App 计划与网页端计划的分支都不会把它当作自己的时隙。</summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static bool IsDomesticSchedule(string? scheduleName) => scheduleName == DomesticScheduleName;
+
+    /// <summary>
+    /// 是否为旧配置转换后退役的按渠道计划（App 计划、已停用的 App 晚间计划、网页端计划）：转换后不再物化、展开、新建或启用。
+    /// </summary>
+    /// <param name="scheduleName">计划名称。</param>
+    public static bool IsChannelSchedule(string? scheduleName) => IsAppChannelPlan(scheduleName) || IsWebSchedule(scheduleName);
 
     /// <summary>是否为网页端计划。网页端计划有自己的时隙处理路径，主计划与 App 计划的分支都不会把它当作自己的时隙。</summary>
     /// <param name="scheduleName">计划名称。</param>
@@ -352,6 +351,10 @@ public static class PromptMonitoringDefaults
         if (MonitoringProviders.IsApp(cell.Provider))
             return new SiteTargetWrite(AppChannelDefinition.Provider, cell.Engine, AppChannelDefinition.CaptureMode, AppChannelDefinition.Country,
                 AppChannelDefinition.Locale, true, cell.AnswerMode, cell.Frequency);
+        // A domestic platform has one target, whatever channel collects it (12-23-domestic-channel-unify).
+        if (MonitoringProviders.IsDomesticPlatform(cell.Provider))
+            return new SiteTargetWrite(DomesticPlatformDefinition.Provider, cell.Engine, DomesticPlatformDefinition.CaptureMode,
+                DomesticPlatformDefinition.Country, DomesticPlatformDefinition.Locale, true, null, cell.Frequency);
         // The web surface is fixed as well (fast only).
         if (MonitoringProviders.IsWeb(cell.Provider))
             return new SiteTargetWrite(WebChannelDefinition.Provider, cell.Engine, WebChannelDefinition.CaptureMode, WebChannelDefinition.Country,

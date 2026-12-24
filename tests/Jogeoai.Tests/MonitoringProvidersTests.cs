@@ -48,6 +48,46 @@ public sealed class MonitoringProvidersTests
             }
     }
 
+    // 12-23-domestic-channel-unify, design §2.2 / §14.3: a domestic platform target has no channel of its own, and no channel function may
+    // take it for an API target — closing 国内 API would silently stop every platform.
+    [Theory]
+    [InlineData("domestic_platform")]
+    [InlineData(" Domestic_Platform ")]
+    public void ADomesticPlatformIsItsOwnKindOfTargetAndNeverReadsAsApi(string provider)
+    {
+        Assert.True(MonitoringProviders.IsDomesticPlatform(provider));
+        Assert.True(MonitoringProviders.IsPlatformChannel(provider));
+        Assert.True(MonitoringProviders.IsEligible(provider));
+        Assert.False(MonitoringProviders.IsApp(provider));
+        Assert.False(MonitoringProviders.IsWeb(provider));
+        Assert.False(AnswerProviderDefinition.IsRegistered(provider));
+        Assert.Equal(CollectionChannel.Platform, MonitoringProviders.Channel(provider));
+        // A target on the platform plan has no channel; the task monitor reads channels from checks (design 9.5, step 8) and refuses to label it.
+        Assert.Throws<ArgumentOutOfRangeException>(() => Jogeoai.Application.AdminMonitoringRules.Channel(provider));
+        Assert.Null(CollectionChannelRules.SwitchChannel(provider));
+        // No combination of closed switches excludes it; a model switched off system-wide does.
+        var closed = CollectionExclusion.Create(null, CollectionChannelRules.Switchable);
+        Assert.False(closed.IsExcluded("doubao", provider));
+        Assert.DoesNotContain(CollectionChannelRules.Switchable.SelectMany(CollectionChannelRules.ProvidersOf), MonitoringProviders.IsDomesticPlatform);
+        Assert.True(CollectionExclusion.FromEngines(new HashSet<string> { "doubao" }).IsExcluded("doubao", provider));
+        Assert.Equal("unknown", AnalyticsCollectionScope.Classify("domestic_platform", null));
+    }
+
+    [Fact]
+    public void ADomesticPlatformHasOneTargetKeyWhateverTheRowSays()
+    {
+        foreach (var engine in DomesticPlatformDefinition.Engines)
+        {
+            var key = CollectionIdentity.PlatformTargetKey(engine);
+            Assert.Equal(CollectionIdentity.TargetKey("domestic_platform", engine, "platform", "CN", "zh-CN"), key);
+            foreach (var target in new CloroVisibilityTarget[] { new("domestic_platform", engine, null, null, "{}"), new("domestic_platform", engine, "en-US", "US", "{}", "deep") })
+                Assert.Equal(key, CollectionIdentity.TargetKey(target));
+            Assert.NotEqual(CollectionIdentity.AppTargetKey(engine), key);
+            Assert.NotEqual(CollectionIdentity.WebTargetKey(engine), key);
+        }
+        Assert.Equal(DomesticPlatformDefinition.Engines.Count, DomesticPlatformDefinition.Engines.Select(CollectionIdentity.PlatformTargetKey).Distinct().Count());
+    }
+
     [Fact]
     public void EligibilityIsExactlyRegisteredOrApp()
     {

@@ -105,7 +105,7 @@ public sealed class ModelVisibilityRulesTests
     }
 
     [Fact]
-    public void HiddenKeysAreRefusedOnlyWhenNewAndMergedBackOnReplace()
+    public void HiddenKeysAreRefusedOnlyWhenNew()
     {
         var hidden = new HashSet<string>(StringComparer.Ordinal) { "h1", "h2" };
         // Replaying an already stored hidden key is not "newly enabling" it; a hidden key that is not stored is.
@@ -113,11 +113,6 @@ public sealed class ModelVisibilityRulesTests
         Assert.Equal(["h2"], ModelVisibilityRules.NewlyEnabledHidden(["h2", "v1"], ["h1"], hidden));
         Assert.Equal(["h1"], ModelVisibilityRules.NewlyEnabledHidden(["h1"], null, hidden));
         Assert.Empty(ModelVisibilityRules.NewlyEnabledHidden(["h1"], null, new HashSet<string>()));
-        // The stored hidden keys come back whether or not the request carried them; stored visible keys follow the request.
-        Assert.Equal(["h1", "v3"], ModelVisibilityRules.MergeHidden(["v3"], ["h1", "v2"], hidden));
-        Assert.Equal(["h1", "v1"], ModelVisibilityRules.MergeHidden(["v1", "h1"], ["h1"], hidden));
-        // A hidden key that is not stored is never added (it is refused before by NewlyEnabledHidden).
-        Assert.Equal(["v1"], ModelVisibilityRules.MergeHidden(["v1", "h2"], null, hidden));
     }
 
     [Fact]

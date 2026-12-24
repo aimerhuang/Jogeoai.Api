@@ -26,7 +26,11 @@ public sealed class PromptScopeRepairStore(MySqlDatabase database, AppChannelOpt
             return (Review, "已归档、配置版本有变化或缺少创建来源");
         if (scope.Count == 0 || scope.Values.Any(time => Math.Abs((time - created).TotalSeconds) > 5))
             return (Review, "缺少范围或范围写入时间与提问创建相差超过 5 秒");
-        var eligible = targets.Where(t => AnswerProviderDefinition.IsRegistered(t.Provider) || appOpen && MonitoringProviders.IsApp(t.Provider)).ToArray();
+        // A domestic platform target stands where the App targets stood (12-23-domestic-channel-unify); the targets it replaced are off.
+        // A web target counts too: 'all' now takes the platform it became, which the prompt may have left out on purpose.
+        static bool Domestic(Target t) => MonitoringProviders.IsPlatformChannel(t.Provider);
+        var eligible = targets.Where(t => MonitoringProviders.IsMainPlan(t.Provider) || MonitoringProviders.IsDomesticPlatform(t.Provider) || MonitoringProviders.IsWeb(t.Provider)
+            || AnswerProviderDefinition.IsRegistered(t.Provider) || appOpen && MonitoringProviders.IsApp(t.Provider)).ToArray();
         if (scope.Keys.Except(eligible.Where(t => t.Enabled && t.Created <= created).Select(t => t.Key)).Any())
             return (Review, "范围含已停用、已迁移或无法追溯的目标键");
 
@@ -34,12 +38,12 @@ public sealed class PromptScopeRepairStore(MySqlDatabase database, AppChannelOpt
         // NULL 激活时间的旧行，仅当最后一次保存早于提问时当前启用状态才可用作历史证据。
         bool CertainlyOn(Target t) => t.Enabled && t.Created <= created &&
             (t.Activated is { } since ? since <= created : t.Updated <= created);
-        if (eligible.Any(t => !MonitoringProviders.IsApp(t.Provider) && CertainlyOn(t) && !scope.ContainsKey(t.Key)))
+        if (eligible.Any(t => !Domestic(t) && CertainlyOn(t) && !scope.ContainsKey(t.Key)))
             return (KeepScope, "创建时确定启用的 API 目标未全选");
-        if (eligible.Any(t => !MonitoringProviders.IsApp(t.Provider) && PossiblyOn(t) && !CertainlyOn(t)))
+        if (eligible.Any(t => !Domestic(t) && PossiblyOn(t) && !CertainlyOn(t)))
             return (Review, "API 目标在提问创建时的启停状态不确定");
-        if (eligible.Any(t => MonitoringProviders.IsApp(t.Provider) && PossiblyOn(t) && !scope.ContainsKey(t.Key)))
-            return (Review, "范围未覆盖创建时可能启用的 App 目标");
+        if (eligible.Any(t => Domestic(t) && PossiblyOn(t) && !scope.ContainsKey(t.Key)))
+            return (Review, "范围未覆盖创建时可能启用的国内平台");
         return (ConvertScope, "创建时全选且未编辑");
     }
 
@@ -122,23 +126,22 @@ public sealed class PromptScopeRepairStore(MySqlDatabase database, AppChannelOpt
         var snapshot = await PromptMonitoringScale.ReadAsync(c, tx, b.Tenant, b.Site, ct);
         var checks = snapshot.Targets.ToDictionary(CollectionIdentity.TargetKey, _ => snapshot.SampleCount, StringComparer.Ordinal);
         var appOpen = app.IsOpen(b.Tenant);
-        HashSet<Guid> excludedAppPrompts = [];
-        var appKeys = new HashSet<string>(StringComparer.Ordinal);
-        if (appOpen && await AppChannelSchema.IsMigratedAsync(c, tx, ct))
+        HashSet<Guid> excludedPrompts = [];
+        var domesticKeys = new HashSet<string>(StringComparer.Ordinal);
+        if (await PlatformRouteSchema.IsConvertedAsync(c, tx, ct))
         {
-            excludedAppPrompts = await AppCollectionStore.ActiveExclusionsAsync(c, tx, b.Tenant, b.Site, ct);
+            excludedPrompts = await AppCollectionStore.ActiveExclusionsAsync(c, tx, b.Tenant, b.Site, ct);
             var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(c, tx, b.Tenant, ct);
-            var entries = await ManagementStore.AppEntryStatesAsync(c, ct, tx);
-            foreach (var t in await AppMonitoringPlan.TargetsAsync(c, tx, b.Tenant, b.Site, ct))
-                if (!exclusion.IsExcluded(t.Value) && entries.GetValueOrDefault(t.Value.Engine) is { Enabled: true })
-                    appKeys.Add(CollectionIdentity.TargetKey(t.Value));
+            var available = await PlatformRouteResolver.AvailableAsync(c, tx, appOpen, ct);
+            foreach (var t in await AppMonitoringPlan.TargetsAsync(c, tx, b.Tenant, b.Site, ct, CycleChannel.Platform))
+                if (!exclusion.IsExcluded(t.Value) && available.Contains(t.Value.Engine)) domesticKeys.Add(CollectionIdentity.TargetKey(t.Value));
         }
         var rows = new List<PromptScopeRepairRow>(prompts.Count);
         foreach (var p in prompts)
         {
             var scope = scopes.GetValueOrDefault(p.Id) ?? [];
             var decision = Classify(p.Version, p.Source, p.Created, p.Archived, scope, targets, appOpen);
-            var currentKeys = excludedAppPrompts.Contains(p.Id) ? checks.Keys.AsEnumerable() : checks.Keys.Concat(appKeys);
+            var currentKeys = excludedPrompts.Contains(p.Id) ? checks.Keys.AsEnumerable() : checks.Keys.Concat(domesticKeys);
             string[] added = p.Enabled && !p.Archived ? currentKeys.Except(scope.Keys).Order(StringComparer.Ordinal).ToArray() : [];
             rows.Add(new(identity.Server, identity.Name, b.Tenant, b.Site, b.Name, p.Id, p.Preview, p.Version,
                 decision.Class, decision.Reason, scope.Count == 0 ? null : (scope.Values.Min() - p.Created).TotalSeconds,

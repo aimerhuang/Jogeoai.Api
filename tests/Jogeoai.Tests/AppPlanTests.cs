@@ -183,87 +183,12 @@ public sealed class AppPlanTests
         Assert.Null(command.PromptTargetKeys);
     }
 
+    // 12-23-domestic-channel-unify design 9.3: one plan for the brand. (Was: appSchedule and webSchedule appended next to schedule.)
     [Fact]
-    public void TargetEstimateAcceptsAnAppOnlyDraftAndKeepsEveryApiRule()
+    public void TheViewHasOneSchedule()
     {
-        IReadOnlyList<PromptMonitoringScale.EstimateCell> Cells(params SiteTargetWrite[] drafts)
-            => PromptMonitoringScale.ProjectCells(ManagementStore.ValidateSiteTargetsWrite(new SiteTargetsWrite(0, drafts), false), [], Monday);
-        CloroVisibilityTarget[] Apps(params string[] engines)
-            => engines.Select(engine => AutomaticMonitoringSelection.StoredTarget("app_collector", engine, "zh-CN", "CN", null)).ToArray();
-        MonitoringTargetsEstimateView Estimate(PromptMonitoringScale.Snapshot snapshot, SiteTargetWrite[] api, CloroVisibilityTarget[]? apps)
-            => PromptMonitoringScale.EstimateTargets(snapshot, Cells(api), new HashSet<string>(), BeforeMain, Shanghai, 55m, apps);
-        string Json(MonitoringTargetsEstimateView view) => JsonSerializer.Serialize(view, Api);
-
-        MonitoringPromptScope[] prompts = [new(Guid.NewGuid()), new(Guid.NewGuid(), [ChatGptKey, Doubao]), new(Guid.NewGuid(), [Kimi])];
-        var snapshot = new PromptMonitoringScale.Snapshot(prompts, prompts.Length, [], 1);
-
-        // Without App targets (every tenant the channel is not open for): the blocker is reported exactly as before.
-        Assert.Contains("MONITORING_TARGETS_REQUIRED", Estimate(snapshot, [], null).Blockers);
-        Assert.Contains("MONITORING_TARGETS_REQUIRED", Estimate(snapshot, [], []).Blockers);
-        Assert.Equal(Json(Estimate(snapshot, [], null)), Json(Estimate(snapshot, [], [])));
-
-        // App cells only: a valid configuration. Every figure is the empty API estimate; only the blocker is gone.
-        var appOnly = Estimate(snapshot, [], Apps("doubao", "kimi"));
-        Assert.Empty(appOnly.Blockers);
-        Assert.Equal(Json(Estimate(snapshot, [], null) with { Blockers = [] }), Json(appOnly));
-        Assert.Equal((0m, 0m, 0L, 0), (appOnly.WeeklyChecks, appOnly.WeeklyCredits, appOnly.NextSlotChecks, appOnly.Cells.Count));
-        Assert.NotEqual(MonitoringSlotKind.App, appOnly.NextSlotKind);
-        // No prompt yet: still valid. Prompts that are all scoped away from the draft's App cells: nothing would be collected.
-        Assert.Empty(Estimate(new([], 0, [], 1), [], Apps("doubao")).Blockers);
-        MonitoringPromptScope[] elsewhere = [new(Guid.NewGuid(), [ChatGptKey]), new(Guid.NewGuid(), [Kimi])];
-        Assert.Contains("MONITORING_TARGETS_REQUIRED", Estimate(new(elsewhere, 2, [], 1), [], Apps("doubao")).Blockers);
-
-        // A draft with API cells is judged by its API cells alone, with or without App cells next to them.
-        var api = Estimate(snapshot, [ChatGpt], null);
-        Assert.Empty(api.Blockers);
-        Assert.Equal(Json(api), Json(Estimate(snapshot, [ChatGpt], Apps("doubao", "kimi"))));
-        // Both kinds of cells, every prompt scoped to the App cell: the API cells collect nothing, the App cell does — not a
-        // blocker (the brand monitors through the App plan alone). Without the App cell, or with an App cell that no prompt
-        // is collected on either, it is reported as before. The figures are the API figures in every case.
-        MonitoringPromptScope[] appScoped = [new(Guid.NewGuid(), [Doubao])];
-        var apiBlocked = Estimate(new(appScoped, 1, [], 1), [ChatGpt], null);
-        Assert.Contains("MONITORING_TARGETS_REQUIRED", apiBlocked.Blockers);
-        Assert.Equal(Json(apiBlocked), Json(Estimate(new(appScoped, 1, [], 1), [ChatGpt], Apps("kimi"))));
-        Assert.Equal(Json(apiBlocked with { Blockers = [] }), Json(Estimate(new(appScoped, 1, [], 1), [ChatGpt], Apps("doubao"))));
-        // The other blockers are untouched: 21 API cells are too large with App cells in the draft.
-        var many = (from region in new[] { ("US", "en-US"), ("GB", "en-GB"), ("DE", "de-DE"), ("JP", "ja-JP") }
-            from engine in AnswerProviderDefinition.Cloro.Engines
-            select new SiteTargetWrite("cloro", engine, "scraped", region.Item1, region.Item2)).Take(21).ToArray();
-        Assert.Equal(21, many.Length);
-        Assert.Contains("MONITORING_TOO_LARGE", Estimate(snapshot, many, Apps("doubao")).Blockers);
-    }
-
-    [Fact]
-    public void NewPromptEstimateDoesNotReportMissingPlatformsForABrandWithAppTargetsOnly()
-    {
-        var prompts = Prompts(2);
-        var appOnly = new PromptMonitoringScale.Snapshot(prompts, 2, [], 1);
-        // No API target and no App target: reported, with or without the new argument.
-        Assert.Equal(["MONITORING_TARGETS_REQUIRED"], PromptMonitoringScale.Estimate(appOnly, 1, null, 100m, null, 0).Blockers);
-        Assert.Equal(JsonSerializer.Serialize(PromptMonitoringScale.Estimate(appOnly, 1, null, 100m, null, 0), Api),
-            JsonSerializer.Serialize(PromptMonitoringScale.Estimate(appOnly, 1, null, 100m, null, 0, 0), Api));
-        // App targets only: not reported; the API figures stay zero.
-        var estimate = PromptMonitoringScale.Estimate(appOnly, 1, null, 100m, null, 0, 2);
-        Assert.Empty(estimate.Blockers);
-        Assert.Equal((0L, 0L, 0m), (estimate.AddedChecksPerRound, estimate.TotalChecksPerRound, estimate.Shortfall));
-        // "No platform selected" for the new prompts is still reported.
-        Assert.Equal(["MONITORING_TARGETS_REQUIRED"], PromptMonitoringScale.Estimate(appOnly, 1, [], 100m, null, 0, 2).Blockers);
-        // A brand with API targets: the App target count changes nothing.
-        var api = new PromptMonitoringScale.Snapshot(prompts, 2, [new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US", "{}")], 1);
-        Assert.Equal(JsonSerializer.Serialize(PromptMonitoringScale.Estimate(api, 1, null, 5m, 3, 3), Api),
-            JsonSerializer.Serialize(PromptMonitoringScale.Estimate(api, 1, null, 5m, 3, 3, 6), Api));
-    }
-
-    [Fact]
-    public void TheViewCarriesTheAppPlanAsAnAppendedOptionalMember()
-    {
-        // Existing callers (three positional arguments, or four with billing) still compile and leave the new member empty.
-        var legacy = new PromptMonitoringView([], null, null);
-        Assert.Null(legacy.AppSchedule);
-        Assert.Null(legacy.WebSchedule);
-        var json = JsonSerializer.SerializeToNode(legacy, Api)!.AsObject();
-        // 12-21-web-channel-monitoring: webSchedule (the web plan) is appended after appSchedule.
-        Assert.Equal(["promptIds", "schedule", "run", "billing", "appSchedule", "webSchedule"], json.Select(member => member.Key));
+        var json = JsonSerializer.SerializeToNode(new PromptMonitoringView([], null, null), Api)!.AsObject();
+        Assert.Equal(["promptIds", "schedule", "run", "billing"], json.Select(member => member.Key));
         // AppChannelOptions: the same switch the Worker binds (4.1c) — closed unless the tenant is listed.
         var tenant = Guid.NewGuid();
         Assert.False(new AppChannelOptions().IsOpen(tenant));
@@ -271,15 +196,8 @@ public sealed class AppPlanTests
     }
 
     [Fact]
-    public void TheNewViewMemberIsDocumentedInChineseAndTheWorkerBindsTheTenantListLikeTheApi()
+    public void TheWorkerBindsTheTenantListLikeTheApi()
     {
-        // 4.1a: the Swagger description of appSchedule comes from this XML documentation.
-        var xml = System.Xml.Linq.XDocument.Load(Path.Combine(AppContext.BaseDirectory, "Jogeoai.Domain.xml"));
-        var view = xml.Descendants("member").Single(m => (string?)m.Attribute("name") == "T:Jogeoai.Domain.PromptMonitoringView");
-        var description = view.Elements("param").Single(p => (string?)p.Attribute("name") == "AppSchedule").Value;
-        Assert.Contains(description, c => c is >= '\u4e00' and <= '\u9fff');
-        Assert.Contains("App", description, StringComparison.Ordinal);
-
         // 4.1c: the Worker binds Collector:AppTenantIds with the same two lines as the API, before the stores are registered.
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null && !File.Exists(Path.Combine(directory.FullName, "Jogeoai.slnx"))) directory = directory.Parent;

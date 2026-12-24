@@ -19,7 +19,7 @@ public sealed record AppPromptEvaluation(bool Accepted, string? ReasonCode = nul
 /// <see cref="AppPromptRules.ReasonExcludedByOperator"/>；可以进入时为空。</param>
 public sealed record AppPromptEligibility(bool Eligible, string? ReasonCode = null);
 
-/// <summary>运营人员把一条提问排除出 App 渠道的记录（prompt_app_exclusions）；只追加和撤销，不删除，本身就是审计记录。</summary>
+/// <summary>运营人员把一条提问排除出国内平台采集的记录（prompt_app_exclusions）；只追加和撤销，不删除，本身就是审计记录。</summary>
 /// <param name="Id">排除记录标识。</param>
 /// <param name="SiteId">品牌工作区标识。</param>
 /// <param name="PromptId">提问标识。</param>
@@ -100,7 +100,7 @@ public static class AppPromptRules
         return ContainsUrl(text) ? AppPromptEvaluation.Reject(ReasonContainsUrl) : AppPromptEvaluation.Pass;
     }
 
-    /// <summary>提问被运营人员手动排除出 App 渠道时的原因码；不属于自动检查，所以不在 <see cref="ReasonCodes"/> 里。</summary>
+    /// <summary>提问被运营人员手动排除出国内平台采集时的原因码；不属于自动检查，所以不在 <see cref="ReasonCodes"/> 里。</summary>
     public const string ReasonExcludedByOperator = "EXCLUDED_BY_OPERATOR";
 
     /// <summary>

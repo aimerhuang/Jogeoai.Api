@@ -16,6 +16,7 @@ public sealed partial class AppResultIntakeSqlTests
         var (nodeA, _) = await pool.NodeAsync("mac");
         var (nodeB, _) = await pool.NodeAsync("mac");
         var cycle = await CycleAsync(rig, "处理结果", 1, "doubao");
+        await WithoutCitationRuleAsync(pool, cycle.Run);
         var (a, b) = (await pool.BindAsync(nodeA, "AVD_1", "doubao"), await pool.BindAsync(nodeB, "AVD_B", "doubao"));
         var task = (await store.LeaseAsync(new AppLeaseCommand(nodeA, a, 120))).Task!;
         AppResultCitation withUrl = new("横评", "少数派", "https://sspai.com/post/1", "cited"), withoutUrl = new("知乎回答", "知乎", null, null);
@@ -106,6 +107,7 @@ public sealed partial class AppResultIntakeSqlTests
         var store = pool.Store(rig.Tenant);
         var (node, _) = await pool.NodeAsync("mac");
         var cycle = await CycleAsync(rig, "容量", 2, "doubao");
+        await WithoutCitationRuleAsync(pool, cycle.Run);
         var binding = await pool.BindAsync(node, "AI_Apps_4KB", "doubao");
 
         // 100 sources without a URL, each title 512 Chinese characters: about 160 KB against a 16 KB column.

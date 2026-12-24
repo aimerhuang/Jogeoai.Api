@@ -71,6 +71,7 @@ public sealed partial class AnalyticsQueryStore
             LEFT JOIN collector_tasks t ON t.check_id = c.id AND t.tenant_id = c.tenant_id
             WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND r.site_id = UUID_TO_BIN(@site) AND r.status IN ('queued', 'running')
               AND c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status IN ('pending', 'running')
+              AND {TestRunSql.Exclude("c")}
             GROUP BY c.status, t.status, c.provider, c.engine, c.capture_mode, c.evidence_class, device_key;
             """, connection, transaction))
         {
@@ -110,6 +111,7 @@ public sealed partial class AnalyticsQueryStore
                 ) x
                 JOIN visibility_checks c ON c.id = x.check_id
                 WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status = 'succeeded'
+                  AND {TestRunSql.Exclude("c")}
                 GROUP BY c.provider, c.engine, c.capture_mode, c.evidence_class, device_key;
                 """, connection, transaction);
             work.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -137,7 +139,7 @@ public sealed partial class AnalyticsQueryStore
             WHERE ar.site_id = UUID_TO_BIN(@site) AND ar.captured_at >= @from AND ar.captured_at < @to
               AND ar.tenant_id = UUID_TO_BIN(@tenant)
               AND c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status = 'succeeded'
-              AND c.captured_at >= @from AND c.captured_at < @to
+              AND c.captured_at >= @from AND c.captured_at < @to AND {TestRunSql.Exclude("c")}
             GROUP BY c.provider, c.engine, c.capture_mode, c.evidence_class, device_key
             UNION ALL
             SELECT c.status, c.provider, c.engine, c.capture_mode, c.evidence_class, {deviceColumn} AS device_key, COUNT(*)
@@ -147,6 +149,7 @@ public sealed partial class AnalyticsQueryStore
               AND r.created_at >= @runFrom AND r.created_at < @runTo
               AND c.tenant_id = UUID_TO_BIN(@tenant) AND c.site_id = UUID_TO_BIN(@site) AND c.status IN ('failed', 'cancelled')
               AND COALESCE(c.captured_at, c.created_at) >= @from AND COALESCE(c.captured_at, c.created_at) < @to
+              AND {TestRunSql.Exclude("c")}
             GROUP BY c.status, c.provider, c.engine, c.capture_mode, c.evidence_class, device_key;
             """, connection, transaction))
         {

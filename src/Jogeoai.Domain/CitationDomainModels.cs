@@ -58,7 +58,7 @@ public sealed record CitationDomainRatio(long Numerator, long Denominator, doubl
 
 /// <summary>新投影专属快照及规则版本，不改写旧指标版本。</summary>
 /// <param name="SnapshotToken">同一母集的快照令牌。</param>
-/// <param name="Filters">实际冻结的时间、模型和采集来源范围。</param>
+/// <param name="Filters">实际冻结的内部筛选范围，只在服务端使用。</param>
 /// <param name="AsOf">快照创建时间。</param>
 /// <param name="ExpiresAt">快照到期时间。</param>
 /// <param name="DataUpdatedAt">当前水位内最近分析完成时间。</param>
@@ -76,12 +76,18 @@ public sealed record CitationDomainRatio(long Numerator, long Denominator, doubl
 /// <param name="ScopeDescription">实际观测样本口径说明。</param>
 /// <param name="PreviousFrom">「较上期」比较窗口的开始时间（含），即当前窗口之前紧邻的等长窗口。</param>
 /// <param name="PreviousTo">「较上期」比较窗口的结束时间（不含），等于当前窗口开始时间。</param>
-public sealed record CitationDomainMeta(string SnapshotToken, AnalyticsFilter Filters,
+public sealed record CitationDomainMeta(string SnapshotToken, [property: System.Text.Json.Serialization.JsonIgnore] AnalyticsFilter Filters,
     DateTimeOffset AsOf, DateTimeOffset ExpiresAt, DateTimeOffset? DataUpdatedAt,
     Guid ReleaseId, int AnalysisVersion, int SubjectConfigVersion, bool ConfigurationOutdated,
     string ProjectionVersion, string WebsiteCategoryRulesVersion, string OwnershipRulesVersion,
     string PlaceholderRulesVersion, string UrlNormalizationVersion, long ArrivalWatermark,
-    long AnalysisWatermark, string ScopeDescription, DateTimeOffset PreviousFrom, DateTimeOffset PreviousTo);
+    long AnalysisWatermark, string ScopeDescription, DateTimeOffset PreviousFrom, DateTimeOffset PreviousTo)
+{
+    /// <summary>实际冻结的时间与平台范围。</summary>
+    [System.Text.Json.Serialization.JsonPropertyName("filters")]
+    [System.ComponentModel.DataAnnotations.Required]
+    public PublicAnalyticsFilter PublicFilters { get => PublicAnalyticsFilter.Of(Filters); init => _ = value; }
+}
 
 /// <summary>冻结品牌域名的归属依据。</summary>
 /// <param name="BrandId">命中的当前品牌标识。</param>

@@ -58,7 +58,11 @@ public sealed partial class CreditStore(MySqlDatabase database, AdminAuditWriter
         var rows = await RowsAsync(connection, null, sql, cancellationToken,
             ("@tenant", tenantId.ToString()), ("@actor", actorUserId?.ToString()), ("@after", createdAfter.UtcDateTime),
             ("@after_id", parsedCursor?.EntryId == Guid.Empty ? null : parsedCursor?.EntryId.ToString()), ("@limit", limit + 1));
-        var items = rows.Take(limit).Select(ToLedger).ToArray();
+        // Monitoring entries read the same whatever channel collected the answer; the stored reasons are left as they were written.
+        var items = rows.Take(limit).Select(ToLedger).Select(entry => entry with
+        {
+            Reason = PublicReasonCodes.LedgerReason(entry.EntryType, entry.ExternalReference, entry.Reason),
+        }).ToArray();
         var next = rows.Count > limit && items.Length > 0
             ? EncodeLedgerCursor(new LedgerCursor(items[^1].CreatedAt.UtcTicks, items[^1].EntryId, actorUserId))
             : null;

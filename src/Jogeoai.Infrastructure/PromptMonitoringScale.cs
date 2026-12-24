@@ -31,150 +31,123 @@ internal static class PromptMonitoringScale
             .Select(t => t.Value).OrderBy(CollectionIdentity.TargetKey, StringComparer.Ordinal).ToArray();
 
     /// <summary>
-    /// 校验提问平台范围：1–20 个不重复的目标键，且都是品牌当前启用、可监控的目标；返回按序数排序的副本。
-    /// 不满足时抛 400 PROMPT_TARGET_INVALID。空列表视为无效（恢复 all 由调用方单独处理）。
-    /// <paramref name="appOpen"/> 为 true（租户已开放 App 渠道）时，范围还可以包含该品牌已启用的 App 目标键（总 PRD FR-C2）；
-    /// App 目标键只被存下来，每日监控的计划、预估和计费按目标键取交集时不会用到它们。
-    /// 范围还可以包含该品牌已启用的网页端目标键（全部租户，不看 App 开放范围），规则同 App 目标键。
+    /// 品牌的平台与存储目标键的对应（Trellis 12-23-domestic-channel-unify，design §2.2）：提问范围库内仍存目标键，对外收发平台标识。
     /// </summary>
-    internal static async Task<IReadOnlyList<string>> ValidateTargetKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
-        Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen = false,
-        IReadOnlyCollection<string>? stored = null)
+    /// <param name="Enabled">已启用的平台 → 它当前启用的目标键（国外平台可能有多个设备行）。</param>
+    /// <param name="Platforms">目标键 → 平台，含停用的行；国内各旧渠道的键也映射到同一平台。</param>
+    internal sealed record PlatformKeyMap(IReadOnlyDictionary<string, string[]> Enabled, IReadOnlyDictionary<string, string> Platforms)
     {
-        CheckShape(keys);
-        // 057 / 060: keys of a model disabled system-wide or of a closed channel (read in the caller's transaction, uncached). A
-        // hidden key already in the stored scope is kept (it may be omitted or replayed); a hidden key that is not stored is refused
-        // (400 MODEL_DISABLED when one of them belongs to a disabled model, otherwise 400 CHANNEL_DISABLED). The visible keys are
-        // validated as before; the stored hidden keys are merged back into the result.
-        var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, ct);
-        var hiddenKeys = await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, exclusion, ct);
-        var hidden = hiddenKeys.All;
-        if (hidden.Count > 0)
-        {
-            var newly = ModelVisibilityRules.NewlyEnabledHidden(keys, stored, hidden);
-            var newlyByModel = newly.Where(hiddenKeys.ByModel.Contains).ToArray();
-            if (newlyByModel.Length > 0 && newlyByModel.All(hiddenKeys.ByPlan.Contains))
-                throw new CollectorStoreException(PlanModelRules.NotIncludedCode, "所选 AI 平台中有模型不在当前套餐内（体验版只含国内大模型），不能新加入平台范围。", 400);
-            if (newlyByModel.Length > 0)
-                throw new CollectorStoreException(ModelVisibilityRules.DisabledCode, "所选 AI 平台中有模型已在全系统停用，不能新加入平台范围。", 400);
-            if (newly.Count > 0)
-                throw new CollectorStoreException(CollectionChannelRules.DisabledCode, "所选 AI 平台中有采集渠道已在全系统关闭，不能新加入平台范围。", 400);
-            var visible = keys.Where(key => !hidden.Contains(key)).ToArray();
-            var validated = visible.Length == 0 ? [] : await ValidateVisibleKeysAsync(connection, transaction, tenantId, siteId, visible, ct, appOpen);
-            return MergeHiddenKeys(validated, stored, hidden);
-        }
-        return await ValidateVisibleKeysAsync(connection, transaction, tenantId, siteId, keys, ct, appOpen);
+        /// <summary>存储键对应的平台，按目录顺序去重；对应不到平台的键忽略。</summary>
+        internal IReadOnlyList<string> PlatformsOf(IEnumerable<string> keys)
+            => keys.Select(key => Platforms.GetValueOrDefault(key)).OfType<string>().Distinct(StringComparer.Ordinal)
+                .OrderBy(PlatformConfigRules.Order).ThenBy(platform => platform, StringComparer.Ordinal).ToArray();
     }
 
-    /// <summary>
-    /// 把已存的隐藏键并回校验后的可见键（<see cref="ModelVisibilityRules.MergeHidden"/>），再按合并后的集合重新检查范围大小：
-    /// 请求本身不超过 <see cref="MaxScopeTargetKeys"/>，但加上保留的隐藏键后超过时，返回与请求超限相同的 400 PROMPT_TARGET_INVALID。
-    /// </summary>
-    internal static IReadOnlyList<string> MergeHiddenKeys(IReadOnlyList<string> validatedVisible, IReadOnlyCollection<string>? stored,
-        IReadOnlySet<string> hidden)
-    {
-        var merged = ModelVisibilityRules.MergeHidden(validatedVisible, stored, hidden);
-        CheckShape(merged);
-        return merged;
-    }
+    // Fixed keys of the domestic targets: the platform target and the App / web targets it replaced. The domestic API keys carry a mode
+    // segment and are mapped from the brand's own rows.
+    private static readonly IReadOnlyDictionary<string, string> DomesticKeys = DomesticPlatformDefinition.Engines
+        .SelectMany(engine => new[] { CollectionIdentity.PlatformTargetKey(engine), CollectionIdentity.AppTargetKey(engine), CollectionIdentity.WebTargetKey(engine) }
+            .Select(key => (key, engine))).ToDictionary(item => item.key, item => item.engine, StringComparer.Ordinal);
 
-    private static async Task<IReadOnlyList<string>> ValidateVisibleKeysAsync(MySqlConnection connection, MySqlTransaction transaction,
-        Guid tenantId, Guid siteId, IReadOnlyList<string> keys, CancellationToken ct, bool appOpen)
-    {
-        var eligible = (await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct))
-            .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
-        // App and web target keys are only read when a key is not an API target, so a scope made of API keys runs no extra query.
-        // EligibleTargetsAsync stays API-only: it also feeds the API estimate and the 20-target limit.
-        if (appOpen && keys.Any(key => !eligible.Contains(key)))
-            eligible.UnionWith(await EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, AppChannelDefinition.Provider, "target_key", ct));
-        if (keys.Any(key => !eligible.Contains(key)))
-            eligible.UnionWith(await EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, WebChannelDefinition.Provider, "target_key", ct));
-        return ValidateTargetKeys(keys, eligible);
-    }
-
-    /// <summary>品牌已启用的网页端目标的平台代码（site_targets.provider = web_collector）。</summary>
-    internal static Task<IReadOnlyList<string>> EnabledWebEnginesAsync(MySqlConnection connection, MySqlTransaction? transaction,
+    /// <summary>读取品牌的平台与目标键的对应；只读，不加锁。</summary>
+    internal static async Task<PlatformKeyMap> PlatformKeysAsync(MySqlConnection connection, MySqlTransaction? transaction,
         Guid tenantId, Guid siteId, CancellationToken ct)
-        => EnabledTargetColumnAsync(connection, transaction, tenantId, siteId, WebChannelDefinition.Provider, "engine", ct);
-
-    // One column (target_key or engine, fixed literals) of the brand's enabled targets of one per-platform provider. The stored key
-    // is CollectionIdentity.AppTargetKey / WebTargetKey(engine).
-    private static async Task<IReadOnlyList<string>> EnabledTargetColumnAsync(MySqlConnection connection, MySqlTransaction? transaction,
-        Guid tenantId, Guid siteId, string provider, string column, CancellationToken ct)
     {
-        await using var query = new MySqlCommand($"""
-            SELECT {column} FROM site_targets
-            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND provider = @provider AND enabled = TRUE;
+        await using var query = new MySqlCommand("""
+            SELECT target_key, provider, engine, country, locale, enabled FROM site_targets
+            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) ORDER BY target_key;
             """, connection, transaction);
         query.Parameters.AddWithValue("@tenant", tenantId.ToString());
         query.Parameters.AddWithValue("@site", siteId.ToString());
-        query.Parameters.AddWithValue("@provider", provider);
-        var values = new List<string>();
+        var platforms = new Dictionary<string, string>(DomesticKeys, StringComparer.Ordinal);
+        var enabled = new Dictionary<string, List<string>>(StringComparer.Ordinal);
         await using var reader = await query.ExecuteReaderAsync(ct);
-        while (await reader.ReadAsync(ct)) values.Add(reader.GetString(0));
-        return values;
+        while (await reader.ReadAsync(ct))
+        {
+            var (key, provider, engine) = (reader.GetString(0), reader.GetString(1), ModelCatalog.Normalize(reader.GetString(2)));
+            platforms[key] = engine;
+            // A scope may name the Google mobile key of a desktop row that has no mobile row of its own (063).
+            if (CloroDeviceRules.SupportsAndroid(provider, engine))
+                platforms[CollectionIdentity.TargetKey(provider, engine, AnswerProviderDefinition.Cloro.CaptureMode, reader.GetString(3), reader.GetString(4),
+                    null, CloroDeviceRules.Android)] = engine;
+            if (!reader.GetBoolean(5) || !MonitoringProviders.IsMainPlan(provider) && !MonitoringProviders.IsDomesticPlatform(provider)) continue;
+            if (!enabled.TryGetValue(engine, out var keys)) enabled[engine] = keys = [];
+            keys.Add(key);
+        }
+        return new(enabled.ToDictionary(item => item.Key, item => item.Value.ToArray(), StringComparer.Ordinal), platforms);
     }
 
-    /// <summary>创建弹窗的全选必须包含全部可用键，也可以带上已启用、但入口暂不可用的 App 键与网页端键。</summary>
-    internal static bool IsFullScope(IReadOnlyCollection<string> selected, IReadOnlySet<string> required, IReadOnlySet<string> optional)
-        => required.Count > 0 && required.IsSubsetOf(selected) && selected.All(key => required.Contains(key) || optional.Contains(key));
-
-    /// <summary>读取批量创建时当前租户可选择的平台；沿用站点目标视图的可见性、App 开放范围及入口可用状态。
-    /// 网页端目标对全部租户计入：consumer_web 入口可用的为必选，入口不可用的为可选。</summary>
-    internal static async Task<(IReadOnlySet<string> Required, IReadOnlySet<string> Optional)> FullScopeKeysAsync(
-        MySqlConnection connection, MySqlTransaction transaction, Guid tenantId, Guid siteId, bool appOpen, CancellationToken ct)
+    /// <summary>
+    /// 把提问的平台范围换成要存储的目标键（按序数排序），平台须为品牌已启用的平台（可以是已启用但暂不可用的）。未知平台返回 400 TARGET_NOT_ALLOWED；
+    /// 套餐不含的平台返回 400 PLAN_MODEL_NOT_INCLUDED；为空、重复或未启用返回 400 PROMPT_TARGET_INVALID；旧配置还没有转换（迁移 094）时选择国内平台返回 503 PLATFORM_CONVERSION_PENDING。
+    /// <paramref name="stored"/> 是修改前的范围：已在其中、但品牌已停用的平台保留原来的键；其中范围里不展示的平台（全系统停用，或它的键全部因设备开关关闭而隐藏）即使没有提交也保留。
+    /// </summary>
+    internal static async Task<IReadOnlyList<string>> PlatformScopeAsync(MySqlConnection connection, MySqlTransaction transaction,
+        Guid tenantId, Guid siteId, IReadOnlyList<string> platformKeys, CancellationToken ct, IReadOnlyCollection<string>? stored = null)
     {
+        var map = await PlatformKeysAsync(connection, transaction, tenantId, siteId, ct);
+        if (platformKeys?.Any(key => PlatformConfigRules.Group(ModelCatalog.Normalize(key)) == PlatformGroup.Domestic) == true)
+            await PlatformRouteSchema.RequireConvertedAsync(connection, transaction, ct);
         var exclusion = await ModelVisibilityStore.ReadTenantExclusionAsync(connection, transaction, tenantId, ct);
-        var apiTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
-        var required = apiTargets.Where(t => !exclusion.IsExcluded(t.Engine, t.Provider, t.Device))
-            .Select(CollectionIdentity.TargetKey).ToHashSet(StringComparer.Ordinal);
-        var optional = new HashSet<string>(StringComparer.Ordinal);
-        if (appOpen && await AppChannelSchema.IsMigratedAsync(connection, transaction, ct))
-        {
-            var engines = await ManagementStore.EnabledAppEnginesAsync(connection, transaction, tenantId, siteId, ct);
-            if (engines.Count > 0)
-            {
-                var entries = await ManagementStore.AppEntryStatesAsync(connection, ct, transaction);
-                foreach (var engine in engines.Where(engine => !exclusion.IsExcluded(engine, AppChannelDefinition.Provider)))
-                {
-                    var keys = entries.GetValueOrDefault(engine) is { Enabled: true } ? required : optional;
-                    keys.Add(CollectionIdentity.AppTargetKey(engine));
-                }
-            }
-        }
-        if (await AppChannelSchema.IsMigratedAsync(connection, transaction, ct))
-        {
-            var engines = await EnabledWebEnginesAsync(connection, transaction, tenantId, siteId, ct);
-            if (engines.Count > 0)
-            {
-                var entries = await ManagementStore.WebEntryStatesAsync(connection, ct, transaction);
-                foreach (var engine in engines.Where(engine => !exclusion.IsExcluded(engine, WebChannelDefinition.Provider)))
-                {
-                    var keys = entries.GetValueOrDefault(engine) is { Enabled: true } ? required : optional;
-                    keys.Add(CollectionIdentity.WebTargetKey(engine));
-                }
-            }
-        }
-        return (required, optional);
+        var hidden = stored is not { Count: > 0 } ? null
+            : (await ModelVisibilityStore.HiddenTargetKeysAsync(connection, transaction, tenantId, siteId, exclusion, ct)).All;
+        return PlatformScope(platformKeys!, map, stored, hidden, exclusion);
     }
 
-    /// <summary><see cref="ValidateTargetKeysAsync"/> 的纯函数部分：按给定的可用目标键集合校验并排序。</summary>
-    internal static IReadOnlyList<string> ValidateTargetKeys(IReadOnlyList<string> keys, IReadOnlySet<string> eligible)
+    /// <summary><see cref="PlatformScopeAsync"/> 的纯函数部分。</summary>
+    internal static IReadOnlyList<string> PlatformScope(IReadOnlyList<string> platformKeys, PlatformKeyMap map,
+        IReadOnlyCollection<string>? stored = null, IReadOnlySet<string>? hidden = null, CollectionExclusion? exclusion = null)
     {
-        CheckShape(keys);
-        if (keys.Any(key => !eligible.Contains(key)))
-            throw Invalid("所选 AI 平台须为品牌当前启用且可用于每日监控的平台。");
+        var platforms = (platformKeys ?? []).Select(ModelCatalog.Normalize).ToArray();
+        if (platforms.Length == 0 || platforms.Any(platform => platform.Length == 0) || platforms.Distinct(StringComparer.Ordinal).Count() != platforms.Length)
+            throw Invalid("AI 平台范围必须为至少 1 个、不重复的平台。");
+        if (platforms.Any(platform => ModelCatalog.TryGet(platform) is null))
+            throw new CollectorStoreException("TARGET_NOT_ALLOWED", "所选平台不受支持。", 400);
+        var kept = (stored ?? []).ToLookup(key => map.Platforms.GetValueOrDefault(key) ?? "", StringComparer.Ordinal);
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var platform in platforms)
+        {
+            if (map.Enabled.TryGetValue(platform, out var current)) keys.UnionWith(current);
+            else if (kept[platform].Any()) keys.UnionWith(kept[platform]);
+            else if (exclusion?.IsPlanExcluded(platform) == true)
+                throw new CollectorStoreException(PlanModelRules.NotIncludedCode,
+                    $"模型（{PlatformConfigRules.DisplayName(platform)}）{PlanModelRules.NotIncludedReason}，不能加入平台范围。", 400);
+            else throw Invalid("所选 AI 平台须为品牌当前启用的平台。");
+        }
+        // A platform all of whose stored keys are hidden is not shown in the scope, so leaving it out is not a choice.
+        foreach (var group in kept.Where(group => group.Key.Length > 0 && hidden is not null && group.All(hidden.Contains))) keys.UnionWith(group);
         return keys.Order(StringComparer.Ordinal).ToArray();
     }
 
-    // A scope may name up to 20 API targets plus one App and one web target per platform (neither takes any of the 20).
-    internal static int MaxScopeTargetKeys => MonitoringMatrix.MaxTargets + AppChannelDefinition.Platforms.Count + WebChannelDefinition.Engines.Count;
-
-    private static void CheckShape(IReadOnlyList<string> keys)
+    /// <summary>
+    /// 新增或批量创建提问的平台范围：提交的平台覆盖品牌已启用的全部平台时返回空（存为 all，以后新启用的平台自动包含），否则返回要存储的目标键。
+    /// </summary>
+    internal static async Task<IReadOnlyList<string>?> CreationScopeAsync(MySqlConnection connection, MySqlTransaction transaction,
+        Guid tenantId, Guid siteId, IReadOnlyList<string> platformKeys, CancellationToken ct)
     {
-        if (keys is null || keys.Count < 1 || keys.Count > MaxScopeTargetKeys || keys.Any(string.IsNullOrWhiteSpace)
-            || keys.Distinct(StringComparer.Ordinal).Count() != keys.Count)
-            throw Invalid("AI 平台范围必须为 1–20 个不重复的平台。");
+        var keys = await PlatformScopeAsync(connection, transaction, tenantId, siteId, platformKeys, ct);
+        var map = await PlatformKeysAsync(connection, transaction, tenantId, siteId, ct);
+        return CoversAll(platformKeys, map) ? null : keys;
+    }
+
+    /// <summary>选中的平台是否覆盖品牌已启用的全部平台（纯函数）。</summary>
+    internal static bool CoversAll(IEnumerable<string> platformKeys, PlatformKeyMap map)
+        => map.Enabled.Count > 0 && map.Enabled.Keys.All(platformKeys.Select(ModelCatalog.Normalize).ToHashSet(StringComparer.Ordinal).Contains);
+
+    /// <summary>自动监控计划（主计划）的采样数；尚无计划时为首轮默认值 1。</summary>
+    internal static async Task<int> SampleCountAsync(MySqlConnection connection, MySqlTransaction? transaction, Guid tenantId, Guid siteId,
+        CancellationToken ct)
+    {
+        await using var plan = new MySqlCommand("""
+            SELECT selection_snapshot FROM collection_schedules
+            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name;
+            """, connection, transaction);
+        plan.Parameters.AddWithValue("@tenant", tenantId.ToString());
+        plan.Parameters.AddWithValue("@site", siteId.ToString());
+        plan.Parameters.AddWithValue("@name", PromptMonitoringIdentity.ScheduleName);
+        // PromptMonitoringService creates the plan with one sample; reconcile keeps the plan's own sample count afterwards.
+        return await plan.ExecuteScalarAsync(ct) is string snapshot
+            ? JsonSerializer.Deserialize<CollectionScheduleSelection>(snapshot, Json)?.SampleCount ?? 1 : 1;
     }
 
     internal static async Task<Snapshot> ReadAsync(MySqlConnection connection, MySqlTransaction transaction,
@@ -195,16 +168,7 @@ internal static class PromptMonitoringScale
         var allTargets = await EligibleTargetsAsync(connection, transaction, tenantId, siteId, ct);
         var targets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion, t => t.Device);
         var capacityTargets = CollectionChannelRules.Visible(allTargets, t => t.Engine, t => t.Provider, exclusion.CloroAndroidOnly, t => t.Device);
-        await using var plan = new MySqlCommand("""
-            SELECT selection_snapshot FROM collection_schedules
-            WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site) AND name = @name;
-            """, connection, transaction);
-        plan.Parameters.AddWithValue("@tenant", tenantId.ToString());
-        plan.Parameters.AddWithValue("@site", siteId.ToString());
-        plan.Parameters.AddWithValue("@name", PromptMonitoringIdentity.ScheduleName);
-        var snapshot = await plan.ExecuteScalarAsync(ct) as string;
-        // PromptMonitoringService creates the plan with one sample; reconcile keeps the plan's own sample count afterwards.
-        var sampleCount = snapshot is null ? 1 : JsonSerializer.Deserialize<CollectionScheduleSelection>(snapshot, Json)?.SampleCount ?? 1;
+        var sampleCount = await SampleCountAsync(connection, transaction, tenantId, siteId, ct);
         return new(prompts, enabled, targets, sampleCount, capacityTargets);
     }
 
@@ -236,26 +200,33 @@ internal static class PromptMonitoringScale
                 $"创建后每轮检测将超过 {MonitoringMatrix.MaxChecks} 次（或目标超过 {MonitoringMatrix.MaxTargets} 个），请减少问题或平台。", 400);
     }
 
+    /// <summary>国内平台部分的规模输入（design §9.5「提问预估」）。</summary>
+    /// <param name="CurrentChecks">现有提问在已启用且可用的国内平台上每轮的检测数（已扣除不能采集的提问，采样数固定为 1）。</param>
+    /// <param name="TargetKeys">已启用且可用的国内平台的目标键。</param>
+    internal sealed record DomesticScale(long CurrentChecks, IReadOnlyCollection<string> TargetKeys);
+
     /// <summary>
-    /// 预估接口的纯计算：当前与新增后的每轮检测、积分、差额和阻断项。<paramref name="scope"/> 为 null 表示新增提问使用 all，
+    /// 预估接口的纯计算：当前与新增后的每轮检测、积分、差额和阻断项，合计国内与国外。<paramref name="scope"/> 为 null 表示新增提问使用 all，
     /// 空列表表示没有选中平台（新增部分为 0 次检测，并报告 MONITORING_TARGETS_REQUIRED）。余额不足只体现在 Shortfall。
-    /// <paramref name="appTargetCount"/> 为品牌已启用的 App 目标数（租户未开放 App 渠道时为 0）：没有 API 目标但有 App 目标的品牌
-    /// 不报告 MONITORING_TARGETS_REQUIRED（总 PRD KD-24）；检测数与积分仍只算 API。
+    /// 国内平台按「<paramref name="added"/> − <paramref name="domesticIneligible"/>」条计算，国外按全部计算；规模上限只约束国外主计划与提问总数。
+    /// <paramref name="platformsEnabled"/> 为品牌是否启用了任何平台（暂不可用的也算）：都没有启用时才报告 MONITORING_TARGETS_REQUIRED。
     /// </summary>
     internal static PromptMonitoringEstimateView Estimate(Snapshot snapshot, int added, IReadOnlyList<string>? scope,
-        decimal availableCredits, int? planLimit, int planCurrent, int appTargetCount = 0)
+        decimal availableCredits, int? planLimit, int planCurrent, bool platformsEnabled = true, DomesticScale? domestic = null, int domesticIneligible = 0)
     {
-        var current = MonitoringMatrix.CountChecks(snapshot.Prompts, snapshot.Targets, snapshot.SampleCount);
-        var total = MonitoringMatrix.CountChecks(WithAdded(snapshot, added, scope), snapshot.Targets, snapshot.SampleCount);
+        var current = MonitoringMatrix.CountChecks(snapshot.Prompts, snapshot.Targets, snapshot.SampleCount) + (domestic?.CurrentChecks ?? 0);
+        var addedDomestic = (long)Math.Max(0, added - domesticIneligible) * (domestic?.TargetKeys.Count(key => scope is null || scope.Contains(key, StringComparer.Ordinal)) ?? 0);
+        var total = MonitoringMatrix.CountChecks(WithAdded(snapshot, added, scope), snapshot.Targets, snapshot.SampleCount)
+            + (domestic?.CurrentChecks ?? 0) + addedDomestic;
         var totalCredits = PromptMonitoringPricing.Estimate(total);
         var blockers = new List<string>();
         if (added > 0 && TooLarge(snapshot, added, scope)) blockers.Add("MONITORING_TOO_LARGE");
         if (added > 0 && planLimit is { } limit && planCurrent + added > limit) blockers.Add("PLAN_LIMIT_EXCEEDED");
-        if (snapshot.Targets.Count == 0 && appTargetCount == 0 || added > 0 && scope is { Count: 0 }) blockers.Add("MONITORING_TARGETS_REQUIRED");
+        if (!platformsEnabled || added > 0 && scope is { Count: 0 }) blockers.Add("MONITORING_TARGETS_REQUIRED");
         return new PromptMonitoringEstimateView(PromptMonitoringPricing.UnitPrice, snapshot.SampleCount,
             snapshot.EnabledPromptCount, current, PromptMonitoringPricing.Estimate(current),
             total - current, PromptMonitoringPricing.Estimate(total - current),
-            total, totalCredits, availableCredits, Math.Max(0m, totalCredits - availableCredits), blockers);
+            total, totalCredits, availableCredits, Math.Max(0m, totalCredits - availableCredits), blockers, domesticIneligible);
     }
 
     /// <summary>目标预估中的一个已启用可监控单元格；<paramref name="Anchor"/> 为保存后将生效的频率锚点。</summary>
@@ -290,13 +261,11 @@ internal static class PromptMonitoringScale
     /// <summary>
     /// 目标预估的纯计算：每周检测 = Σ 提问 × 有效单元格（提问平台范围取交集）× 采样数 × 每周轮数；下一轮取品牌时区下一个每日监控时刻
     /// （<paramref name="times"/>，每天只有一轮），只计到期单元格。Shortfall 按下一轮积分计算，只提示，不阻断。
-    /// <paramref name="appTargets"/> 为草稿中已启用的 App 目标（租户未开放 App 渠道时没有）：它们不进入任何数字，只影响
-    /// MONITORING_TARGETS_REQUIRED——草稿里有 App 单元格、且没有提问或至少一条提问的平台范围与它们有交集（即 App 渠道会采集）时
-    /// 不报告（总 PRD KD-24）。没有 App 目标时该阻断项的判定与原来完全相同。
+    /// 只含国外平台（主计划）；国内平台与两者合计见 <see cref="AppMonitoringEstimate.Combine"/>。
     /// </summary>
     internal static MonitoringTargetsEstimateView EstimateTargets(Snapshot snapshot, IReadOnlyList<EstimateCell> cells,
         IReadOnlySet<string> unsupportedKeys, DateTimeOffset nowUtc, TimeZoneInfo zone, decimal availableCredits,
-        IReadOnlyList<CloroVisibilityTarget>? appTargets = null, MonitoringRoundTimes? times = null)
+        MonitoringRoundTimes? times = null)
     {
         // The service always passes the current round times; pure tests may leave them at the defaults.
         times ??= MonitoringRoundTimes.Default;
@@ -306,7 +275,7 @@ internal static class PromptMonitoringScale
         var perKey = pairs.GroupBy(p => p.TargetKey, StringComparer.Ordinal).ToDictionary(g => g.Key, g => g.Count(), StringComparer.Ordinal);
         var cellViews = cells.Select(c => new MonitoringTargetCellEstimate(c.Key, c.Engine, c.Mode, c.Frequency,
             MonitoringFrequencyRules.WeeklyRuns(c.Frequency), perKey.GetValueOrDefault(c.Key),
-            Device: CloroDeviceRules.ViewDevice(c.Target.Provider, c.Target.Device))).ToArray();
+            CloroDeviceRules.ViewDevice(c.Target.Provider, c.Target.Device))).ToArray();
         // every_three_days runs 7/3 times a week: keep two decimals so 3 × 7/3 reads 7 and not 6.999…; every other frequency
         // yields whole numbers and is unchanged by the rounding.
         var weeklyChecks = Math.Round(cellViews.Sum(c => c.PromptCount * (decimal)Math.Max(0, sample) * c.WeeklyRuns), 2,
@@ -322,10 +291,8 @@ internal static class PromptMonitoringScale
         if (cells.Count > MonitoringMatrix.MaxTargets || snapshot.EnabledPromptCount > MonitoringMatrix.MaxPrompts
             || (long)pairs.Count * sample > MonitoringMatrix.MaxChecks)
             blockers.Add("MONITORING_TOO_LARGE");
-        // "Nothing would be collected": no API cell (or no prompt on one) — unless the draft's App cells would be collected.
-        var appCollects = appTargets is { Count: > 0 }
-            && (snapshot.Prompts.Count == 0 || MonitoringMatrix.Expand(snapshot.Prompts, appTargets).Count > 0);
-        if (!appCollects && (cells.Count == 0 || snapshot.Prompts.Count > 0 && pairs.Count == 0)) blockers.Add("MONITORING_TARGETS_REQUIRED");
+        // "Nothing would be collected": no cell, or no prompt on one.
+        if ((cells.Count == 0 || snapshot.Prompts.Count > 0 && pairs.Count == 0)) blockers.Add("MONITORING_TARGETS_REQUIRED");
         if (cells.Any(c => unsupportedKeys.Contains(c.Key))) blockers.Add(AnswerModeRules.AnswerModeUnsupported);
         return new MonitoringTargetsEstimateView(snapshot.EnabledPromptCount, weeklyChecks, weeklyChecks * PromptMonitoringPricing.UnitPrice,
             nextChecks, nextCredits, cellViews, availableCredits, Math.Max(0m, nextCredits - availableCredits), blockers,

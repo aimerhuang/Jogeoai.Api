@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Jogeoai.Domain;
 
-/// <summary>Cloro 网页采集使用的设备。</summary>
+/// <summary>国外平台的浏览设备。</summary>
 public enum CollectionDevice
 {
     /// <summary>桌面浏览器。</summary>
@@ -70,5 +70,5 @@ public static class CloroDeviceRules
 
     /// <summary>设备值无效或目标不支持该设备。</summary>
     public static CollectorStoreException Unsupported()
-        => new(UnsupportedCode, "设备仅支持 desktop 或 android，只有 Cloro 的 Google AI Overview 和 Google AI Mode 支持安卓采集。", 400);
+        => new(UnsupportedCode, "浏览设备只支持 desktop 或 android，且只有 Google AI Overview 和 Google AI Mode 支持 android。", 400);
 }

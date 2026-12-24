@@ -8,7 +8,10 @@ namespace Jogeoai.Infrastructure;
 /// <summary>
 /// 失败上报的处理矩阵（implement 5.7，contract.md 第 9 节）与平台的恢复。任务的去向不取决于发送状态：当前租约的失败只结束这一次尝试，
 /// 任务回到队列，可由另一台设备领取（同一设备不再领取它）；没有失败次数上限，任务只受“每台设备尝试一次”和截止时点约束。
-/// 只有需要人工验证、App 拒绝模拟器和频率受限使任务终态并记为未采集。需要登录仍停止绑定，但任务照常回到队列。
+/// 只有需要人工验证、App 拒绝模拟器和频率受限使任务终态并记为未采集；网页端发题后的失败，以及适用引用要求（迁移 093，citation_rule = 1）的任务
+/// 上报引用不合格，同样终态。需要登录仍停止绑定，但任务照常回到队列。
+/// 国内平台的主渠道任务（route_role = primary）在上述终态之前先尝试转备用渠道（<see cref="PlatformTaskTransfer"/>），转成时任务回到队列由备用渠道领取；
+/// 重试预算用尽，或上报时已过切换时刻，同样转备用。
 /// 迁移 052 起，还没有被运营批准的绑定的上报不生效（不写事件、不改任何状态），验证熔断和“全部绑定都被拒”只统计已批准的绑定。
 /// </summary>
 public sealed partial class AppCollectorPoolStore
@@ -16,7 +19,7 @@ public sealed partial class AppCollectorPoolStore
     private const string FailureMessage = "App collector reported a classified failure";
 
     private sealed record ReportedTaskRow(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, string Status, int LeaseVersion, string LeaseOwner,
-        Guid? LeaseBindingId, int FailureCount, string? LastBlockReason);
+        Guid? LeaseBindingId, int FailureCount, string? LastBlockReason, bool CitationRule, bool SwitchDue);
 
     /// <inheritdoc />
     public Task<AppFailureResult> ReportFailureAsync(AppFailureCommand command, CancellationToken cancellationToken = default)
@@ -54,23 +57,32 @@ public sealed partial class AppCollectorPoolStore
             ReportedTaskRow? task = null;
             if (command.Task is { } reported)
             {
-                var row = await QuerySingleAsync(c, t, """
+                // Before 093 no task has a citation rule or a switch time and the columns are not referenced.
+                var routes = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
+                var row = await QuerySingleAsync(c, t, $"""
                     SELECT BIN_TO_UUID(id), BIN_TO_UUID(tenant_id), BIN_TO_UUID(run_id), BIN_TO_UUID(check_id), status, lease_version,
                            lease_owner, BIN_TO_UUID(lease_app_binding_id), failure_count, last_block_reason, channel, platform_code,
-                           lease_until > UTC_TIMESTAMP(6), required_web_executor
+                           lease_until > UTC_TIMESTAMP(6), required_web_executor,
+                           {(routes ? "citation_rule, COALESCE(switch_at <= UTC_TIMESTAMP(6), FALSE)" : "NULL, FALSE")}
                     FROM collector_tasks WHERE id = UUID_TO_BIN(@id) FOR UPDATE;
                     """, ct, ("@id", reported.TaskId.ToString()))
                     ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
-                // A task of another channel (App vs web node, 090) or of another platform is never touched by this binding.
-                if (!TaskMatchesBinding(binding.Channel, row[10], row[13].Length == 0 ? null : row[13]) || row[11] != binding.PlatformCode)
+                // A task of another channel (App vs web node, 090) or of another platform is never touched by this binding. A task that
+                // left this channel for its backup is another matter: the late report of a lease this binding did hold is only stale.
+                var foreign = !TaskMatchesBinding(binding.Channel, row[10], row[13].Length == 0 ? null : row[13]) || row[11] != binding.PlatformCode;
+                if (foreign && await QuerySingleAsync(c, t, """
+                        SELECT 1 FROM collector_app_device_attempts
+                        WHERE task_id = UUID_TO_BIN(@id) AND lease_version = @version AND binding_id = UUID_TO_BIN(@binding);
+                        """, ct, ("@id", reported.TaskId.ToString()), ("@version", reported.LeaseVersion), ("@binding", binding.Id.ToString())) is null)
                 {
                     await InsertEventAsync(c, t, new AppEvent("binding_forbidden", NodeActor(command.NodeId), command.NodeId, binding.Id,
                         binding.PlatformCode, reported.TaskId, new { route = "failures", reason = "task_not_for_binding" }), ct);
                     return Reject<AppFailureResult>(new CollectorStoreException(BindingForbiddenCode, "该任务不属于这个绑定的平台或渠道。", 403));
                 }
                 task = new ReportedTaskRow(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), row[4], Int(row[5]),
-                    row[6], row[7].Length == 0 ? null : Guid.Parse(row[7]), Int(row[8]), row[9].Length == 0 ? null : row[9]);
-                if (!(task.Status is "leased" or "collecting") || task.LeaseVersion != reported.LeaseVersion
+                    row[6], row[7].Length == 0 ? null : Guid.Parse(row[7]), Int(row[8]), row[9].Length == 0 ? null : row[9], row[14] == "1",
+                    Flag(row[15]));
+                if (foreign || !(task.Status is "leased" or "collecting") || task.LeaseVersion != reported.LeaseVersion
                     || task.LeaseOwner != command.NodeId || task.LeaseBindingId != binding.Id || !Flag(row[12]))
                 {
                     await InsertEventAsync(c, t, new AppEvent("failure_stale", NodeActor(command.NodeId), command.NodeId, binding.Id,
@@ -106,7 +118,8 @@ public sealed partial class AppCollectorPoolStore
 
             // A current failure ends just this attempt and the task goes back to the queue for another device, whatever the send
             // state (not sent, sent, unknown) and also after a login screen. Only a verification screen, an App that refuses the
-            // emulator and a rate limit close the task: the question is not asked again elsewhere.
+            // emulator and a rate limit close the task: the question is not asked again elsewhere. (Also a web task that may have been
+            // sent, and an answer that fails the task's citation rule; see below.)
             CollectorTaskDisposition? disposition = null;
             if (task is not null && command.Task is { } reportedTask)
             {
@@ -122,20 +135,26 @@ public sealed partial class AppCollectorPoolStore
                 if (command.SentAt is { } sent && (await RecordSendAsync(c, t,
                     new AppSentCommand(command.NodeId, binding.Id, task.Id, reportedTask.LeaseVersion, sent), true, ct)).Disposition == "stale")
                     throw new CollectorStoreException("ATTEMPT_NOT_FOUND", "没有对应的设备尝试。", 409);
+                // PRD 4.4: under the citation rule an answer without enough sources is final for this channel, whoever judged it.
+                var unqualified = task.CitationRule && command.FailureCode == AppFailureCode.CitationIncomplete;
                 var updated = await ExecuteAsync(c, t, $"""
                     UPDATE collector_app_device_attempts SET failed_at = UTC_TIMESTAMP(6), failure_code = @code, send_state = @state
                         {(waitSchema ? ", failure_detail = @detail, failure_phase = @phase" : "")}
+                        {(unqualified ? ", citations_displayed = @displayed, citations_usable = @usable, citation_verdict = @verdict, citation_basis = @basis" : "")}
                     WHERE task_id = UUID_TO_BIN(@id) AND lease_version = @version AND binding_id = UUID_TO_BIN(@binding)
                       AND failed_at IS NULL AND (@state <> 'not_sent' OR sent_at IS NULL);
                     """, ct, ("@id", task.Id.ToString()), ("@version", reportedTask.LeaseVersion), ("@binding", binding.Id.ToString()),
                     ("@code", code), ("@state", state), ("@phase", phase),
-                    ("@detail", command.Detail is { } detail ? AppContractNames.ToStorage(detail) : null));
+                    ("@detail", command.Detail is { } detail ? AppContractNames.ToStorage(detail) : null),
+                    ("@displayed", command.CitationsDisplayed), ("@usable", command.CitationsUsable),
+                    ("@verdict", AppContractNames.ToStorage(CitationQualityRules.FailureVerdict(command.CitationsDisplayed, command.Detail))),
+                    ("@basis", AppContractNames.ToStorage(CitationBasis.Collector)));
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
                 // 090: a web node task that may have been sent (sent / unknown) is never queued again: another account would ask
                 // the question a second time, and nothing proves it was not answered (PRD 4.5). Only a not-sent failure is requeued.
                 var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
                     or AppFailureCode.RateLimited
-                    || binding.Channel == WebBindingChannel && state != "not_sent";
+                    || binding.Channel == WebBindingChannel && state != "not_sent" || unqualified;
                 await ExecuteAsync(c, t, $"""
                     UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL,
                         next_attempt_at = IF(@status = 'retryable_failed', UTC_TIMESTAMP(6) + INTERVAL ({AppDispatchSql.RetryMinutes}) MINUTE, UTC_TIMESTAMP(6)),
@@ -143,11 +162,14 @@ public sealed partial class AppCollectorPoolStore
                     WHERE id = UUID_TO_BIN(@id);
                     """, ct, ("@status", terminal ? "terminal_failed" : "retryable_failed"), ("@code", code),
                     ("@message", FailureMessage), ("@id", task.Id.ToString()));
-                if (terminal)
+                // The backup channel is tried before the task is written off: once its credits are released they cannot be held again.
+                Task<bool> TransferAsync(string transferReason) => PlatformTaskTransfer.TryTransferAsync(c, t, task.Id, transferReason,
+                    OpenTenants(), new(NodeActor(command.NodeId), command.NodeId, binding.Id), ct);
+                var transferred = terminal && await TransferAsync(unqualified ? PlatformRouteRules.CitationUnqualified : PlatformRouteRules.TerminalFailure);
+                if (terminal && !transferred)
                     await AppCollectionStore.MarkNotCollectedAsync(c, t, task.Id, task.TenantId, task.CheckId,
-                        AppNotCollectedRules.Resolve(task.FailureCount + 1, task.LastBlockReason, code), ct);
-                await AppCollectionStore.UpdateRunStatusAsync(c, t, task.RunId, ct);
-                disposition = terminal ? CollectorTaskDisposition.Failed : CollectorTaskDisposition.Requeued;
+                        AppNotCollectedRules.Resolve(task.FailureCount + 1, task.LastBlockReason, code, task.CitationRule), ct);
+                disposition = terminal && !transferred ? CollectorTaskDisposition.Failed : CollectorTaskDisposition.Requeued;
                 // Every failure writes its collector_attempts row (the 24h activity and the daily report count them). The CHECK
                 // ck_collector_attempts_failure_code allows answer_mode_unconfirmed from migration 075 on (its last step); on a database
                 // without it (where no task ever carries a required mode, so a collector has no reason to send it) that one failure keeps
@@ -163,12 +185,18 @@ public sealed partial class AppCollectorPoolStore
 
                 // AppChannel:RetryPolicy (from 079): a pre-send contract_changed counts towards the task's budget and the binding's streak.
                 // App bindings only: the web node does not go through the retry budget (090).
+                var retryPaused = false;
                 if (policy.Enabled && binding.Channel != WebBindingChannel && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
                 {
-                    await ApplyTaskContractBudgetAsync(c, t, command.NodeId, binding, task, policy, ct);
+                    retryPaused = await ApplyTaskContractBudgetAsync(c, t, command.NodeId, binding, task, policy, ct);
                     if (await ApplyBindingContractStreakAsync(c, t, command.NodeId, binding, policy, ct) is { } stoppedFor) next = stoppedFor;
                     await WarnPlatformContractChangesAsync(c, t, binding.PlatformCode, ct);
                 }
+                // An ordinary failure is retried on this channel, unless its budget is used up or the switch time has passed.
+                if (!terminal && (retryPaused || task.SwitchDue))
+                    await TransferAsync(retryPaused ? PlatformRouteRules.RetryPaused : PlatformRouteRules.SwitchDue);
+                // The run row is locked last (check → run).
+                await AppCollectionStore.UpdateRunStatusAsync(c, t, task.RunId, ct);
             }
             await InsertEventAsync(c, t, new AppEvent("failure_reported", NodeActor(command.NodeId), command.NodeId, binding.Id, binding.PlatformCode,
                 task?.Id, new
@@ -185,7 +213,8 @@ public sealed partial class AppCollectorPoolStore
             var appBinding = binding.Channel != WebBindingChannel;
             if (appBinding && !paused && AppPoolRules.CountsTowardVerificationBreaker(command.FailureCode))
             {
-                // Second line of defence for RF3: only bindings the operator approved are counted, whatever events exist.
+                // Second line of defence for RF3: only bindings the operator approved are counted, whatever events exist. Only a resume of the App
+                // side starts the count again (an event without a channel is from before the web side could be paused).
                 var bindings = await QuerySingleAsync(c, t, $"""
                     SELECT COUNT(DISTINCT e.binding_id) FROM collector_app_events e
                     JOIN collector_app_bindings b ON b.id = e.binding_id AND b.approved_at IS NOT NULL{await AppBindingChannelSql.AppOnlyAsync(c, t, "b", ct)}
@@ -193,7 +222,8 @@ public sealed partial class AppCollectorPoolStore
                       AND e.occurred_at > UTC_TIMESTAMP(6) - INTERVAL @window MINUTE
                       AND JSON_UNQUOTE(JSON_EXTRACT(e.detail, '$.failureCode')) IN ('login_required', 'challenge_required')
                       AND e.occurred_at > COALESCE((SELECT MAX(r.occurred_at) FROM collector_app_events r
-                                                    WHERE r.platform_code = @platform AND r.event_kind = 'platform_resumed'), '1000-01-01');
+                                                    WHERE r.platform_code = @platform AND r.event_kind = 'platform_resumed'
+                                                      AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(r.detail, '$.channel')), 'app') = 'app'), '1000-01-01');
                     """, ct, ("@platform", binding.PlatformCode), ("@window", AppPoolRules.VerificationBreakerWindowMinutes));
                 if (Int(bindings![0]) >= AppPoolRules.VerificationBreakerBindingThreshold)
                 {
@@ -243,18 +273,20 @@ public sealed partial class AppCollectorPoolStore
     }
 
     /// <inheritdoc />
-    public Task<bool> ResumePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default)
+    public Task<bool> ResumePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App)
     {
         var platform = AppChannelDefinition.TryGetPlatform(platformCode)
             ?? throw new CollectorStoreException("INVALID_PLATFORM", "platformCode 不是 App 渠道的平台。", 400);
         return PulsedAsync(InTransactionAsync(async (c, t, ct) =>
         {
-            if (!(await LockPlatformAsync(c, t, platform.Code, ct)).Paused) return Done(false);
-            await ExecuteAsync(c, t, """
-                UPDATE collector_app_platform_states SET paused_at = NULL, pause_reason = NULL, updated_at = UTC_TIMESTAMP(6)
+            if (!(await LockPlatformAsync(c, t, platform.Code, ct, channel)).Paused) return Done(false);
+            await ExecuteAsync(c, t, $"""
+                UPDATE {PlatformStates(channel)} SET paused_at = NULL, pause_reason = NULL, updated_at = UTC_TIMESTAMP(6)
                 WHERE platform_code = @platform;
                 """, ct, ("@platform", platform.Code));
-            await InsertEventAsync(c, t, new AppEvent("platform_resumed", Operator(operatorUserId), PlatformCode: platform.Code), ct);
+            await InsertEventAsync(c, t, new AppEvent("platform_resumed", Operator(operatorUserId), PlatformCode: platform.Code,
+                Detail: new { channel = PlatformRouteRules.ChannelCode(channel) }), ct);
             return Done(true);
         }, cancellationToken));
     }

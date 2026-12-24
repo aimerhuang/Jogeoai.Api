@@ -318,15 +318,22 @@ public sealed record ArticleGenerationBasisView(Guid TaskId, Guid BatchId, Artic
     string? ExtraRequirements, string? MaterialNotes, IReadOnlyList<ArticleReferenceSummary> References,
     bool WithoutRag, int KnowledgeHitCount, string? ErrorCode, string? ErrorMessage);
 
-/// <summary>生成时冻结的目标大模型平台摘要。</summary>
-/// <param name="TargetId">站点目标标识；目录项为空。</param>
-/// <param name="Provider">采集 Provider。</param>
-/// <param name="Engine">大模型引擎代码。</param>
-/// <param name="DisplayName">前端显示名称。</param>
-/// <param name="Country">国家代码。</param>
-/// <param name="Locale">语言地区。</param>
-public sealed record ArticleTargetSummary(Guid? TargetId, string Provider, string Engine, string DisplayName,
-    string Country, string Locale);
+/// <summary>文章生成的目标平台：可选项或提交时冻结的平台，每个平台一项。</summary>
+/// <param name="TargetId">提交预览（targetIds）时使用的目标标识；历史快照没有时为空。</param>
+/// <param name="PlatformKey">平台标识，例如 doubao、chatgpt。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="DisplayName">平台名称。</param>
+public sealed record ArticleTargetSummary(Guid? TargetId, string PlatformKey, string Engine, string DisplayName)
+{
+    /// <summary>把目标行合并成每个平台一项，按目录顺序；同一平台有多个设备时取桌面的一个。</summary>
+    /// <param name="targets">目标行。</param>
+    public static IReadOnlyList<ArticleTargetSummary> Of(IEnumerable<CollectionTargetView> targets)
+    {
+        var rows = targets.ToLookup(target => PlatformIdentity.Key(target.Engine), StringComparer.Ordinal);
+        return PlatformIdentity.InOrder(rows.Select(group => group.Key)).Select(key => new ArticleTargetSummary(
+            rows[key].OrderBy(target => CloroDeviceRules.IsAndroid(target.Device)).First().TargetId, key, key, PlatformIdentity.DisplayName(key))).ToArray();
+    }
+}
 
 /// <summary>仿写参考链接摘要，不含正文。</summary>
 /// <param name="Url">规范化后的参考链接。</param>
@@ -761,15 +768,13 @@ public sealed record CreditLedgerPage(IReadOnlyList<CreditLedgerEntryView> Items
 /// <param name="RegisteredArticleCount">接口字段。</param>
 /// <param name="RegisteredUrlCount">接口字段。</param>
 /// <param name="Trend">接口字段。</param>
-/// <param name="SourceGroups">接口字段。</param>
 /// <param name="DomainRankings">接口字段。</param>
 /// <param name="CitedArticleCount">窗口内至少被引用一次的去重文章数；没有合格检测时为空。</param>
 public sealed record ArticleMonitoringSummaryView(Guid SiteId, Guid? ArticleId,
     DateTimeOffset From, DateTimeOffset To, string Quality, string? SnapshotToken,
     DateTimeOffset? SnapshotExpiresAt, long? EligibleChecks, long? CitationEvents,
     long? ArticleCitationCount, long RegisteredArticleCount, long RegisteredUrlCount,
-    IReadOnlyList<ArticleTrendPoint> Trend, IReadOnlyDictionary<string, long> SourceGroups,
-    IReadOnlyList<ArticleDomainRankingView> DomainRankings, long? CitedArticleCount = null);
+    IReadOnlyList<ArticleTrendPoint> Trend, IReadOnlyList<ArticleDomainRankingView> DomainRankings, long? CitedArticleCount = null);
 
 /// <summary>文章监控域名排行。</summary>
 /// <param name="Domain">接口字段。</param>
@@ -822,8 +827,7 @@ public sealed record ArticleRecommendedChannel(int Rank, string? PlatformKey, st
 /// <param name="CheckId">接口字段。</param>
 /// <param name="PromptId">接口字段。</param>
 /// <param name="PromptSnapshot">接口字段。</param>
-/// <param name="Provider">接口字段。</param>
-/// <param name="Engine">接口字段。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
 /// <param name="Locale">接口字段。</param>
 /// <param name="Country">接口字段。</param>
 /// <param name="CapturedAt">接口字段。</param>
@@ -832,14 +836,14 @@ public sealed record ArticleRecommendedChannel(int Rank, string? PlatformKey, st
 /// <param name="Title">接口字段。</param>
 /// <param name="Snippet">接口字段。</param>
 /// <param name="CheckPath">接口字段。</param>
-/// <param name="CaptureMode">引用该链接的回答保存的采集模式（api、scraped 或 app）。文章监控不按来源筛选，App 回答与其他回答一样计入。</param>
 public sealed record ArticleMonitoringEvidenceView(Guid ArticleId, Guid PublicationLinkId,
-    Guid CheckId, Guid PromptId, string PromptSnapshot, string Provider, string Engine,
+    Guid CheckId, Guid PromptId, string PromptSnapshot, string Engine,
     string? Locale, string? Country, DateTimeOffset? CapturedAt, string Url, int Position,
-    string? Title, string? Snippet, string CheckPath, string? CaptureMode = null)
+    string? Title, string? Snippet, string CheckPath)
 {
-    /// <summary>该回答的采集渠道，由 Provider 推导（全部接口同一规则）：app_collector 为 app，domestic_collector 为 web，其余为 api。</summary>
-    public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
 }
 
 /// <summary>把一个引用 URL 标记为本品牌「自有」的请求：在内容管理中登记为有效发布链接（不新增表、不抓取网页、不消耗积分）。</summary>

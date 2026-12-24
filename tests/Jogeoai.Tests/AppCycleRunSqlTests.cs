@@ -4,6 +4,7 @@ using System.Text.Json.Serialization;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
+using MySqlConnector;
 using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 
 namespace Jogeoai.Tests;
@@ -36,9 +37,14 @@ public sealed partial class AppCycleRunSqlTests
     internal sealed record Rig(string Cs, MySqlDatabase Database, Guid Tenant, bool Open, ManagementStore Store, PromptMonitoringService Service,
         CollectionScheduleStore Schedules, CloroVisibilityStore Runs, AppCollectionStore App)
     {
+        // The configuration no longer writes per-channel domestic targets (12-23-domestic-channel-unify design §9.3): App targets are written by SQL as
+        // the rows of a brand from before the conversion, the others through the store.
         public async Task<SiteTargetsView> PutAsync(Guid site, params SiteTargetWrite[] targets)
-            => await Store.PutSiteTargetsAsync(Tenant, site,
-                new SiteTargetsWrite((await Store.GetSiteTargetsAsync(Tenant, site)).ConfigVersion, targets), markIndividual: true);
+        {
+            await PutAppTargetsAsync(Cs, Tenant, site, targets.Where(target => MonitoringProviders.IsApp(target.Provider)).ToArray());
+            return await Store.PutSiteTargetsAsync(Tenant, site, new SiteTargetsWrite((await Store.GetSiteTargetsAsync(Tenant, site)).ConfigVersion,
+                targets.Where(target => !MonitoringProviders.IsApp(target.Provider)).ToArray()), markIndividual: true);
+        }
     }
 
     // The isolated database has no Cloro key: the proxy only marks catalog rows available so that an API first run can start.
@@ -117,13 +123,177 @@ public sealed partial class AppCycleRunSqlTests
         return new(Guid.Parse(row[0]!), row[1]!, row[2], row[3], row[4] is { } runId ? Guid.Parse(runId) : null);
     }
 
-    /// <summary>把 App 计划的下一个时隙定在 2000 年 1 月 <paramref name="day"/> 日 09:11（Asia/Shanghai）并物化；返回仍待处理的时隙。</summary>
+    // Replaces the brand's App targets, in the shape the former configuration stored them (newly enabled → anchored to today).
+    private static async Task PutAppTargetsAsync(string cs, Guid tenant, Guid site, SiteTargetWrite[] targets)
+    {
+        await ExecAsync(cs, "UPDATE site_targets SET enabled = FALSE WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector'"
+            + string.Concat(targets.Select(target => $" AND engine <> '{target.Engine}'")) + ";", ("@site", site.ToString()));
+        foreach (var target in targets)
+            await ExecAsync(cs, """
+                INSERT INTO site_targets (id, tenant_id, site_id, provider, engine, capture_mode, country, locale, target_key, enabled,
+                    monitoring_enabled_at, answer_mode, frequency, frequency_anchor, created_at, updated_at)
+                VALUES (UUID_TO_BIN(UUID()), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), 'app_collector', @engine, 'app', 'CN', 'zh-CN',
+                    @key, @enabled, UTC_TIMESTAMP(6), @mode, @frequency, @today, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6))
+                ON DUPLICATE KEY UPDATE frequency_anchor = IF(enabled, frequency_anchor, VALUES(frequency_anchor)), enabled = VALUES(enabled),
+                    answer_mode = VALUES(answer_mode), frequency = VALUES(frequency);
+                """, ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@engine", target.Engine), ("@key", AppKey(target.Engine)),
+                ("@enabled", target.Enabled), ("@mode", target.AnswerMode == AnswerMode.Deep ? "deep" : null),
+                ("@frequency", MonitoringFrequencyRules.ToStorage(target.Frequency)),
+                ("@today", ManagementStore.BrandLocalDate(PlanZone, DateTimeOffset.UtcNow).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)));
+    }
+
+    // The App and web plans are retired: nothing in the product creates, materializes or expands their slots any more (design §7 / §11.1). Their tasks
+    // still run to their end, and the shared expansion is what the domestic plan uses, so the cases below drive it directly: the plan row and its
+    // slots are written here, and ProcessAsync expands a slot the way the slot transaction does.
+    internal static async Task<Guid> InsertPlanAsync(Rig rig, Guid site, CycleChannel channel)
+    {
+        var plan = Guid.NewGuid();
+        await ExecAsync(rig.Cs, """
+            INSERT INTO collection_schedules (id, tenant_id, site_id, name, cadence, day_of_week, local_time, time_zone, selection_snapshot, enabled,
+                next_slot_at, missed_slots, created_at, updated_at)
+            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @name, 'daily', NULL, '12:01', @zone, @selection, TRUE,
+                UTC_TIMESTAMP(6) + INTERVAL 1 DAY, 0, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+            """, ("@id", plan.ToString()), ("@tenant", rig.Tenant.ToString()), ("@site", site.ToString()), ("@name", channel.ScheduleName()),
+            ("@zone", PlanZone), ("@selection", JsonSerializer.Serialize(new CollectionScheduleSelection([], [], 1), Web)));
+        return plan;
+    }
+
+    // The domestic platform plan goes through the schedule store like any live plan; only the two retired ones are driven here.
+    private static async Task<CycleChannel> ChannelAsync(Rig rig, Guid schedule)
+        => await RowAsync(rig.Cs, "SELECT name FROM collection_schedules WHERE id = UUID_TO_BIN(@id);", ("@id", schedule.ToString())) switch
+        {
+            PromptMonitoringIdentity.WebScheduleName => CycleChannel.Web,
+            PromptMonitoringIdentity.DomesticScheduleName => CycleChannel.Platform,
+            _ => CycleChannel.App,
+        };
+
+    /// <summary>写入计划 2000 年 1 月 <paramref name="day"/> 日的常规时隙（国内平台计划经真实的物化）；返回仍待处理的时隙，按规则跳过时为空。</summary>
     internal static async Task<PendingCollectionSlot?> MaterializeAsync(Rig rig, Guid schedule, int day)
     {
-        await ExecAsync(rig.Cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);",
-            ("@id", schedule.ToString()), ("@at", $"2000-01-{day:00} 01:11:00"));
-        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(day, 4, 2), 1));
-        return ((await rig.Schedules.GetPendingSlotsAsync(100)).Regular()).SingleOrDefault(slot => slot.ScheduleId == schedule);
+        var (key, channel, slot) = ($"200001{day:00}T1201", await ChannelAsync(rig, schedule), Guid.NewGuid());
+        if (channel == CycleChannel.Platform)
+        {
+            await ExecAsync(rig.Cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);",
+                ("@id", schedule.ToString()), ("@at", $"2000-01-{day:00} 01:11:00"));
+            Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(day, 4, 2), 1));
+            return (await rig.Schedules.GetPendingSlotsAsync(100)).Regular().SingleOrDefault(item => item.ScheduleId == schedule);
+        }
+        var site = Guid.Parse(await RowAsync(rig.Cs, "SELECT BIN_TO_UUID(site_id) FROM collection_schedules WHERE id = UUID_TO_BIN(@id);", ("@id", schedule.ToString())));
+        await using var connection = new MySqlConnection(rig.Cs);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        var (json, skip, _) = await AppMonitoringPlan.PlanSlotAsync(connection, transaction, rig.Tenant, site, channel == CycleChannel.Web || rig.Open,
+            JsonSerializer.Serialize(new CollectionScheduleSelection([], [], 1), Web), key, default, MonitoringSlotKind.App, channel);
+        await transaction.CommitAsync();
+        await ExecAsync(rig.Cs, """
+            INSERT INTO schedule_slots (id, schedule_id, local_slot_key, selection_snapshot, run_id, missed_slots, created_at, status, skip_code, skip_message)
+            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@plan), @key, @selection, NULL, 0, UTC_TIMESTAMP(6), @status, @code, @message);
+            """, ("@id", slot.ToString()), ("@plan", schedule.ToString()), ("@key", key), ("@selection", json),
+            ("@status", skip is null ? "pending" : "skipped"), ("@code", skip), ("@message", skip is null ? null : AppMonitoringPlan.SkipMessage(skip, channel)));
+        return skip is null ? new(slot, schedule, rig.Tenant, site, key, JsonSerializer.Deserialize<CollectionScheduleSelection>(json, Web)!, 0) : null;
+    }
+
+    /// <summary>展开一个待处理的 App / 网页端时隙（与时隙事务相同：建运行与任务，并在同一事务里结束时隙）；返回是否建了运行。</summary>
+    internal static async Task<bool> ProcessAsync(Rig rig, PendingCollectionSlot pending)
+    {
+        var channel = await ChannelAsync(rig, pending.ScheduleId);
+        if (channel == CycleChannel.Platform) return await rig.Schedules.ProcessSlotAsync(pending, rig.Runs);
+        await using var connection = new MySqlConnection(rig.Cs);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.ReadCommitted);
+        await using (var state = new MySqlCommand("SELECT status FROM schedule_slots WHERE id = UUID_TO_BIN(@id) FOR UPDATE;", connection, transaction))
+        {
+            state.Parameters.AddWithValue("@id", pending.Id.ToString());
+            if (await state.ExecuteScalarAsync() as string != "pending") return false;
+        }
+        bool enabled;
+        await using (var plan = new MySqlCommand("""
+            SELECT p.enabled AND s.status = 'active' FROM collection_schedules p JOIN sites s ON s.id = p.site_id WHERE p.id = UUID_TO_BIN(@id);
+            """, connection, transaction))
+        {
+            plan.Parameters.AddWithValue("@id", pending.ScheduleId.ToString());
+            enabled = Convert.ToInt32(await plan.ExecuteScalarAsync(), CultureInfo.InvariantCulture) == 1;
+        }
+        var cycle = await AppCollectionStore.CreateCycleRunAsync(connection, transaction, new AppCollectionStore.CycleSlot(rig.Tenant, pending.SiteId,
+            pending.ScheduleId, pending.LocalSlotKey, PlanZone, pending.Selection, Channel: channel), channel == CycleChannel.Web || rig.Open, enabled, default);
+        await using (var finish = new MySqlCommand("""
+            UPDATE schedule_slots SET status = @status, run_id = UUID_TO_BIN(@run), skip_code = @code, skip_message = @message WHERE id = UUID_TO_BIN(@id);
+            """, connection, transaction))
+        {
+            finish.Parameters.AddWithValue("@status", cycle.RunId is null ? "skipped" : "completed");
+            finish.Parameters.AddWithValue("@run", cycle.RunId?.ToString());
+            finish.Parameters.AddWithValue("@code", cycle.SkipCode);
+            finish.Parameters.AddWithValue("@message", cycle.SkipCode is null ? null : cycle.Removed.AppendTo(cycle.SkipMessage));
+            finish.Parameters.AddWithValue("@id", pending.Id.ToString());
+            await finish.ExecuteNonQueryAsync();
+        }
+        await transaction.CommitAsync();
+        return cycle.RunId is not null;
+    }
+
+    internal static SiteTargetWrite App(string engine, MonitoringFrequency frequency) => App(engine) with { Frequency = frequency };
+
+    internal static async Task<Guid> SeedAppBrandAsync(Rig rig, string name, params SiteTargetWrite[] targets)
+    {
+        var site = await SeedBrandAsync(rig.Cs, rig.Tenant, name, follows: false, locale: "zh-CN", created: "2026-06-20");
+        await rig.PutAsync(site, targets);
+        return site;
+    }
+
+    internal static string WebKey(string engine) => CollectionIdentity.WebTargetKey(engine);
+
+    /// <summary>
+    /// 打开隔离库的「网页采集」开关，返回恢复原状的回调（缺行时删掉插入的行）。只在用例运行期间打开：其他用例（例如引导的系统基线）
+    /// 按开关关闭时的目录核对结果。随后让本进程的排除缓存失效。
+    /// </summary>
+    internal static async Task<Func<Task>> OpenWebChannelAsync(string cs)
+    {
+        var before = await RowsAsync(cs, "SELECT enabled + 0 FROM collection_channel_switches WHERE channel = 'web';");
+        await ExecAsync(cs, """
+            INSERT INTO collection_channel_switches (channel, enabled, updated_by, updated_at) VALUES ('web', TRUE, NULL, UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE enabled = TRUE;
+            """);
+        ModelVisibilityStore.Invalidate(new MySqlDatabase(cs));
+        return async () =>
+        {
+            if (before.Count == 0) await ExecAsync(cs, "DELETE FROM collection_channel_switches WHERE channel = 'web';");
+            else await ExecAsync(cs, "UPDATE collection_channel_switches SET enabled = @enabled WHERE channel = 'web';", ("@enabled", before[0][0] == "1"));
+            ModelVisibilityStore.Invalidate(new MySqlDatabase(cs));
+        };
+    }
+
+    /// <summary><see cref="AppSiteTargetsSqlTests.IsolatedAsync"/>，用例期间网页采集开关打开。</summary>
+    internal static Task WebIsolatedAsync(Func<string, Func<Task<Guid>>, Task> body) => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    {
+        var restore = await OpenWebChannelAsync(cs);
+        try { await body(cs, seedTenant); }
+        finally { await restore(); }
+    });
+
+    /// <summary>为品牌写入启用的网页端目标（锚点 2000-01-03 周一）。</summary>
+    internal static async Task SeedWebTargetsAsync(string cs, Guid tenant, Guid site, MonitoringFrequency frequency, params string[] engines)
+    {
+        foreach (var engine in engines)
+            await ExecAsync(cs, """
+                INSERT INTO site_targets (id, tenant_id, site_id, provider, engine, capture_mode, country, locale, target_key, enabled,
+                    monitoring_enabled_at, answer_mode, frequency, frequency_anchor, created_at, updated_at)
+                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), 'web_collector', @engine, 'consumer_web', 'CN', 'zh-CN',
+                    @key, TRUE, UTC_TIMESTAMP(6), NULL, @frequency, '2000-01-03', UTC_TIMESTAMP(6), UTC_TIMESTAMP(6));
+                """, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenant.ToString()), ("@site", site.ToString()), ("@engine", engine),
+                ("@key", WebKey(engine)), ("@frequency", MonitoringFrequencyRules.ToStorage(frequency)));
+    }
+
+    /// <summary>为品牌写入网页端计划并返回它。</summary>
+    internal static Task<Guid> StartWebAsync(Rig rig, Guid site) => InsertPlanAsync(rig, site, CycleChannel.Web);
+
+    /// <summary>一个只有网页端目标的品牌：建品牌、写目标、写提问、开启网页端监控；返回品牌、网页端计划与提问。</summary>
+    internal static async Task<(Guid Site, Guid Plan, Guid[] Prompts)> WebBrandAsync(Rig rig, string name, int prompts, params string[] engines)
+    {
+        var site = await SeedBrandAsync(rig.Cs, rig.Tenant, name, follows: false, locale: "zh-CN", created: "2026-06-20");
+        await SeedWebTargetsAsync(rig.Cs, rig.Tenant, site, MonitoringFrequency.Weekly, engines);
+        var ids = new Guid[prompts];
+        for (var i = 0; i < prompts; i++) ids[i] = await SeedPromptAsync(rig.Cs, site, $"{name}：第 {i + 1} 条提问，哪个记账工具好用？", i + 1);
+        return (site, await StartWebAsync(rig, site), ids);
     }
 
     /// <summary>
@@ -147,7 +317,7 @@ public sealed partial class AppCycleRunSqlTests
     {
         var pending = await MaterializeAsync(rig, schedule, day);
         Assert.NotNull(pending);
-        var created = await rig.Schedules.ProcessSlotAsync(pending, rig.Runs);
+        var created = await ProcessAsync(rig, pending);
         var slot = await SlotAsync(rig.Cs, schedule, $"200001{day:00}T1201");
         Assert.Equal(slot.RunId is not null, created);
         return slot;
@@ -189,11 +359,10 @@ public sealed partial class AppCycleRunSqlTests
         return site;
     }
 
-    // Starts monitoring and makes every App target of the brand due on Monday 2000-01-03; returns the App plan.
+    // Gives the brand its App plan and makes every App target due on Monday 2000-01-03; returns the plan.
     internal static async Task<Guid> StartAsync(Rig rig, Guid site)
     {
-        var plan = (await rig.Service.EnsureAsync(rig.Tenant, site)).AppSchedule!.Id;
         await AnchorAppTargetsAsync(rig.Cs, site);
-        return plan;
+        return await InsertPlanAsync(rig, site, CycleChannel.App);
     }
 }

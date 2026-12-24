@@ -80,6 +80,8 @@ public sealed class TenantFreezeEndpointTests(ITestOutputHelper output) : IAsync
         Add(admin, "DoubaoProviderController", "SaveSettings", "Test");
         Add(admin, "ModelVisibilityController", "Update");
         Add(admin, "PackyProviderController", "SaveSettings", "Test");
+        // 国内平台的主备设置（093）：全局设置，不属于调用者的租户。
+        Add(admin, "PlatformRoutesController", "Update", "UpdateSettings");
         Add(admin, "ResearchProvidersController", "Save");
         Add(admin, "SubscriptionAdminController", "CreateBatch", "RevokeCode", "AssignTenantSubscription", "UpdatePlan");
         Add(admin, "CreditsController", "Grant");

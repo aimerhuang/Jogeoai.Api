@@ -333,13 +333,12 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
         Add(AdminViewArea.Configuration, "SubscriptionController", "Current", "Plans");
         // 2026-12-16 登记（12-16-monitoring-round-time-api）：系统级的三个监控轮次时刻，不是租户数据，只读设置缓存或默认值，不写任何东西。
         Add(AdminViewArea.Configuration, "MonitoringRoundTimesController", "Get");
-        // 7.2 监控（12）；MonitoringAnswerScreenshot 为 2026-12-16 登记（App 回答长截图原图，迁移 086，纯读：只读存证行与对象存储）。
+        // 7.2 监控（11，app-collection/status 已删除）；MonitoringAnswerScreenshot 为 2026-12-16 登记（App 回答长截图原图，迁移 086，纯读：只读存证行与对象存储）。
         Add(AdminViewArea.Monitoring, "AnalyticsController", "MonitoringTaskStatus", "MonitoringSummary", "MonitoringModels", "MonitoringRecords",
             "MonitoringAnswerDetail", "MonitoringAnswerScreenshot");
         Add(AdminViewArea.Monitoring, "VisibilityRunsController", "ListSiteRuns", "Get", "Checks");
         Add(AdminViewArea.Monitoring, "VisibilityChecksController", "Get");
         Add(AdminViewArea.Monitoring, "CollectionCoverageController", "Get");
-        Add(AdminViewArea.Monitoring, "AppCollectionStatusController", "Get");
         // 7.3 分析（29）；Prompts 为定稿补充，PromptMatrix 为 2026-12-12 补登记（洞察分析页调用，读路径同品牌概览）。
         Add(AdminViewArea.Analytics, "AnalyticsController", "Prompts", "BrandDashboard", "BrandDashboardBreakdowns", "PromptMatrix", "Overview", "Visibility",
             "ShareOfVoice", "Leaderboard", "Reputation", "FanOut", "FanOutQueries", "FanOutQueryDetail", "FanOutTerms", "FanOutEvidence", "Citations",
@@ -354,7 +353,8 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     [Fact]
     public void ReadableEndpointsMatchTheReviewedList()
     {
-        Assert.Equal(59, Readable.Count);
+        // 58: app-collection/status is gone (12-23-domestic-channel-unify design 9.3).
+        Assert.Equal(58, Readable.Count);
         var endpoints = host.ControllerEndpoints();
         var seen = new HashSet<(string Controller, string Action)>();
         var problems = new List<string>();
@@ -492,8 +492,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
         Handle<ICloroVisibilityStore>(nameof(ICloroVisibilityStore.GetRunProviderAsync), _ => Task.FromResult<string?>("cloro"));
         Handle<ICloroVisibilityStore>(nameof(ICloroVisibilityStore.GetRunAsync), _ => Task.FromResult<VisibilityRunSummary?>(Blank<VisibilityRunSummary>()));
         Handle<ICollectionCoverageService>(nameof(ICollectionCoverageService.GetAsync), _ => Task.FromResult(CoverageView()));
-        Handle<IAppCollectionStatusQuery>(nameof(IAppCollectionStatusQuery.GetAsync), _ => Task.FromResult(Blank<AppCollectionStatusView>()));
-        Handle<ICollectionScheduleStore>(nameof(ICollectionScheduleStore.ListAsync), _ => Task.FromResult(new CursorPage<CollectionScheduleView>([], null)));
+        Handle<ICollectionScheduleStore>(nameof(ICollectionScheduleStore.ListPlatformSchedulesAsync), _ => Task.FromResult(new CursorPage<PlatformScheduleView>([], null)));
         Handle<IPromptMonitoringService>(nameof(IPromptMonitoringService.ReadAsync), _ => Task.FromResult(new PromptMonitoringView([], null, null,
             new PromptMonitoringBillingView(1, 1, 1, 10m, 10m, 100m, 0m, 0m, 0m, "active"))));
         Handle<ITeamSummaryQuery>(nameof(ITeamSummaryQuery.SummaryAsync), _ => Task.FromResult(Blank<TeamSummaryView>()));
@@ -510,7 +509,6 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
                      ($"/api/v1/sites/{site}/analytics/citations/domains", "AnalyticsController.CitationDomains"),
                      ($"/api/v1/visibility-runs/{Guid.NewGuid()}", "VisibilityRunsController.Get"),
                      ($"/api/v1/sites/{site}/collection-coverage", "CollectionCoverageController.Get"),
-                     ($"/api/v1/sites/{site}/app-collection/status", "AppCollectionStatusController.Get"),
                      ($"/api/v1/sites/{site}/collection-schedules", "CollectionSchedulesController.List"),
                      ($"/api/v1/sites/{site}/prompt-monitoring", "PromptMonitoringController.Get"),
                      ("/api/v1/team/summary", "TeamController.Summary"),
@@ -545,8 +543,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
 
         using (var coverage = JsonDocument.Parse((await host.SendAsync("GET", $"/api/v1/sites/{site}/collection-coverage", AdminToken, view: Target.ToString())).Text))
         {
-            Assert.Equal(JsonValueKind.Null, coverage.RootElement.GetProperty("api").GetProperty("estimatedBackfillCredits").ValueKind);
-            Assert.Equal(JsonValueKind.Null, coverage.RootElement.GetProperty("app").GetProperty("estimatedBackfillCredits").ValueKind);
+            Assert.Equal(JsonValueKind.Null, coverage.RootElement.GetProperty("estimatedBackfillCredits").ValueKind);
         }
 
         using (var config = JsonDocument.Parse((await host.SendAsync("GET", "/api/v1/team/monitoring-config", AdminToken, view: Target.ToString())).Text))
@@ -561,10 +558,8 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
 
     private void Handle<T>(string method, Func<object?[], object?> handler) => host.Stores[typeof(T)].Handlers[method] = handler;
 
-    private static CollectionCoverageView CoverageView() => new(DateTimeOffset.UnixEpoch,
-        new CollectionCoverageApiView(CollectionCoverageApiState.Active, new DateOnly(2026, 12, 7), "Asia/Shanghai",
-            new(CollectionCoverageSlotStatus.Completed, null), new CollectionCoverageCounts(6, 4, 0, 1, 1, 0), [], 20m),
-        new CollectionCoverageAppView([], 30m));
+    private static CollectionCoverageView CoverageView() => new(DateTimeOffset.UnixEpoch, CollectionCoverageState.Active, new DateOnly(2026, 12, 7),
+        "Asia/Shanghai", 20m, []);
 
     // 结果对象只用于让接口返回 200；不关心字段内容。
     private static T Blank<T>() where T : class => (T)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(T));
@@ -749,7 +744,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
             typeof(IPromptMonitoringService), typeof(ICollectionScheduleStore), typeof(ITeamSummaryQuery), typeof(ISubscriptionStore),
             typeof(IAnalyticsQueryStore), typeof(IAnalysisStore), typeof(ICloroVisibilityStore), typeof(ICloroSettingsStore), typeof(ICloroKeyPool),
             typeof(IAnswerProviderSettingsStore), typeof(IVisibilityRunQueryStore), typeof(IAppCollectionStore), typeof(IModelVisibilityStore),
-            typeof(ICollectionCoverageService), typeof(IAppCollectionStatusQuery), typeof(IMonitoringRoundSettingsStore),
+            typeof(ICollectionCoverageService), typeof(IMonitoringRoundSettingsStore),
         ];
 
         /// <summary>除会话校验（<see cref="IIdentityStore"/>）之外的全部 Store 桩。</summary>

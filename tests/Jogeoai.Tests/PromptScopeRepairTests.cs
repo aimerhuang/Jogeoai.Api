@@ -33,6 +33,10 @@ public sealed class PromptScopeRepairTests
         Assert.Equal("人工核对", Class([first, Api("b") with { Enabled = false, Updated = Created.AddDays(1) }]));
         Assert.Equal("人工核对", Class([first, mobile], appOpen: true));
         Assert.Equal("可转", Class([first, mobile], appOpen: false));
+        // PRD 12-23-domestic-channel-unify §7: a web target became a platform, so 'all' would start collecting what the prompt left out. The rows
+        // 094 turned off count like the ones still on.
+        Assert.Equal("人工核对", Class([first, Api("web") with { Provider = "web_collector" }]));
+        Assert.Equal("人工核对", Class([first, Api("web") with { Provider = "web_collector", Enabled = false, Updated = Created.AddDays(1) }]));
     }
 
     [Fact]

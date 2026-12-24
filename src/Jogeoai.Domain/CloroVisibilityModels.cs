@@ -87,11 +87,11 @@ public sealed record CloroTaskLease(Guid TaskId, Guid TenantId, Guid RunId, Guid
 
 /// <summary>规范化回答正文。</summary>
 /// <param name="Text">采集时保存的正文；分析证据的字符偏移以此为准。</param>
-/// <param name="OriginalText">旧版 Cloro 记录中与已存正文不同的上游原文。可用时供阅读和复制。</param>
+/// <param name="OriginalText">旧版记录中与已存正文不同的平台原文。可用时供阅读和复制。</param>
 public sealed record VisibilityAnswer(string Text,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? OriginalText = null);
 
-/// <summary>Cloro 回答中的公开引用。</summary>
+/// <summary>回答中的公开引用。</summary>
 /// <param name="Id">引用标识。</param>
 /// <param name="Url">规范化 URL。</param>
 /// <param name="Domain">来源域名。</param>
@@ -99,32 +99,32 @@ public sealed record VisibilityAnswer(string Text,
 /// <param name="Position">从 1 开始的位置。</param>
 public sealed record CloroCitationView(Guid Id, string Url, string? Domain, string? Title, int Position);
 
-/// <summary>Cloro Check 查询视图；不公开原始响应。</summary>
+/// <summary>一次检测的查询视图；不公开原始响应。</summary>
 /// <param name="CheckId">检查标识。</param>
 /// <param name="RunId">运行标识。</param>
 /// <param name="PromptId">Prompt 标识。</param>
 /// <param name="PromptSnapshot">提交时的问题快照。</param>
-/// <param name="Provider">Provider。</param>
-/// <param name="Engine">请求引擎。</param>
-/// <param name="CaptureMode">采集模式，固定 scraped。</param>
-/// <param name="EvidenceClass">证据类别，固定 observed_surface。</param>
+/// <param name="Provider">采集来源，只在服务端使用。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="CaptureMode">采集模式，只在服务端使用。</param>
+/// <param name="EvidenceClass">证据类别，只在服务端使用。</param>
 /// <param name="Locale">区域语言。</param>
 /// <param name="Country">国家代码。</param>
-/// <param name="Status">检查状态。</param>
+/// <param name="Status">检查状态；本周期没有采集到的为 cancelled。</param>
 /// <param name="AnswerPresent">是否有非空回答。</param>
 /// <param name="Answer">规范化回答。</param>
-/// <param name="WebQueries">Provider 返回的搜索词。</param>
+/// <param name="WebQueries">平台实际使用的搜索词。</param>
 /// <param name="ModelVersion">实际模型版本。</param>
 /// <param name="Citations">按位置排序的引用。</param>
 /// <param name="CapturedAt">采集 UTC 时间。</param>
 /// <param name="DurationMs">从提交到完成的毫秒数。</param>
-/// <param name="RawResponseRef">超限响应的摘要标识；不代表可下载地址。</param>
-/// <param name="RawResponseSha256">脱敏响应的 SHA-256。</param>
-/// <param name="ParserVersion">解析器版本。</param>
-/// <param name="ErrorCode">稳定错误码。</param>
-/// <param name="ErrorMessage">安全错误摘要。</param>
-/// <param name="ProviderTaskState">关联 Provider Task 状态。</param>
-/// <param name="ExternalTaskId">Cloro 外部任务标识。</param>
+/// <param name="RawResponseRef">超限响应的摘要标识，只在服务端使用。</param>
+/// <param name="RawResponseSha256">脱敏响应的 SHA-256，只在服务端使用。</param>
+/// <param name="ParserVersion">解析器版本，只在服务端使用。</param>
+/// <param name="ErrorCode">对外原因码（NOT_COLLECTED_* 或 PLATFORM_UNAVAILABLE）；没有错误时为空。</param>
+/// <param name="ErrorMessage">原因说明；没有错误时为空。</param>
+/// <param name="ProviderTaskState">关联的服务商任务状态，只在服务端使用。</param>
+/// <param name="ExternalTaskId">服务商任务标识，只在服务端使用。</param>
 /// <param name="RunTargetId">本次运行中固定的 Target 标识。</param>
 /// <param name="SampleIndex">同 Prompt 和 Target 下的样本序号。</param>
 /// <param name="PromptVersionId">采集时 Prompt 版本标识。</param>
@@ -133,18 +133,28 @@ public sealed record CloroCitationView(Guid Id, string Url, string? Domain, stri
 /// <param name="SubjectConfigVersion">采集时的主体配置版本。</param>
 /// <param name="SnapshotMissing">历史行缺失完整快照的标记。</param>
 /// <param name="Analysis">已发布版本的提及分析和原文证据。</param>
-/// <param name="QueryAvailability">Provider 搜索词字段的可用状态。</param>
+/// <param name="QueryAvailability">搜索词的可用状态。</param>
 /// <param name="ResultQuality">回答和来源的保留质量；历史缺失或未知版本为空。</param>
 /// <param name="AnswerMode">本检测实际使用的回答模式（快速回答 / 深度思考）；迁移 047 之前的历史检测为空（显示为「历史」）。</param>
-/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
+/// <param name="Device">采集设备，只在服务端使用。</param>
 public sealed record CloroVisibilityCheckView(Guid CheckId, Guid RunId, Guid PromptId, string PromptSnapshot,
-    string Provider, string Engine, string CaptureMode, string EvidenceClass, string Locale, string Country,
+    [property: JsonIgnore] string Provider, string Engine, [property: JsonIgnore] string CaptureMode,
+    [property: JsonIgnore] string EvidenceClass, string Locale, string Country,
     string Status, bool AnswerPresent, VisibilityAnswer? Answer, IReadOnlyList<string> WebQueries, string? ModelVersion,
     IReadOnlyList<CloroCitationView> Citations, DateTimeOffset? CapturedAt, int? DurationMs,
-    string? RawResponseRef, string? RawResponseSha256, string? ParserVersion, string? ErrorCode, string? ErrorMessage,
-    string? ProviderTaskState, string? ExternalTaskId,
+    [property: JsonIgnore] string? RawResponseRef, [property: JsonIgnore] string? RawResponseSha256,
+    [property: JsonIgnore] string? ParserVersion, string? ErrorCode, string? ErrorMessage,
+    [property: JsonIgnore] string? ProviderTaskState, [property: JsonIgnore] string? ExternalTaskId,
     Guid? RunTargetId = null, int SampleIndex = 1, Guid? PromptVersionId = null,
     IReadOnlyList<string>? PromptTagsSnapshot = null, string? BrandedStatusSnapshot = null,
     int? SubjectConfigVersion = null, bool SnapshotMissing = false,
     CheckAnalysisView? Analysis = null, string QueryAvailability = "unknown", ResultQualityView? ResultQuality = null,
-    AnswerMode? AnswerMode = null, string? Device = null);
+    AnswerMode? AnswerMode = null, [property: JsonIgnore] string? Device = null)
+{
+    /// <summary>平台标识。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public string PlatformKey { get => PlatformIdentity.Key(Engine); init => _ = value; }
+
+    /// <summary>引用来源概况。</summary>
+    public CitationSummaryView? CitationSummary { get; init; }
+}

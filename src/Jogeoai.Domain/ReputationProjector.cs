@@ -1,11 +1,5 @@
 namespace Jogeoai.Domain;
 
-/// <summary>口碑聚合的候选平台（来自已配置采集目标），不对外序列化。</summary>
-/// <param name="Provider">采集来源。</param>
-/// <param name="Engine">回答引擎。</param>
-/// <param name="CaptureMode">采集模式。</param>
-public sealed record ReputationPlatformCandidate(string Provider, string Engine, string CaptureMode);
-
 /// <summary>
 /// 口碑页各区块的纯函数投影：KPI、环比、趋势、平台、问题、热力图、印象词和质量全部由同一组 <see cref="ReputationFact"/>
 /// 与同一个 <see cref="ReputationRules.Score(long, long, long, long, long, long)"/> 计算；回答列表的 sentiment / term / termPolarity 筛选使用
@@ -28,11 +22,11 @@ public static class ReputationProjector
     /// <param name="meta">快照与范围元数据（含视图与当地日期范围）。</param>
     /// <param name="current">当前窗口内全部回答事实（含不适用记录）。</param>
     /// <param name="previous">前一个等长窗口的回答事实。</param>
-    /// <param name="configured">已配置且符合筛选的平台；没有数据的进入 platformsWithoutData。</param>
+    /// <param name="configured">已启用且符合筛选的平台标识；没有数据的进入 platformsWithoutData。</param>
     /// <param name="previousFrom">前一窗口起点。</param>
     /// <param name="previousTo">前一窗口终点。</param>
     public static ReputationSummaryView Build(ReputationMeta meta, IReadOnlyList<ReputationFact> current,
-        IReadOnlyList<ReputationFact> previous, IReadOnlyList<ReputationPlatformCandidate> configured,
+        IReadOnlyList<ReputationFact> previous, IReadOnlyList<string> configured,
         DateTimeOffset previousFrom, DateTimeOffset previousTo)
     {
         var score = ReputationRules.Score(current);
@@ -103,25 +97,20 @@ public static class ReputationProjector
             : score.LowSample ? ReputationCellState.LowSample : ReputationCellState.Ok;
 
     private static (IReadOnlyList<ReputationPlatformView>, IReadOnlyList<ReputationPlatformWithoutData>) Platforms(
-        IReadOnlyList<ReputationFact> facts, IReadOnlyList<ReputationPlatformCandidate> configured, ReputationScore overall)
+        IReadOnlyList<ReputationFact> facts, IReadOnlyList<string> configured, ReputationScore overall)
     {
-        var identities = new Dictionary<string, ReputationPlatformCandidate>(StringComparer.Ordinal);
-        foreach (var fact in facts)
-            identities.TryAdd(fact.PlatformKey, new ReputationPlatformCandidate(fact.Provider, fact.Engine, fact.CaptureMode));
-        foreach (var candidate in configured)
-            identities.TryAdd(PlatformIdentity.Key(candidate.Provider, candidate.Engine, candidate.CaptureMode), candidate);
+        var keys = facts.Select(f => f.PlatformKey).Concat(configured.Select(PlatformIdentity.Key)).Distinct(StringComparer.Ordinal);
         var grouped = facts.GroupBy(f => f.PlatformKey, StringComparer.Ordinal)
             .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
-        var withData = new List<(string Key, ReputationPlatformCandidate Identity, ReputationScore Score)>();
+        var withData = new List<(string Key, ReputationScore Score)>();
         var without = new List<ReputationPlatformWithoutData>();
-        foreach (var (key, identity) in identities.OrderBy(i => i.Key, StringComparer.Ordinal))
+        foreach (var key in keys.Order(StringComparer.Ordinal))
         {
             var rows = grouped.TryGetValue(key, out var found) ? found : [];
             var score = ReputationRules.Score(rows);
-            if (score.Classified > 0) { withData.Add((key, identity, score)); continue; }
+            if (score.Classified > 0) { withData.Add((key, score)); continue; }
             var eligible = rows.Any(f => f.State != ReputationSentimentState.NotApplicable);
-            without.Add(new ReputationPlatformWithoutData(key, identity.Provider, identity.Engine, identity.CaptureMode,
-                PlatformIdentity.DisplayName(identity.Provider, identity.Engine, identity.CaptureMode),
+            without.Add(new ReputationPlatformWithoutData(key, key, PlatformIdentity.DisplayName(key),
                 !eligible ? "NO_ANSWERS" : score.Mentioned == 0 ? "NO_MENTIONS" : "NOT_CLASSIFIED"));
         }
         var comparable = withData.Where(p => !p.Score.LowSample).Select(p => p.Score.Health!.Value).ToArray();
@@ -129,8 +118,7 @@ public static class ReputationProjector
         var best = highlight ? comparable.Max() : double.NaN;
         var worst = highlight ? comparable.Min() : double.NaN;
         var platforms = withData.OrderByDescending(p => p.Score.Classified).ThenBy(p => p.Key, StringComparer.Ordinal)
-            .Select(p => new ReputationPlatformView(p.Key, p.Identity.Provider, p.Identity.Engine, p.Identity.CaptureMode,
-                PlatformIdentity.DisplayName(p.Identity.Provider, p.Identity.Engine, p.Identity.CaptureMode), p.Score,
+            .Select(p => new ReputationPlatformView(p.Key, p.Key, PlatformIdentity.DisplayName(p.Key), p.Score,
                 p.Score.Health - overall.Health,
                 highlight && !p.Score.LowSample && p.Score.Health == best,
                 highlight && !p.Score.LowSample && p.Score.Health == worst)).ToArray();

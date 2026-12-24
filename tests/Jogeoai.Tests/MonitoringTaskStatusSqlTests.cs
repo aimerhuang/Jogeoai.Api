@@ -128,8 +128,8 @@ public sealed class MonitoringTaskStatusSqlTests
         var channels = new CollectionChannelStore(database, TestAudit.Writer);
         var actor = Guid.NewGuid();
         // What the controller sends without collectionScope (AnalyticsController.AllSourcesFilter): every non-App source.
-        var defaults = new AnalyticsFilterRequest(Providers: AnalyticsSourceDefaults.Providers,
-            CaptureModes: AnalyticsSourceDefaults.CaptureModes, EvidenceClasses: AnalyticsSourceDefaults.EvidenceClasses);
+        var defaults = new AnalyticsFilterRequest(Providers: LegacySources.Providers,
+            CaptureModes: LegacySources.CaptureModes, EvidenceClasses: LegacySources.EvidenceClasses);
         var appOnly = new AnalyticsFilterRequest(Providers: [AppChannelDefinition.Provider], CaptureModes: [AppChannelDefinition.CaptureMode]);
         // The switches are global rows of the shared test database: keep their exact state (including a missing row) and put it
         // back afterwards instead of forcing them on.

@@ -27,15 +27,12 @@ public sealed record CreditUsageRequest(DateOnly? From = null, DateOnly? To = nu
 /// <param name="Type">操作类型。</param>
 /// <param name="Credits">结算积分合计。</param>
 /// <param name="Count">结算笔数：文章类为篇数，提问监控为检测条数，文章链接监控为轮次数，智能微调为次数。</param>
-/// <param name="Channel">
-/// 采集渠道，只有提问监控（prompt_monitoring）有值：api 或 app，由检测的 Provider 推导（与回答记录同一规则）。
-/// 同一类型在两个渠道都有消耗时各占一条；其他类型为空。
-/// </param>
-public sealed record CreditUsageItem(CreditUsageType Type, decimal Credits, int Count, CollectionChannel? Channel = null);
+/// <param name="PlatformKey">平台标识，只有提问监控（prompt_monitoring）有值，每个平台一条；取不到平台时与其他类型一样为空。</param>
+public sealed record CreditUsageItem(CreditUsageType Type, decimal Credits, int Count, [property: System.ComponentModel.DataAnnotations.Required] string? PlatformKey = null);
 
 /// <summary>某自然日的积分用量。</summary>
 /// <param name="Date">团队时区的自然日。</param>
-/// <param name="Items">按类型拆分的用量，按积分降序。</param>
+/// <param name="Items">按类型与平台拆分的用量，按积分降序。</param>
 /// <param name="Total">当日积分合计。</param>
 public sealed record CreditUsageDay(DateOnly Date, IReadOnlyList<CreditUsageItem> Items, decimal Total);
 
@@ -43,16 +40,16 @@ public sealed record CreditUsageDay(DateOnly Date, IReadOnlyList<CreditUsageItem
 /// <param name="Type">操作类型。</param>
 /// <param name="Credits">结算积分。</param>
 /// <param name="OccurredAt">结算 UTC 时间。</param>
-/// <param name="Channel">采集渠道，只有提问监控有值（api 或 app）；其他类型为空。</param>
+/// <param name="PlatformKey">平台标识，只有提问监控有值；取不到平台时为空。</param>
 public sealed record CreditUsageLatest(CreditUsageType Type, decimal Credits, DateTimeOffset OccurredAt,
-    CollectionChannel? Channel = null);
+    [property: System.ComponentModel.DataAnnotations.Required] string? PlatformKey = null);
 
 /// <summary>按自然日与操作类型聚合的积分用量。</summary>
 /// <param name="From">起始自然日（含）。</param>
 /// <param name="To">结束自然日（含）。</param>
 /// <param name="TimeZone">用于切分自然日的 IANA 时区。</param>
 /// <param name="Days">只含有消耗的日期，按日期升序。</param>
-/// <param name="Totals">区间内各类型合计，按积分降序；不含积分为 0 的类型。</param>
+/// <param name="Totals">区间内按类型与平台的合计，按积分降序；不含积分为 0 的条目。</param>
 /// <param name="TotalCredits">区间内积分合计。</param>
 /// <param name="ActiveDays">活跃日数：当日结算合计大于 0 的自然日数。</param>
 /// <param name="Latest">最近一笔结算；没有结算时为空。</param>
@@ -67,9 +64,9 @@ public sealed record CreditUsageView(DateOnly From, DateOnly To, string TimeZone
 /// <param name="Credits">结算积分。</param>
 /// <param name="IsArticleMonitoring">是否关联文章链接监控轮次。</param>
 /// <param name="IsArticleRefine">是否关联智能微调操作。</param>
-/// <param name="MonitoringProvider">关联的监控检测的 Provider，用来推导渠道；不关联监控检测或检测已不存在时为空。</param>
+/// <param name="MonitoringEngine">关联的监控检测的模型代码，用来归到平台；不关联监控检测或检测已不存在时为空。</param>
 public sealed record CreditUsageRecord(DateTimeOffset OccurredAt, bool IsArticle, bool IsMonitoring, decimal Credits,
-    bool IsArticleMonitoring = false, bool IsArticleRefine = false, string? MonitoringProvider = null);
+    bool IsArticleMonitoring = false, bool IsArticleRefine = false, string? MonitoringEngine = null);
 
 /// <summary>按团队时区自然日与操作类型聚合 capture 流水的纯函数。</summary>
 public static class CreditUsageAggregator
@@ -84,12 +81,10 @@ public static class CreditUsageAggregator
             : record.IsMonitoring ? CreditUsageType.PromptMonitoring
             : record.IsArticleMonitoring ? CreditUsageType.ArticleMonitoring : CreditUsageType.Other;
 
-    /// <summary>
-    /// 流水的采集渠道：只有提问监控有渠道，由检测的 Provider 推导（<see cref="MonitoringProviders.Channel"/>，全部接口同一规则）；
-    /// 其他类型为空。
-    /// </summary>
-    public static CollectionChannel? ChannelOf(CreditUsageRecord record)
-        => TypeOf(record) == CreditUsageType.PromptMonitoring ? MonitoringProviders.Channel(record.MonitoringProvider) : null;
+    /// <summary>流水所属的平台：只有提问监控有，与采集方式无关（同一平台的历史流水合并）；取不到时为空。</summary>
+    public static string? PlatformOf(CreditUsageRecord record)
+        => TypeOf(record) == CreditUsageType.PromptMonitoring && !string.IsNullOrWhiteSpace(record.MonitoringEngine)
+            ? PlatformIdentity.Key(record.MonitoringEngine) : null;
 
     /// <summary>把时间戳换算为指定时区的自然日。</summary>
     public static DateOnly LocalDate(DateTimeOffset timestamp, TimeZoneInfo zone)
@@ -119,20 +114,20 @@ public static class CreditUsageAggregator
             .Select(g => new CreditUsageDay(g.Key, Items(g), g.Sum(r => r.Credits)))
             .Where(d => d.Total > 0)
             .ToArray();
-        var totals = Items(days.SelectMany(d => d.Items.Select(i => (i.Type, i.Channel, i.Credits, i.Count))));
+        var totals = Items(days.SelectMany(d => d.Items.Select(i => (i.Type, i.PlatformKey, i.Credits, i.Count))));
         return new CreditUsageView(from, to, timeZone, days, totals, totals.Sum(t => t.Credits), days.Length,
-            latest is null ? null : new CreditUsageLatest(TypeOf(latest), latest.Credits, latest.OccurredAt, ChannelOf(latest)));
+            latest is null ? null : new CreditUsageLatest(TypeOf(latest), latest.Credits, latest.OccurredAt, PlatformOf(latest)));
     }
 
     private static IReadOnlyList<CreditUsageItem> Items(IEnumerable<CreditUsageRecord> records)
-        => Items(records.Select(r => (TypeOf(r), ChannelOf(r), r.Credits, 1)));
+        => Items(records.Select(r => (TypeOf(r), PlatformOf(r), r.Credits, 1)));
 
-    // 按类型与渠道分组：只有提问监控带渠道，所以没有 App 消耗时条目与按类型分组完全相同。
+    // 只有提问监控带平台，其他类型每种一条。
     private static IReadOnlyList<CreditUsageItem> Items(
-        IEnumerable<(CreditUsageType Type, CollectionChannel? Channel, decimal Credits, int Count)> parts)
-        => parts.GroupBy(p => (p.Type, p.Channel))
-            .Select(g => new CreditUsageItem(g.Key.Type, g.Sum(p => p.Credits), g.Sum(p => p.Count), g.Key.Channel))
+        IEnumerable<(CreditUsageType Type, string? Platform, decimal Credits, int Count)> parts)
+        => parts.GroupBy(p => (p.Type, p.Platform))
+            .Select(g => new CreditUsageItem(g.Key.Type, g.Sum(p => p.Credits), g.Sum(p => p.Count), g.Key.Platform))
             .Where(i => i.Credits > 0)
-            .OrderByDescending(i => i.Credits).ThenBy(i => i.Type).ThenBy(i => i.Channel)
+            .OrderByDescending(i => i.Credits).ThenBy(i => i.Type).ThenBy(i => i.PlatformKey, StringComparer.Ordinal)
             .ToArray();
 }

@@ -28,15 +28,16 @@ public sealed class DeepSeekProviderOrchestrationTests
         Assert.Equal(("supported", "conditional", "conditional"), (row.AnswerCapability, row.CitationCapability, row.SearchQueryCapability));
     }
 
+    // 12-23-domestic-channel-unify design §7 / §11.1: the main plan collects foreign platforms only.
     [Fact]
-    public void MonitoringSelectionIncludesEnabledDeepSeekApiTargetsButNotTheDomesticDeepSeekCollector()
+    public void MonitoringSelectionLeavesOutTheDeepSeekApiAndTheDomesticCollector()
     {
         var cloro = new CollectionTargetView(Guid.NewGuid(), "cloro", "chatgpt", "chatgpt", "scraped", "observed_surface", "US", "zh-CN",
             true, "available", "supported", "conditional", "conditional");
         var deepSeek = cloro with { TargetId = Guid.NewGuid(), Provider = "deepseek_api", Engine = "deepseek", CaptureMode = "api", Country = "CN" };
         var domestic = cloro with { TargetId = Guid.NewGuid(), Provider = "domestic_collector", Engine = "deepseek", CaptureMode = "consumer_web" };
         var selected = PromptMonitoringService.SelectMonitoringTargets([cloro, deepSeek, domestic, deepSeek with { Enabled = false, TargetId = Guid.NewGuid() }]);
-        Assert.Equal(new[] { cloro.TargetId, deepSeek.TargetId }, selected.Select(t => t.TargetId));
+        Assert.Equal(new[] { cloro.TargetId }, selected.Select(t => t.TargetId));
     }
 
     [Fact]
@@ -85,7 +86,7 @@ public sealed class DeepSeekProviderOrchestrationTests
     [InlineData("deepseek_api", "doubao", "CN", "zh-CN", "UNSUPPORTED_ENGINE", "DeepSeek只支持 deepseek 引擎。")]
     [InlineData("doubao_api", "doubao", "US", "zh-CN", "TARGET_NOT_ALLOWED", "豆包目标仅支持 CN/zh-CN。")]
     [InlineData("doubao_api", "deepseek", "CN", "zh-CN", "UNSUPPORTED_ENGINE", "豆包只支持 doubao 引擎。")]
-    [InlineData("cloro", "doubao", "US", "en-US", "UNSUPPORTED_ENGINE", "Cloro 引擎不受支持。")]
+    [InlineData("cloro", "doubao", "US", "en-US", "UNSUPPORTED_ENGINE", "所选平台不受支持。")]
     public async Task RunAndScheduleValidationPinTheSurfaceWithRegistryMessages(string provider, string engine, string country, string locale,
         string code, string message)
     {
@@ -97,7 +98,9 @@ public sealed class DeepSeekProviderOrchestrationTests
         var schedule = await Assert.ThrowsAsync<CollectorStoreException>(() => new CollectionScheduleStore(Offline).CreateAsync(
             new(Guid.NewGuid(), Guid.NewGuid(), "fixture", "daily", null, "08:00", "Asia/Shanghai",
                 new CollectionScheduleSelection([Guid.NewGuid()], [target]))));
-        Assert.Equal((code, message, 400), (schedule.Code, schedule.Message, schedule.StatusCode));
+        // A custom plan refuses a domestic provider before it looks at its surface (12-23-domestic-channel-unify design §9.3).
+        var refused = PlatformConfigRules.ManualRunUnsupported();
+        Assert.Equal(provider == "cloro" ? (code, message, 400) : (refused.Code, refused.Message, 400), (schedule.Code, schedule.Message, schedule.StatusCode));
     }
 
     [Theory]

@@ -17,12 +17,11 @@ public sealed class OwnedDomainsController(IContentStore content, IManagementSto
     /// 迁移 089 未执行时 note 一律为 null。品牌不存在返回 404。
     /// </remarks>
     /// <param name="siteId">品牌工作区标识。</param>
-    /// <param name="collectionScope">引用统计的实际采集渠道：all、app、api 或 web；不传沿用文章列表的默认口径。其他取值返回 400 INVALID_FILTER。</param>
     /// <param name="cancellationToken">取消请求令牌。</param>
     [HttpGet, ProducesResponseType<OwnedDomainListView>(200), ProducesResponseType(400), ProducesResponseType(401), ProducesResponseType(403)]
     [ProducesResponseType(404)]
-    public Task<IActionResult> List(Guid siteId, [FromQuery] string? collectionScope, CancellationToken cancellationToken)
-        => AsUser(async user => Ok(await content.ListOwnedDomainsAsync(user.TenantId, siteId, collectionScope, cancellationToken)));
+    public Task<IActionResult> List(Guid siteId, CancellationToken cancellationToken)
+        => AsUser(async user => Ok(await content.ListOwnedDomainsAsync(user.TenantId, siteId, AnalyticsCollectionScope.All, cancellationToken)));
 
     /// <summary>添加附加域名（可带备注），成功后返回刷新后的自有域名列表。</summary>
     /// <remarks>

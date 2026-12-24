@@ -84,6 +84,9 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 响应里的 cooldownUntil 是处理后绑定仍在生效的冷却截止时间；任务终态时它预留的积分随即释放。
     /// 还没有被运营批准的绑定的上报不生效：响应是绑定的当前状态，带任务时 taskDisposition 为 stale。
     /// answer_mode_unconfirmed 只能在 pre_send 上报（其他阶段 400 INVALID_FAILURE）：绑定状态不变，任务重新排队，记为这台设备的一次未发题尝试，不扣积分。
+    /// 领取响应带 citationRule 的任务，citation_incomplete 是明确失败：不再在本渠道重新提问，任务终态（taskDisposition 为 failed）；其余任务照常重新排队。
+    /// 任务有可用的备用渠道时，明确失败、重试预算用尽或已过切换时刻的失败会把任务转到备用渠道，taskDisposition 为 requeued，本节点不会再领到它。
+    /// 任务转走之后才到的上报（本绑定持有过该 leaseVersion）返回 200，taskDisposition 为 stale。
     /// </summary>
     [HttpPost("failures"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppFailureResponse>(200)]
     public Task<ActionResult<AppFailureResponse>> Failure([FromBody] AppFailureRequest request, CancellationToken cancellationToken)
@@ -118,8 +121,11 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
                 || request.SendState is "sent" or "unknown" && phase != CollectorPhase.PostSend
                 || (request.SendState == "sent") != request.SentAt.HasValue)
                 throw new CollectorStoreException("INVALID_FAILURE", "发送状态、阶段和发送时间不一致。", 400);
+            if (!CitationQualityRules.IsValidCount(request.CitationsDisplayed) || !CitationQualityRules.IsValidCount(request.CitationsUsable))
+                throw new CollectorStoreException("INVALID_FAILURE",
+                    $"citationsDisplayed 与 citationsUsable 必须在 0–{CitationQualityRules.MaxReportedCount} 之间。", 400);
             var result = await store.ReportFailureAsync(new AppFailureCommand(nodeId, bindingId, failureCode, phase, task,
-                request.SendState, request.SentAt, detail), cancellationToken);
+                request.SendState, request.SentAt, detail, request.CitationsDisplayed, request.CitationsUsable), cancellationToken);
             return new AppFailureResponse(result.BindingStatus, result.StopReason, IsoUtc(result.CooldownUntil),
                 result.TaskDisposition, result.PlatformPaused, result.PlatformUnavailable);
         }, cancellationToken);
@@ -129,6 +135,8 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 同一任务同一 idempotencyKey：内容相同返回 duplicate，不同返回 409 RESULT_IDEMPOTENCY_CONFLICT。
     /// 回答与提问原文相同（忽略空白）返回 400 ECHO_ANSWER；任务带要求的回答模式而 confirmedAnswerMode 缺失或不同返回 400 ANSWER_MODE_MISMATCH
     /// （两者都不入库、不扣积分）；校验或上限不满足返回 400 INVALID_RESULT；任务不存在返回 404 TASK_NOT_FOUND。
+    /// 领取响应带 citationRule 的任务，没有引用来源或可用来源不足 80% 时返回 200 stale，并带 reason（citation_unqualified）与 citations 计数：
+    /// 回答不入库、不扣积分，任务结束或转到备用渠道，采集端不要重交，也不要重新提问；重放同一结果返回 duplicate 和同一个 reason。
     /// 接受后该检测结算领取时预留的积分（快速 10、深度思考 15）；没有 URL 的引用不进入引用表，只随回答保存。绑定和账号代号由控制面从租约取，不在请求里。
     /// </summary>
     [HttpPost("results"), RequestSizeLimit(CollectorRequestLimits.AppResult), ProducesResponseType<AppResultResponse>(200)]
@@ -136,7 +144,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
         => Run(request.NodeId, async nodeId =>
         {
             var result = await store.SubmitResultAsync(ToCommand(nodeId, request), cancellationToken);
-            return new AppResultResponse(result.Disposition, result.CheckId);
+            return new AppResultResponse(result.Disposition, result.CheckId, result.Reason, result.Citations);
         }, cancellationToken);
 
     /// <summary>
@@ -316,7 +324,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
             (request.Citations ?? []).Select(citation => new AppResultCitation(citation.Title, citation.Site, citation.Url, citation.List)).ToArray(),
             citationsStatus, request.CitationsIssue, webSearch, deepThinking, request.SearchState?.SearchQueries,
             device.DeviceId ?? "", device.AndroidVersion ?? "", device.Abi, app.Package ?? "", app.Version ?? "", request.ScreenshotSha256,
-            request.SearchState?.QueryAvailability, request.CitationsPartial, confirmed);
+            request.SearchState?.QueryAvailability, request.CitationsPartial, confirmed, request.CitationsDisplayed, request.CitationsOmitted);
     }
 
     /// <summary>
@@ -371,7 +379,8 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
 
     private static AppTaskResponse ToResponse(AppLeasedTask task) => new(task.Id, task.TenantId, task.RunId, task.CheckId, task.SiteId,
         task.PlatformCode, task.PlatformEntryCode, task.PromptId, task.QuestionText, task.Region, task.Language, task.Channel,
-        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId, task.AnswerMode, task.Backfill);
+        task.PromptRuleVersion, IsoUtc(task.DeadlineAt), task.LeaseVersion, IsoUtc(task.LeaseExpiresAt), task.BindingId, task.AnswerMode, task.Backfill,
+        task.CitationRule);
 
     /// <summary>ISO 8601 UTC，毫秒精度并以 Z 结尾。</summary>
     private static string IsoUtc(DateTimeOffset value) => value.UtcDateTime.ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
@@ -516,10 +525,14 @@ public sealed record AppLeaseResponse(AppTaskResponse? Task, AppLeaseEmptyReason
 /// 结果提交时带上 confirmedAnswerMode。为 null 时不控制模式，按原来的流程提问。只有最近一次绑定上报声明了 answerModeControl 的绑定才会领到非 null 的任务。
 /// </param>
 /// <param name="Backfill">是否来自补采运行。补采首领（leaseVersion 为 1）计为新任务，后续重领仍属于同一任务。</param>
+/// <param name="CitationRule">
+/// 引用要求：不为 null 时，没有引用来源或可用来源不足 minUsablePercent 的回答算失败，由服务端最终判定；采集端据此上报 citationsDisplayed 等计数。
+/// 为 null 时按旧规则处理（要求上线前生成的任务）。
+/// </param>
 public sealed record AppTaskResponse(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid BrandProjectId, string PlatformCode,
     string PlatformEntryCode, Guid QuestionVersionId, string QuestionText, string Region, string Language, string Channel,
     int PromptRuleVersion, string DeadlineAt, int LeaseVersion, string LeaseExpiresAt, Guid BindingId, AnswerMode? AnswerMode = null,
-    bool Backfill = false);
+    bool Backfill = false, AppCitationRule? CitationRule = null);
 
 /// <summary>App 任务的续租请求。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
@@ -531,7 +544,7 @@ public sealed record AppHeartbeatRequest(string? NodeId, string? TaskId, int Lea
 /// <summary>App 采集器的分类失败上报。probe 阶段不带 task；pre_send / post_send 必须带 task。</summary>
 /// <param name="NodeId">节点标识；省略或为 null 时取自令牌，填写时必须与令牌一致。</param>
 /// <param name="BindingId">发生失败的绑定，必须属于该节点。</param>
-/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout、answer_mode_unconfirmed（没能切到或确认任务要求的回答模式，只能与 pre_send 同时出现）、citation_incomplete 与 recording_failed（能力 failure-detail-v1，处置同 collection_timeout）。</param>
+/// <param name="FailureCode">失败码：login_required、challenge_required、rate_limited、emulator_rejected、contract_changed、contract_unverified、version_mismatch、device_offline、app_crashed、collection_timeout、answer_mode_unconfirmed（没能切到或确认任务要求的回答模式，只能与 pre_send 同时出现）、citation_incomplete 与 recording_failed（能力 failure-detail-v1，处置同 collection_timeout；带 citationRule 的任务上报 citation_incomplete 时任务直接终态）。</param>
 /// <param name="Phase">阶段：probe、pre_send、post_send。</param>
 /// <param name="Task">失败时持有的租约任务。</param>
 /// <param name="SendState">任务失败的发送状态；not_sent 仅发送前，sent 或 unknown 仅发送后。</param>
@@ -539,10 +552,13 @@ public sealed record AppHeartbeatRequest(string? NodeId, string? TaskId, int Lea
 /// <param name="FailureDetail">
 /// 可选的失败细因（能力 failure-detail-v1）：required_view_missing、selector_ambiguous、answer_container_missing、conversation_not_empty、
 /// composer_readback_differs、clipboard_unchanged、citation_list_unreadable、citation_list_partial、citation_limit、citation_url_unusable、
-/// citation_url_missing、completion_deadline、platform_declined、other；未知值返回 400 INVALID_FAILURE；未执行迁移 079 时忽略。
+/// citation_url_missing、no_citations、completion_deadline、platform_declined、other；未知值返回 400 INVALID_FAILURE；未执行迁移 079 时忽略。
 /// </param>
+/// <param name="CitationsDisplayed">可选，0–10000：引用不合格时平台展示的来源总数（去重后）；只对带 citationRule 的任务的 citation_incomplete 记录。</param>
+/// <param name="CitationsUsable">可选，0–10000：引用不合格时能拿到可用网址的来源数（去重后）；同上。</param>
 public sealed record AppFailureRequest(string? NodeId, string? BindingId, string? FailureCode, string? Phase,
-    CollectorReportedTaskRequest? Task = null, string? SendState = null, DateTimeOffset? SentAt = null, string? FailureDetail = null);
+    CollectorReportedTaskRequest? Task = null, string? SendState = null, DateTimeOffset? SentAt = null, string? FailureDetail = null,
+    int? CitationsDisplayed = null, int? CitationsUsable = null);
 
 /// <summary>失败上报的处理结果。可空字段总是出现，没有值时为 null。</summary>
 /// <param name="BindingStatus">处理后的绑定状态：active 或 stopped。</param>
@@ -575,10 +591,13 @@ public sealed record AppFailureResponse(AppBindingStatus BindingStatus, AppBindi
 /// 发题前在界面上确认过的回答模式：fast 或 deep，可省略。任务带 answerMode 时必须提供且与之相同，否则返回 400 ANSWER_MODE_MISMATCH，
 /// 结果不入库、不扣积分（这次租约到期后按一次失败的尝试处理）；任务的 answerMode 为 null 时忽略。其他取值返回 400 INVALID_RESULT。
 /// </param>
+/// <param name="CitationsDisplayed">可选，0–10000：平台展示的来源总数（去重后，不含搜索结果）。省略时以提交的来源条数为总数。</param>
+/// <param name="CitationsOmitted">可选，0–10000：因 citations 的条数或大小上限没有提交的可用来源数；没有达到上限时不采信。</param>
 public sealed record AppResultRequest(string? NodeId, string? TaskId, int LeaseVersion, string? IdempotencyKey, string? CollectorBuildRevision,
     DateTimeOffset? SentAt, DateTimeOffset? CompletedAt, string? AnswerText, IReadOnlyList<AppResultCitationRequest>? Citations,
     string? CitationsStatus, string? CitationsIssue = null, AppResultSearchStateRequest? SearchState = null, AppResultDeviceRequest? Device = null,
-    AppResultAppRequest? App = null, string? ScreenshotSha256 = null, bool CitationsPartial = false, string? ConfirmedAnswerMode = null);
+    AppResultAppRequest? App = null, string? ScreenshotSha256 = null, bool CitationsPartial = false, string? ConfirmedAnswerMode = null,
+    int? CitationsDisplayed = null, int? CitationsOmitted = null);
 
 /// <summary>App 回答里的一条引用来源，只含界面上展示的内容。</summary>
 /// <param name="Title">可选来源标题，最多 512 个字符。只显示站点名或可用链接时可留空。</param>
@@ -607,6 +626,10 @@ public sealed record AppResultDeviceRequest(string? DeviceId, string? AndroidVer
 public sealed record AppResultAppRequest(string? Package, string? Version);
 
 /// <summary>App 采集结果的处理结果。</summary>
-/// <param name="Disposition">accepted（首次接受并入库）、duplicate（相同幂等键与内容已处理过）或 stale（租约已不是当前租约，只保留审计记录）。</param>
+/// <param name="Disposition">accepted（首次接受并入库）、duplicate（相同幂等键与内容已处理过）或 stale（只保留审计记录：租约已不是当前租约，或引用不合格，后者带 reason）。</param>
 /// <param name="SampleId">样本（检测）标识；stale 时为 null，duplicate 时只有首次提交被接受过才有值。</param>
-public sealed record AppResultResponse(CollectorResultDisposition Disposition, Guid? SampleId);
+/// <param name="Reason">没有入库的原因：citation_unqualified（没有引用来源，或可用来源不足要求的比例）；其他情况不出现。</param>
+/// <param name="Citations">引用不合格时判定所用的来源计数；其他情况不出现。</param>
+public sealed record AppResultResponse(CollectorResultDisposition Disposition, Guid? SampleId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Reason = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] AppCitationCounts? Citations = null);

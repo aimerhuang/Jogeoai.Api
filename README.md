@@ -4,13 +4,35 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 | 开发与部署 | 功能与运维 |
 | --- | --- |
-| [本机启动与调试](#local-dev) · [本机状态核对](docx/local-state-verification.md) · [服务器部署](docx/deployment.md) | [监控配置](docx/brand-monitoring-config.md) · [App 采集](docx/app-channel.md) · [统计与历史补算](docx/all-channel-analytics.md) · [只读 MCP](docx/mcp-access.md) |
+| [本机启动与调试](#local-dev) · [本机状态核对](docx/local-state-verification.md) · [服务器部署](docx/deployment.md) | [监控配置](docx/brand-monitoring-config.md) · [国内平台主备渠道](docx/platform-collection-routes.md) · [App 采集](docx/app-channel.md) · [统计与历史补算](docx/all-channel-analytics.md) · [只读 MCP](docx/mcp-access.md) |
 
 采集上层的需求见 [Elmo 级管理与分析接口 PRD](.trellis/tasks/archive/2026-12/09-26-elmo-collection-upper-api/prd.md)。品牌管理、多样本采集、提及证据、Overview/Visibility/Share of Voice、Fan-Out 与引用细分已实现；Opportunities 属第二期。
 
-安卓网页采集（雷电模拟器自带浏览器）已于 2026-12-11 从代码中移除，见下文「安卓网页采集下线」；原安卓虚拟机网页采集 PRD 已于 2026-12-19 删除（见 git 历史）。网页采集正在重做，见 [新版网页采集 PRD](collector/docs/12-19-web-camoufox-cn/prd.md)，旧网页采集文档同日删除；网页节点接入（T4，090）见[本机状态核对](docx/local-state-verification.md) 2026-12-20 一节，接入每日监控、补采和积分（T5，091）见下一节。
+安卓网页采集（雷电模拟器自带浏览器）已于 2026-12-11 从代码中移除，见下文「安卓网页采集下线」；原安卓虚拟机网页采集 PRD 已于 2026-12-19 删除（见 git 历史）。网页采集正在重做，见 [新版网页采集 PRD](collector/docs/12-19-web-camoufox-cn/prd.md)，旧网页采集文档同日删除；网页节点接入（T4，090）见[本机状态核对](docx/local-state-verification.md) 2026-12-20 一节，接入每日监控、补采和积分（T5，091）见下文「国内模型监控配置增加网页端采集」，其配置与调度口径由紧接的「国内平台主备渠道」取代。
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
+
+## 国内平台主备渠道：客户只选平台（迁移 093 / 094；2026-12-24，后端源码与隔离库测试完成，发布与回滚演练通过；没有在任何运行库执行，未发布）
+
+Trellis `12-23-domestic-channel-unify`（子任务 `-api` / `-frontend`）。客户只选平台，不再看到 App、网页端、官方接口。每个国内平台由系统指定主渠道，采不到时自动用备用渠道补一次；同一提问在同一平台每个周期最多计一条回答、扣一次 10 积分。规则、接口、发布与回滚的完整说明见[国内平台主备渠道](docx/platform-collection-routes.md)。
+
+| 平台 | 主渠道 | 备用渠道 |
+|---|---|---|
+| DeepSeek、豆包、智谱清言、腾讯元宝（试运行） | App | 网页端 |
+| 千问、Kimi | 网页端 | App |
+| 文心一言 | 网页端 | 无 |
+
+- **转备用**：主渠道明确失败、引用不合格，或任务生成 6 小时后仍未采到时转，每个任务最多转一次，沿用原预留的积分。
+- **引用要求**：国内回答没有引用来源，或可用来源不足 80%，都算失败，不进报表、不扣积分。首页免费体检同样适用，国外平台与公开行业榜单不适用。
+- **配置**：监控配置、团队默认、提问范围和预估都按平台读写；旧格式提交返回 409 `CONFIG_FORMAT_CHANGED`。国内平台不再提供深度思考，官方接口只供公开行业榜单使用。
+- **报表与 MCP**：同一平台的回答合并，不返回渠道，旧快照返回 409 `SNAPSHOT_EXPIRED`。MCP 字段有删改，须提前告知外部使用者，见 [MCP 访问说明](docx/mcp-access.md)。
+- **后台**：可修改主备渠道与切换小时数，查看近 7 天指标和引用判定明细；App 与网页端分别暂停；告警、产能、每日汇报和任务监控按平台与渠道展示。
+- **发布**：前置 075、079、088、090、091 等迁移。备份 → 093 → 清单逐项确认 → 停旧 API、清空待处理时隙后停 Worker → 094 → **同时**启动新 API / Worker → 发布前端 → 打开「网页采集」。API 与 Worker 的 `AppChannel:OpenToAllTenants` 须为 `true`。
+- **回滚**：停新 API / Worker → 094 回滚 → **同时**启动回滚镜像 → 回退前端。不能直接用旧镜像，否则会重复采集和扣费；回滚镜像须含跨渠道覆盖补丁，目前只有源码，镜像未构建。
+- **验证边界**：隔离库测试、演练与联调走查结果见上述说明 §11。未验证真实轮次、真实转备用、真实设备与网页账号、生产量级执行计划。前端在独立分支 `feat/domestic-channel-unify` 开发，未合入 `Jogeoai.web`。
+- **设备行**：「Cloro 手机 App（安卓）」关闭时修改两个 Google 平台的频率，已启用但隐藏的安卓行一并改写，启停不变。
+
+下文各节是对应日期的旧版记录。发布本节后，其中关于国内渠道的配置、调度、积分、补采和报表口径不再适用，以本节链接的说明为准。
 
 ## 文章按类型生成：榜单型 / 对比型 / 科普选购型（迁移 092；v11 已定稿；本机 `jogeoai` 已执行 092，2026-12-23 10:13 同时重建 API / Worker 并真实生成三篇，每篇 159–172 秒；前端类型选择 2026-12-23 完成源码与走查；未发布）
 
@@ -22,6 +44,8 @@ Trellis `12-22-article-typed-generation-p1-api`（父任务 `12-22-article-typed
 - **验证与边界**：见 [内容管理说明](docx/content-management.md)「按文章类型生成」。
 
 ## 国内模型监控配置增加网页端采集（网页采集重做 T5；迁移 091；2026-12-21，源码、定向单测与隔离库 SQL 测试，前端源码、定向 vitest 与构建；本机 `jogeoai` 已于 14:01 备份后执行 091 并同时重建 API / Worker，即时时隙经真实网页节点采集、结算一次；真实 12:01 轮次与补采未验证；未发布）
+
+> 已由「国内平台主备渠道」取代（未发布）：网页端不再是单独的配置行和计划，也不再单独预留或让位；091、网页节点和「网页采集」开关继续使用。094 执行前仍按本节运行。
 
 Trellis `12-21-web-channel-monitoring`（子任务 `-api` / `-frontend`），对应采集端 PRD 第 6 节 T5；前置 T4（`12-20-web-node-api`，090）。
 
@@ -67,6 +91,8 @@ Trellis `12-16-app-screenshot-api`（父任务 `12-16-app-answer-long-screenshot
 - **前端**（Trellis `12-16-app-screenshot-frontend`，`Jogeoai.web`）：回答详情按 `screenshot.status` 显示，`stored` 点击「查看长截图」后才经请求库以 Blob 读取原图（带租户 / 只读视角请求头），限高滚动、可切换原始尺寸与适应宽度、新标签页打开；`pending` 一行说明，`none` 不显示。2026-12-16 源码、定向 vitest（7 个文件 170 项）与构建通过；夹具走查（3003 / 5272）核对了 stored 普通图与 360 × 29800 窄长图（适应宽度只缩小不放大、限高滚动、页面不撑宽，375 宽手机同样）、pending、none、非 App 记录不显示、读图 404 的错误与重试，以及只在点击后才请求原图；「新标签页打开」只核对了 Blob 地址可读，没有在真实新标签页里打开。未连真实后端，未发布。见前端 README 同名一条。
 
 ## 新用户引导完成即开始采集、默认目标改为 App 国内 + Cloro、App 渠道可对全部租户开放（无迁移；2026-12-15，源码、定向单测与隔离库 SQL 测试；本机 5260 的 API / Worker 已于 19:15（北京时间）同时重建并打开开关，真实走查一次；前端未发布）
+
+> 已由「国内平台主备渠道」取代（未发布）：默认目标改为全部可用平台，每个平台一份，由系统选渠道。引导完成即入队和 `AppChannel:OpenToAllTenants` 不变。
 
 Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成引导后，品牌没有任何采集目标、监控计划和运行，回答记录页却显示「今日任务采集已完成」。
 
@@ -141,11 +167,14 @@ Trellis `12-15-new-user-monitoring-autostart`。起因：新注册用户完成�
 - `subscription_plans` 新增可空列 `monthly_price`、`quarterly_discount`、`yearly_discount`，`GET /plans` 与 `PUT /admin/plans/{code}` 增加 `pricing`（整体替换，校验价格 0–1,000,000、折扣大于 0 且不超过 1）。价格只用于展示，开通仍走卡密兑换或管理员指派；2026-12-14 起前端只展示月付，季付 / 年付折扣字段保留但不展示。
 - 上限只拦新增与重新启用：已超出新上限的品牌 / 提问保持原状继续运行。
 - [083](db/migrations/083_plan_price_credits.sql)（2026-12-14 用户确认，纯数据，依赖 081、与 082 无关）把基础版改为 ¥88、每月 6,400 积分，专业版改为 ¥189、每月 16,800 积分。已开通的周期保留原额度，下一个周期才按新额度发放；API / Worker 不需要重新发布。回滚见 [083 回滚](db/migrations/rollback/083_plan_price_credits_rollback.sql)。源码与迁移合同测试完成；本机 `jogeoai` 已于 2026-12-14 21:04 备份后执行 083（见[本机状态核对](docx/local-state-verification.md)），ulinktek 从 2026-12-20 的下一周期起按 16,800 发放。
+- 基础版、专业版的金额与每月积分额度可在后台「套餐配置」（前端 `/admin/plans`，2026-12-23 源码完成，未发布）直接修改，不必再写迁移；后端沿用已有的 `PUT /admin/plans/{code}`，没有改动。注意重放 081 / 083 会覆盖后台改过的值。见[套餐说明](docx/subscription-plans.md)。
 - 邀请注册奖励由迁移 082 另行实现（规则已修订为不限量），见上文「邀请注册奖励」。
 - 发布顺序：先记录目标库现值并执行 [081](db/migrations/081_plan_catalog_pricing.sql)（应用账号、utf8mb4，可重放；会覆盖管理员对上述字段的修改），再**同时**发布 API / Worker（新代码读取价格列，未迁移时套餐接口与周期结转报错），最后发布前端。回滚见 [081 回滚](db/migrations/rollback/081_plan_catalog_pricing_rollback.sql)（先回退代码；恢复的是 024 / 031 默认值）。
 - 已验证：测试项目构建；`SubscriptionMigrationTests`、`SubscriptionApiTests` 28 项。本机部署见[本机状态核对](docx/local-state-verification.md)「2026-12-14 15:55」：执行后 ulinktek（专业版 4 个品牌）和一个体验版租户（20 条提问）超出新上限，保持原状。未验证：登录后 `/plans` 的真实响应，隔离库 SQL（`SubscriptionStoreSqlTests` 仍按 001–032 的旧目录断言专业版 20 品牌 / 体验版 20 提问，执行 081 后需改断言）、真实运行库。详见 [套餐说明](docx/subscription-plans.md)。
 
 ## 每日监控改为单轮，频率只留 1天1次 / 3天1次 / 1周1次（修改 087、新增迁移 088；2026-12-16，源码、定向单测与隔离库 SQL 测试；本机 `jogeoai` 已于 2026-12-16 15:56 备份后按切换顺序执行（旧版 087 回滚 → 同时重建 5260 API / Worker → 新版 087 → 088），其他环境未执行，未发布）
+
+> 已由「国内平台主备渠道」取代（未发布）：App 计划退役，这一轮由主计划与国内平台计划组成，国内任务在下一轮前 30 分钟截止。单轮、三档频率和 087 / 088 不变。
 
 Trellis `12-16-monitoring-three-rounds-api`（父任务 `12-16-monitoring-three-rounds`，口径 S1–S7，用户 2026-12-16 定稿）。每天只有一轮监控（每日监控时刻，默认 12:01，后台仍可修改），官方接口（含 Cloro 国外大模型）与手机 App 都在这一轮采集，继续合并判断积分（080 口径不变）。
 
@@ -214,6 +243,8 @@ Trellis `12-16-monitoring-round-time-api`（父任务 `12-16-monitoring-round-ti
 前端（`Jogeoai.web`，Trellis `12-12-admin-view-frontend`，2026-12-12 源码完成）：后台租户详情抽屉和品牌目录行有「只读查看」，填写原因后创建会话，在新标签页以 viewer 口径打开租户侧页面；只读状态只存在该标签页的 sessionStorage，业务请求只带 `X-Admin-View-Tenant-Id`；顶栏下方有不可关闭的只读横幅（剩余时间、退出）；文章、知识库、引导和后台页面隐藏并拦截；到期弹「续期 / 退出」；审计日志页 `impersonation` 显示「只读视角」。提问页的可写判断同时收紧，真实 viewer 成员也不能再点 7 类写入口，监控状态只用 GET 读取。已验证：15 个定向测试文件 353 条、`npm run build`、内存夹具走查 20 项（含夹具上 vite 代理透传请求头）。接口类型已于 2026-12-12 按本机 5260 的 OpenAPI 重新生成并改为引用生成类型。2026-12-12 在 3001 连真实后端走查了从租户详情进入、横幅、11 个页面、清单外读取被拒、退出与审计（见上一段）。没有验证：普通浏览器里的多标签页行为、到期后退出与复制标签页未走查，从品牌目录进入时是否选中目标品牌未在真实后端核对。前端说明见 `Jogeoai.web` README「当前功能入口」，前端部分的现状见 [跨租户只读视角说明](docx/admin-cross-tenant-view.md)「前端」。
 
 ## 后台任务监控：全平台任务大盘与计划时隙（无迁移；2026-12-12，源码、定向单测与隔离库 SQL 测试；本机 5260 已重建，管理员会话下真实接口与任务大盘页面核对过一次；执行计划与生产量级性能未核对；未发布）
+
+> 已由「国内平台主备渠道」取代（未发布）：概览先按平台、再按渠道分组，轮次可按平台、渠道、备用补采筛选，计划类型增加国内平台计划，「正常跳过」增加 `PLAN_RETIRED`。
 
 系统管理员不进入租户就能看全平台的采集情况。新增 4 个只读接口，仅系统管理员可用，不写审计：
 
@@ -308,6 +339,8 @@ Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v
 
 ## App、API 与网页全渠道统计（2026-12-03）
 
+> 已由「国内平台主备渠道」取代（未发布）：客户报表与 MCP 固定合并全部渠道，忽略 `collectionScope`，不再返回渠道。064 历史补算命令不变。
+
 新版 Web 显式传 `collectionScope=all|app|api|web`，默认合并原生 App、模型接口与网页采集；Cloro 的桌面和安卓移动网页都算 `web`。在授权品牌范围内，已采回答在模型停用、渠道关闭或 App 名单改变后仍计入所选渠道的历史报表。旧客户端省略参数时沿用各接口原有范围。可核实的无链接材料计入来源覆盖，有 URL 的引用才进入链接排行。搜索词同时展示观察结果和读取状态。只读 MCP 的 `get_collection_analytics` 按令牌授权读取同一快照，旧工具保留各自原有口径。
 
 只读 `audit` 可在未执行 064 的目标库盘点既有事实；`repair`、`status`、`unrecoverable` 和 `publish` 依赖 064 的批次表。发布顺序为 064 → 同时发布 API 与 Worker → 升级采集节点 → 发布试点 Web。先发 Web 时，旧 API 在部分入口返回 400，团队概览与内容引用则会忽略渠道参数。2026-12-03 本机执行 064 并重启 API / Worker，随后用 `status` 查询不存在的批次，返回 `HISTORY_BATCH_NOT_FOUND`；当次未执行补算，生产未执行 064。盘点、补算、核销命令与兼容范围见[全渠道统计与历史补算](docx/all-channel-analytics.md)。
@@ -355,6 +388,8 @@ Worker 每轮最多从最早的 100 个待处理时隙中尝试 20 个。单个�
 此次无需新增迁移。停旧 Worker 后同批发布 API 与 Worker，观察一个 09:01 主时隙，再审计存量提问。Worker 审计输出 JSONL，含提问摘要，须在受控位置保存，核对目标库、清单及每轮新增检测数。确认后用同一份文件执行转换。命令、判断依据与操作顺序见[提问管理说明](docx/question-management.md#存量自定义范围审计与修复)。
 
 ### 复核与一键补采（2026-12-07，源码、定向单测与隔离库 SQL 测试；本机 API / Worker 未重启，真实时隙与真实设备未验证）
+
+> 已由「国内平台主备渠道」取代（未发布）：完成度与补采按平台返回一组结果，国内一个周期只补一份。见[品牌监控配置](docx/brand-monitoring-config.md) §10。
 
 - `GET /api/v1/sites/{siteId}/collection-coverage`：当前周期应采、已采、进行中、失败、未生成、未到采集时间的组合数，以及缺失的「提问 × 目标」和原因码。API 渠道按主计划时区的今天计算，App 渠道按各平台当前频率的周期计算。应采按当前配置重算。所有成员可读，查看者看不到补采预计积分。
 - `POST /api/v1/sites/{siteId}/collection-runs`：必须带 `Idempotency-Key`（8–191 字符）。补采两个渠道的失败和未生成组合，未到采集时间的组合不补。查看者返回 403，业务结果一律 200，各渠道单独给出原因码。
@@ -404,6 +439,8 @@ Trellis `12-17-backfill-today-regardless-collector`。用户 2026-12-17 决定�
 
 ## 采集渠道全局开关（060 / 062）
 
+> 已由「国内平台主备渠道」取代（未发布）：App 与网页采集开关决定国内平台能否使用该渠道，关闭后新任务改用另一个渠道；「国内 API 提问」只影响公开行业榜单；历史回答不再按开关剔除。
+
 Trellis `12-02-channel-collection-toggle`。后台「模型配置」页顶部新增「采集渠道」卡片，060 提供「国内 API 提问」和「App 采集」，062 增加「Cloro 手机 App（安卓）」，作用于所有团队。
 
 - **国内 API 提问**：覆盖 6 个国内模型接口。豆包与 DeepSeek 直连，千问、智谱清言、Kimi、元宝经 PackyAPI 接入。经 Cloro 接入的 6 个国际模型不受影响。国内网页采集没有开关。
@@ -433,6 +470,8 @@ Trellis `12-02-channel-collection-toggle`。后台「模型配置」页顶部新
 见 [采集渠道开关说明](docx/collection-channel-switches.md)。
 
 ## 采集模型全系统显示开关（2026-12-01，源码、定向单测与隔离库 SQL 测试；本机库已执行 057，5260 API / Worker 已于 14:40（北京时间）重启为新构建）
+
+> 已由「国内平台主备渠道」取代（未发布）：禁用只影响以后的采集与配置，历史回答照常计入报表；「补采今日」按平台处理国内部分。
 
 Trellis `12-01-model-visibility-toggle`。后台「模型配置」页把采集模型分为「国内模型」（7 个，含文心一言）和「国际模型」（Cloro 共享接入 + 6 个模型）。每个模型有「全系统显示」开关，按引擎代码同时作用于 API、网页、App 渠道。
 
@@ -622,6 +661,8 @@ Trellis `11-07-sec-task-storage-quota` 的 R10（R11 内容图片额度本轮未
 
 ## App 渠道采集（2026-11-17，本机已执行 049 并重启 API / Worker；默认不对任何租户开放）
 
+> 已由「国内平台主备渠道」取代（未发布）：App 不再是单独的监控目标，也没有单独的计划和状态接口 `GET /sites/{siteId}/app-collection/status`；终端、绑定、领取与限速不变。
+
 **App 搜索词**：豆包和 Kimi 已有带词的采集记录。腾讯元宝新增可选的处理过程取词规则，已在模拟器的已有回答上验证，尚未切换常驻节点。平台核对结果和启用步骤见 [App 搜索词与参考资料](docx/search-query-collection.md)。
 
 Trellis `11-16-app-channel-monitoring-api`，是跨仓库总 PRD 的子任务 A。采集器接入（子任务 B，Collector 仓库）和前端（子任务 C）在 049 发布当日尚未接入。
@@ -745,7 +786,7 @@ Trellis `11-09-brand-model-modes`。047 上线时，品牌管理里原来的「�
   |---|---|---|---|
   | ChatGPT / Perplexity / Copilot / Gemini / Google AI Mode / Google AI Overview（Cloro） | ✓ | — | 快速（Cloro 请求体没有模式参数） |
   | DeepSeek | ✓ | ✓ | 快速 |
-  | 通义千问 | ✓ | ✓ | 快速（深度模式实测仍会联网搜索） |
+  | 千问 | ✓ | ✓ | 快速（深度模式实测仍会联网搜索） |
   | Kimi | ✓ | ✓ | 快速 |
   | 豆包 | ✓ | ✓ | **深度**（现网 messages 模式未关思考；快速 = `thinking=disabled`，只在 messages 模式下可用） |
   | 元宝 | — | ✓ | **深度**（hy4 关闭思考后仍会推理） |
@@ -774,6 +815,8 @@ Trellis `11-09-brand-model-modes`。047 上线时，品牌管理里原来的「�
 - **测试数据（2026-11-09 已清理）**：经用户确认，隔离库 `jogeoai_answer_mode_20261109` 已删除，并撤销了应用账号对它的授权；其他库和数据卷没有改动。重跑 SQL 测试需要按测试说明新建隔离库。本机 `jogeoai` 中仍保留 AC-10 手动采集 run `1b0b2d6f-…` 的两条检测，以及观察期间的真实 run 和积分记录（11-10 / 11-11 凌晨轮，11-11 主轮）；优联已于 11-11 恢复原配置。
 
 ## MCP 只读访问（2026-11-04，本机已部署）
+
+> 已由「国内平台主备渠道」取代（未发布）：采集数据的工具改为平台口径，去掉 `provider`、`source`、`device`、`collectionScope`。
 
 Trellis `11-04-collection-mcp-endpoint`（父任务 `11-04-split-deploy-collection-mcp`）。新增 `/mcp`（Streamable HTTP 无状态，`ModelContextProtocol.AspNetCore` 2.3.1），供外部 bot 用团队签发的只读令牌查询品牌、监测提问、监测记录（回答 + 引用 + 搜索词）、可见性、声量和引用域名。11 月 4 日版本包含 8 个工具，12 月 3 日新增跨渠道汇总 `get_collection_analytics` 后，当前源码共注册 9 个只读工具。令牌由 owner / admin 通过 `/api/v1/mcp-tokens` 签发、列出、吊销，库内只存 SHA-256 哈希；`/mcp` 不接受 Cookie 或会话 Bearer，每个令牌每分钟 60 次。接入方式、工具、错误码和已知限制见 [MCP 访问说明](docx/mcp-access.md)。
 
@@ -949,7 +992,7 @@ Trellis `10-30-article-editor-backend`（父任务 `10-30-article-studio-two-ste
 
 ## 可见度分析矩阵（2026-12-12）
 
-`GET /api/v1/sites/{siteId}/analytics/prompt-matrix`（筛选参数同 `brand-dashboard`，返回 `PromptMatrixView`）供前端「可见度分析」页：列为当前启用的监控目标与范围内有回答的平台（`provider|engine|captureMode`，App → 网页 → API），行为范围内有回答或正在采集的监测问题（按提问分组顺序，「未分组」在最后）。每格的 `exposure` / `ranking` 是范围内单条回答曝光分与名次（与回答记录列表行同一函数 `CheckBrandMetrics`）的平均值，`days[]` 为每个当地日期当天最近一条回答的 `checkId`，用于跳到回答记录；`state` 区分 mentioned、not_mentioned、pending（分析中）、running（排队或执行中、范围内尚无回答）、no_data、not_configured。采集失败与未采集不计入；`summary` 的提及率、首位率、曝光分与品牌概览同口径，平均排名按单条名次平均。纯新增接口，无 migration，Worker 不涉及。实现见 `PromptMatrixProjector`（Domain）与 `AnalyticsQueryStore.PromptMatrix.cs`。已验证：`PromptMatrixProjectorTests` 3/3（因同时有其他未完成改动，仅在只引用 Domain 的隔离测试工程中运行）；临时实例的 OpenAPI 已用于重新生成前端类型。2026-12-12 用当前工作树的临时实例（5269，连本机库，核对后已停止）在真实品牌近 30 天数据上核对：12 个问题 × 21 个平台，响应约 0.6 秒；summary 的提及率、首位率、曝光分与 brand-dashboard 完全一致（1239 条合格回答）；抽查格子的逐日名次 / 曝光分与回答详情一致；「采集中」标记与 task-status 的排队数吻合；前端点格子跳到回答记录当天回答正常。本机 5260 API 已于 2026-12-12 11:32 重建上线，见[本机状态核对](docx/local-state-verification.md)。已知现象：网页采集下线后仍启用的 domestic_collector 目标会成为整列「暂无回答」。
+`GET /api/v1/sites/{siteId}/analytics/prompt-matrix`（筛选参数同 `brand-dashboard`，返回 `PromptMatrixView`）供前端「可见度分析」页：列为当前启用的监控目标与范围内有回答的平台（`provider|engine|captureMode`，App → 网页 → API；「国内平台主备渠道」发布后每个平台一列，按目录顺序），行为范围内有回答或正在采集的监测问题（按提问分组顺序，「未分组」在最后）。每格的 `exposure` / `ranking` 是范围内单条回答曝光分与名次（与回答记录列表行同一函数 `CheckBrandMetrics`）的平均值，`days[]` 为每个当地日期当天最近一条回答的 `checkId`，用于跳到回答记录；`state` 区分 mentioned、not_mentioned、pending（分析中）、running（排队或执行中、范围内尚无回答）、no_data、not_configured。采集失败与未采集不计入；`summary` 的提及率、首位率、曝光分与品牌概览同口径，平均排名按单条名次平均。纯新增接口，无 migration，Worker 不涉及。实现见 `PromptMatrixProjector`（Domain）与 `AnalyticsQueryStore.PromptMatrix.cs`。已验证：`PromptMatrixProjectorTests` 3/3（因同时有其他未完成改动，仅在只引用 Domain 的隔离测试工程中运行）；临时实例的 OpenAPI 已用于重新生成前端类型。2026-12-12 用当前工作树的临时实例（5269，连本机库，核对后已停止）在真实品牌近 30 天数据上核对：12 个问题 × 21 个平台，响应约 0.6 秒；summary 的提及率、首位率、曝光分与 brand-dashboard 完全一致（1239 条合格回答）；抽查格子的逐日名次 / 曝光分与回答详情一致；「采集中」标记与 task-status 的排队数吻合；前端点格子跳到回答记录当天回答正常。本机 5260 API 已于 2026-12-12 11:32 重建上线，见[本机状态核对](docx/local-state-verification.md)。已知现象：网页采集下线后仍启用的 domestic_collector 目标会成为整列「暂无回答」。
 
 ## 品牌概览首位 / 前三提及率（2026-11-02）
 
@@ -1376,7 +1419,7 @@ Development 下可用 `X-Tenant-Id` 调用 `POST/GET/PATCH /api/v1/sites` 及站
 
 Development 下带 `X-Tenant-Id` 查询 `GET /api/v1/sites/{siteId}/analytics/overview`、`visibility`、`share-of-voice`、`share-of-voice/leaderboard`、`prompts`、`evidence`；`GET /api/v1/sites/{siteId}/analytics/prompts/{promptId}` 从不可变 `prompt_versions` 读取历史版本与标签快照，并按同一筛选和快照返回引擎表现、每日趋势、最近 Run、搜索词/引用摘要和逐来源竞品差距。聚合详情中的 `checkHistoryPath` 指向 `GET /api/v1/sites/{siteId}/prompts/{promptId}/checks` 跨 Run Check 历史，`GET /api/v1/visibility-checks/{checkId}` 查看回答、引用和原文命中位置。生产环境未配置可信租户身份时，这些接口关闭。采集和分析状态分别返回；无回答、待分析、分析失败及缺失快照不会被算成未提及。
 
-以下是省略 collectionScope 的旧客户端契约。默认是站点时区最近 30 个当地自然日的实际观测。`analytics/prompts` 与品牌概览、监控接口一样，默认覆盖 `cloro`、`doubao_api`、`deepseek_api`、`packy_qwen`、`packy_glm`、`packy_kimi`、`packy_yuanbao`、`domestic_collector` 八个 Provider、`api`/`scraped` 两种采集模式及全部证据类别；每行对应一个 Prompt 版本与来源（`provider|captureMode|evidenceClass`），按提问汇总时分子与分母分别相加。显式传入的来源筛选原样生效。其余旧分析入口仍默认 Cloro `scraped/observed_surface`。`from` 含、`to` 不含，须提供带时区的 ISO 时间；支持 Provider、Engine、国家、语言、采集模式、证据类别、Prompt/版本、标签和品牌词状态筛选。第一个响应的 `meta.snapshotToken` 可传给图表、榜单分页和下钻；令牌 15 分钟后过期返回 `SNAPSHOT_EXPIRED`。未知参数返回 `INVALID_FILTER`，游标绑定筛选与快照。跨来源请求按 `provider|captureMode|evidenceClass` 返回 `sourceGroups`/`sourceTrends`；全榜要求单一来源。
+以下是省略 collectionScope 的旧客户端契约，发布「国内平台主备渠道」后不再适用：客户接口固定按平台合并，`source` 改为 `platformKey`，`sourceGroups` 改为 `engineGroups`。默认是站点时区最近 30 个当地自然日的实际观测。`analytics/prompts` 与品牌概览、监控接口一样，默认覆盖 `cloro`、`doubao_api`、`deepseek_api`、`packy_qwen`、`packy_glm`、`packy_kimi`、`packy_yuanbao`、`domestic_collector` 八个 Provider、`api`/`scraped` 两种采集模式及全部证据类别；每行对应一个 Prompt 版本与来源（`provider|captureMode|evidenceClass`），按提问汇总时分子与分母分别相加。显式传入的来源筛选原样生效。其余旧分析入口仍默认 Cloro `scraped/observed_surface`。`from` 含、`to` 不含，须提供带时区的 ISO 时间；支持 Provider、Engine、国家、语言、采集模式、证据类别、Prompt/版本、标签和品牌词状态筛选。第一个响应的 `meta.snapshotToken` 可传给图表、榜单分页和下钻；令牌 15 分钟后过期返回 `SNAPSHOT_EXPIRED`。未知参数返回 `INVALID_FILTER`，游标绑定筛选与快照。跨来源请求按 `provider|captureMode|evidenceClass` 返回 `sourceGroups`/`sourceTrends`；全榜要求单一来源。
 
 提及按 Check × 稳定主体 ID 计一次，每处原文命中留证据。`eligibleChecks` 是成功、有非空回答且指定发布版本分析完成的 Check（N）；品牌可见性为品牌命中 Check 数/N，声量份额为品牌命中数/全部配置主体命中数，自有引用率为 N 中至少有一个自有外部引用的 Check 数/N。比率均返回分子、分母和值；零分母为 `null`，有效样本中的零命中为 `0`。`aggregationMode=latest_observation` 只在 Visibility/SOV 使用，按 Prompt 版本 × Target 整组替换主体向量，给出真实观测数、延用数与来源日期。
 

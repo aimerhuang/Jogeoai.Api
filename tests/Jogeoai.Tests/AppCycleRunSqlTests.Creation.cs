@@ -110,7 +110,7 @@ public sealed partial class AppCycleRunSqlTests
         {
             await ExecAsync(cs, "UPDATE schedule_slots SET status = 'pending', run_id = NULL WHERE id = UUID_TO_BIN(@slot);", ("@slot", slot.Id.ToString()));
             var pending = Assert.Single((await worker.Schedules.GetPendingSlotsAsync(100)).Regular(), s => s.Id == slot.Id);
-            Assert.True(await worker.Schedules.ProcessSlotAsync(pending, worker.Runs));
+            Assert.True(await ProcessAsync(worker, pending));
             Assert.Equal(slot, await SlotAsync(cs, plan, "20000103T1201"));
             Assert.Equal(Footprint(1, 3), await FootprintAsync(cs, rig.Tenant));
         }
@@ -135,7 +135,7 @@ public sealed partial class AppCycleRunSqlTests
         // A plan paused after its slot was frozen: the slot is consumed as disabled, without a run.
         var paused = await MaterializeAsync(rig, plan, 24);
         await ExecAsync(cs, "UPDATE collection_schedules SET enabled = FALSE WHERE id = UUID_TO_BIN(@id);", ("@id", plan.ToString()));
-        Assert.False(await rig.Schedules.ProcessSlotAsync(paused!, rig.Runs));
+        Assert.False(await ProcessAsync(rig, paused!));
         Assert.Equal(("skipped", "SCHEDULE_DISABLED", null), await SkippedAsync(cs, plan, "20000124T1201"));
         Assert.Equal(Footprint(2, 6), await FootprintAsync(cs, rig.Tenant));
     });
@@ -170,7 +170,7 @@ public sealed partial class AppCycleRunSqlTests
         var pending = await MaterializeAsync(rig, plan, 3);
         Assert.Equal(6, pending!.Selection.PromptIds.Count);
         await ExecAsync(cs, "UPDATE prompts SET enabled = FALSE WHERE id = UUID_TO_BIN(@id);", ("@id", disabledLater.ToString()));
-        Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
+        Assert.True(await ProcessAsync(rig, pending));
         var run = (await SlotAsync(cs, plan, "20000103T1201")).RunId!.Value;
         Assert.Equal([Pair(ok, "doubao", 1)], await PairsAsync(cs, run));
         Assert.Equal("queued|1|0|0|0|0", await RunAsync(cs, run));
@@ -237,7 +237,7 @@ public sealed partial class AppCycleRunSqlTests
             var pending = await MaterializeAsync(rig, plan, 3);
             Assert.Equal(2, pending!.Selection.Targets.Count);
             await EntryAsync("kimi", false);
-            Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
+            Assert.True(await ProcessAsync(rig, pending));
             var completed = await SlotAsync(cs, plan, "20000103T1201");
             Assert.Equal("APP_SELECTION_TRIMMED", completed.SkipCode);
             Assert.Contains("剔除目标 1 个、提问 0 个、检测 2 次", completed.SkipMessage);
@@ -250,7 +250,7 @@ public sealed partial class AppCycleRunSqlTests
             // Both due platforms are unavailable: nothing can be collected in this cycle.
             pending = await MaterializeAsync(rig, plan, 10);
             await EntryAsync("doubao", false);
-            Assert.False(await rig.Schedules.ProcessSlotAsync(pending!, rig.Runs));
+            Assert.False(await ProcessAsync(rig, pending!));
             var skipped = await SlotAsync(cs, plan, "20000110T1201");
             Assert.Equal(("skipped", "APP_PLATFORM_UNAVAILABLE", null), (skipped.Status, skipped.SkipCode, skipped.RunId));
             Assert.Contains("不可用", skipped.SkipMessage, StringComparison.Ordinal);

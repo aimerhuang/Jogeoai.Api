@@ -9,34 +9,30 @@ namespace Jogeoai.Api.Controllers;
 public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResolver tenantContext,
     IManagementStore? management = null, IPromptMonitoringService? monitoring = null) : ContentControllerBase(tenantContext)
 {
-    /// <summary>团队级跨品牌汇总：每个启用品牌的提及率、曝光分数、平均排名、监控提问数及环比，提问、分组、竞品、文章计数与启用的监控目标；所有角色可读。</summary>
+    /// <summary>团队级跨品牌汇总：每个启用品牌的提及率、曝光分数、平均排名、监控提问数及环比，提问、分组、竞品、文章计数与启用的平台；所有角色可读。</summary>
     /// <param name="from">起点（含）：带时区的 ISO 时间；默认最近 7 个当地自然日的起点。</param>
     /// <param name="to">终点（不含）：带时区的 ISO 时间；默认当前时间，跨度最长 366 个当地自然日。</param>
     /// <param name="timeZone">IANA 时区；默认最早创建的启用品牌时区，没有品牌时为 Asia/Shanghai。</param>
-    /// <param name="provider">可选 Provider（cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector）；省略时统计全部。</param>
-    /// <param name="engine">可选引擎；省略时统计全部。</param>
+    /// <param name="engine">可选平台标识；省略时统计全部。</param>
     /// <param name="siteId">可选品牌工作区标识；省略时返回全部启用品牌。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    /// <param name="device">设备筛选：desktop 或 android，省略时统计全部设备。</param>
-    /// <param name="collectionScope">实际采集渠道 all、app、api 或 web。</param>
     [HttpGet("summary"), ProducesResponseType<TeamSummaryView>(200)]
     [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Summary([FromQuery] string? from, [FromQuery] string? to, [FromQuery] string? timeZone,
-        [FromQuery] string? provider, [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default,
-        [FromQuery] string? device = null, [FromQuery] string? collectionScope = null)
+        [FromQuery] string? engine, [FromQuery] Guid? siteId, CancellationToken cancellationToken = default)
         => Execute(async () =>
         {
             var user = RequireUser();
             var request = new TeamSummaryRequest(ParseTime(from, "from"), ParseTime(to, "to"), string.IsNullOrWhiteSpace(timeZone) ? null : timeZone.Trim(),
-                provider, engine, siteId, device, AnalyticsCollectionScope.Normalize(collectionScope));
+                engine, siteId);
             return Ok(await summary.SummaryAsync(user.TenantId, user.UserId, request, cancellationToken));
         });
 
     /// <summary>
-    /// 读取团队默认监控配置（模型 × 回答模式 × 采集频率）及团队内各启用品牌的跟随状态与已启用的监控单元格；所有角色可读，
-    /// canEdit 只对团队所有者或管理员为 true。从未保存过时 configVersion 为 0，cells 取主品牌（团队内最早创建的启用品牌）当前启用的
-    /// 监控单元格（defaultSource = main_brand，并返回主品牌标识与名称）；没有主品牌或主品牌没有启用的监控单元格时为系统基线
-    /// （团队目录中全部可用的 App 国内平台与 Cloro 模型，默认回答模式 1次/天；体验版只有 App 国内平台；没有可用模型时为空；defaultSource = baseline）。
+    /// 读取团队默认监控配置（启用的平台与采集频率）及团队内各启用品牌的跟随状态与已启用的平台；所有角色可读，
+    /// canEdit 只对团队所有者或管理员为 true。从未保存过时 configVersion 为 0，platforms 取主品牌（团队内最早创建的启用品牌）当前启用的平台
+    /// （defaultSource = main_brand，并返回主品牌标识与名称）；没有主品牌或主品牌没有启用的平台时为系统基线
+    /// （团队目录中全部可用的平台，1天1次；defaultSource = baseline）。
     /// </summary>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">团队默认配置与品牌列表。</response>
@@ -55,50 +51,46 @@ public sealed class TeamController(ITeamSummaryQuery summary, TenantContextResol
         });
 
     /// <summary>
-    /// 保存团队默认监控配置，并在同一事务内同步到团队内所有启用且跟随的品牌：跟随品牌的可监控目标替换为新配置（国家 / 语言沿用品牌已有目标，
-    /// 被移除的单元格停用，国内网页采集目标不变），各品牌目标配置版本加 1；单独配置的品牌不受影响。从下一个尚未冻结的时隙开始生效，不补采。
-    /// App 单元格（provider=app_collector）的「开启深度思考」（answerMode=deep）随单元格同步到跟随品牌；平台已不再开放深度思考时，
-    /// 已经开启深度思考的品牌保持深度，其他品牌按快速回答同步（未开放的平台从不新开启深度思考）。
+    /// 保存团队默认监控配置，并在同一事务内同步到团队内所有启用且跟随的品牌：跟随品牌的监控配置替换为新配置，配置版本加 1；单独配置的品牌不受影响。
+    /// 规则同品牌配置：省略的可用平台停用，已启用但暂不可用的平台只有 enabled 为 false 才停用；暂不可用的平台不会在还没有启用它的品牌上新启用。
     /// 仅团队所有者或管理员可调用。
     /// </summary>
-    /// <param name="request">期望版本与新的完整单元格集合。</param>
+    /// <param name="request">期望版本与新的平台集合。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">保存并下发后的最新团队默认配置与品牌列表。</response>
-    /// <response code="400">单元格为空（MONITORING_TARGETS_REQUIRED）、超过 20 个（MONITORING_TOO_LARGE）、重复（DUPLICATE_TARGET）、
-    /// 不可参与每日监控或不在目录中（TARGET_NOT_ALLOWED）、回答模式不受支持（ANSWER_MODE_UNSUPPORTED，含 App 单元格在未开放深度思考的平台上
-    /// 新开启深度思考）或频率无效（FREQUENCY_INVALID）。</response>
+    /// <response code="400">没有启用任何平台（MONITORING_TARGETS_REQUIRED）、重复（DUPLICATE_TARGET）、未知平台（TARGET_NOT_ALLOWED）、
+    /// 新启用暂不可用的平台（PLATFORM_UNAVAILABLE）、套餐不含的平台（PLAN_MODEL_NOT_INCLUDED）或频率无效（FREQUENCY_INVALID）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
-    /// <response code="409">团队默认配置版本已变化（CONFIG_VERSION_CONFLICT）。</response>
-    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含 every_three_days（3天1次）单元格、
-    /// 或含 weekly 以外频率（含省略频率时的 daily）的 App 单元格（provider=app_collector），而迁移 055 尚未部署（FREQUENCY_SCHEMA_NOT_MIGRATED）；
-    /// 或含开启深度思考（answerMode=deep）的 App 单元格，而迁移 075 尚未部署（ANSWER_MODE_SCHEMA_NOT_MIGRATED）。</response>
+    /// <response code="409">团队默认配置版本已变化（CONFIG_VERSION_CONFLICT），或按旧格式提交（CONFIG_FORMAT_CHANGED，不做任何写入）。</response>
+    /// <response code="503">监控配置正在升级（PLATFORM_CONVERSION_PENDING），或所需的数据库迁移尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED、
+    /// FREQUENCY_SCHEMA_NOT_MIGRATED）。</response>
+    [RejectLegacyConfig("cells")]
     [HttpPut("monitoring-config"), ProducesResponseType<TeamMonitoringConfigView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(400)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(401), ProducesResponseType<MonitoringAnswerErrorResponse>(403)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(409), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
-    public Task<IActionResult> PutMonitoringConfig([FromBody] TeamMonitoringConfigWrite request, CancellationToken cancellationToken = default)
+    public Task<IActionResult> PutMonitoringConfig([FromBody] TeamMonitoringPlatformsWrite request, CancellationToken cancellationToken = default)
         => Execute(async () =>
         {
             var user = RequireTeamAdmin();
-            var view = await Management.PutTeamMonitoringConfigAsync(user.TenantId, user.UserId, request, cancellationToken);
+            var view = await Management.PutTeamPlatformsAsync(user.TenantId, user.UserId, request, cancellationToken);
             return Ok(view with { CanEdit = true });
         });
 
     /// <summary>
     /// 预估团队默认监控配置草稿对所有启用且跟随品牌的影响：各品牌与合计的每周检测 / 积分、下一轮积分、阻断项，以及团队余额与缺口；
-    /// 只计算，不保存。校验与保存相同，但单元格超过 20 个不返回 400，而在各品牌的 blockers 中报告；余额不足只体现在 shortfall。
-    /// 品牌草稿含 App 或网页端单元格时，该品牌行带 channels（api / app / web），口径与品牌目标预估相同。
+    /// 只计算，不保存。口径与品牌监控配置预估相同：暂不可用的平台不报错，也不计入；余额不足只体现在 shortfall。
     /// 仅团队所有者或管理员可调用（响应包含团队余额）。
     /// </summary>
-    /// <param name="request">草稿单元格。</param>
+    /// <param name="request">草稿平台。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     /// <response code="200">影响预估。</response>
-    /// <response code="400">单元格为空、重复、不可参与每日监控、回答模式不受支持（含 App 单元格在未开放深度思考的平台上新开启深度思考）
-    /// 或频率无效（错误码同保存）。</response>
+    /// <response code="400">没有启用任何平台、重复、未知平台或频率无效（错误码同保存）。</response>
     /// <response code="401">未登录（AUTHENTICATION_REQUIRED）。</response>
     /// <response code="403">当前角色不是所有者或管理员（CONTENT_FORBIDDEN），或不是该团队成员（TENANT_FORBIDDEN）。</response>
-    /// <response code="503">迁移 048 尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）；或含开启深度思考（answerMode=deep）的 App 单元格，
-    /// 而迁移 075 尚未部署（ANSWER_MODE_SCHEMA_NOT_MIGRATED）。</response>
+    /// <response code="409">按旧格式提交（CONFIG_FORMAT_CHANGED）。</response>
+    /// <response code="503">所需的数据库迁移尚未部署（TEAM_MONITORING_SCHEMA_NOT_MIGRATED）。</response>
+    [RejectLegacyConfig("cells")]
     [HttpPost("monitoring-config/estimate"), ProducesResponseType<TeamMonitoringEstimateView>(200)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(400), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
     [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(503)]

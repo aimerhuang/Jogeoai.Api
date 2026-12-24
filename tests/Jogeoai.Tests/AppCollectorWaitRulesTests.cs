@@ -322,7 +322,7 @@ public sealed class AppCollectorWaitRulesTests
             """.Trim(), JsonSerializer.Serialize(new AppBindingReportResponse([], []) { Capabilities = AppCollectorCapabilities.For(true, true) }, Json));
         Assert.Equal(["required_view_missing", "selector_ambiguous", "answer_container_missing", "conversation_not_empty", "composer_readback_differs",
             "clipboard_unchanged", "citation_list_unreadable", "citation_list_partial", "citation_limit", "citation_url_unusable", "citation_url_missing",
-            "completion_deadline", "platform_declined", "other"], AppContractNames.All<AppFailureDetail>());
+            "no_citations", "completion_deadline", "platform_declined", "other"], AppContractNames.All<AppFailureDetail>());
         Assert.All(AppContractNames.All<AppFailureDetail>(), name => Assert.True(name.Length <= 48));
     }
 
@@ -344,6 +344,15 @@ public sealed class AppCollectorWaitRulesTests
                 "sent", DateTimeOffset.UtcNow, "citation_list_partial"), default)).Result);
             Assert.Equal(code, AppContractNames.ToStorage(f.Last<AppFailureCommand>().FailureCode));
         }
+
+        // 093: the counts of an answer without enough sources are optional and bounded.
+        AppFailureRequest Counts(int? displayed, int? usable) => new(null, Guid.NewGuid().ToString(), "citation_incomplete", "post_send", task, "sent",
+            DateTimeOffset.UtcNow, "no_citations", displayed, usable);
+        foreach (var (displayed, usable) in new (int?, int?)[] { (-1, 0), (10_001, 0), (10, -1), (10, 10_001) })
+            AssertError((await f.Controller.Failure(Counts(displayed, usable), default)).Result, 400, "INVALID_FAILURE");
+        Assert.IsType<OkObjectResult>((await f.Controller.Failure(Counts(10, 7), default)).Result);
+        Assert.Equal((AppFailureDetail.NoCitations, 10, 7), (f.Last<AppFailureCommand>().Detail, f.Last<AppFailureCommand>().CitationsDisplayed,
+            f.Last<AppFailureCommand>().CitationsUsable));
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

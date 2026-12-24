@@ -37,9 +37,8 @@ public sealed partial class AnalyticsQueryStore
             filter.To, null, includeTerms: true, cancellationToken);
         var current = BuildReputationFacts(data.Facts, data.Configuration, data.Zone, states);
         var previous = BuildReputationFacts(previousFacts, data.Configuration, data.Zone, states);
-        var targets = await LoadTargetIdentitiesAsync(data.Snapshot, cancellationToken, alignCaptureModeWithAnswers: true);
-        var candidates = targets.Where(t => t.Enabled)
-            .Select(t => new ReputationPlatformCandidate(t.Provider, t.Engine, t.CaptureMode)).ToArray();
+        var targets = await LoadTargetIdentitiesAsync(data.Snapshot, cancellationToken);
+        var candidates = targets.Where(t => t.Enabled).Select(t => t.PlatformKey).ToArray();
         var today = LocalDate(data.Snapshot.AsOf, data.Zone);
         var meta = new ReputationMeta(data.Snapshot.Token, data.Snapshot.AsOf, data.Snapshot.ExpiresAt, filter,
             filter.TimeZone, parsedView, localFrom, localTo, data.Snapshot.ReleaseId, data.Snapshot.AsOf,

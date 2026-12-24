@@ -237,6 +237,16 @@ export type AppTaskWaitResponse = z.infer<typeof appTaskWaitResponseSchema>;
 
 // ---- §9.3 POST leases
 
+// PRD 4.4 of Jogeoai.Api task 12-23-domestic-channel-unify: an answer counts only when at least one
+// source is shown and this share of the shown sources has a usable address. Named by the lease of a
+// task the rule applies to; the control plane judges every result again.
+export const appCitationRuleSchema = z.object({
+  minUsablePercent: z.number().int().min(1).max(100),
+});
+export type AppCitationRule = z.infer<typeof appCitationRuleSchema>;
+export const APP_CITATION_COUNT_MAX = 10_000;
+const citationCount = z.number().int().min(0).max(APP_CITATION_COUNT_MAX);
+
 export const appLeaseRequestSchema = z
   .object({
     nodeId,
@@ -270,6 +280,9 @@ export const appLeasedTaskSchema = z.object({
   // The mode the App must be confirmed in before the question is sent. Absent or null: the mode
   // is not controlled and the question is asked in whatever mode the App is in.
   answerMode: appAnswerModeSchema.nullable().optional(),
+  // Absent or null: the task keeps the rules it was made under, and the new count fields are
+  // neither checked nor sent.
+  citationRule: appCitationRuleSchema.nullable().optional(),
 });
 export type AppLeasedTask = z.infer<typeof appLeasedTaskSchema>;
 // In the control plane's order of evaluation.
@@ -382,6 +395,8 @@ export const appFailureDetailSchema = z.enum([
   "citation_limit",
   "citation_url_unusable",
   "citation_url_missing",
+  // Only for a task with a `citationRule`: the platform showed no source.
+  "no_citations",
   "completion_deadline",
   "platform_declined",
   "other",
@@ -397,6 +412,10 @@ export const appFailureRequestSchema = z
     sentAt: utcInstant.optional(),
     task: z.object({ taskId: id, leaseVersion: z.number().int().positive() }).strict().optional(),
     failureDetail: appFailureDetailSchema.optional(),
+    // Only with `citation_incomplete` of a task with a `citationRule`, and only when the number
+    // of shown sources is known: shown and usable sources, each source counted once.
+    citationsDisplayed: citationCount.optional(),
+    citationsUsable: citationCount.optional(),
   })
   .strict()
   .refine((value) => (value.phase === "probe") === (value.task === undefined), {
@@ -507,6 +526,10 @@ export const appResultSubmissionSchema = z
     answerText: z.string().refine((value) => value.trim().length > 0, "must not be blank"),
     citations: z.array(appResultCitationSchema).max(APP_RESULT_LIMITS.citations),
     citationsPartial: z.boolean().optional(),
+    // Only for a task with a `citationRule`. How many sources the platform showed, each counted
+    // once, and how many usable ones the limits of `citations` left out.
+    citationsDisplayed: citationCount.optional(),
+    citationsOmitted: citationCount.optional(),
     citationsStatus: z.enum(["read", "absent", "unreadable", "not_declared"]),
     citationsIssue: z
       .string()
@@ -607,6 +630,17 @@ export type AppScreenshotResponse = z.infer<typeof appScreenshotResponseSchema>;
 export const appResultResponseSchema = z.object({
   disposition: z.enum(["accepted", "duplicate", "stale"]),
   sampleId: id.nullable(),
+  // Why the answer was not taken (`citation_unqualified`) and the counts it was judged by. For
+  // logs only: a value of another shape must not turn a final answer into one to send again.
+  reason: z.string().max(64).nullish().catch(null),
+  citations: z
+    .object({
+      displayed: z.number().int().nonnegative().nullable(),
+      usable: z.number().int().nonnegative().nullable(),
+      minUsablePercent: z.number().int(),
+    })
+    .nullish()
+    .catch(null),
 });
 export type AppResultResponse = z.infer<typeof appResultResponseSchema>;
 

@@ -23,6 +23,22 @@ public interface ICollectionScheduleStore
         string? cursor, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// 按租户和站点稳定分页列出对外的计划：每日监控合成一条（主计划，没有时为国内平台计划），已停用或已被取代的系统计划不列出。
+    /// </summary>
+    Task<CursorPage<PlatformScheduleView>> ListPlatformSchedulesAsync(Guid tenantId, Guid siteId,
+        string? cursor, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>一条计划的对外视图；主计划并入品牌的国内平台计划。</summary>
+    Task<PlatformScheduleView> DescribeAsync(Guid tenantId, CollectionScheduleView schedule, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// 把按平台给出的计划选择展开成品牌已启用的采集目标。国内平台只按每日监控采集，返回 400 PLATFORM_MANUAL_RUN_UNSUPPORTED；
+    /// 未知平台返回 400 TARGET_NOT_ALLOWED；品牌没有启用的平台返回 404 TARGET_NOT_ENABLED。
+    /// </summary>
+    Task<CollectionScheduleSelection> ExpandSelectionAsync(Guid tenantId, Guid siteId, PlatformScheduleSelection selection,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// 修改计划；跨租户或不存在时返回 null。每日监控主计划不能改名（409 SCHEDULE_NAME_LOCKED），已停用的凌晨 / App 晚间计划不能修改（400 INVALID_SCHEDULE），
     /// 自定义计划不能改名为它们的保留名称（409 SCHEDULE_NAME_RESERVED）。
     /// </summary>

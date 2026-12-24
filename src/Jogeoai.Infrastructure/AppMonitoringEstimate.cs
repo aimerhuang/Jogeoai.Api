@@ -5,10 +5,9 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// The App and web parts of the target estimate (implement 8.1, contract.md section 10; 12-21-web-channel-monitoring design 7): the
-/// App and web cells, the per-channel breakdown, the excluded prompts, the platforms' capacity and the expected first result. <see cref="Combine"/> is pure; the brand's prompts
-/// are read by <see cref="BrandPromptsAsync"/> and the capacity by <see cref="AppCapacityQuery.ReadAsync"/>. A draft without an
-/// enabled App or web cell gets the API estimate back unchanged (the same instance), so its response is byte-identical.
+/// The domestic platforms of the target estimate and its platform-level total (12-23-domestic-channel-unify, design §9.5): one cell per
+/// platform, whatever channel collects it. <see cref="Combine"/> is pure; the brand's prompts are read by <see cref="BrandPromptsAsync"/> and
+/// the capacity by <see cref="AppCapacityQuery"/>.
 /// </summary>
 internal static class AppMonitoringEstimate
 {
@@ -21,30 +20,11 @@ internal static class AppMonitoringEstimate
     /// </summary>
     internal sealed record BrandPrompts(IReadOnlyList<BrandPrompt> Prompts, bool TooLarge);
 
-    /// <summary>
-    /// A draft App cell: its platform, the anchor it will have once saved (kept when already enabled with the same or an
-    /// unanchored frequency, else today) and its frequency (weekly when omitted).
-    /// <see cref="Instant"/>: the cell is newly enabled by the draft (or no current cycle covers it), so its first cycle starts
-    /// at once through an instant slot of the App plan (11-27-app-first-cycle-now) and its first result is expected now rather
-    /// than at its next due App slot.
-    /// <see cref="Mode"/>: the cell's answer mode (deep when the draft switches deep thinking on, 12-12-app-answer-mode-deep); a deep
-    /// cell's checks are priced at <see cref="AppChannelPricing.UnitPrice(AnswerMode)"/> (15 instead of 10).
-    /// </summary>
-    internal sealed record AppCell(string Engine, DateOnly Anchor, bool Instant = false,
-        MonitoringFrequency Frequency = MonitoringFrequency.Weekly, AnswerMode Mode = AnswerMode.Fast);
+    /// <summary>A domestic platform the draft enables, with the anchor it will have once saved.</summary>
+    internal sealed record PlatformCell(string Engine, MonitoringFrequency Frequency, DateOnly Anchor);
 
-    /// <summary>
-    /// A draft web cell (12-21-web-channel-monitoring design 7): its platform and its frequency. Web cells are fast only
-    /// (<see cref="PromptMonitoringPricing.UnitPrice"/> per check).
-    /// </summary>
-    internal sealed record WebCell(string Engine, MonitoringFrequency Frequency = MonitoringFrequency.Daily);
-
-    /// <summary>
-    /// The web part of a draft: the brand's prompts read for the web channel (<see cref="BrandPromptsAsync"/> without the App
-    /// operator exclusions), its enabled web cells and the brand's capacity share on a web platform
-    /// (<see cref="AppCapacityQuery.ReadWebAsync"/> + <see cref="AppCapacityQuery.Snapshot.ForBrand"/>).
-    /// </summary>
-    internal sealed record WebDraft(BrandPrompts Prompts, IReadOnlyList<WebCell> Cells, Func<string, long, AppBrandCapacityShare> Share);
+    /// <summary>A foreign platform the draft enables: the target keys of its enabled device rows and the frequency it shows.</summary>
+    internal sealed record ForeignPlatform(string Engine, MonitoringFrequency Frequency, IReadOnlyList<string> Keys);
 
     /// <summary>
     /// Reads the brand's enabled prompts, their scopes, their text and the active operator exclusions. With
@@ -87,131 +67,67 @@ internal static class AppMonitoringEstimate
         => (long)Math.Ceiling(promptDemand * MonitoringFrequencyRules.WeeklyRuns(frequency));
 
     /// <summary>
-    /// Prompts in scope of at least one of the platforms that do not enter the App channel, counted by reason code, ordered by
-    /// reason code.
+    /// Prompts in scope of at least one selected domestic platform that cannot be asked there (prompt rule or operator exclusion), each counted
+    /// once, by reason code.
     /// </summary>
-    internal static IReadOnlyList<AppReasonCount> Excluded(IEnumerable<BrandPrompt> prompts, IReadOnlyCollection<string> engines)
-        => prompts.Where(prompt => !prompt.Eligibility.Eligible && engines.Any(engine => InScope(prompt.Scope, engine)))
-            .GroupBy(prompt => prompt.Eligibility.ReasonCode ?? "", StringComparer.Ordinal)
-            .OrderBy(group => group.Key, StringComparer.Ordinal)
-            .Select(group => new AppReasonCount(group.Key, group.Count())).ToArray();
+    internal static ExcludedPromptsView ExcludedPrompts(IEnumerable<BrandPrompt> prompts, IReadOnlyCollection<string> engines)
+    {
+        var reasons = prompts.Where(prompt => !prompt.Eligibility.Eligible && engines.Any(engine => InScope(prompt.Scope, engine, CycleChannel.Platform)))
+            .GroupBy(prompt => prompt.Eligibility.ReasonCode ?? "", StringComparer.Ordinal).OrderBy(group => group.Key, StringComparer.Ordinal)
+            .Select(group => new ExcludedPromptReason(group.Key, group.Count())).ToArray();
+        return new(reasons.Sum(reason => reason.Count), reasons);
+    }
 
     /// <summary>
-    /// Adds the App and web parts to the API estimate (contract.md section 10; 12-21-web-channel-monitoring design 7):
-    /// <list type="bullet">
-    /// <item>every cell gets its channel; the App cells follow the API cells in catalog order (the cell's answer mode, fast or
-    /// deep; the cell's frequency, weekly runs of that frequency, prompt count = prompts in scope that pass the App check), then the
-    /// web cells in catalog order (fast; prompt count = prompts in scope of the web target key that pass the static check);</item>
-    /// <item>the App credits price every check at its cell's mode (10 fast, 15 deep); without a deep cell the figure is
-    /// exactly the former checks × 10; web checks are always 10;</item>
-    /// <item><c>channels.api</c> is the API estimate's own weekly figures; <c>channels.app.weeklyChecks</c> /
-    /// <c>channels.web.weeklyChecks</c> count every prompt that passes the check × weekly runs, whether or not it fits the
-    /// platform capacity; the capacity (fed with the weekly demand of <see cref="WeeklyDemand"/>) only fills <c>platforms</c>
-    /// (expectedUncollected) and, for App, <c>firstResultAt</c>;</item>
-    /// <item>the top-level weekly figures are the sum of the three; next slot, shortfall and blockers stay the API figures;</item>
-    /// <item><c>firstResultAt</c> is the earliest next due App slot (the main round of <paramref name="times"/> in <paramref name="zone"/>)
-    /// of a cell that gets at least one check, now for an instant cell, null when no cell does;</item>
-    /// <item>a channel without draft cells is returned with zero figures and empty lists (all three parts are present whenever
-    /// <c>channels</c> is).</item>
-    /// </list>
-    /// Without App and web cells the API estimate is returned as it is.
+    /// The platform-level estimate of a draft: the foreign part (<see cref="PromptMonitoringScale.EstimateTargets"/>, available platforms only) plus
+    /// one check per eligible prompt, platform and cycle for every available domestic platform. An unavailable platform is listed with zero
+    /// figures and counts for nothing. The next slot is the next monitoring round, with the cells due on its date; the capacity only fills
+    /// expectedUncollected. MONITORING_TARGETS_REQUIRED is reported only when the draft enables no platform at all.
     /// </summary>
-    /// <param name="api">The API estimate (<see cref="PromptMonitoringScale.EstimateTargets"/>).</param>
-    /// <param name="prompts">The brand's prompts (App check); only read when there are App cells.</param>
-    /// <param name="appCells">The draft's enabled App cells.</param>
-    /// <param name="share">The capacity share of the brand on an App platform, given the brand's demand there.</param>
-    /// <param name="nowUtc">Now.</param>
-    /// <param name="zone">The zone of the App plan's slots.</param>
-    /// <param name="times">The current round times (cached read); null reads as the defaults.</param>
-    /// <param name="web">The draft's web part; null or without cells when the draft has no enabled web cell.</param>
-    internal static MonitoringTargetsEstimateView Combine(MonitoringTargetsEstimateView api, BrandPrompts? prompts, IReadOnlyList<AppCell> appCells,
-        Func<string, long, AppBrandCapacityShare>? share, DateTimeOffset nowUtc, TimeZoneInfo zone, MonitoringRoundTimes? times = null,
-        WebDraft? web = null)
+    /// <param name="foreign">The estimate of the available foreign cells; its next round is the brand's.</param>
+    /// <param name="foreignPlatforms">The enabled foreign platforms, available or not.</param>
+    /// <param name="prompts">The brand's enabled prompts with the domestic prompt check.</param>
+    /// <param name="domestic">The enabled domestic platforms, available or not.</param>
+    /// <param name="available">Whether a platform is available now.</param>
+    /// <param name="scheduled">The weekly checks of the brand the platform's capacity covers, given the brand's weekly demand there.</param>
+    /// <param name="zone">The zone of the brand's monitoring round.</param>
+    internal static PlatformsEstimateView Combine(MonitoringTargetsEstimateView foreign, IReadOnlyList<ForeignPlatform> foreignPlatforms, BrandPrompts prompts,
+        IReadOnlyList<PlatformCell> domestic, Func<string, bool> available, Func<string, long, long> scheduled, TimeZoneInfo zone)
     {
-        // The service always passes the current round times; pure tests may leave them at the defaults.
-        times ??= MonitoringRoundTimes.Default;
-        var webCells = web?.Cells ?? [];
-        if (appCells.Count == 0 && webCells.Count == 0) return api;
-        if (appCells.Count > 0 && (prompts is null || share is null))
-            throw new ArgumentException("App cells need the brand's prompts and the App capacity.", nameof(prompts));
-        var ordered = appCells.DistinctBy(cell => cell.Engine, StringComparer.Ordinal)
-            .OrderBy(cell => Position(cell.Engine)).ThenBy(cell => cell.Engine, StringComparer.Ordinal).ToArray();
-        var cells = new List<MonitoringTargetCellEstimate>(api.Cells.Select(cell => cell with { Channel = CollectionChannel.Api }));
-        var platforms = new List<AppPlatformEstimate>();
-        decimal appChecks = 0, deepChecks = 0;
-        DateTimeOffset? firstResult = null;
-        foreach (var cell in ordered)
+        var slotDate = DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(foreign.NextSlotAt, zone).DateTime);
+        var rows = new List<PlatformEstimateView>();
+        long nextChecks = foreign.NextSlotChecks;
+        foreach (var cell in domestic)
         {
-            var eligible = prompts!.Prompts.Count(prompt => prompt.Eligibility.Eligible && InScope(prompt.Scope, cell.Engine));
-            var runs = MonitoringFrequencyRules.WeeklyRuns(cell.Frequency);
-            var demand = Demand(prompts, cell.Engine);
-            var platform = share!(cell.Engine, WeeklyDemand(demand, cell.Frequency));
-            cells.Add(new MonitoringTargetCellEstimate(CollectionIdentity.AppTargetKey(cell.Engine), cell.Engine, cell.Mode,
-                cell.Frequency, runs, eligible, CollectionChannel.App));
-            if (cell.Mode == AnswerMode.Deep) deepChecks += demand * runs;
-            platforms.Add(new AppPlatformEstimate(cell.Engine, platform.Capacity.WeeklyCapacity, platform.Capacity.WeeklyDemand,
-                platform.Capacity.ExpectedUncollected));
-            // One sample per check: the App cycle run always uses a sample count of 1. The cost is the full demand (12-02: the
-            // configured cost, not capped by the capacity); a check that is not collected is released, so the shortfall shows
-            // only in the platform's expectedUncollected.
-            appChecks += demand * runs;
-            if (platform.Scheduled > 0 && (cell.Instant ? nowUtc
-                    : AppCycleCalendar.NextCycleStart(times, cell.Frequency, cell.Anchor, nowUtc, zone) is { } next ? AppCycleRules.LocalToUtc(next, zone)
-                    : (DateTimeOffset?)null) is { } slot)
-                if (firstResult is null || slot < firstResult) firstResult = slot;
+            var usable = available(cell.Engine);
+            var demand = usable ? Demand(prompts, cell.Engine, CycleChannel.Platform) : 0;
+            var weekly = Round(demand * MonitoringFrequencyRules.WeeklyRuns(cell.Frequency));
+            var needed = WeeklyDemand(demand, cell.Frequency);
+            rows.Add(new(cell.Engine, PlatformGroup.Domestic, usable, cell.Frequency, (int)demand, weekly, weekly * PromptMonitoringPricing.UnitPrice,
+                needed == 0 ? 0 : Math.Max(0, needed - scheduled(cell.Engine, needed))));
+            if (MonitoringFrequencyRules.IsDue(cell.Frequency, cell.Anchor, slotDate, MonitoringSlotKind.App)) nextChecks += demand;
         }
-        // Same rounding as the API figures (PromptMonitoringScale.EstimateTargets): every_three_days runs 7/3 times a week, so
-        // keep two decimals instead of 28; every other frequency yields multiples of 0.5 and is unchanged by the rounding.
-        appChecks = Math.Round(appChecks, 2, MidpointRounding.AwayFromZero);
-        var appCredits = appChecks * PromptMonitoringPricing.UnitPrice;
-        // Deep cells add their surcharge on top of the base price (10 + 5 = 15 per deep check); rounded the same way.
-        if (deepChecks > 0)
-            appCredits += Math.Round(deepChecks, 2, MidpointRounding.AwayFromZero)
-                * (AppChannelPricing.UnitPrice(AnswerMode.Deep) - AppChannelPricing.UnitPrice(AnswerMode.Fast));
-        var webPart = WebPart(web, cells);
-        var channels = new MonitoringEstimateChannels(
-            new ApiChannelEstimate(api.Cells.Count, api.WeeklyChecks, api.WeeklyCredits),
-            new AppChannelEstimate(ordered.Length, appChecks, appCredits,
-                ordered.Length == 0 ? [] : Excluded(prompts!.Prompts, ordered.Select(cell => cell.Engine).ToArray()), platforms, firstResult),
-            webPart);
-        return api with
+        foreach (var platform in foreignPlatforms)
         {
-            WeeklyChecks = api.WeeklyChecks + appChecks + webPart.WeeklyChecks,
-            WeeklyCredits = api.WeeklyCredits + appCredits + webPart.WeeklyCredits,
-            Cells = cells,
-            Channels = channels,
-        };
-    }
-
-    // The web part (design 7): one fast check per prompt that passes the static check and is in scope of the web target key, per
-    // cycle; weekly checks × 10. The capacity only fills platforms[].expectedUncollected. Appends the web cells to cells.
-    private static WebChannelEstimate WebPart(WebDraft? web, List<MonitoringTargetCellEstimate> cells)
-    {
-        if (web is null || web.Cells.Count == 0) return new WebChannelEstimate(0, 0, 0, []);
-        var ordered = web.Cells.DistinctBy(cell => cell.Engine, StringComparer.Ordinal)
-            .OrderBy(cell => Position(cell.Engine)).ThenBy(cell => cell.Engine, StringComparer.Ordinal).ToArray();
-        var platforms = new List<WebPlatformEstimate>(ordered.Length);
-        decimal checks = 0;
-        foreach (var cell in ordered)
-        {
-            var eligible = web.Prompts.Prompts.Count(prompt => prompt.Eligibility.Eligible && InScope(prompt.Scope, cell.Engine, CycleChannel.Web));
-            var runs = MonitoringFrequencyRules.WeeklyRuns(cell.Frequency);
-            var demand = Demand(web.Prompts, cell.Engine, CycleChannel.Web);
-            var platform = web.Share(cell.Engine, WeeklyDemand(demand, cell.Frequency));
-            cells.Add(new MonitoringTargetCellEstimate(CollectionIdentity.WebTargetKey(cell.Engine), cell.Engine, AnswerMode.Fast,
-                cell.Frequency, runs, eligible, CollectionChannel.Web));
-            platforms.Add(new WebPlatformEstimate(cell.Engine, platform.Capacity.WeeklyCapacity, platform.Capacity.WeeklyDemand,
-                platform.Capacity.ExpectedUncollected));
-            checks += demand * runs;
+            var usable = available(platform.Engine);
+            var cells = usable ? foreign.Cells.Where(cell => platform.Keys.Contains(cell.TargetKey, StringComparer.Ordinal)).ToArray() : [];
+            var weekly = Round(cells.Sum(cell => cell.PromptCount * (decimal)Math.Max(0, foreign.SampleCount) * cell.WeeklyRuns));
+            rows.Add(new(platform.Engine, PlatformGroup.Global, usable, platform.Frequency,
+                cells.Length == 0 ? 0 : prompts.Prompts.Count(prompt => Names(prompt.Scope, platform.Keys)), weekly, weekly * PromptMonitoringPricing.UnitPrice, 0));
         }
-        checks = Math.Round(checks, 2, MidpointRounding.AwayFromZero);
-        return new WebChannelEstimate(ordered.Length, checks, checks * PromptMonitoringPricing.UnitPrice, platforms);
-    }
+        var weeklyChecks = foreign.WeeklyChecks + rows.Where(row => row.Group == PlatformGroup.Domestic).Sum(row => row.WeeklyChecks);
+        var nextCredits = PromptMonitoringPricing.Estimate(nextChecks);
+        var keys = domestic.Select(cell => (IReadOnlyList<string>)[CollectionIdentity.PlatformTargetKey(cell.Engine)])
+            .Concat(foreignPlatforms.Select(platform => platform.Keys)).ToArray();
+        return new(foreign.PromptCount, weeklyChecks, weeklyChecks * PromptMonitoringPricing.UnitPrice,
+            rows.Any(row => row.Available) ? foreign.NextSlotAt : null, nextChecks, nextCredits, foreign.Balance, Math.Max(0m, nextCredits - foreign.Balance),
+            [.. foreign.Blockers.Where(blocker => blocker != "MONITORING_TARGETS_REQUIRED"), .. rows.Count == 0 ? (string[])["MONITORING_TARGETS_REQUIRED"] : []],
+            ExcludedPrompts(prompts.Prompts, domestic.Select(cell => cell.Engine).ToArray()),
+            prompts.Prompts.Count(prompt => keys.Any(platform => !Names(prompt.Scope, platform))),
+            rows.OrderBy(row => PlatformConfigRules.Order(row.PlatformKey)).ToArray());
 
-    private static int Position(string engine)
-    {
-        for (var i = 0; i < AppChannelDefinition.Engines.Count; i++)
-            if (string.Equals(AppChannelDefinition.Engines[i], engine, StringComparison.Ordinal)) return i;
-        return int.MaxValue;
+        static decimal Round(decimal value) => Math.Round(value, 2, MidpointRounding.AwayFromZero);
+        static bool Names(MonitoringPromptScope scope, IReadOnlyList<string> platform)
+            => scope.TargetKeys is not { } selected || platform.Any(key => selected.Contains(key, StringComparer.Ordinal));
     }
 }

@@ -252,8 +252,8 @@ public sealed class MonitoringAnswerDetailTests
         }, [], null, Filter, null);
         Assert.Equal("failed", failed.Status);
         Assert.Null(failed.Answer);
-        Assert.Equal("COLLECTION_FAILED", failed.ErrorCode);
-        Assert.Equal("采集失败。", failed.ErrorMessage);
+        // The stored code and message are projected (12-23-domestic-channel-unify design 9.4).
+        Assert.Equal((PublicReasonCodes.Failed, PublicReasonCodes.Message(PublicReasonCodes.Failed)), (failed.ErrorCode, failed.ErrorMessage));
         Assert.False(failed.MatchesListFilters);
     }
 
@@ -275,13 +275,13 @@ public sealed class MonitoringAnswerDetailTests
     {
         var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(Stored(), [Citation(1)], null, Filter, null);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(detail, new JsonSerializerOptions(JsonSerializerDefaults.Web)));
-        var expected = new[] { "siteId", "checkId", "runId", "promptId", "promptSnapshot", "provider", "engine",
+        var expected = new[] { "siteId", "checkId", "runId", "promptId", "promptSnapshot", "platformKey", "displayName", "engine",
             "modelVersion", "country", "locale", "status", "answerPresent", "answer", "webQueries",
             "queryAvailability", "citations", "capturedAt", "durationMs", "errorCode", "errorMessage",
             "analysis", "matchesListFilters", "mentionState", "citationAttribution", "resultQuality", "modelVersionUnavailable",
             "brandMetrics", "reputationSentiment", "answerMode",
-            // App 渠道任务（11-16）新增：采集模式、渠道、App 块与没有 URL 的引用。
-            "captureMode", "channel", "device", "app", "sourcesWithoutUrl",
+            // 没有 URL 的引用与引用概况；采集方式、设备与采集环境不对外（12-23-domestic-channel-unify design 9.3）。
+            "sourcesWithoutUrl", "citationSummary",
             // App 长截图存证（12-16，迁移 086）：状态、尺寸与读取地址，不含哈希以外的文件内容。
             "screenshot" };
         Assert.Equal(expected.Order(), json.RootElement.EnumerateObject().Select(p => p.Name).Order());
@@ -382,7 +382,8 @@ public sealed class MonitoringAnswerDetailTests
         var cancelledRow = Stored() with { Answer = null, Fact = cancelled, ErrorCode = "APP_NOT_COLLECTED_CAPACITY" };
         var detail = AnalyticsQueryStore.BuildMonitoringAnswerDetail(cancelledRow, [], null, Filter, null);
         Assert.Equal("cancelled", detail.Status);
-        Assert.Equal("APP_NOT_COLLECTED_CAPACITY", detail.ErrorCode);
+        // The stored code is projected (12-23-domestic-channel-unify design 9.4).
+        Assert.Equal(("NOT_COLLECTED_CAPACITY", "本周期内没有排到采集。"), (detail.ErrorCode, detail.ErrorMessage));
         Assert.True(detail.MatchesListFilters);
     }
 

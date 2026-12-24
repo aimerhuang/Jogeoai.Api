@@ -13,13 +13,13 @@ using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 
 namespace Jogeoai.Tests;
 
-/// <summary>人工排除与 appEligibility（implement 4.6）、团队监控页的“监控已开启”（4.6a）、App Run 的读取（4.4a）。</summary>
+/// <summary>人工排除与提问能否采集国内平台（implement 4.6）、App Run 的读取（4.4a）。</summary>
 public sealed partial class AppCycleRunSqlTests
 {
-    // Exclusions are appended and revoked, never deleted; at most one is active per prompt. The prompt list and view of an
-    // open tenant carry appEligibility; a tenant the channel is not open for gets the same JSON as before.
+    // Exclusions are appended and revoked, never deleted; at most one is active per prompt. The prompt list and view carry
+    // domesticEligibility for every tenant: it is about the domestic platforms, not about one channel (PRD 3.2, design §9.5).
     [AppChannelMySqlFact]
-    public Task ExclusionsAreAppendedAndRevokedAndThePromptViewsCarryAppEligibilityForOpenTenantsOnly() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    public Task ExclusionsAreAppendedAndRevokedAndThePromptViewsCarryDomesticEligibilityForEveryTenant() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
         var closed = Build(cs, rig.Tenant, open: false);
@@ -58,50 +58,42 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal("2|2", await ExclusionRowsAsync());
 
         // appEligibility of an open tenant: the rule's reason, or the operator exclusion — which wins over the rule.
-        var expected = new Dictionary<Guid, AppPromptEligibility>
+        var expected = new Dictionary<Guid, DomesticPromptEligibility>
         {
-            [ok] = new(true), [url] = new(false, "CONTAINS_URL"), [tooLong] = new(false, "TOO_LONG"),
-            [excluded] = new(false, "EXCLUDED_BY_OPERATOR"), [excludedAndBad] = new(false, "EXCLUDED_BY_OPERATOR"),
+            [ok] = new(true), [url] = new(false, DomesticIneligibleReason.ContainsUrl), [tooLong] = new(false, DomesticIneligibleReason.TooLong),
+            [excluded] = new(false, DomesticIneligibleReason.ExcludedByOperator), [excludedAndBad] = new(false, DomesticIneligibleReason.ExcludedByOperator),
         };
-        var listed = (await rig.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100, includeAppEligibility: true)).Items;
-        Assert.Equal(expected, listed.ToDictionary(prompt => prompt.PromptId, prompt => prompt.AppEligibility!));
+        var listed = (await rig.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100, includeDomesticEligibility: true)).Items;
+        Assert.Equal(expected, listed.ToDictionary(prompt => prompt.PromptId, prompt => prompt.DomesticEligibility!));
         foreach (var (prompt, eligibility) in expected)
-            Assert.Equal(eligibility, (await rig.Store.GetPromptAsync(rig.Tenant, site, prompt, includeAppEligibility: true))!.AppEligibility);
+            Assert.Equal(eligibility, (await rig.Store.GetPromptAsync(rig.Tenant, site, prompt, includeDomesticEligibility: true))!.DomesticEligibility);
         Assert.Equal("""{"eligible":false,"reasonCode":"EXCLUDED_BY_OPERATOR"}""",
-            JsonSerializer.SerializeToNode(listed.Single(prompt => prompt.PromptId == excluded), Api)!["appEligibility"]!.ToJsonString());
+            JsonSerializer.SerializeToNode(listed.Single(prompt => prompt.PromptId == excluded), Api)!["domesticEligibility"]!.ToJsonString());
         Assert.Equal("""{"eligible":true,"reasonCode":null}""",
-            JsonSerializer.SerializeToNode(listed.Single(prompt => prompt.PromptId == ok), Api)!["appEligibility"]!.ToJsonString());
+            JsonSerializer.SerializeToNode(listed.Single(prompt => prompt.PromptId == ok), Api)!["domesticEligibility"]!.ToJsonString());
 
-        // A tenant the channel is not open for: no appEligibility member at all; everything else is the same JSON.
-        var plain = (await closed.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100, includeAppEligibility: true)).Items;
-        Assert.All(plain, prompt => Assert.Null(prompt.AppEligibility));
-        Assert.DoesNotContain("appEligibility", JsonSerializer.Serialize(plain, Api), StringComparison.Ordinal);
-        Assert.Equal(JsonSerializer.Serialize(plain, Api), JsonSerializer.Serialize(listed.Select(prompt => prompt with { AppEligibility = null }), Api));
-        Assert.Null((await closed.Store.GetPromptAsync(rig.Tenant, site, excluded, includeAppEligibility: true))!.AppEligibility);
-
-        // 5.6b: only the two prompt-management reads ask for it. Every other caller of the shared reads — the article studio,
-        // content generation, monitoring — gets the plain view of an open tenant too: the same JSON as the closed tenant's.
-        var shared = (await rig.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100)).Items;
-        Assert.All(shared, prompt => Assert.Null(prompt.AppEligibility));
-        Assert.Equal(JsonSerializer.Serialize(plain, Api), JsonSerializer.Serialize(shared, Api));
-        Assert.Null((await rig.Store.GetPromptAsync(rig.Tenant, site, excluded))!.AppEligibility);
+        // The same for a tenant the App channel is not open for; every internal caller gets the plain view without the member.
+        var shared = (await closed.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100, includeDomesticEligibility: true)).Items;
+        Assert.Equal(JsonSerializer.Serialize(listed, Api), JsonSerializer.Serialize(shared, Api));
+        Assert.All((await rig.Store.ListPromptsAsync(rig.Tenant, site, null, null, null, 100)).Items, prompt => Assert.Null(prompt.DomesticEligibility));
+        Assert.Null((await rig.Store.GetPromptAsync(rig.Tenant, site, excluded))!.DomesticEligibility);
 
         // Revoking keeps the row and records who revoked it; the prompt is eligible again and can be excluded anew.
         var revoked = await rig.App.RevokePromptExclusionAsync(rig.Tenant, site, excluded, operatorB);
         Assert.Equal((added.Id, added.Reason, operatorA, added.CreatedAt, (Guid?)operatorB), (revoked.Id, revoked.Reason, revoked.CreatedBy, revoked.CreatedAt, revoked.RevokedBy));
         Assert.NotNull(revoked.RevokedAt);
         Assert.Equal("2|1", await ExclusionRowsAsync());
-        Assert.Equal(new AppPromptEligibility(true), (await rig.Store.GetPromptAsync(rig.Tenant, site, excluded, includeAppEligibility: true))!.AppEligibility);
+        Assert.Equal(new DomesticPromptEligibility(true), (await rig.Store.GetPromptAsync(rig.Tenant, site, excluded, includeDomesticEligibility: true))!.DomesticEligibility);
         // The other prompt's exclusion is revoked too: its own text still fails the rule.
         await rig.App.RevokePromptExclusionAsync(rig.Tenant, site, excludedAndBad, operatorB);
-        Assert.Equal(new AppPromptEligibility(false, "MULTILINE"), (await rig.Store.GetPromptAsync(rig.Tenant, site, excludedAndBad, includeAppEligibility: true))!.AppEligibility);
+        Assert.Equal(new DomesticPromptEligibility(false, DomesticIneligibleReason.Multiline), (await rig.Store.GetPromptAsync(rig.Tenant, site, excludedAndBad, includeDomesticEligibility: true))!.DomesticEligibility);
         Assert.Equal(("APP_PROMPT_EXCLUSION_NOT_FOUND", 404), Code(await Assert.ThrowsAsync<CollectorStoreException>(()
             => rig.App.RevokePromptExclusionAsync(rig.Tenant, site, excluded, operatorB))));
         var again = await rig.App.ExcludePromptAsync(rig.Tenant, site, excluded, "第二次排除", operatorB);
         Assert.NotEqual(added.Id, again.Id);
         // Three rows: the history is kept, one exclusion is active.
         Assert.Equal("3|1", await ExclusionRowsAsync());
-        Assert.Equal(new AppPromptEligibility(false, "EXCLUDED_BY_OPERATOR"), (await rig.Store.GetPromptAsync(rig.Tenant, site, excluded, includeAppEligibility: true))!.AppEligibility);
+        Assert.Equal(new DomesticPromptEligibility(false, DomesticIneligibleReason.ExcludedByOperator), (await rig.Store.GetPromptAsync(rig.Tenant, site, excluded, includeDomesticEligibility: true))!.DomesticEligibility);
         // Nothing was collected, planned or charged by any of this.
         Assert.Equal(Footprint(0, 0), await FootprintAsync(cs, rig.Tenant));
     });
@@ -127,45 +119,29 @@ public sealed partial class AppCycleRunSqlTests
     }
 
     private static async Task<CursorPage<CloroVisibilityCheckView>> ChecksAsync(VisibilityRunsController controller, Guid run, string? cursor = null,
-        int limit = 50, string? provider = null, string? status = null, string? engine = null)
+        int limit = 50, string? status = null, string? engine = null)
         => Assert.IsType<CursorPage<CloroVisibilityCheckView>>(
-            Assert.IsType<OkObjectResult>(await controller.Checks(run, cursor, limit, provider, status, engine)).Value);
+            Assert.IsType<OkObjectResult>(await controller.Checks(run, cursor, limit, status, engine)).Value);
 
     private static async Task<(int Status, string Code)> ChecksErrorAsync(VisibilityRunsController controller, Guid run, string? cursor = null,
         int limit = 50, string? engine = null, string? status = null)
     {
-        var result = Assert.IsType<ObjectResult>(await controller.Checks(run, cursor, limit, null, status, engine));
+        var result = Assert.IsType<ObjectResult>(await controller.Checks(run, cursor, limit, status, engine));
         return (result.StatusCode!.Value, JsonSerializer.SerializeToNode(result.Value, Web)!["error"]!["code"]!.GetValue<string>());
     }
 
     // 4.6a: a brand that only has the App plan counts as started on the team monitoring page (open tenants only).
     // 4.4a: its cycle run is readable through GET /visibility-runs/{id} and /checks with the API check view.
     [AppChannelMySqlFact]
-    public Task AnAppOnlyBrandCountsAsStartedAndItsRunIsReadableThroughTheRunEndpoints() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    public Task AnAppCycleRunIsReadableThroughTheRunEndpoints() => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
-        var closed = Build(cs, rig.Tenant, open: false);
         var site = await SeedAppBrandAsync(rig, "只有 App", "doubao", "kimi");
-        var idle = await SeedBrandAsync(cs, rig.Tenant, "未开启", follows: false, locale: "zh-CN", created: "2026-06-22");
         var first = await SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var second = await SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
         await ScopeAsync(cs, rig.Tenant, site, second, AppKey("kimi"));
 
-        async Task<Dictionary<Guid, bool>> StartedAsync(Rig view)
-            => (await view.Store.GetTeamMonitoringConfigAsync(rig.Tenant)).Brands.ToDictionary(brand => brand.SiteId, brand => brand.MonitoringStarted);
-        Assert.Equal((false, false), ((await StartedAsync(rig))[site], (await StartedAsync(rig))[idle]));
         var plan = await StartAsync(rig, site);
-        // Only the App plan exists (no main plan, no API run): started for the open tenant, unchanged for a closed one.
-        Assert.Equal(1, await CountAsync(cs, "SELECT COUNT(*) FROM collection_schedules WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString())));
-        Assert.Equal((true, false), ((await StartedAsync(rig))[site], (await StartedAsync(rig))[idle]));
-        Assert.Equal((false, false), ((await StartedAsync(closed))[site], (await StartedAsync(closed))[idle]));
-        // Paused through the plan's own switch (there is no main plan to follow): not started; resumed: started again.
-        var version = (int)await CountAsync(cs, "SELECT version FROM collection_schedules WHERE id = UUID_TO_BIN(@id);", ("@id", plan.ToString()));
-        var paused = await rig.Schedules.UpdateAsync(new UpdateCollectionScheduleCommand(rig.Tenant, site, plan, version, Enabled: false));
-        Assert.False((await StartedAsync(rig))[site]);
-        await rig.Schedules.UpdateAsync(new UpdateCollectionScheduleCommand(rig.Tenant, site, plan, paused!.Version, Enabled: true));
-        Assert.True((await StartedAsync(rig))[site]);
-
         var run = (await RunSlotAsync(rig, plan, 3)).RunId!.Value;
         var controller = RunsController(rig, rig.Tenant);
 
@@ -191,15 +167,14 @@ public sealed partial class AppCycleRunSqlTests
             Assert.Empty(check.PromptTagsSnapshot!);
         });
         Assert.Equal("哪个记账工具好用？", page.Items.First(check => check.PromptId == first).PromptSnapshot);
-        // Nothing about the collector node, the binding or the account is part of this view. Its `device` member is the Cloro device
-        // added by the 12-03 Cloro device feature (docx/cloro-device.md): always serialized, and empty for every provider but Cloro,
-        // so a native App row never names a collector device.
+        // Nothing about the collector node, the binding or the account is part of this view. The Cloro device
+        // is a server-side member,
+        // so a native App row never names a collector device. (12-23-domestic-channel-unify design 9.3: neither is the channel; the platform is.)
         var checkNode = JsonSerializer.SerializeToNode(page.Items[0], Api)!.AsObject();
         var members = checkNode.Select(member => member.Key).ToArray();
-        Assert.Contains("provider", members);
-        Assert.Contains("device", members);
-        Assert.Null(checkNode["device"]);
-        Assert.DoesNotContain(members, name => new[] { "node", "binding", "account", "collector", "label" }
+        Assert.Contains("platformKey", members);
+        Assert.Contains("citationSummary", members);
+        Assert.DoesNotContain(members, name => new[] { "node", "binding", "account", "collector", "label", "provider", "device", "captureMode", "evidenceClass", "externalTask" }
             .Any(word => name.Contains(word, StringComparison.OrdinalIgnoreCase)));
 
         // Paging, and the filters.
@@ -209,9 +184,7 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal(page.Items.Select(check => check.CheckId), head.Items.Concat(tail.Items).Select(check => check.CheckId));
         Assert.Equal(2, (await ChecksAsync(controller, run, engine: " KIMI ")).Items.Count(check => check.Engine == "kimi"));
         Assert.Single((await ChecksAsync(controller, run, engine: "doubao")).Items);
-        Assert.Equal(3, (await ChecksAsync(controller, run, provider: "APP_COLLECTOR", status: "pending")).Items.Count);
-        Assert.Empty((await ChecksAsync(controller, run, provider: "cloro")).Items);
-        Assert.Empty((await ChecksAsync(controller, run, provider: "domestic_collector")).Items);
+        Assert.Equal(3, (await ChecksAsync(controller, run, status: "pending")).Items.Count);
         Assert.Empty((await ChecksAsync(controller, run, status: "cancelled")).Items);
         Assert.Equal((400, "UNSUPPORTED_ENGINE"), await ChecksErrorAsync(controller, run, engine: "chatgpt"));
         Assert.Equal((400, "INVALID_STATUS"), await ChecksErrorAsync(controller, run, status: "leased"));
@@ -224,7 +197,7 @@ public sealed partial class AppCycleRunSqlTests
         Assert.Equal(3, await rig.App.ExpireOverdueTasksAsync());
         var cancelled = await ChecksAsync(controller, run, status: "cancelled");
         Assert.Equal(3, cancelled.Items.Count);
-        Assert.All(cancelled.Items, check => Assert.Equal(("cancelled", "APP_NOT_COLLECTED_CAPACITY", AppNotCollectedRules.Message(AppNotCollectedCodes.Capacity), false),
+        Assert.All(cancelled.Items, check => Assert.Equal(("cancelled", PublicReasonCodes.Capacity, PublicReasonCodes.Message(PublicReasonCodes.Capacity), false),
             (check.Status, check.ErrorCode, check.ErrorMessage, check.AnswerPresent)));
         summary = Assert.IsType<VisibilityRunSummary>(Assert.IsType<OkObjectResult>((await controller.Get(run, default)).Result).Value);
         Assert.Equal(("cancelled", 3, 0, 0, "app_collector"), (summary.Status, summary.TotalChecks, summary.SucceededChecks, summary.FailedChecks, summary.Provider));

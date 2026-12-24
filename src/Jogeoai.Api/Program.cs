@@ -54,6 +54,10 @@ builder.Services.AddSingleton<IAdminAuditStore, AdminAuditStore>();
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
 builder.Services.AddSingleton<ICollectionChannelStore, CollectionChannelStore>();
+// 国内平台主备设置、观察指标与引用判定明细（迁移 093）：后台 /api/v1/admin/platform-routes；未迁移时返回 503 PLATFORM_ROUTE_SCHEMA_NOT_MIGRATED。
+builder.Services.AddSingleton<IPlatformRouteStore, PlatformRouteStore>();
+builder.Services.AddSingleton<IPlatformRouteMetricsQuery, PlatformRouteMetricsQuery>();
+builder.Services.AddSingleton<ICitationCheckQuery, CitationCheckQuery>();
 // 采集端运行参数（迁移 068）：心跳间隔推算终端失联阈值；网页探测间隔只为兼容保留、不再参与任何逻辑。未迁移时按默认值 60 / 120 运行、管理接口返回 503。
 builder.Services.AddSingleton<ICollectorRuntimeSettings, CollectorRuntimeSettingsStore>();
 // 监控轮次时刻（迁移 087）：后台 /api/v1/admin/system-settings/monitoring-round-times 读写，租户只读 /api/v1/monitoring/round-times；
@@ -74,9 +78,8 @@ builder.Services.AddSingleton<ICollectionScheduleStore, CollectionScheduleStore>
 builder.Services.AddSingleton<IAppCollectionStore, AppCollectionStore>();
 // App 全局账号池（迁移 049）：节点令牌鉴权、绑定登记、领取、续租与失败上报；未迁移时这些接口返回 503。
 builder.Services.AddSingleton<IAppCollectorPoolStore, AppCollectorPoolStore>();
-// App 各平台的容量视图（design 6.5）与品牌的 App 采集状态（GET /sites/{siteId}/app-collection/status）；只读。
+// 各平台的容量视图（design 6.5）；只读。
 builder.Services.AddSingleton<IAppCapacityQuery, AppCapacityQuery>();
-builder.Services.AddSingleton<IAppCollectionStatusQuery, AppCollectionStatusQuery>();
 // App 账号池的运营接口（/api/v1/admin/collector-app，只限系统管理员）：运营读写由同一个无状态的账号池实现提供；
 // 告警信息与每日汇报的历史读同一个查询（Worker 负责每天生成汇报）。发送渠道首期只有不发送的占位实现（KD-19）。
 builder.Services.AddSingleton<IAppCollectorAdminStore, AppCollectorPoolStore>();
@@ -84,18 +87,18 @@ builder.Services.AddSingleton<IAppAlertQuery, AppAlertQuery>();
 builder.Services.AddSingleton<IDailyReportSender, NotConfiguredDailyReportSender>();
 builder.Services.AddSingleton<IAppDailyReportStore, AppDailyReportStore>();
 builder.Services.AddSingleton<IPromptMonitoringService, PromptMonitoringService>();
-// 采集完成度复核与一键补采（GET collection-coverage / POST collection-runs）。显式传入每日监控服务：没有它补采的 API 部分为空。
+// 采集完成度复核与一键补采（GET collection-coverage / POST collection-runs）。显式传入每日监控服务：没有它补采不含国外平台。
 // 补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
 builder.Services.AddSingleton<ICollectionCoverageService>(sp => new CollectionCoverageService(sp.GetRequiredService<MySqlDatabase>(),
     sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetRequiredService<IPromptMonitoringService>(),
-    sp.GetService<ILogger<CollectionCoverageService>>()));
+    sp.GetService<ILogger<CollectionCoverageService>>(), sp.GetRequiredService<IManagementStore>()));
 // 后台「模型配置」的「补采今日」（POST /api/v1/admin/model-visibility/{engine}/backfill-today）：复用上面的补采核心，只补该模型的组合；
-// App 补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
+// 国内平台的补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
 builder.Services.AddSingleton<IModelBackfillTodayService>(sp => new ModelBackfillTodayService(sp.GetRequiredService<MySqlDatabase>(),
     sp.GetRequiredService<IPromptMonitoringService>(), sp.GetRequiredService<AdminAuditWriter>(),
     sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetService<ILogger<ModelBackfillTodayService>>()));
 // 后台任务监控的「全局补采」（POST /api/v1/admin/monitoring/backfill-today，12-17-backfill-today-regardless-collector）：同一套补采核心，
-// 不按模型过滤；App 的原地重新下发在 API 事务内完成，补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
+// 不按模型过滤；重新下发在 API 事务内完成，国内平台的补采时隙由 Worker 的时隙处理展开，Worker 不需要这个服务。
 builder.Services.AddSingleton<IGlobalBackfillTodayService>(sp => new GlobalBackfillTodayService(sp.GetRequiredService<MySqlDatabase>(),
     sp.GetRequiredService<IPromptMonitoringService>(), sp.GetRequiredService<AdminAuditWriter>(),
     sp.GetRequiredService<IOptions<AppChannelOptions>>(), sp.GetService<ILogger<GlobalBackfillTodayService>>()));

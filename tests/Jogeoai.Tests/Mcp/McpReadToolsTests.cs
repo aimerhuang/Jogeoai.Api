@@ -1,8 +1,12 @@
+using System.ComponentModel;
+using System.Reflection;
+using System.Text.Json;
 using Jogeoai.Api;
 using Jogeoai.Api.Mcp;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Microsoft.AspNetCore.Http;
+using ModelContextProtocol.Server;
 
 namespace Jogeoai.Tests.Mcp;
 
@@ -50,7 +54,7 @@ public sealed class McpReadToolsTests
             return Task.FromResult<MonitoringAnswerDetailView?>(null);
         };
 
-        var error = await Assert.ThrowsAsync<McpToolException>(() => f.Tools.GetMonitoringRecord(f.Site, Guid.NewGuid(), "snapshot-token-0123456789"));
+        var error = await Assert.ThrowsAsync<McpToolException>(() => f.Tools.GetMonitoringRecord(f.Site, Guid.NewGuid(), "v3.snapshot-token-0123456789"));
         Assert.Equal(McpScope.RecordDenied, error.Message);
     }
 
@@ -78,12 +82,10 @@ public sealed class McpReadToolsTests
     }
 
     [Fact]
-    public async Task CollectionAnalyticsRefusesUnauthorizedSitesAndUnknownScopesBeforeReadingMetrics()
+    public async Task CollectionAnalyticsRefusesUnauthorizedSitesBeforeReadingMetrics()
     {
         var fixture = new Fixture();
         await Assert.ThrowsAsync<McpToolException>(() => fixture.Tools.GetCollectionAnalytics(Guid.NewGuid()));
-        var error = await Assert.ThrowsAsync<McpToolException>(() => fixture.Tools.GetCollectionAnalytics(fixture.Site, "desktop"));
-        Assert.Equal("invalid_argument", error.Outcome);
         Assert.Empty(fixture.Analytics.Calls);
     }
 
@@ -99,7 +101,7 @@ public sealed class McpReadToolsTests
     }
 
     [Fact]
-    public async Task RecordsDefaultToSevenDaysAllSourcesAndTwentyRows()
+    public async Task RecordsDefaultToSevenDaysEveryAnswerAndTwentyRows()
     {
         var f = new Fixture();
         AnalyticsFilterRequest? filter = null;
@@ -117,16 +119,16 @@ public sealed class McpReadToolsTests
 
         Assert.NotNull(filter);
         Assert.Equal("Asia/Shanghai", filter!.TimeZone);
-        Assert.Equal(AnalyticsSourceDefaults.Providers, filter.Providers);
-        Assert.Equal(AnalyticsSourceDefaults.CaptureModes, filter.CaptureModes);
-        Assert.Equal(AnalyticsSourceDefaults.EvidenceClasses, filter.EvidenceClasses);
+        // The population of the customer pages (12-23-domestic-channel-unify PRD D6): App, web and API answers of a platform together.
+        Assert.Equal(("all", null, null, null), (filter.CollectionScope, filter.Providers, filter.CaptureModes, filter.EvidenceClasses));
         var zone = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
         var localFrom = TimeZoneInfo.ConvertTime(filter.From!.Value, zone);
         Assert.Equal(TimeSpan.Zero, localFrom.TimeOfDay);
         Assert.Equal(DateOnly.FromDateTime(TimeZoneInfo.ConvertTime(filter.To!.Value, zone).DateTime).AddDays(-6),
             DateOnly.FromDateTime(localFrom.DateTime));
         Assert.Null(filter.Devices);
-        Assert.Equal("android", Assert.Single(page.Items).Device);
+        var item = Assert.Single(page.Items);
+        Assert.Equal(("google-ai-mode", "google-ai-mode"), (item.Platform, item.Engine));
         Assert.Equal("cursor-2", page.NextCursor);
         Assert.Equal(7, page.TotalCount);
         Assert.Equal("snapshot-token-0123456789abcdef", page.Window.SnapshotToken);
@@ -142,155 +144,66 @@ public sealed class McpReadToolsTests
             var filter = (AnalyticsFilterRequest)args[2]!;
             Assert.Null(filter.From);
             Assert.Null(filter.To);
-            Assert.Null(filter.CaptureModes);
-            Assert.Equal(new[] { "doubao_api" }, filter.Providers);
+            Assert.Equal(("all", null, null), (filter.CollectionScope, filter.CaptureModes, filter.Providers));
+            Assert.Equal(new[] { "doubao" }, filter.Engines);
             Assert.Equal(new[] { prompt }, filter.PromptIds);
-            Assert.Equal("snap-token-0123456789", args[3]);
+            Assert.Equal("v3.snap-token-0123456789", args[3]);
             Assert.Equal("cursor-2", args[4]);
             return Task.FromResult(new MonitoringRecordPage(McpFixtures.Meta(), [], null, 0));
         };
 
-        await f.Tools.ListMonitoringRecords(f.Site, from: "garbage", provider: "doubao_api", promptId: prompt,
-            snapshotToken: "snap-token-0123456789", cursor: "cursor-2");
+        await f.Tools.ListMonitoringRecords(f.Site, from: "garbage", engine: "doubao", promptId: prompt,
+            snapshotToken: "v3.snap-token-0123456789", cursor: "cursor-2");
     }
 
-    // App 渠道任务（11-16）阶段 7：MCP 只读工具不提供 App 口径。App 的 Provider 现在是 Store 接受的显式筛选，
-    // 工具仍按不支持的来源拒绝，Store 不会被调用；带快照翻页时同样如此。
+    // Snapshots issued before the platform merge had another population (no App answers, or one channel only): they are expired (design 9.1).
     [Theory]
-    [InlineData("app_collector", null)]
-    [InlineData(" App_Collector ", null)]
-    [InlineData("app_collector", "snap-token-0123456789")]
-    public async Task TheAppProviderIsStillRefusedAndNoStoreIsQueried(string provider, string? snapshotToken)
+    [InlineData("v2.default-token-0123456789")]
+    [InlineData("default-token-0123456789")]
+    public async Task ASnapshotIssuedBeforeThePlatformMergeIsExpiredForEveryTool(string token)
     {
         var f = new Fixture();
-        var records = await Assert.ThrowsAsync<McpToolException>(() => f.Tools.ListMonitoringRecords(f.Site, provider: provider, snapshotToken: snapshotToken));
-        Assert.Equal(("invalid_argument", "来源或证据类别筛选不受支持。"), (records.Outcome, records.Message));
-        if (snapshotToken is null)
+        foreach (var call in new Func<Task>[]
         {
-            Assert.Equal("invalid_argument", (await Assert.ThrowsAsync<McpToolException>(() => f.Tools.GetVisibility(f.Site, provider: provider))).Outcome);
-            Assert.Equal("invalid_argument", (await Assert.ThrowsAsync<McpToolException>(() => f.Tools.GetShareOfVoice(f.Site, provider: provider))).Outcome);
-        }
+            () => f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token),
+            () => f.Tools.ListPrompts(f.Site, snapshotToken: token),
+            () => f.Tools.ListCitationDomains(f.Site, snapshotToken: token),
+            () => f.Tools.GetMonitoringRecord(f.Site, Guid.NewGuid(), token),
+        })
+            Assert.Equal("conflict", (await Assert.ThrowsAsync<McpToolException>(call)).Outcome);
         Assert.Empty(f.Analytics.Calls);
     }
 
-    // App 渠道任务（11-16）阶段 7 补充 G：网页端为 App 口径冻结的快照令牌（captureMode=app、provider=app_collector）
-    // 传给 MCP 工具时，在 Store 解析出冻结筛选后拒绝；App 回答的详情同样拒绝（详情不带筛选，按记录本身的渠道判断）。
-    [Theory]
-    [InlineData(new[] { "app_collector" }, new[] { "app" })]
-    [InlineData(new[] { "cloro" }, new[] { "app" })]
-    [InlineData(new[] { "app_collector" }, new[] { "scraped" })]
-    public async Task ASnapshotTokenOfTheAppViewIsRefusedByEveryToolThatAcceptsATokenAfterTheStoreResolvesIt(string[] providers, string[] modes)
+    // PRD D6 / AC1: App and web answers are read like any other, and nothing in the output says how an answer was collected.
+    [Fact]
+    public async Task AppAndWebAnswersAreReadAndNoOutputNamesAChannel()
     {
         var f = new Fixture();
-        const string token = "app-view-token-0123456789";
-        var meta = MetaWithSources(token, providers, modes);
         f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
-            => Task.FromResult(new MonitoringRecordPage(meta, [McpFixtures.Record(Guid.NewGuid()) with { Provider = "app_collector", CaptureMode = "app" }], null, 1));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.PromptsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(meta, [], null));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.CitationDomainsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<CitationDomainRow>(meta, [], null));
-        foreach (var call in new Func<Task>[]
+            => Task.FromResult(new MonitoringRecordPage(McpFixtures.Meta(),
+                [McpFixtures.Record(Guid.NewGuid()) with { Provider = "app_collector", Engine = "doubao", CaptureMode = "app" }], null, 1));
+        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringAnswerDetailAsync)] = args => Task.FromResult<MonitoringAnswerDetailView?>(
+            McpFixtures.Detail(f.Site, (Guid)args[2]!, "回答") with { Provider = "web_collector", Engine = "doubao", CaptureMode = "scraped" });
+        var records = await f.Tools.ListMonitoringRecords(f.Site, snapshotToken: "v3.merged-token-0123456789");
+        var detail = await f.Tools.GetMonitoringRecord(f.Site, Guid.NewGuid(), "v3.merged-token-0123456789");
+        Assert.Equal("doubao", Assert.Single(records.Items).Platform);
+        Assert.Equal(("doubao", "回答"), (detail.Platform, detail.Answer));
+        foreach (var output in new object[] { records, detail })
+            Assert.DoesNotMatch("(?i)_collector|\"(provider|source|device|channel|captureMode|collectionScope)\"", JsonSerializer.Serialize(output, JsonSerializerOptions.Web));
+    }
+
+    [Fact]
+    public void NoToolOffersAChannelParameterOrDescribesAChannel()
+    {
+        var tools = typeof(McpReadTools).GetMethods().Where(method => method.GetCustomAttribute<McpServerToolAttribute>() is not null).ToArray();
+        Assert.NotEmpty(tools);
+        foreach (var tool in tools)
         {
-            () => f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token),
-            () => f.Tools.ListPrompts(f.Site, snapshotToken: token),
-            () => f.Tools.ListCitationDomains(f.Site, snapshotToken: token),
-        })
-        {
-            var error = await Assert.ThrowsAsync<McpToolException>(call);
-            Assert.Equal(("invalid_argument", "MCP 只读工具不提供 App 口径。"), (error.Outcome, error.Message));
+            Assert.DoesNotContain(tool.GetParameters(), parameter => parameter.Name is "provider" or "source" or "device" or "collectionScope" or "channel");
+            foreach (var text in tool.GetParameters().Select(parameter => parameter.GetCustomAttribute<DescriptionAttribute>()?.Description)
+                         .Append(tool.GetCustomAttribute<DescriptionAttribute>()?.Description))
+                Assert.DoesNotMatch("App|Cloro|cloro|_collector|_api|渠道|采集来源|网页端|官方接口", text ?? "");
         }
-        // The token reached the store each time (the frozen filter is only known after it has been resolved).
-        Assert.All(f.Analytics.Calls, call => Assert.Contains(token, call.Args));
-        Assert.Equal(3, f.Analytics.Calls.Count);
-        Assert.Equal(3, f.Audit().Count(entry => entry.State.Any(pair => pair.Key == "Outcome" && Equals(pair.Value, "invalid_argument"))));
-    }
-
-    [Fact]
-    public async Task AnAppAnswerIsRefusedByTheDetailToolWhateverTheTokenAndOtherAnswersAreRead()
-    {
-        var f = new Fixture();
-        var (app, web) = (Guid.NewGuid(), Guid.NewGuid());
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringAnswerDetailAsync)] = args =>
-        {
-            var check = (Guid)args[2]!;
-            var detail = McpFixtures.Detail(f.Site, check, "回答");
-            return Task.FromResult<MonitoringAnswerDetailView?>(check == app ? detail with { Provider = "app_collector", CaptureMode = "app" } : detail);
-        };
-        var error = await Assert.ThrowsAsync<McpToolException>(() => f.Tools.GetMonitoringRecord(f.Site, app, "default-token-0123456789"));
-        Assert.Equal(("invalid_argument", "MCP 只读工具不提供 App 口径。"), (error.Outcome, error.Message));
-        // A domestic web answer (channel web) is read as before.
-        Assert.Equal("回答", (await f.Tools.GetMonitoringRecord(f.Site, web, "default-token-0123456789")).Answer);
-    }
-
-    // Cloro 安卓（12-02）审计 m3：网页端按设备冻结的快照令牌（device=desktop / android）传给 MCP 工具时，在 Store 解析出冻结筛选后
-    // 拒绝，与 App 口径的令牌相同；MCP 只按合并全部设备的口径统计，McpWindow 不带设备。
-    [Theory]
-    [InlineData("android")]
-    [InlineData("desktop")]
-    public async Task ASnapshotTokenFilteredByDeviceIsRefusedByEveryToolThatAcceptsAToken(string device)
-    {
-        var f = new Fixture();
-        const string token = "device-view-token-0123456789";
-        var meta = McpFixtures.Meta(token);
-        meta = meta with { Filters = meta.Filters with { Devices = [device] } };
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
-            => Task.FromResult(new MonitoringRecordPage(meta, [McpFixtures.Record(Guid.NewGuid()) with { Provider = "cloro", Engine = "google-ai-mode", Device = device }], null, 1));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.PromptsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(meta, [], null));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.CitationDomainsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<CitationDomainRow>(meta, [], null));
-        foreach (var call in new Func<Task>[]
-        {
-            () => f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token),
-            () => f.Tools.ListPrompts(f.Site, snapshotToken: token),
-            () => f.Tools.ListCitationDomains(f.Site, snapshotToken: token),
-        })
-        {
-            var error = await Assert.ThrowsAsync<McpToolException>(call);
-            Assert.Equal(("invalid_argument", McpReadTools.DeviceScopeRefused), (error.Outcome, error.Message));
-            Assert.Contains("未按设备筛选的快照", error.Message);
-        }
-        Assert.All(f.Analytics.Calls, call => Assert.Contains(token, call.Args));
-        Assert.Equal(3, f.Analytics.Calls.Count);
-        Assert.Equal(3, f.Audit().Count(entry => entry.State.Any(pair => pair.Key == "Outcome" && Equals(pair.Value, "invalid_argument"))));
-    }
-
-    // A token without a device filter (Devices omitted) keeps working on every token-accepting tool.
-    [Fact]
-    public async Task ASnapshotTokenWithoutADeviceFilterIsReadAsBefore()
-    {
-        var f = new Fixture();
-        const string token = "merged-device-token-0123456789";
-        var meta = McpFixtures.Meta(token);
-        Assert.Null(meta.Filters.Devices);
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
-            => Task.FromResult(new MonitoringRecordPage(meta, [McpFixtures.Record(Guid.NewGuid()) with { Provider = "cloro", Engine = "google-ai-mode", Device = "android" }], null, 1));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.PromptsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<PromptPerformanceView>(meta, [], null));
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.CitationDomainsAsync)] = _
-            => Task.FromResult(new AnalyticsPage<CitationDomainRow>(meta, [], null));
-        Assert.Equal("android", Assert.Single((await f.Tools.ListMonitoringRecords(f.Site, snapshotToken: token)).Items).Device);
-        Assert.Equal(token, (await f.Tools.ListPrompts(f.Site, snapshotToken: token)).Window.SnapshotToken);
-        Assert.Equal(token, (await f.Tools.ListCitationDomains(f.Site, snapshotToken: token)).Window.SnapshotToken);
-    }
-
-    private static AnalyticsMeta MetaWithSources(string token, IReadOnlyList<string> providers, IReadOnlyList<string> modes)
-    {
-        var meta = McpFixtures.Meta(token);
-        return meta with { Filters = meta.Filters with { Providers = providers, CaptureModes = modes } };
-    }
-
-    // The tools' own default and a token of the default view are not affected.
-    [Fact]
-    public async Task ADefaultViewTokenIsReadAsBefore()
-    {
-        var f = new Fixture();
-        f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringRecordsAsync)] = _
-            => Task.FromResult(new MonitoringRecordPage(MetaWithSources("default-token-0123456789", AnalyticsSourceDefaults.Providers,
-                AnalyticsSourceDefaults.CaptureModes), [McpFixtures.Record(Guid.NewGuid())], null, 1));
-        Assert.Single((await f.Tools.ListMonitoringRecords(f.Site, snapshotToken: "default-token-0123456789")).Items);
-        Assert.Single((await f.Tools.ListMonitoringRecords(f.Site)).Items);
     }
 
     [Theory]
@@ -374,20 +287,19 @@ public sealed class McpReadToolsTests
         f.Analytics.Handlers[nameof(IAnalyticsQueryStore.MonitoringAnswerDetailAsync)] = args =>
         {
             Assert.Equal(check, args[2]);
-            Assert.Equal("snap-token-0123456789", args[3]);
+            Assert.Equal("v3.snap-token-0123456789", args[3]);
             return Task.FromResult<MonitoringAnswerDetailView?>(view);
         };
 
-        var detail = await f.Tools.GetMonitoringRecord(f.Site, check, "snap-token-0123456789");
+        var detail = await f.Tools.GetMonitoringRecord(f.Site, check, "v3.snap-token-0123456789");
 
         Assert.Equal(view.Answer!.Text, detail.Answer);
         Assert.False(detail.AnswerTruncated);
         Assert.Equal(view.Answer.Text.Length, detail.AnswerLength);
-        Assert.Equal("android", detail.Device);
         Assert.Equal(view.CheckId, detail.CheckId);
         Assert.Equal(view.RunId, detail.RunId);
         Assert.Equal(view.PromptSnapshot, detail.Prompt);
-        Assert.Equal(view.Provider, detail.Provider);
+        Assert.Equal("google-ai-mode", detail.Platform);
         Assert.Equal(view.Engine, detail.Engine);
         Assert.Equal(view.WebQueries, detail.WebQueries);
         Assert.Equal(view.QueryAvailability, detail.QueryAvailability);
@@ -398,7 +310,7 @@ public sealed class McpReadToolsTests
         Assert.Equal(view.BrandMetrics!.Ranking.Value, detail.BrandMetrics!.Rank);
         Assert.Equal(view.BrandMetrics.Exposure.Value, detail.BrandMetrics.ExposureScore);
         Assert.Equal("exposure-v2", detail.BrandMetrics.ExposureScoreVersion);
-        Assert.Equal("snap-token-0123456789", detail.SnapshotToken);
+        Assert.Equal("v3.snap-token-0123456789", detail.SnapshotToken);
     }
 
     [Fact]
@@ -429,33 +341,22 @@ public sealed class McpReadToolsTests
     }
 
     [Fact]
-    public void MultiSourceVisibilityHidesMergedMetricsAndListsSources()
+    public void VisibilityReturnsMergedMetricsAndOneEntryPerPlatformInCatalogOrder()
     {
         var point = new AnalyticsDayPoint(new DateOnly(2026, 11, 1), MetricRatio.Of(1, 2), MetricRatio.Of(1, 3), 2, 2, 0, false, null, null);
-        var multi = new VisibilityView(McpFixtures.Meta(), McpFixtures.Metrics(0, 0), [], [], McpFixtures.Metrics(0, 0),
+        var slices = Enumerable.Range(0, 80).Select(i => new VisibilitySlice("tag", $"t{i}", McpFixtures.Metrics(2, 1))).ToArray();
+        var view = new VisibilityView(McpFixtures.Meta(), McpFixtures.Metrics(10, 5), [point], slices, McpFixtures.Metrics(10, 5),
             new Dictionary<string, VoiceProjection>
             {
-                ["domestic_collector|scraped|observed_surface"] = new(McpFixtures.Metrics(4, 2), []),
-                ["cloro|scraped|observed_surface"] = new(McpFixtures.Metrics(6, 3), []),
-            },
-            new Dictionary<string, IReadOnlyList<AnalyticsDayPoint>> { ["cloro|scraped|observed_surface"] = [point] });
+                ["chatgpt"] = new(McpFixtures.Metrics(4, 2), []),
+                ["doubao"] = new(McpFixtures.Metrics(6, 3), []),
+            });
 
-        var mapped = McpReadTools.Visibility(multi);
-        Assert.Null(mapped.Metrics);
-        Assert.Empty(mapped.Trend);
-        Assert.Equal(new[] { "cloro|scraped|observed_surface", "domestic_collector|scraped|observed_surface" },
-            mapped.Sources.Select(source => source.Source));
-        Assert.Equal(6, mapped.Sources[0].Metrics.EligibleChecks);
-        Assert.Single(mapped.Sources[0].Trend);
-        Assert.Empty(mapped.Sources[1].Trend);
-
-        var slices = Enumerable.Range(0, 80).Select(i => new VisibilitySlice("tag", $"t{i}", McpFixtures.Metrics(2, 1))).ToArray();
-        var single = new VisibilityView(McpFixtures.Meta(), McpFixtures.Metrics(5, 4), [point], slices, McpFixtures.Metrics(5, 4),
-            new Dictionary<string, VoiceProjection> { ["cloro|scraped|observed_surface"] = new(McpFixtures.Metrics(5, 4), []) }, null);
-        var one = McpReadTools.Visibility(single);
-        Assert.Equal(5, one.Metrics!.EligibleChecks);
-        Assert.Single(one.Trend);
-        Assert.Equal(McpReadTools.MaxSlices, one.Slices.Count);
+        var mapped = McpReadTools.Visibility(view);
+        Assert.Equal(10, mapped.Metrics.EligibleChecks);
+        Assert.Single(mapped.Trend);
+        Assert.Equal(McpReadTools.MaxSlices, mapped.Slices.Count);
+        Assert.Equal(new[] { ("doubao", 6L), ("chatgpt", 4L) }, mapped.Platforms.Select(platform => (platform.Platform, platform.Metrics.EligibleChecks)));
     }
 
     [Fact]
@@ -465,12 +366,12 @@ public sealed class McpReadToolsTests
             .Select(i => new SubjectShareEntry(Guid.NewGuid(), $"主体{i}", i == 1, 31 - i, MetricRatio.Of(31 - i, 465), 1, i)).ToArray();
         var view = new ShareOfVoiceView(McpFixtures.Meta(), McpFixtures.Metrics(10, 5), entries, entries.Take(5).ToArray(),
             MetricRatio.Of(0, 1), [], McpFixtures.Metrics(10, 5),
-            new Dictionary<string, VoiceProjection> { ["cloro|scraped|observed_surface"] = new(McpFixtures.Metrics(10, 5), entries) }, null);
+            new Dictionary<string, VoiceProjection> { ["chatgpt"] = new(McpFixtures.Metrics(10, 5), entries) });
 
         var mapped = McpReadTools.ShareOfVoice(view, 10);
         Assert.Equal(10, mapped.Entries.Count);
         Assert.True(mapped.Entries[0].IsBrand);
-        Assert.Equal(10, Assert.Single(mapped.Sources).Entries.Count);
+        Assert.Equal(10, Assert.Single(mapped.Platforms).Entries.Count);
     }
 
     [Theory]
@@ -517,7 +418,7 @@ public sealed class McpReadToolsTests
             Assert.Equal(20, args[5]);
             Assert.Null(args[6]);
             return Task.FromResult(new AnalyticsPage<PromptPerformanceView>(McpFixtures.Meta(),
-                [new(Guid.NewGuid(), "推荐吹风机", 4, 4, 2, MetricRatio.Of(2, 4), MetricRatio.Of(0, 4), MetricRatio.Of(1, 4), null, 0)], null));
+                [new(Guid.NewGuid(), "推荐吹风机", 4, 4, 2, MetricRatio.Of(2, 4), MetricRatio.Of(0, 4), MetricRatio.Of(1, 4), null, 0, null, "doubao")], null));
         });
         Expect(nameof(IAnalyticsQueryStore.CitationDomainsAsync), _ => Task.FromResult(new AnalyticsPage<CitationDomainRow>(McpFixtures.Meta(),
             [new("news.example", 5, MetricRatio.Of(5, 10), 3, 2, null, null, "third_party", "news", "/evidence")], "c2")));
@@ -537,7 +438,7 @@ public sealed class McpReadToolsTests
         Assert.Equal("news.example", Assert.Single(domains.Items).Domain);
         Assert.Equal("c2", domains.NextCursor);
         var share = await f.Tools.GetShareOfVoice(f.Site);
-        Assert.Empty(share.Sources);
+        Assert.Empty(share.Platforms);
         Assert.Equal(4, f.Audit().Count(entry => entry.State.Any(pair => pair.Key == "Outcome" && Equals(pair.Value, "ok"))));
     }
 

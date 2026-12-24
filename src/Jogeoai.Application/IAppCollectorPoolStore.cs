@@ -56,11 +56,13 @@ public interface IAppCollectorPoolStore
     /// <param name="cancellationToken">取消令牌。</param>
     Task<bool> ResumeBindingAsync(Guid bindingId, Guid? operatorUserId, CancellationToken cancellationToken = default);
 
-    /// <summary>运营解除平台的暂停（含验证熔断）；熔断的计数从这一刻重新开始。平台没有暂停时返回 false。</summary>
+    /// <summary>运营解除一个平台在一个渠道上的暂停（App 含验证熔断，熔断的计数从这一刻重新开始）。没有暂停时返回 false。</summary>
     /// <param name="platformCode">平台代码。</param>
     /// <param name="operatorUserId">执行操作的运营人员，写入审计事件。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<bool> ResumePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default);
+    /// <param name="channel">渠道：App（默认）或网页端；网页端需要迁移 093，未执行时返回 503 PLATFORM_ROUTE_SCHEMA_NOT_MIGRATED。</param>
+    Task<bool> ResumePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App);
 
     /// <summary>
     /// 为一个绑定领取至多一条 App 任务。按固定顺序评估：绑定归属、停止与冷却、同设备已有租约、设备的发题冷却、
@@ -93,6 +95,7 @@ public interface IAppCollectorPoolStore
     /// 入口只在该平台所有已批准、没有被运营停用的绑定都因 App 拒绝模拟器而停止时才置为不可用；验证熔断只统计已批准的绑定。
     /// 任务的去向不取决于发送状态，也没有失败次数上限：失败只结束这一次尝试，任务回到队列等另一台设备（需要登录时绑定停止，任务同样回到队列）。
     /// 只有需要人工验证、App 拒绝模拟器和频率受限使任务进入终态：对应的检测立即置为未采集，它预留的积分在同一事务里释放。
+    /// 适用引用要求的任务（迁移 093）上报引用不合格，以及网页端发题后的失败，同样终态。
     /// 没能确认回答模式（answer_mode_unconfirmed）只能在发题前上报，其他阶段返回 400 INVALID_FAILURE；绑定不变，任务重新排队，预留不结算。
     /// </summary>
     /// <param name="command">失败上报。</param>
@@ -102,7 +105,8 @@ public interface IAppCollectorPoolStore
     /// <summary>
     /// 接收一条 App 采集结果。节点必须持有任务的当前租约（节点、租约版本一致，租约未过期），否则只保留审计记录并返回 stale。
     /// 同一任务同一幂等键：内容哈希相同返回 duplicate，不同返回 409 RESULT_IDEMPOTENCY_CONFLICT。回答与提问原文相同返回 400 ECHO_ANSWER。
-    /// 任务带要求的回答模式（迁移 075）而结果的 confirmedAnswerMode 缺失或不同返回 400 ANSWER_MODE_MISMATCH，与回显一样什么都不写、不结算。
+    /// 持有当前租约、任务带要求的回答模式（迁移 075）而结果的 confirmedAnswerMode 缺失或不同返回 400 ANSWER_MODE_MISMATCH，与回显一样什么都不写、不结算。
+    /// 适用引用要求的任务（迁移 093，<see cref="CitationQualityRules"/>）引用不合格时只保留审计记录并返回 stale 与原因，检测记为未采集，退回预留的积分。
     /// 接受时在一个事务里写入回答、带 URL 的引用、app 元数据，任务置为成功，结算该检测的预留，并入分析队列。
     /// 样本所属的绑定取自任务的租约，不采信请求。
     /// </summary>

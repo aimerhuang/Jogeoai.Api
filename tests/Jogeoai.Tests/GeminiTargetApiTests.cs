@@ -31,14 +31,14 @@ public sealed class GeminiTargetApiTests
         var store = DispatchProxy.Create<IManagementStore, TargetProxy>();
         var proxy = (TargetProxy)(object)store;
         var controller = Controller(store, tenant, role);
-        var result = await controller.PutTargets(Guid.NewGuid(), new(1, [new("cloro", engine, "scraped", "US", "zh-CN")]), default);
+        var result = await controller.PutTargets(Guid.NewGuid(), new(1, [new(engine)]), default);
         Assert.Equal(status, Assert.IsAssignableFrom<ObjectResult>(result).StatusCode);
         Assert.Equal(status == 200 ? 1 : 0, proxy.Calls);
         if (status == 200)
         {
             Assert.Equal(tenant, proxy.Tenant);
             Assert.Equal(1u, proxy.Request!.ExpectedVersion);
-            Assert.Equal(engine, Assert.Single(proxy.Request.Targets).Engine);
+            Assert.Equal(engine, Assert.Single(proxy.Request.Platforms).PlatformKey);
         }
     }
 
@@ -65,12 +65,12 @@ public sealed class GeminiTargetApiTests
     {
         public int Calls;
         public Guid Tenant;
-        public SiteTargetsWrite? Request;
+        public SitePlatformsWrite? Request;
         protected override object? Invoke(MethodInfo? method, object?[]? args)
         {
-            Assert.Equal(nameof(IManagementStore.PutSiteTargetsAsync), method!.Name);
-            Calls++; Tenant = (Guid)args![0]!; Request = (SiteTargetsWrite)args[2]!;
-            return Task.FromResult(new SiteTargetsView(2, []));
+            Assert.Equal(nameof(IManagementStore.PutSitePlatformsAsync), method!.Name);
+            Calls++; Tenant = (Guid)args![0]!; Request = (SitePlatformsWrite)args[2]!;
+            return Task.FromResult(new SitePlatformsView(2, false, []));
         }
     }
 

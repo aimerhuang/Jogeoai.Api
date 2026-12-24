@@ -86,8 +86,8 @@ public sealed partial class AppAnalyticsSqlTests
         public string Cs => Rig.Cs;
 
         /// <summary>The "all sources" default of the monitoring, dashboard, reputation and prompt routes.</summary>
-        public AnalyticsFilterRequest All => new(From, To, "UTC", AnalyticsSourceDefaults.Providers, CaptureModes: AnalyticsSourceDefaults.CaptureModes,
-            EvidenceClasses: AnalyticsSourceDefaults.EvidenceClasses);
+        public AnalyticsFilterRequest All => new(From, To, "UTC", LegacySources.Providers, CaptureModes: LegacySources.CaptureModes,
+            EvidenceClasses: LegacySources.EvidenceClasses);
 
         /// <summary>What the frontend sends for the App view: captureMode=app&amp;provider=app_collector.</summary>
         public AnalyticsFilterRequest AppView => new(From, To, "UTC", [AppProvider], CaptureModes: [AppChannelDefinition.CaptureMode],
@@ -227,8 +227,14 @@ public sealed partial class AppAnalyticsSqlTests
         await pool.AgePlatformAsync("doubao");
         await pool.AgeBindingAsync(binding);
         var task = (await store.LeaseAsync(new AppLeaseCommand(node, binding, 120))).Task!;
+        // The views read every stored sample, those from before the citation rule (few or no usable sources) included.
+        await WithoutCitationRuleAsync(pool, task.RunId);
         Assert.Equal(new CollectorResultResponse(CollectorResultDisposition.Accepted, task.CheckId), await store.SubmitResultAsync(
-            Result(node, task, $"analytics-{task.Id:N}", answer, citations) with { SentAt = DateTimeOffset.UtcNow, CompletedAt = DateTimeOffset.UtcNow }));
+            Result(node, task, $"analytics-{task.Id:N}", answer) with
+            {
+                Citations = citations, CitationsStatus = citations.Length > 0 ? AppCitationsStatus.Read : AppCitationsStatus.Absent,
+                SentAt = DateTimeOffset.UtcNow, CompletedAt = DateTimeOffset.UtcNow,
+            }));
         return task;
     }
 
@@ -255,8 +261,8 @@ public sealed partial class AppAnalyticsSqlTests
             ["citation-domain-summary"] = Normalized(citation),
             ["citation-domain-summary/domains"] = Normalized(await a.CitationDomainSummaryDomainsAsync(t, s, citation.Meta.SnapshotToken, null, null, null, null, 100)),
             ["citation-domain-summary/urls"] = Normalized(await a.CitationDomainSummaryUrlsAsync(t, s, citation.Meta.SnapshotToken, null, null, 100)),
-            // The entries that offer no App view at all.
-            ["team/summary"] = Normalized(await w.Team.SummaryAsync(t, Guid.NewGuid(), new TeamSummaryRequest(w.From, w.To, "UTC", SiteId: s))),
+            // The store requests of the article studio without a scope (the team summary covers every platform's answers since
+            // 12-23-domestic-channel-unify design 9.1 and is asserted on its own below).
             ["article-studio/share-of-voice"] = Normalized(await a.ShareOfVoiceAsync(t, s,
                 AnalyticsQueryStore.AllSourcesRequest(w.From, w.To, [w.Prompts[0]]), null, 100)),
             ["article-studio/cited-urls"] = Normalized(await a.TopCitedUrlsForPromptAsync(t, s, w.Prompts[0], w.From, w.To, 10)),
@@ -312,8 +318,10 @@ public sealed partial class AppAnalyticsSqlTests
         var firstRow = appRecords.Items.Single(row => row.CheckId == first.CheckId);
         Assert.Equal((2L, firstAnswer, AnswerMode.Fast), (firstRow.CitationCount, firstRow.AnswerSummary, firstRow.AnswerMode));
         var listJson = JsonSerializer.Serialize(appRecords, Api);
-        Assert.Contains("\"channel\":\"app\"", listJson);
-        Assert.Contains("\"captureMode\":\"app\"", listJson);
+        // The collection channel stays on the server (12-23-domestic-channel-unify design 9.3).
+        Assert.Contains("\"platformKey\":\"doubao\"", listJson);
+        Assert.DoesNotContain("\"channel\"", listJson);
+        Assert.DoesNotContain("\"captureMode\"", listJson);
         Assert.DoesNotContain(label, listJson);
 
         // The default list: the other samples, each with its own channel. The failed Cloro check (api[1]) is never listed
@@ -336,15 +344,15 @@ public sealed partial class AppAnalyticsSqlTests
             (appDashboard.Metrics.EligibleChecks, appDashboard.Metrics.BrandMentionRate, appDashboard.Metrics.OwnExternalCitationRate));
         Assert.Equal((3L, MetricRatio.Of(2, 3), MetricRatio.Of(1, 3)),
             (defaultDashboard.Metrics.EligibleChecks, defaultDashboard.Metrics.BrandMentionRate, defaultDashboard.Metrics.OwnExternalCitationRate));
-        // Prompt performance: one source group per prompt in the App view, and it is the App source.
+        // Prompt performance: one row per prompt and platform.
         var appPrompts = await a.PromptsAsync(t, s, w.AppView, null, null, 100, null);
-        Assert.Equal([AppSource, AppSource], appPrompts.Items.Select(row => row.Source));
+        Assert.Equal(["doubao", "doubao"], appPrompts.Items.Select(row => row.PlatformKey));
         Assert.Equal(w.Prompts.Order(), appPrompts.Items.Select(row => row.PromptId).Order());
 
         // ---- 7.1: app together with another capture mode is refused by every entry that takes a source filter. ----
         foreach (var modes in new[] { new[] { "api", "app" }, ["app", "scraped"], ["api", "scraped", "app"] })
         {
-            var mixed = w.AppView with { Providers = [.. AnalyticsSourceDefaults.Providers, AppProvider], CaptureModes = modes };
+            var mixed = w.AppView with { Providers = [.. LegacySources.Providers, AppProvider], CaptureModes = modes };
             foreach (var read in new Func<Task>[]
             {
                 () => a.MonitoringSummaryAsync(t, s, mixed, null), () => a.MonitoringModelsAsync(t, s, mixed, null),
@@ -365,24 +373,23 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal(("INVALID_FILTER", 400), Code(await Assert.ThrowsAsync<CollectorStoreException>(()
             => a.MonitoringSummaryAsync(t, s, w.All, appSummary.Meta.SnapshotToken))));
 
-        // ---- 7.6a: enabled App targets are model and reputation candidates in the App view only. ----
-        var defaultModels = await a.MonitoringModelsAsync(t, s, w.All, null);
-        Assert.DoesNotContain(defaultModels, model => model.Provider == AppProvider || model.CaptureMode == "app");
-        Assert.Contains(defaultModels, model => (model.Provider, model.Engine) == ("cloro", "chatgpt"));
-        var appModels = await a.MonitoringModelsAsync(t, s, w.AppView, null);
-        // doubao has the two samples; kimi is enabled and has none yet.
-        Assert.Equal(["doubao|2|insufficient_data", "kimi|0|idle"],
-            appModels.Select(model => $"{model.Engine}|{model.RangeChecks}|{model.Status}").Order(StringComparer.Ordinal));
-        Assert.All(appModels, model => Assert.Equal((AppProvider, "app", "CN", "zh-CN"), (model.Provider, model.CaptureMode, model.Country, model.Locale)));
-        Assert.Equal(2, appSummary.ActiveModelCount);
-        Assert.Equal(defaultModels.Count(model => model.Status != "disabled"), defaultSummary.ActiveModelCount);
-        var defaultReputation = await a.ReputationAsync(t, s, w.All, null, null);
-        Assert.DoesNotContain(defaultReputation.Platforms, platform => platform.Provider == AppProvider);
-        Assert.DoesNotContain(AppProvider, JsonSerializer.Serialize(defaultReputation.PlatformsWithoutData, Api));
-        var appReputation = JsonSerializer.Serialize(await a.ReputationAsync(t, s, w.AppView, null, null), Api);
-        Assert.Contains($"{AppProvider}|doubao|app", appReputation);
-        Assert.Contains($"{AppProvider}|kimi|app", appReputation);
-        Assert.DoesNotContain("cloro", appReputation);
+        // ---- Model cards and reputation platforms: one per platform, whatever collected its answers (12-23-domestic-channel-unify design 9.1). ----
+        // The platform rows of a converted brand (094); its App rows are history.
+        await PlatformCycleSqlTests.SeedTargetsAsync(w.Rig, s, MonitoringFrequency.Daily, "2000-01-03", "doubao", "kimi");
+        var merged = w.Window with { CollectionScope = "all" };
+        var models = await a.MonitoringModelsAsync(t, s, merged, null);
+        // doubao: two App answers, one API and one old desktop web answer; kimi is enabled and has no answer yet.
+        Assert.Equal(["doubao|4|insufficient_data", "kimi|0|idle", "chatgpt|2|degraded"],
+            models.Where(model => model.Status != "disabled").Select(model => $"{model.PlatformKey}|{model.RangeChecks}|{model.Status}"));
+        Assert.Equal(models.Count, models.Select(model => model.PlatformKey).Distinct().Count());
+        Assert.Equal(("豆包", "CN", "zh-CN"), (models[0].DisplayName, models[0].Country, models[0].Locale));
+        Assert.Equal(3, (await a.MonitoringSummaryAsync(t, s, merged, null)).ActiveModelCount);
+        var reputation = await a.ReputationAsync(t, s, merged, null, null);
+        var reputationKeys = reputation.Platforms.Select(platform => platform.PlatformKey).Concat(reputation.PlatformsWithoutData.Select(platform => platform.PlatformKey)).ToArray();
+        Assert.Equal(["chatgpt", "doubao", "kimi"], reputationKeys.Order(StringComparer.Ordinal));
+        var matrix = await a.PromptMatrixAsync(t, s, merged, null);
+        Assert.Equal(["doubao", "kimi", "chatgpt"], matrix.Platforms.Select(platform => platform.PlatformKey));
+        Assert.All(matrix.Platforms, platform => Assert.True(platform.Configured));
 
         // ---- 7.2: the detail of an App answer. ----
         var detail = (await a.MonitoringAnswerDetailAsync(t, s, first.CheckId, appRecords.Meta.SnapshotToken, null))!;
@@ -393,6 +400,8 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal([new AppSourceWithoutUrlView("知乎回答", "知乎", "cited")], detail.SourcesWithoutUrl);
         // Only the two sources with a URL are citations.
         Assert.Equal([$"https://{OwnDomain}/blog/app-only", "https://reportshub.test/2026"], detail.Citations.Select(citation => citation.Url));
+        Assert.Equal(new CitationSummaryView(3, 2, CitationSummaryStatus.Read), detail.CitationSummary);
+        Assert.Equal(detail.CitationSummary, firstRow.CitationSummary);
         var detailJson = JsonSerializer.Serialize(detail, Api);
         // The label is on the stored row and not in the response.
         Assert.Equal(1, await CountAsync(w.Cs, "SELECT COUNT(*) FROM visibility_checks WHERE id = UUID_TO_BIN(@id) AND CAST(result_metadata AS CHAR) LIKE CONCAT('%', @label, '%');",
@@ -467,21 +476,26 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal(2, (await a.MonitoringRecordsAsync(t, s, w.AppView, null, null, 20, null, null, OwnDomain)).TotalCount);
         Assert.Equal(1, (await a.MonitoringRecordsAsync(t, s, w.All, null, null, 20, null, null, OwnDomain)).TotalCount);
 
-        // ---- 7.5: the settled credits of the two App checks are prompt monitoring of the App channel. ----
+        // ---- 7.5: the settled credits of the two App checks are prompt monitoring of their platform (design 9.5; was the App channel). ----
         var usage = await w.Credits.UsageAsync(t, null, new CreditUsageRequest(TimeZone: "UTC"));
-        Assert.Equal([new CreditUsageItem(CreditUsageType.PromptMonitoring, 20m, 2, CollectionChannel.App)], usage.Totals);
-        Assert.Equal((CreditUsageType.PromptMonitoring, 10m, (CollectionChannel?)CollectionChannel.App), (usage.Latest!.Type, usage.Latest.Credits, usage.Latest.Channel));
+        Assert.Equal([new CreditUsageItem(CreditUsageType.PromptMonitoring, 20m, 2, "doubao")], usage.Totals);
+        Assert.Equal((CreditUsageType.PromptMonitoring, 10m, "doubao"), (usage.Latest!.Type, usage.Latest.Credits, usage.Latest.PlatformKey));
 
-        // ---- 7.6: the entries without an App view do not see the enabled App targets either. ----
+        // ---- The team summary and the article options list platforms. ----
         var targets = await w.Rig.Store.GetSiteTargetsAsync(t, s);
-        Assert.Equal(2, targets.Items.Count(target => target.Enabled && target.Provider == AppProvider));
+        // The stored App rows are history and not part of the brand's targets (12-23-domestic-channel-unify design §2.2).
+        Assert.DoesNotContain(targets.Items, target => target.Provider == AppProvider);
         var team = Assert.Single((await w.Team.SummaryAsync(t, Guid.NewGuid(), new TeamSummaryRequest(w.From, w.To, "UTC", SiteId: s))).Brands);
-        Assert.Equal(["cloro|chatgpt"], team.EnabledTargets.Select(target => $"{target.Provider}|{target.Engine}"));
-        Assert.Equal(MetricRatio.Of(2, 3).Value * 100, team.MentionRate.Current);
+        Assert.Equal(["doubao", "kimi", "chatgpt"], team.EnabledTargets.Select(target => target.PlatformKey));
+        Assert.Equal(["doubao", "chatgpt"], team.ObservedPlatforms!.Select(target => target.PlatformKey));
+        // Every answer of the brand: both App answers and the three others that can be scored; one of them does not mention the brand.
+        Assert.Equal(MetricRatio.Of(4, 5).Value * 100, team.MentionRate.Current);
         var options = (await w.Content.GetGenerationOptionsAsync(t, s)).Targets;
-        Assert.DoesNotContain(options, target => target.Provider == AppProvider);
-        Assert.Contains(options, target => (target.Provider, target.Engine, target.Enabled) == ("cloro", "chatgpt", true));
-        Assert.Equal(targets.Items.Count(target => target.Provider != AppProvider), options.Count);
+        // One item per enabled platform in catalog order, with the target a submission names (design 9.5 「内容」).
+        Assert.Equal(targets.Items.Where(target => target.Enabled).Select(target => (target.TargetId, target.Engine, target.Engine)).ToHashSet(),
+            options.Select(target => (target.TargetId, target.PlatformKey, target.Engine)).ToHashSet());
+        Assert.Equal(["doubao", "kimi", "chatgpt"], options.Select(target => target.PlatformKey));
+        Assert.Equal(["豆包", "Kimi", "ChatGPT"], options.Select(target => target.DisplayName));
 
         _ = appRun;
     });

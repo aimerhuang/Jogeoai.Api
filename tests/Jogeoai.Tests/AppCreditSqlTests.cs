@@ -60,14 +60,28 @@ public sealed partial class AppCreditSqlTests
             FROM credit_ledger l WHERE l.monitoring_check_id = UUID_TO_BIN(@check) ORDER BY l.created_at, l.entry_type DESC;
             """, ("@check", check.ToString()))).Select(row => row[0]!).ToArray();
 
-    /// <summary>A result that passes every check; with citations its status is read, without them absent.</summary>
+    /// <summary>A source with a usable URL: enough for the citation rule (093) of every task created since.</summary>
+    internal static readonly AppResultCitation Source = new("来源", "测试来源", "https://example.test/source", "cited");
+
+    /// <summary>A result that passes every check; it carries <see cref="Source"/> unless the test names its own citations.</summary>
     internal static AppResultCommand Result(string node, AppLeasedTask task, string key = "result-key-0001", string answer = "推荐随手记和鲨鱼记账。",
         params AppResultCitation[] citations)
     {
+        if (citations.Length == 0) citations = [Source];
         var now = DateTimeOffset.UtcNow;
-        return new(node, task.Id, task.LeaseVersion, key, "collector-rev-1", now, now, answer, citations,
-            citations.Length > 0 ? AppCitationsStatus.Read : AppCitationsStatus.Absent, null, AppVisibleState.On, AppVisibleState.Off, ["记账 工具"],
+        return new(node, task.Id, task.LeaseVersion, key, "collector-rev-1", now, now, answer, citations, AppCitationsStatus.Read, null, AppVisibleState.On, AppVisibleState.Off, ["记账 工具"],
             "AI_Apps_4KB", "15", "arm64-v8a", "com.example.app", "9.9.9", Sha);
+    }
+
+    /// <summary>Turns the run's tasks into tasks created before 093: no citation rule, so the answer counts whatever its sources.</summary>
+    internal static async Task WithoutCitationRuleAsync(Pool pool, Guid run)
+    {
+        // On a database before 093 every task is one already.
+        if (await pool.CountAsync("""
+                SELECT COUNT(*) FROM information_schema.columns
+                WHERE table_schema = DATABASE() AND table_name = 'collector_tasks' AND column_name = 'citation_rule';
+                """) == 1)
+            await pool.ExecAsync("UPDATE collector_tasks SET citation_rule = NULL WHERE run_id = UUID_TO_BIN(@run);", ("@run", run.ToString()));
     }
 
     internal static Task ExpireLeaseAsync(Pool pool, Guid task)

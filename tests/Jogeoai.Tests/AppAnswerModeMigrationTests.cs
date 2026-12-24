@@ -302,8 +302,7 @@ public sealed class AppAnswerModePre075Collection
 }
 
 /// <summary>
-/// 未执行迁移 075 的库上的行为（implement 1.8）：读取按「平台开关全关」处理，保存 App 深度返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED，
-/// 快速采集照常。结构探测只缓存「已迁移」（按库名），所以必须用一个从未执行过 075 的独立库，不能在同一个库上先回滚再测。
+/// 未执行迁移 075 的库上的行为（implement 1.8）：读取按「平台开关全关」处理，快速采集照常。结构探测只缓存「已迁移」（按库名），所以必须用一个从未执行过 075 的独立库，不能在同一个库上先回滚再测。
 /// 用例只用自己新建的租户，结束时删除该租户的全部行。
 /// </summary>
 [Collection(AppAnswerModePre075Collection.Name)]
@@ -323,7 +322,7 @@ public sealed class AppAnswerModePre075SqlTests
         => new("app_collector", engine, "app", "CN", "zh-CN", enabled, mode, MonitoringFrequency.Weekly);
 
     [AppAnswerModePre075MySqlFact]
-    public async Task WithoutMigration075ReadsAreFastOnlyDeepSavesAre503AndFastCollectionIsUnchanged()
+    public async Task WithoutMigration075FastCollectionIsUnchanged()
     {
         var cs = ConnectionString();
         Assert.Empty(await AppAnswerModeMigrationTests.AddedColumnsAsync(cs));
@@ -331,46 +330,8 @@ public sealed class AppAnswerModePre075SqlTests
         try
         {
             var rig = AppCycleRunSqlTests.Build(cs, tenant);
-            var store = rig.Store;
-
-            // Reads behave as "every platform switch off": fast only, no surcharge, in the catalog and on the brand's rows.
-            var catalog = (await store.GetTargetCatalogAsync(tenantId: tenant)).Where(c => c.Provider == "app_collector").ToArray();
-            Assert.Equal(AppChannelDefinition.Engines, catalog.Select(c => c.Engine));
-            Assert.All(catalog, row =>
-            {
-                Assert.Equal([AnswerMode.Fast], row.SupportedAnswerModes);
-                Assert.Null(row.DeepThinkingExtraCredits);
-            });
+            // The configuration no longer saves or lists App targets (12-23-domestic-channel-unify design §9.3): only their expansion is left to check.
             var site = await AppCycleRunSqlTests.SeedAppBrandAsync(rig, "未执行 075", "doubao", "kimi");
-            var view = await store.GetSiteTargetsAsync(tenant, site);
-            Assert.Equal(2, view.Items.Count);
-            Assert.All(view.Items, item =>
-            {
-                Assert.Equal([AnswerMode.Fast], item.SupportedAnswerModes);
-                Assert.Equal((AnswerMode.Fast, (decimal?)null, true), (item.AnswerMode!.Value, item.DeepThinkingExtraCredits, item.Enabled));
-            });
-
-            // Saving deep thinking for an App target or an App team cell is 503, enabled or not, and nothing is written.
-            static void IsMissing(CollectorStoreException exception)
-            {
-                Assert.Equal(("ANSWER_MODE_SCHEMA_NOT_MIGRATED", 503), (exception.Code, exception.StatusCode));
-                Assert.Contains("075", exception.Message, StringComparison.Ordinal);
-            }
-            foreach (var deep in new[] { App("doubao", mode: AnswerMode.Deep), App("doubao", enabled: false, mode: AnswerMode.Deep) })
-            {
-                IsMissing(await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutSiteTargetsAsync(tenant, site,
-                    new SiteTargetsWrite(view.ConfigVersion, [deep, App("kimi")]), markIndividual: true)));
-                IsMissing(await Assert.ThrowsAsync<CollectorStoreException>(() => rig.Service.EstimateTargetsAsync(tenant, site,
-                    new MonitoringTargetsEstimateRequest([deep, App("kimi")]))));
-            }
-            IsMissing(await Assert.ThrowsAsync<CollectorStoreException>(() => store.PutTeamMonitoringConfigAsync(tenant, Guid.NewGuid(),
-                new TeamMonitoringConfigWrite(0, [new("app_collector", "doubao", AnswerMode.Deep, MonitoringFrequency.Weekly)]))));
-            IsMissing(await Assert.ThrowsAsync<CollectorStoreException>(() => store.MaterializeTeamCellsForFollowersAsync(tenant,
-                [new("app_collector", "doubao", AnswerMode.Deep, MonitoringFrequency.Weekly)])));
-            Assert.Equal(view.ConfigVersion, (await store.GetSiteTargetsAsync(tenant, site)).ConfigVersion);
-            Assert.Equal("2|2", await AppCycleRunSqlTests.RowAsync(cs,
-                "SELECT COUNT(*), CAST(SUM(answer_mode IS NULL) AS SIGNED) FROM site_targets WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString())));
-            Assert.Equal(0u, (await store.GetTeamMonitoringConfigAsync(tenant)).ConfigVersion);
 
             // Fast targets are saved and collected as before: a fast save still works, and a due slot becomes fast checks and
             // tasks without touching the column that does not exist.

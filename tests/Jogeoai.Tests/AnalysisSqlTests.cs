@@ -310,15 +310,10 @@ public sealed class AnalysisSqlTests
         Assert.Equal(1, promptDetail.RunCount);
         Assert.Single(promptDetail.RecentRuns);
         Assert.Contains(overview.Meta.SnapshotToken, promptDetail.CheckHistoryPath);
-        Assert.Equal(1, promptDetail.EvidenceBySource[0].ChecksWithSearchQueries);
-        Assert.Equal(2, promptDetail.EvidenceBySource[0].DistinctSearchQueries);
-        Assert.Equal(2, promptDetail.EvidenceBySource[0].ChecksWithCitations);
-        Assert.Equal(3, promptDetail.EvidenceBySource[0].CitationCount);
-        Assert.Contains(promptDetail.EvidenceBySource[0].CitationDomains,
-            d => d.Domain == "a.test" && d.CitationCount == 1);
-        Assert.Contains(promptDetail.CompetitorGapsBySource.Values.Single(),
-            gap => gap.SubjectId == b.CompetitorId && gap.CompetitorMentions == 2
-                && gap.MentionDifference == 0);
+        // One group per platform carries the brand's and the competitors' counts (12-23-domestic-channel-unify design 9.3 replaces the per-source blocks).
+        var platform = Assert.Single(promptDetail.EngineGroups);
+        Assert.Equal(("chatgpt", 2L), (platform.Key, platform.Value.Metrics.EligibleChecks));
+        Assert.Contains(platform.Value.Entries, entry => entry.SubjectId == b.CompetitorId && entry.Mentions == 2);
         var wrongDetail = await Assert.ThrowsAsync<CollectorStoreException>(() =>
             analytics.PromptDetailAsync(tenant, brand.SiteId, Guid.NewGuid(), new AnalyticsFilterRequest(), null));
         Assert.Equal(404, wrongDetail.StatusCode);

@@ -119,18 +119,27 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
                 if (CollectionChannelRules.TryParseSwitchable(reader.GetString(0), out var channel))
                     rows[channel] = (reader.GetBoolean(1), Utc(reader.GetDateTime(2)),
                         reader.IsDBNull(3) ? null : Guid.Parse(reader.GetString(3)), reader.IsDBNull(4) ? null : reader.GetString(4));
-        // Active brands with an enabled target of the channel's providers (the API channel never counts Cloro targets).
+        // Active brands with an enabled target of the channel's providers (the API channel never counts Cloro targets), or with an enabled domestic
+        // platform whose current main or backup channel it is (093): those are the brands a closed switch reaches.
         // cloro_android is listed only after 062, web only after 091 (before it the CHECK refuses the row and the channel reads as closed).
         var affected = new Dictionary<CollectionChannelSwitch, int>();
         var deviceSchema = await DeviceSchema.IsMigratedAsync(connection, transaction, ct);
         var webSchema = await WebChannelSchema.IsMigratedAsync(connection, transaction, ct);
         var switches = CollectionChannelRules.Switchable
             .Where(c => (deviceSchema || c != CollectionChannelSwitch.CloroAndroid) && (webSchema || c != CollectionChannelSwitch.Web)).ToArray();
+        var routes = await PlatformRouteSchema.IsMigratedAsync(connection, transaction, ct)
+            ? (await PlatformRouteResolver.ReadRoutesAsync(connection, transaction, ct)).GroupBy(route => route.Platform, StringComparer.Ordinal)
+                .Select(versions => versions.MaxBy(route => route.Version)!).ToArray()
+            : [];
         foreach (var channel in switches)
         {
+            CycleChannel? cycle = channel switch { CollectionChannelSwitch.App => CycleChannel.App, CollectionChannelSwitch.Web => CycleChannel.Web, _ => null };
+            var platforms = routes.Where(route => cycle is { } own && (route.Primary == own || route.Backup == own)).Select(route => route.Platform).ToArray();
             var providers = CollectionChannelRules.ProvidersOf(channel);
             var predicate = channel == CollectionChannelSwitch.CloroAndroid ? "t.provider = 'cloro' AND t.device = 'android'"
                 : $"t.provider IN ({string.Join(", ", providers.Select((_, i) => $"@p{i}"))})";
+            if (platforms.Length > 0)
+                predicate = $"({predicate} OR t.provider = @platform AND t.engine IN ({string.Join(", ", platforms.Select((_, i) => $"@e{i}"))}))";
             await using var command = new MySqlCommand($"""
                 SELECT COUNT(DISTINCT t.site_id) FROM site_targets t
                 JOIN sites s ON s.id = t.site_id AND s.tenant_id = t.tenant_id
@@ -138,6 +147,8 @@ public sealed class CollectionChannelStore(MySqlDatabase database, AdminAuditWri
                   AND {predicate};
                 """, connection, transaction);
             for (var i = 0; i < providers.Count; i++) command.Parameters.AddWithValue($"@p{i}", providers[i]);
+            command.Parameters.AddWithValue("@platform", DomesticPlatformDefinition.Provider);
+            for (var i = 0; i < platforms.Length; i++) command.Parameters.AddWithValue($"@e{i}", platforms[i]);
             affected[channel] = Convert.ToInt32(await command.ExecuteScalarAsync(ct));
         }
         return switches.Select(channel =>

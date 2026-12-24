@@ -44,6 +44,15 @@ public sealed class CollectionBackfillDeadlineTests
         Assert.Equal(AppCycleRules.SlotDeadlineUtc(MonitoringRoundTimes.Default, key, frequency, Anchor, Shanghai), Deadline(frequency, key, backfill: false)("doubao"));
     }
 
+    // The tasks of the domestic plan end 30 minutes before the round, a backfill's included.
+    [Fact]
+    public void ABackfillOfTheDomesticPlanEndsHalfAnHourBeforeTheNextDueRound()
+    {
+        var cadences = new Dictionary<string, AppCollectionStore.Cadence>(StringComparer.Ordinal) { ["doubao"] = new(MonitoringFrequency.Daily, Anchor) };
+        foreach (var (key, day) in new[] { ("20000105T080000", 5), ("20000105T140000", 6) })
+            Assert.Equal(Local(day, 11, 31), AppCollectionStore.DeadlineFunc(MonitoringRoundTimes.Default, key, Shanghai, cadences, backfill: true, CycleChannel.Platform)("doubao"));
+    }
+
     [Fact]
     public void ARegularSlotHasTheSameDeadlineEitherWay()
     {
@@ -53,8 +62,7 @@ public sealed class CollectionBackfillDeadlineTests
 }
 
 /// <summary>
-/// 隔离库上的补采截止：daily 平台 12:01 之前补采
-/// 的任务截止为当天 12:01，当天 12:01 的常规时隙仍采这些组合。即时时隙的晚展开会丢弃截止已过的组合，所以「补采时刻」取明天的当地时刻
+/// 隔离库上的补采截止：daily 平台 12:01 之前补采的任务在当天 11:31 截止（国内平台统一提前 30 分钟），当天 12:01 的常规时隙仍采这些组合。即时时隙的晚展开会丢弃截止已过的组合，所以「补采时刻」取明天的当地时刻
 /// （App 部分的时钟），常规时隙按明天的日期物化。未设置 JOGEOAI_APP_CHANNEL_TEST_CONNECTION 时跳过。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
@@ -102,7 +110,8 @@ public sealed class CollectionBackfillDeadlineSqlTests
     private static async Task<(Guid Plan, Guid[] Prompts)> PrepareAsync(Rig rig, Guid site)
     {
         var prompts = new[] { await SeedPromptAsync(rig.Cs, site, "哪个记账工具好用？", 1), await SeedPromptAsync(rig.Cs, site, "预算管理应用怎么选？", 2) };
-        var plan = (await rig.Service.EnsureAsync(rig.Tenant, site)).AppSchedule!.Id;
+        await rig.Service.EnsureAsync(rig.Tenant, site);
+        var plan = Guid.Parse(await RowAsync(rig.Cs, "SELECT BIN_TO_UUID(id) FROM collection_schedules WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString())));
         var first = await ProcessAsync(rig, await PendingAsync(rig, plan));
         await ExecAsync(rig.Cs, """
             UPDATE collector_tasks t JOIN visibility_checks c ON c.id = t.check_id
@@ -115,26 +124,28 @@ public sealed class CollectionBackfillDeadlineSqlTests
     }
 
     [AppChannelMySqlFact]
-    public Task ADailyBackfillBefore1201EndsAt1201AndThatSlotStillCollectsTheWrittenOffPair()
-        => AppSiteTargetsSqlTests.IsolatedAsync(async (cs, seedTenant) =>
+    public Task ADailyBackfillBefore1201EndsAt1131AndThatSlotStillCollectsTheWrittenOffPair()
+        => PlatformCycleSqlTests.ConvertedAsync(async (cs, seedTenant) =>
     {
         var rig = Build(cs, await seedTenant());
-        var site = await SeedAppBrandAsync(rig, "daily 补采", App("doubao", MonitoringFrequency.Daily));
+        var site = await SeedBrandAsync(cs, rig.Tenant, "daily 补采", follows: false, locale: "zh-CN", created: "2026-06-20");
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         var (plan, prompts) = await PrepareAsync(rig, site);
         var day = Tomorrow();
 
-        // Tomorrow 08:00 local: the written-off pair (still in the cycle that ends at 12:01) ends at that 12:01.
-        var deadline = LocalUtc(day, 12, 1);
-        var result = (await new CollectionCoverageService(rig.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant))
-            .BackfillAsync(rig.Tenant, site, "daily-backfill-01", LocalUtc(day, 8, 0), default)).App!;
-        Assert.Equal((CollectionBackfillAppStatus.Queued, 1, (DateTimeOffset?)deadline), (result.Status, result.PairCount, result.DeadlineAt));
+        // Tomorrow 08:00 local: the written-off pair (still in the cycle of that 12:01) ends at 11:31.
+        var round = LocalUtc(day, 12, 1);
+        var deadline = LocalUtc(day, 11, 31);
+        var result = await new CollectionCoverageService(rig.Database, AppSiteTargetsSqlTests.OpenFor(rig.Tenant))
+            .BackfillAsync(rig.Tenant, site, "daily-backfill-01", LocalUtc(day, 8, 0), default);
+        Assert.Equal((CollectionBackfillStatus.Queued, 1, (DateTimeOffset?)deadline), (result.Status, result.QueuedCount, result.DeadlineAt));
         var backfill = await ProcessAsync(rig, await PendingAsync(rig, plan));
         Assert.Equal([$"{prompts[0]}|{Sql(deadline)}"], await TaskDeadlinesAsync(cs, backfill));
 
-        // The regular 12:01 slot of that day: the backfill task ends exactly there, so the slot collects the pair again.
+        // The regular 12:01 slot of that day: the backfill task ended before it, so the slot collects the pair again.
         var key = AppCycleCalendar.SlotKey(MonitoringRoundTimes.Default, day);
-        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);", ("@id", plan.ToString()), ("@at", Sql(deadline)));
-        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(deadline.AddMinutes(1), 1));
+        await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = @at WHERE id = UUID_TO_BIN(@id);", ("@id", plan.ToString()), ("@at", Sql(round)));
+        Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(round.AddMinutes(1), 1));
         var regular = await ProcessAsync(rig, await PendingAsync(rig, plan, key));
         Assert.Equal(prompts.ToHashSet(), await RunPromptsAsync(cs, regular));
     });

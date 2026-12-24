@@ -7,8 +7,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 周期 Run 的检测读取（implement 4.4a）。视图与 API 检测相同，Provider 为 app_collector。网页端周期 Run
-/// （Provider web_collector，12-21-web-channel-monitoring）的检测用同一读取：一个周期 Run 只属于一个渠道。
+/// 国内平台周期 Run 的检测读取：国内平台计划的 Run（同一 Run 里可以有两个渠道的检测）与历史上按渠道区分的 App、网页端周期 Run 共用。
+/// 视图与国外平台的检测相同。
 /// </summary>
 public sealed partial class AppCollectionStore
 {
@@ -23,7 +23,6 @@ public sealed partial class AppCollectionStore
         if (limit is < 1 or > 100) throw Bad("INVALID_LIMIT", "limit 必须在 1 到 100 之间。");
         engine = string.IsNullOrWhiteSpace(engine) ? null : engine.Trim().ToLowerInvariant();
         status = string.IsNullOrWhiteSpace(status) ? null : status.Trim().ToLowerInvariant();
-        // Web cycle runs share this view (12-21-web-channel-monitoring): their platform codes include ernie.
         if (engine is not null && !AppChannelDefinition.SupportsEngine(engine) && !WebChannelDefinition.IsPlatform(engine))
             throw Bad("UNSUPPORTED_ENGINE", "引擎不受支持。");
         if (status is not null && !CheckStatuses.Contains(status)) throw Bad("INVALID_STATUS", "检查状态无效。");
@@ -49,7 +48,7 @@ public sealed partial class AppCollectionStore
                    c.capture_mode, c.evidence_class, c.locale, c.country, c.status, c.answer_present, c.answer, c.search_queries,
                    c.model_version, c.captured_at, c.duration_ms, c.error_code, c.error_message, c.created_at,
                    BIN_TO_UUID(c.run_target_id), c.sample_index, BIN_TO_UUID(c.prompt_version_id), c.prompt_tags_snapshot,
-                   c.branded_status_snapshot, c.subject_config_version, c.snapshot_missing, c.query_availability, c.answer_mode
+                   c.branded_status_snapshot, c.subject_config_version, c.snapshot_missing, c.query_availability, c.answer_mode, c.result_metadata
             FROM visibility_checks c
             JOIN visibility_runs r ON r.id = c.run_id AND r.tenant_id = c.tenant_id
             WHERE r.tenant_id = UUID_TO_BIN(@tenant) AND c.run_id = UUID_TO_BIN(@run) AND c.provider IN (@provider, @webProvider)
@@ -58,7 +57,7 @@ public sealed partial class AppCollectionStore
         if (status is not null) sql.Append(" AND c.status = @status");
         if (position is not null) sql.Append(" AND (c.created_at > @created OR (c.created_at = @created AND c.id > UUID_TO_BIN(@id)))");
         sql.Append(" ORDER BY c.created_at, c.id LIMIT @limit;");
-        var rows = new List<(CloroVisibilityCheckView View, DateTimeOffset CreatedAt)>();
+        var rows = new List<(CloroVisibilityCheckView View, DateTimeOffset CreatedAt, string? Metadata)>();
         await using (var command = new MySqlCommand(sql.ToString(), connection))
         {
             command.Parameters.AddWithValue("@tenant", tenantId.ToString());
@@ -74,11 +73,15 @@ public sealed partial class AppCollectionStore
                 command.Parameters.AddWithValue("@id", position.Id.ToString());
             }
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) rows.Add((ReadCheck(reader), Utc(reader.GetDateTime(19))));
+            while (await reader.ReadAsync(cancellationToken)) 
+                rows.Add((ReadCheck(reader), Utc(reader.GetDateTime(19)), reader.IsDBNull(29) ? null : reader.GetString(29)));
         }
         var items = new List<CloroVisibilityCheckView>();
-        foreach (var (view, _) in rows.Take(limit))
-            items.Add(view with { Citations = await ReadCitationsAsync(connection, view.CheckId, cancellationToken) });
+        foreach (var (view, _, metadata) in rows.Take(limit))
+        {
+            var citations = await ReadCitationsAsync(connection, view.CheckId, cancellationToken);
+            items.Add(view with { Citations = citations, CitationSummary = AppAnswerMetadataCodec.CitationSummary(view.Provider, metadata, citations.Count) });
+        }
         var next = rows.Count > limit
             ? Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(new CheckCursor(rows[limit - 1].CreatedAt, rows[limit - 1].View.CheckId, scope)))
             : null;
@@ -96,7 +99,7 @@ public sealed partial class AppCollectionStore
     }
 
     /// <summary>
-    /// 未采集检测数的唯一读取处（Run 摘要与 Run 列表共用）：按 Run 统计 Provider 为 app_collector、状态为 cancelled 的检测。
+    /// 未采集检测数的唯一读取处（Run 摘要与 Run 列表共用）：按 Run 统计由 App 或网页端采集、状态为 cancelled 的检测。
     /// 走 ix_visibility_checks_run_status (run_id, status)。
     /// </summary>
     internal static async Task<IReadOnlyDictionary<Guid, int>> CountNotCollectedAsync(MySqlConnection connection, Guid tenantId,
@@ -107,11 +110,12 @@ public sealed partial class AppCollectionStore
         var ids = string.Join(",", runIds.Select((_, i) => $"UUID_TO_BIN(@run{i})"));
         await using var command = new MySqlCommand($"""
             SELECT BIN_TO_UUID(c.run_id), COUNT(*) FROM visibility_checks c
-            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.run_id IN ({ids}) AND c.status = 'cancelled' AND c.provider = @provider
+            WHERE c.tenant_id = UUID_TO_BIN(@tenant) AND c.run_id IN ({ids}) AND c.status = 'cancelled' AND c.provider IN (@provider, @webProvider)
             GROUP BY c.run_id;
             """, connection);
         command.Parameters.AddWithValue("@tenant", tenantId.ToString());
         command.Parameters.AddWithValue("@provider", AppChannelDefinition.Provider);
+        command.Parameters.AddWithValue("@webProvider", WebChannelDefinition.Provider);
         for (var i = 0; i < runIds.Count; i++) command.Parameters.AddWithValue($"@run{i}", runIds[i].ToString());
         await using var reader = await command.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct)) result[Guid.Parse(reader.GetString(0))] = Convert.ToInt32(reader.GetValue(1));
@@ -123,6 +127,7 @@ public sealed partial class AppCollectionStore
     {
         string? Text(int index) => reader.IsDBNull(index) ? null : reader.GetString(index);
         var status = reader.GetString(10);
+        var (errorCode, errorMessage) = PublicReasonCodes.Check(status, Text(17));
         return new CloroVisibilityCheckView(Guid.Parse(reader.GetString(0)), Guid.Parse(reader.GetString(1)), Guid.Parse(reader.GetString(2)),
             reader.GetString(3), Text(4) ?? AppChannelDefinition.Provider, reader.GetString(5), Text(6) ?? AppChannelDefinition.CaptureMode,
             Text(7) ?? AppChannelDefinition.EvidenceClass, Text(8) ?? AppChannelDefinition.Locale, Text(9) ?? AppChannelDefinition.Country,
@@ -130,7 +135,7 @@ public sealed partial class AppCollectionStore
             status == "succeeded" && Text(12) is { } answer ? new VisibilityAnswer(answer) : null,
             Text(13) is { Length: > 0 } queries ? JsonSerializer.Deserialize<string[]>(queries) ?? [] : [], Text(14), [],
             reader.IsDBNull(15) ? null : Utc(reader.GetDateTime(15)), reader.IsDBNull(16) ? null : Convert.ToInt32(reader.GetValue(16)),
-            null, null, null, Text(17), Text(18), null, null,
+            null, null, null, errorCode, errorMessage, null, null,
             reader.IsDBNull(20) ? null : Guid.Parse(reader.GetString(20)), Convert.ToInt32(reader.GetValue(21)),
             reader.IsDBNull(22) ? null : Guid.Parse(reader.GetString(22)),
             Text(23) is { Length: > 0 } tags ? JsonSerializer.Deserialize<string[]>(tags) : null, Text(24),

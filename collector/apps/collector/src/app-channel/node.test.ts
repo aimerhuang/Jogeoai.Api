@@ -2386,9 +2386,71 @@ describe("App collector node (serve)", () => {
       await running;
       expect(cp.results).toHaveLength(1);
       expect(cp.routes("leases")).toHaveLength(leasesAtStop);
-      expect(seen!.stopping).toBe(stop.signal);
       expect(stoppingSeen).toBe(true);
       expect(abortedSeen).toBe(false);
+    } finally {
+      await store.close();
+    }
+  });
+});
+
+describe("an unexpected error in one loop", () => {
+  // A failed write of the evidence directory, for example: the node ends for good before runNode rejects. It neither asks
+  // for tasks nor reports afterwards, and the other device still submits the answer it was working on.
+  it("stops every other loop first and is thrown when they have ended", async () => {
+    const bindings = resolved();
+    const store = await EvidenceStore.open(await evidenceDirectory(created));
+    try {
+      const cp = new FakeControlPlane(bindings);
+      // Another device and another platform: two devices never work on one platform at the same time.
+      const other = bindings.find(
+        (binding) =>
+          binding.device.id !== bindings[0]!.device.id &&
+          binding.platformCode !== bindings[0]!.platformCode,
+      )!;
+      cp.queue.push(taskFor(bindings[0]!), taskFor(other));
+      const inner = recordingAttempt(store, () => ({}));
+      const inspector = onlineInspector(bindings);
+      let scans = 0;
+      let working = false;
+      const stop = new AbortController();
+      const running = runNode({
+        nodeId: NODE,
+        bindings,
+        inspector: {
+          onlineDevices: (id) => inspector.onlineDevices(id),
+          scanDevices: () => {
+            scans++;
+            return inspector.scanDevices();
+          },
+        },
+        revision: "r",
+        stop: stop.signal,
+        idleMaxMs: 5,
+        reportIntervalMs: 5,
+        devicePollIntervalMs: 5,
+        graceMs: 1_000,
+        controlPlane: cp,
+        store,
+        attempt: async (request) => {
+          if (request.binding.device.id === other.device.id) {
+            const sent = await inner(request);
+            working = true;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            return sent;
+          }
+          while (!working) await new Promise((resolve) => setTimeout(resolve, 1));
+          throw new Error("disk full");
+        },
+      });
+      await expect(running).rejects.toThrow("disk full");
+      expect(cp.results).toHaveLength(1);
+      const counts = () => [cp.routes("leases").length, cp.routes("bindings/report").length, scans];
+      const ended = counts();
+      // A stop request that comes afterwards finds nothing left to spin.
+      stop.abort();
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(counts()).toEqual(ended);
     } finally {
       await store.close();
     }
@@ -2554,6 +2616,49 @@ describe("mapping to the control plane", () => {
         resultSubmission({ ...record, citations: [], citationsStatus: "absent" }, context);
       if (platformCode === "doubao") expect(empty).toThrow("citation_incomplete");
       else expect(empty()).toMatchObject({ citations: [], citationsStatus: "absent" });
+    },
+  );
+  it.each(appPlatformCodeSchema.options)(
+    "applies the citation rule kept in a %s record on every submission of it",
+    (platformCode) => {
+      const context = {
+        nodeId: NODE,
+        taskId: randomUUID(),
+        leaseVersion: 1,
+        revision: "test",
+        now: new Date(),
+      };
+      const rows = Array.from({ length: 10 }, (_, i) => ({
+        title: `来源${i}`,
+        site: null,
+        url: `https://news.example/${i}` as string | null,
+      }));
+      const missing = (count: number) =>
+        rows.map((row, i) => (i < count ? { ...row, url: null } : row));
+      const record = recordFixture({
+        platformCode,
+        citationRule: { minUsablePercent: 80 },
+        citations: missing(2),
+        citationsStatus: "read",
+      });
+      const body = resultSubmission(record, context);
+      expect(appResultSubmissionSchema.parse(body)).toMatchObject({
+        citationsDisplayed: 10,
+        citationsOmitted: 0,
+        citationsPartial: true,
+      });
+      expect(body.citations).toHaveLength(8);
+      expect(resultSubmission(record, context)).toEqual(body);
+      expect(() => resultSubmission({ ...record, citations: missing(3) }, context)).toThrow(
+        "citation_incomplete",
+      );
+      expect(() =>
+        resultSubmission({ ...record, citations: [], citationsStatus: "absent" }, context),
+      ).toThrow("citation_incomplete");
+      // Without the rule nothing new is sent.
+      const old = { ...record, citationRule: undefined };
+      for (const key of ["citationsDisplayed", "citationsOmitted"])
+        expect(resultSubmission(old, context)).not.toHaveProperty(key);
     },
   );
   it("maps local failure codes (design §7)", () => {

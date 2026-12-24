@@ -7,10 +7,13 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
 {
     private static readonly string[] FilterKeys =
     [
-        "from", "to", "timeZone", "provider", "engine", "country", "locale", "captureMode", "evidenceClass", "promptId", "promptVersionId", "tag",
-        "tagMode", "brandedStatus", "device", "collectionScope", "aggregationMode", "modelVersion", "modelVersionUnavailable", "subjectId",
+        "from", "to", "timeZone", "engine", "country", "locale", "promptId", "promptVersionId", "tag",
+        "tagMode", "brandedStatus", "aggregationMode", "modelVersion", "modelVersionUnavailable", "subjectId",
         "competitorId", "status", "snapshotToken"
     ];
+
+    // 旧链接里按采集方式筛选的参数：接受但不使用，报表固定合并同一平台的全部回答（PRD 第 8 节第 7 条）。
+    private static readonly string[] IgnoredKeys = ["provider", "captureMode", "device", "channel", "collectionScope", "evidenceClass"];
 
     private Guid Tenant() => tenantContext.Resolve(HttpContext);
 
@@ -27,59 +30,26 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     private void AllowKeys(IEnumerable<string> allowed)
     {
         foreach (var key in Request.Query.Keys)
-            if (!allowed.Contains(key, StringComparer.OrdinalIgnoreCase)) throw Invalid($"不支持的筛选参数：{key}。");
+            if (!allowed.Contains(key, StringComparer.OrdinalIgnoreCase) && !IgnoredKeys.Contains(key, StringComparer.OrdinalIgnoreCase)) throw Invalid($"不支持的筛选参数：{key}。");
     }
 
     private AnalyticsFilterRequest Filter(params string[] extra)
     {
         AllowKeys(FilterKeys.Concat(extra));
-        var scope = ReadCollectionScope();
-        if (scope is null) RequireSingleChannelSources();
-        var parentToken = One("parentSnapshotToken");
+        var parentToken = AnalyticsCollectionScope.RequirePublicSnapshot(One("parentSnapshotToken"));
         var window = One("compareWindow");
-        if ((parentToken is not null && (scope is null || Snapshot() is not null))
-            || (window is not null && (parentToken is null || window != "previous")))
-            throw Invalid("派生快照需要新版渠道范围与父快照；比较窗口只支持 previous。");
-        return new AnalyticsFilterRequest(ParseTime("from"), ParseTime("to"), One("timeZone"), Many("provider"), Many("engine"), Many("country"),
-            Many("locale"), Many("captureMode"), Many("evidenceClass"), ManyGuid("promptId"), ManyGuid("promptVersionId"), Many("tag"), One("tagMode"),
+        if (parentToken is not null && Snapshot() is not null
+            || window is not null && (parentToken is null || window != "previous"))
+            throw Invalid("派生快照与已有快照不能同时指定；比较窗口需要父快照，且只支持 previous。");
+        return new AnalyticsFilterRequest(ParseTime("from"), ParseTime("to"), One("timeZone"), null, Many("engine"), Many("country"),
+            Many("locale"), null, null, ManyGuid("promptId"), ManyGuid("promptVersionId"), Many("tag"), One("tagMode"),
             One("brandedStatus"), One("aggregationMode"), Many("modelVersion"), OptionalBool("modelVersionUnavailable"),
-            MergeIds(ManyGuid("subjectId"), ManyGuid("competitorId")), Many("status"), Many("device"), scope, parentToken, window == "previous");
+            MergeIds(ManyGuid("subjectId"), ManyGuid("competitorId")), Many("status"), null, AnalyticsCollectionScope.All, parentToken, window == "previous");
     }
-
-    // An explicitly empty captureMode= is an empty list, which the Store reads as "every capture mode". Together with a
-    // provider list that is also "every provider" (an explicit empty provider=) or that names the App provider, one request
-    // would merge App samples with the other channels into one number. The Store cannot refuse it: article monitoring passes
-    // empty lists on purpose. Without the provider key the provider defaults exclude the App source, so captureMode= alone
-    // keeps working.
-    private void RequireSingleChannelSources()
-    {
-        if (!Request.Query.ContainsKey("captureMode") || Many("captureMode") is not [] || !Request.Query.ContainsKey("provider"))
-            return;
-        if (Many("provider") is not { } providers || providers.Length == 0 || providers.Any(MonitoringProviders.IsApp))
-            throw Invalid(
-                "captureMode 为空表示全部采集模式，此时 provider 不能为空或包含 app_collector；App 口径请显式传 captureMode=app 与 provider=app_collector。");
-    }
-
-    private string? ReadCollectionScope() => !Request.Query.TryGetValue("collectionScope", out var value) ? null
-        : value.Count == 1 ? AnalyticsCollectionScope.Normalize(value[0]) : throw Invalid("collectionScope 只接受单个值。");
 
     private string? One(string key) => Request.Query.TryGetValue(key, out var values) ? values.FirstOrDefault() : null;
-    private string? Snapshot() => One("snapshotToken");
+    private string? Snapshot() => AnalyticsCollectionScope.RequirePublicSnapshot(One("snapshotToken"));
     private int Limit(int fallback = 50) => Number("limit", fallback);
-    // 未显式筛选来源时覆盖全部 Provider、采集模式与证据类别；其余旧分析入口仍沿用 Store 的 cloro scraped/observed_surface 默认。
-    private AnalyticsFilterRequest AllSourcesFilter(params string[] extra)
-    {
-        var filter = Filter(extra);
-        // A v2 token already freezes its source selection. Legacy tokens retain the original controller defaults.
-        if (filter.CollectionScope is not null || Snapshot()?.StartsWith(AnalyticsCollectionScope.SnapshotTokenPrefix, StringComparison.Ordinal) == true)
-            return filter;
-        return filter with
-        {
-            Providers = Request.Query.ContainsKey("provider") ? filter.Providers : AnalyticsSourceDefaults.Providers,
-            CaptureModes = Request.Query.ContainsKey("captureMode") ? filter.CaptureModes : AnalyticsSourceDefaults.CaptureModes,
-            EvidenceClasses = Request.Query.ContainsKey("evidenceClass") ? filter.EvidenceClasses : AnalyticsSourceDefaults.EvidenceClasses
-        };
-    }
     private string[]? Many(string key) => !Request.Query.TryGetValue(key, out var values) ? null
         : values.SelectMany(v => (v ?? "").Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)).ToArray();
     private Guid[]? ManyGuid(string key)
@@ -99,13 +69,13 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [HttpGet("monitoring/summary"), ProducesResponseType<MonitoringSummaryView>(200)]
     [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringSummary(Guid siteId, CancellationToken cancellationToken)
-        => Found(async () => await queries.MonitoringSummaryAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
+        => Found(async () => await queries.MonitoringSummaryAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
-    /// <summary>模型监控卡片：模型身份、状态、样本和采集耗时。</summary>
+    /// <summary>平台监控卡片：每个平台一张，含状态、样本和采集耗时。</summary>
     [HttpGet("monitoring/models"), ProducesResponseType<IReadOnlyList<MonitoringModelView>>(200)]
     [AdminViewReadable(AdminViewArea.Monitoring)]
     public Task<IActionResult> MonitoringModels(Guid siteId, CancellationToken cancellationToken)
-        => Found(async () => await queries.MonitoringModelsAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
+        => Found(async () => await queries.MonitoringModelsAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>最近检测记录，历史问题搜索、品牌提及、被引域名、口碑状态、印象词和词极性筛选在分页前执行，按采集时间稳定游标分页；每行附口碑判定。
     /// 列表永不包含采集失败（failed）与未采集/已取消（cancelled）的检测，无论是否传 status 筛选，总数与提及筛选均在排除后计算；按 id 读取详情不受影响。</summary>
@@ -116,7 +86,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     public Task<IActionResult> MonitoringRecords(Guid siteId, CancellationToken cancellationToken)
         => Found(async () =>
         {
-            var filter = AllSourcesFilter("cursor", "limit", "search", "mention", "citedDomain", "sentiment", "term", "termPolarity", "parentSnapshotToken");
+            var filter = Filter("cursor", "limit", "search", "mention", "citedDomain", "sentiment", "term", "termPolarity", "parentSnapshotToken");
             // 不带口碑筛选时仍走原有入口，旧调用的参数与游标作用域保持不变；单独的 termPolarity 也走口碑入口，由其返回 400。
             if (One("sentiment") is null && One("term") is null && One("termPolarity") is null)
                 return await queries.MonitoringRecordsAsync(Tenant(), siteId, filter, Snapshot(), One("cursor"),
@@ -125,18 +95,17 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
                 One("citedDomain"), One("sentiment"), One("term"), One("termPolarity"), cancellationToken);
         });
 
-    // 任务透视只接受来源维度与时间窗口；列表专属参数（search、mention、cursor …）、快照与其他分析维度返回 INVALID_FILTER。
-    private static readonly string[] TaskStatusQueryKeys =
-        ["engine", "provider", "device", "collectionScope", "captureMode", "evidenceClass", "from", "to", "timeZone"];
+    // 任务透视只接受平台与时间窗口；列表专属参数（search、mention、cursor …）、快照与其他分析维度返回 INVALID_FILTER。
+    private static readonly string[] TaskStatusQueryKeys = ["engine", "from", "to", "timeZone"];
     private static readonly string[] DetailQueryKeys =
         ["snapshotToken", "search", "mention", "citedDomain", "sentiment", "term", "termPolarity", "citationProjection"];
 
     /// <summary>
     /// 任务透视：当前品牌采集任务所处阶段的计数，供回答记录页的状态条轮询。
     /// 实时三项（排队中 queued、执行中 running、采集完毕解析中 analyzing，另附 analyzingMentions 与 analyzingReputation）是此刻的数量，
-    /// 只随模型、来源与采集范围筛选变化，忽略 from / to；只统计状态仍为 queued / running 的采集轮次下的检测，以及当前生效分析版本的待解析工作（历史补算批次不计入）。
-    /// 区间三项（已完成 completed、采集失败 failed、App 未采集 notCollected）按 from / to 统计，缺省窗口与回答记录列表相同；已完成与列表同源，但不受列表的搜索与提及筛选影响。
-    /// 未传 collectionScope 时不计入系统停用的模型与关闭的采集渠道；显式 collectionScope 时与回答记录列表一致。不创建也不接受分析快照；口碑迁移 038 未部署时口碑判定计 0。
+    /// 只随平台筛选变化，忽略 from / to；只统计状态仍为 queued / running 的采集轮次下的检测，以及当前生效分析版本的待解析工作（历史补算批次不计入）。
+    /// 区间三项（已完成 completed、采集失败 failed、未采集 notCollected）按 from / to 统计，缺省窗口与回答记录列表相同；已完成与列表同源，但不受列表的搜索与提及筛选影响。
+    /// 口径与回答记录列表一致。不创建也不接受分析快照；口碑迁移 038 未部署时口碑判定计 0。
     /// 团队任一成员可读，鉴权与回答记录列表相同。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
@@ -150,7 +119,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         {
             var tenant = Tenant();
             AllowKeys(TaskStatusQueryKeys);
-            return await queries.MonitoringTaskStatusAsync(tenant, siteId, AllSourcesFilter(), cancellationToken);
+            return await queries.MonitoringTaskStatusAsync(tenant, siteId, Filter(), cancellationToken);
         });
 
     /// <summary>查看同品牌、同列表快照下的完整回答、实际搜索词和引用来源；筛选不匹配仍可查看授权记录。</summary>
@@ -194,8 +163,8 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         });
 
     /// <summary>
-    /// 读取一条 App 回答的长截图存证原图（迁移 086）。鉴权与回答详情相同（需要登录，按租户与品牌工作区隔离，团队任一成员可读）；
-    /// 检测不属于该品牌工作区或租户、不是 App 回答、没有存证或文件读不到时返回 404；迁移 086 未执行时返回 503 APP_SCREENSHOT_SCHEMA_NOT_MIGRATED。
+    /// 读取一条回答的长截图存证原图（迁移 086）。鉴权与回答详情相同（需要登录，按租户与品牌工作区隔离，团队任一成员可读）；
+    /// 检测不属于该品牌工作区或租户、没有存证或文件读不到时返回 404；存证功能尚未部署时返回 503。
     /// 响应是图片字节（image/png、image/jpeg 或 image/webp），带 ETag（文件的 SHA-256），If-None-Match 相同时返回 304；
     /// 内容不可变，Cache-Control 为 private, max-age=86400，并带 X-Content-Type-Options: nosniff。不需要列表快照。
     /// </summary>
@@ -231,7 +200,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         });
 
     /// <summary>
-    /// 品牌口碑：KPI（健康度 = 正面占比 × 100 + 中性占比 × 50，覆盖率不乘入）、环比、趋势、平台（provider + engine + captureMode）、
+    /// 品牌口碑：KPI（健康度 = 正面占比 × 100 + 中性占比 × 50，覆盖率不乘入）、环比、趋势、平台（每个平台一项）、
     /// 监测问题、问题 × 平台热力图、情感因子（按主要极性分组的印象词，每组前 10）和质量，全部来自同一筛选与同一快照；口碑迁移 038 未部署时返回 503 REPUTATION_SCHEMA_NOT_MIGRATED。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
@@ -241,31 +210,31 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     [ProducesResponseType<MonitoringAnswerErrorResponse>(503)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Reputation(Guid siteId, CancellationToken cancellationToken)
-        => Found(async () => await queries.ReputationAsync(Tenant(), siteId, AllSourcesFilter("view"), Snapshot(), One("view"), cancellationToken));
+        => Found(async () => await queries.ReputationAsync(Tenant(), siteId, Filter("view"), Snapshot(), One("view"), cancellationToken));
 
     /// <summary>品牌概览：KPI、趋势、竞品和提问分组使用同一分析快照；分组按提问当前所属的提问分组统计，「未分组」在最后。</summary>
     [HttpGet("analytics/brand-dashboard"), ProducesResponseType<BrandDashboardView>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> BrandDashboard(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.BrandDashboardAsync(Tenant(), siteId,
-            AllSourcesFilter("parentSnapshotToken", "compareWindow"), Snapshot(), cancellationToken));
+            Filter("parentSnapshotToken", "compareWindow"), Snapshot(), cancellationToken));
 
     /// <summary>
-    /// 可见度分析矩阵：监测问题 × 平台（Provider + 引擎 + 采集模式）。每格为所选范围内单条回答曝光分与名次的平均值（与回答记录列表行同一口径），
-    /// 附逐日代表回答（当天最近一条，checkId 可在回答记录中打开）；列为当前启用的监控目标与范围内有回答的平台。
+    /// 可见度分析矩阵：监测问题 × 平台，每个平台一列。每格为所选范围内单条回答曝光分与名次的平均值（与回答记录列表行同一口径），
+    /// 附逐日代表回答（当天最近一条，checkId 可在回答记录中打开）；列为当前启用的平台与范围内有回答的平台。
     /// 采集失败与未采集的检测不计入；「采集中」是此刻排队或执行的检测，与时间范围无关。筛选参数与品牌概览相同。
     /// </summary>
     [HttpGet("analytics/prompt-matrix"), ProducesResponseType<PromptMatrixView>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> PromptMatrix(Guid siteId, CancellationToken cancellationToken)
-        => Found(async () => await queries.PromptMatrixAsync(Tenant(), siteId, AllSourcesFilter(), Snapshot(), cancellationToken));
+        => Found(async () => await queries.PromptMatrixAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
     /// <summary>品牌概览提问分组（按提问当前所属分组统计，「未分组」在最后），按稳定游标分页。</summary>
     [HttpGet("analytics/brand-dashboard/breakdowns"), ProducesResponseType<AnalyticsPage<BrandDashboardGroup>>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> BrandDashboardBreakdowns(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.BrandDashboardBreakdownsAsync(Tenant(), siteId,
-            AllSourcesFilter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
+            Filter("cursor", "limit"), Snapshot(), One("cursor"), Limit(), cancellationToken));
 
     /// <summary>概览：统一 C/N/M 指标、趋势、引擎分布与前期对比。</summary>
     [HttpGet("analytics/overview"), ProducesResponseType<OverviewView>(200)]
@@ -292,14 +261,14 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
         => Found(async () => await queries.LeaderboardAsync(Tenant(), siteId, Filter("cursor", "limit"),
             Snapshot(), One("cursor"), Limit(), cancellationToken));
 
-    /// <summary>稳定分页查询 Prompt 的提及率和自有引用率；默认覆盖 cloro、doubao_api、deepseek_api、packy_qwen、packy_glm、packy_kimi、packy_yuanbao、domestic_collector、web_collector 全部来源，每行对应一个 Prompt 版本与来源（provider|captureMode|evidenceClass）。</summary>
+    /// <summary>稳定分页查询 Prompt 的提及率和自有引用率；每行对应一个 Prompt 版本与平台，汇总时按分子与分母分别相加。</summary>
     [HttpGet("analytics/prompts"), ProducesResponseType<AnalyticsPage<PromptPerformanceView>>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> Prompts(Guid siteId, CancellationToken cancellationToken)
-        => Found(async () => await queries.PromptsAsync(Tenant(), siteId, AllSourcesFilter("cursor", "limit", "sort", "parentSnapshotToken", "compareWindow"),
+        => Found(async () => await queries.PromptsAsync(Tenant(), siteId, Filter("cursor", "limit", "sort", "parentSnapshotToken", "compareWindow"),
             Snapshot(), One("cursor"), Limit(), One("sort"), cancellationToken));
 
-    /// <summary>查看 Prompt 的历史版本、引擎表现、趋势、运行及证据摘要。</summary>
+    /// <summary>查看 Prompt 的历史版本、平台表现、趋势与运行摘要。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="promptId">Prompt 稳定标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -341,7 +310,7 @@ public sealed partial class AnalyticsController(IAnalyticsQueryStore queries, IA
     public Task<IActionResult> FanOut(Guid siteId, CancellationToken cancellationToken)
         => Found(async () => await queries.FanOutAsync(Tenant(), siteId, Filter(), Snapshot(), cancellationToken));
 
-    /// <summary>按事件数列出 Provider 返回的搜索词。</summary>
+    /// <summary>按事件数列出 AI 平台实际使用的搜索词。</summary>
     [HttpGet("analytics/query-fanout/queries"), ProducesResponseType<AnalyticsPage<FanOutQueryRow>>(200)]
     [AdminViewReadable(AdminViewArea.Analytics)]
     public Task<IActionResult> FanOutQueries(Guid siteId, CancellationToken cancellationToken)

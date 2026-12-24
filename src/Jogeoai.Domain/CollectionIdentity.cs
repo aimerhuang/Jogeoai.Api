@@ -15,6 +15,8 @@ public static class CollectionIdentity
     /// </summary>
     public static string TargetKey(CloroVisibilityTarget target)
     {
+        // A domestic platform has one target, whatever channel collects it (12-23-domestic-channel-unify).
+        if (MonitoringProviders.IsDomesticPlatform(target.Provider)) return PlatformTargetKey(target.Engine);
         // App targets are not in the registry; without this branch they would take the "scraped" / "US" fallback below.
         if (MonitoringProviders.IsApp(target.Provider)) return AppTargetKey(target.Engine);
         // Web-channel targets are fixed per platform as well (fast only, CN / zh-CN).
@@ -43,6 +45,14 @@ public static class CollectionIdentity
     public static string WebTargetKey(string engine)
         => TargetKey(WebChannelDefinition.Provider, engine, WebChannelDefinition.CaptureMode,
             WebChannelDefinition.Country, WebChannelDefinition.Locale);
+
+    /// <summary>
+    /// 计算国内平台目标的目标键：<c>TargetKey("domestic_platform", engine, "platform", "CN", "zh-CN")</c>，每个平台恒为一个键，不含渠道与回答模式。
+    /// </summary>
+    /// <param name="engine">平台代码（引擎标识），调用方负责先规范化为小写。</param>
+    public static string PlatformTargetKey(string engine)
+        => TargetKey(DomesticPlatformDefinition.Provider, engine, DomesticPlatformDefinition.CaptureMode,
+            DomesticPlatformDefinition.Country, DomesticPlatformDefinition.Locale);
 
     /// <summary>计算任意 Provider 的目标键（默认回答模式，不含模式段）。</summary>
     public static string TargetKey(string provider, string engine, string captureMode, string country, string? locale)

@@ -29,13 +29,14 @@ public sealed partial class AdminMonitoringStore
 
     /// <summary>
     /// 计划类型（design §5.2；与 <see cref="AdminMonitoringRules.ScheduleKind"/> 相同）。<c>collection_schedules.name</c> 的排序规则不区分大小写，
-    /// 所以用 utf8mb4_0900_bin 精确比较；五个保留名是参数（<see cref="AddScheduleKindParameters"/>）。外层必须把计划表命名为 <c>p</c>。
+    /// 所以用 utf8mb4_0900_bin 精确比较；六个保留名是参数（<see cref="AddScheduleKindParameters"/>）。外层必须把计划表命名为 <c>p</c>。
     /// </summary>
     internal static readonly string ScheduleKindSql = $"""
         (CASE
           WHEN p.name COLLATE utf8mb4_0900_bin IN (@k_main, @k_night) THEN '{AdminMonitoringScheduleKinds.Daily}'
           WHEN p.name COLLATE utf8mb4_0900_bin IN (@k_app, @k_app_evening) THEN '{AdminMonitoringScheduleKinds.App}'
           WHEN p.name COLLATE utf8mb4_0900_bin = @k_web THEN '{AdminMonitoringScheduleKinds.Web}'
+          WHEN p.name COLLATE utf8mb4_0900_bin = @k_domestic THEN '{AdminMonitoringScheduleKinds.Domestic}'
           ELSE '{AdminMonitoringScheduleKinds.Custom}'
         END)
         """;
@@ -52,7 +53,7 @@ public sealed partial class AdminMonitoringStore
     private static string NormalSkipParameterList
         => string.Join(", ", AdminMonitoringRules.NormalSkipCodes.Select((_, index) => $"@normal{index.ToString(CultureInfo.InvariantCulture)}"));
 
-    /// <summary>绑定 <see cref="ScheduleKindSql"/> 的五个保留名（取自 <see cref="PromptMonitoringIdentity"/>）。</summary>
+    /// <summary>绑定 <see cref="ScheduleKindSql"/> 的六个保留名（取自 <see cref="PromptMonitoringIdentity"/>）。</summary>
     internal static void AddScheduleKindParameters(List<(string Name, object? Value)> parameters)
     {
         parameters.Add(("@k_main", PromptMonitoringIdentity.ScheduleName));
@@ -60,6 +61,7 @@ public sealed partial class AdminMonitoringStore
         parameters.Add(("@k_app", PromptMonitoringIdentity.AppScheduleName));
         parameters.Add(("@k_app_evening", PromptMonitoringIdentity.AppEveningScheduleName));
         parameters.Add(("@k_web", PromptMonitoringIdentity.WebScheduleName));
+        parameters.Add(("@k_domestic", PromptMonitoringIdentity.DomesticScheduleName));
     }
 
     /// <summary>绑定 <see cref="SlotProblemSql"/> 的「正常跳过」名单（取自 <see cref="AdminMonitoringRules.NormalSkipCodes"/>）。</summary>
@@ -181,8 +183,8 @@ public sealed partial class AdminMonitoringStore
             new AdminMonitoringSiteRef(Guid.Parse(reader.GetString(4)), reader.GetString(5)),
             new AdminMonitoringScheduleRef(Guid.Parse(reader.GetString(6)), name, kind, AdminMonitoringRules.ScheduleVariant(name)),
             key, reader.GetString(10),
-            // 即时 / 补采时隙只对 App 计划与网页端计划有意义（15 位键），所以只在 kind = app / web 时判定；13 位常规键不论按哪个轮次时刻生成都不是即时。
-            kind is AdminMonitoringScheduleKinds.App or AdminMonitoringScheduleKinds.Web && AppCycleRules.IsInstantSlotKey(key),
+            // 即时 / 补采时隙只对国内平台计划和它取代的 App、网页端计划有意义（15 位键），所以只在这三种类型时判定；13 位常规键不论按哪个轮次时刻生成都不是即时。
+            kind is AdminMonitoringScheduleKinds.Domestic or AdminMonitoringScheduleKinds.App or AdminMonitoringScheduleKinds.Web && AppCycleRules.IsInstantSlotKey(key),
             UserAccountSql.Utc(reader.GetDateTime(11)), status, reader.GetString(13), Int64(reader, 14) != 0,
             skipped ? code : null, skipped ? message : null, skipped ? null : code, skipped ? null : message,
             (int)Int64(reader, 17), run);

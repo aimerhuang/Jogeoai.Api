@@ -25,18 +25,18 @@ public sealed record McpWindow(DateTimeOffset From, DateTimeOffset To, string Ti
     public static McpWindow Of(AnalyticsMeta meta) => new(meta.Filters.From, meta.Filters.To, meta.Filters.TimeZone, meta.SnapshotToken);
 }
 
-/// <summary>监测提问在单一版本、单一来源下的表现。</summary>
+/// <summary>监测提问在单一版本、单个平台上的表现。</summary>
 /// <param name="PromptId">提问标识。</param>
 /// <param name="PromptVersionId">提问版本标识。</param>
 /// <param name="Prompt">提问文本快照。</param>
-/// <param name="Source">来源（provider|captureMode|evidenceClass）。</param>
+/// <param name="Platform">平台标识，例如 doubao、chatgpt。</param>
 /// <param name="CheckCount">检测数。</param>
 /// <param name="EligibleChecks">有效检测数（采集成功且分析完成）。</param>
 /// <param name="BrandMentions">提及本品牌的有效检测数。</param>
 /// <param name="Visibility">品牌可见率（提及率）：分子 / 分母 / 值（0–1）。</param>
 /// <param name="OwnCitationRate">引用品牌自有网站的比例。</param>
 /// <param name="LastCapturedAt">最近采集时间。</param>
-public sealed record McpPromptItem(Guid PromptId, Guid? PromptVersionId, string? Prompt, string? Source, long CheckCount,
+public sealed record McpPromptItem(Guid PromptId, Guid? PromptVersionId, string? Prompt, string? Platform, long CheckCount,
     long EligibleChecks, long BrandMentions, MetricRatio Visibility, MetricRatio OwnCitationRate, DateTimeOffset? LastCapturedAt);
 
 /// <summary>监测提问分页。</summary>
@@ -49,12 +49,12 @@ public sealed record McpPromptPage(McpWindow Window, IReadOnlyList<McpPromptItem
 /// <param name="Window">快照窗口。</param>
 /// <param name="TotalChecks">区间检测数。</param>
 /// <param name="TodayChecks">当地今日检测数。</param>
-/// <param name="ActiveModelCount">启用的模型数。</param>
+/// <param name="ActiveModelCount">启用的平台数。</param>
 /// <param name="BrandVisibility">品牌可见率。</param>
 /// <param name="PreviousBrandVisibility">前一等长窗口的品牌可见率。</param>
 /// <param name="VisibilityPercentagePointDifference">可见率变化（百分点）。</param>
 /// <param name="AverageCollectionMs">平均采集耗时（毫秒）。</param>
-/// <param name="StatusCounts">各模型状态计数。</param>
+/// <param name="StatusCounts">各平台状态计数。</param>
 /// <param name="FailedChecks">失败检测数。</param>
 /// <param name="NoAnswerChecks">无回答检测数。</param>
 /// <param name="PendingAnalysisChecks">待分析检测数。</param>
@@ -82,8 +82,8 @@ public sealed record McpBrandMetrics(double? Rank, string? RankUnavailableReason
 /// <summary>监测记录（一次 AI 回答）摘要。</summary>
 /// <param name="CheckId">记录标识，get_monitoring_record 的 checkId 参数。</param>
 /// <param name="CapturedAt">采集时间。</param>
-/// <param name="Provider">采集来源。</param>
-/// <param name="Engine">回答平台 / 引擎。</param>
+/// <param name="Platform">平台标识，例如 doubao、chatgpt。</param>
+/// <param name="Engine">平台标识，与 Platform 同值。</param>
 /// <param name="DisplayName">平台显示名称。</param>
 /// <param name="ModelVersion">模型版本。</param>
 /// <param name="PromptId">提问标识。</param>
@@ -96,10 +96,9 @@ public sealed record McpBrandMetrics(double? Rank, string? RankUnavailableReason
 /// <param name="AnalysisStatus">分析状态。</param>
 /// <param name="CitationCount">引用数。</param>
 /// <param name="BrandMetrics">本品牌在该回答中的排名与曝光分数。</param>
-/// <param name="Device">Cloro 采集设备，历史桌面回答为 desktop，安卓移动网页为 android；其他来源为空。</param>
-public sealed record McpRecordItem(Guid CheckId, DateTimeOffset? CapturedAt, string Provider, string Engine, string DisplayName,
+public sealed record McpRecordItem(Guid CheckId, DateTimeOffset? CapturedAt, string Platform, string Engine, string DisplayName,
     string? ModelVersion, string PromptId, string Prompt, string AnswerSummary, bool AnswerPresent, bool BrandMentioned,
-    string MentionState, string CheckStatus, string AnalysisStatus, long CitationCount, McpBrandMetrics? BrandMetrics, string? Device = null);
+    string MentionState, string CheckStatus, string AnalysisStatus, long CitationCount, McpBrandMetrics? BrandMetrics);
 
 /// <summary>监测记录分页。</summary>
 /// <param name="Window">快照窗口。</param>
@@ -121,8 +120,8 @@ public sealed record McpCitation(int Position, string Url, string? Title, string
 /// <param name="RunId">采集运行标识。</param>
 /// <param name="PromptId">提问标识。</param>
 /// <param name="Prompt">提问文本快照。</param>
-/// <param name="Provider">采集来源。</param>
-/// <param name="Engine">回答平台 / 引擎。</param>
+/// <param name="Platform">平台标识，例如 doubao、chatgpt。</param>
+/// <param name="Engine">平台标识，与 Platform 同值。</param>
 /// <param name="ModelVersion">模型版本。</param>
 /// <param name="Country">国家。</param>
 /// <param name="Locale">语言地区。</param>
@@ -140,12 +139,11 @@ public sealed record McpCitation(int Position, string Url, string? Title, string
 /// <param name="BrandMetrics">本品牌在该回答中的排名与曝光分数。</param>
 /// <param name="ErrorCode">采集错误代码。</param>
 /// <param name="SnapshotToken">读取时使用的快照令牌。</param>
-/// <param name="Device">Cloro 回答的采集设备；其他来源为空。</param>
-public sealed record McpRecordDetail(Guid SiteId, Guid CheckId, Guid RunId, Guid PromptId, string Prompt, string Provider,
+public sealed record McpRecordDetail(Guid SiteId, Guid CheckId, Guid RunId, Guid PromptId, string Prompt, string Platform,
     string Engine, string? ModelVersion, string? Country, string? Locale, string Status, DateTimeOffset? CapturedAt,
     bool AnswerPresent, string? Answer, bool AnswerTruncated, int AnswerLength, IReadOnlyList<string> WebQueries,
     string QueryAvailability, IReadOnlyList<McpCitation> Citations, bool CitationsTruncated, string MentionState,
-    McpBrandMetrics? BrandMetrics, string? ErrorCode, string SnapshotToken, string? Device = null);
+    McpBrandMetrics? BrandMetrics, string? ErrorCode, string SnapshotToken);
 
 /// <summary>核心指标。</summary>
 /// <param name="CheckCount">检测数。</param>
@@ -181,11 +179,10 @@ public sealed record McpDayPoint(DateOnly Date, MetricRatio Visibility, MetricRa
     public static McpDayPoint Of(AnalyticsDayPoint point) => new(point.Date, point.Visibility, point.ShareOfVoice, point.EligibleChecks);
 }
 
-/// <summary>单一来源的可见性。</summary>
-/// <param name="Source">来源（provider|captureMode|evidenceClass）。</param>
-/// <param name="Metrics">该来源的核心指标。</param>
-/// <param name="Trend">该来源的每日趋势。</param>
-public sealed record McpVisibilitySource(string Source, McpCoreMetrics Metrics, IReadOnlyList<McpDayPoint> Trend);
+/// <summary>单个平台的可见性。</summary>
+/// <param name="Platform">平台标识，例如 doubao、chatgpt。</param>
+/// <param name="Metrics">该平台的核心指标。</param>
+public sealed record McpVisibilityPlatform(string Platform, McpCoreMetrics Metrics);
 
 /// <summary>可见性切片。</summary>
 /// <param name="Dimension">维度：engine、country、brandedStatus、tag。</param>
@@ -194,14 +191,14 @@ public sealed record McpVisibilitySource(string Source, McpCoreMetrics Metrics, 
 /// <param name="EligibleChecks">有效检测数。</param>
 public sealed record McpVisibilitySlice(string Dimension, string Value, MetricRatio Visibility, long EligibleChecks);
 
-/// <summary>品牌可见性。数据跨多个来源时，合并指标与切片为空，按来源分别见 Sources。</summary>
+/// <summary>品牌可见性。</summary>
 /// <param name="Window">快照窗口。</param>
-/// <param name="Metrics">单一来源时的合并指标；跨来源时为空。</param>
-/// <param name="Trend">单一来源时的每日趋势；跨来源时为空。</param>
-/// <param name="Slices">单一来源时按引擎、国家、品牌词分类、标签的切片（最多 50 个）。</param>
-/// <param name="Sources">各来源的指标与趋势。</param>
-public sealed record McpVisibility(McpWindow Window, McpCoreMetrics? Metrics, IReadOnlyList<McpDayPoint> Trend,
-    IReadOnlyList<McpVisibilitySlice> Slices, IReadOnlyList<McpVisibilitySource> Sources);
+/// <param name="Metrics">全部平台合并的指标。</param>
+/// <param name="Trend">全部平台合并的每日趋势。</param>
+/// <param name="Slices">按平台（engine）、国家、品牌词分类、标签的切片（最多 50 个）。</param>
+/// <param name="Platforms">各平台的指标，每个平台一项。</param>
+public sealed record McpVisibility(McpWindow Window, McpCoreMetrics Metrics, IReadOnlyList<McpDayPoint> Trend,
+    IReadOnlyList<McpVisibilitySlice> Slices, IReadOnlyList<McpVisibilityPlatform> Platforms);
 
 /// <summary>主体声量。</summary>
 /// <param name="SubjectId">主体标识。</param>
@@ -217,17 +214,17 @@ public sealed record McpShareEntry(Guid SubjectId, string Name, bool IsBrand, lo
     public static McpShareEntry Of(SubjectShareEntry entry) => new(entry.SubjectId, entry.Name, entry.IsBrand, entry.Mentions, entry.Share, entry.Rank);
 }
 
-/// <summary>单一来源的声量。</summary>
-/// <param name="Source">来源（provider|captureMode|evidenceClass）。</param>
+/// <summary>单个平台的声量。</summary>
+/// <param name="Platform">平台标识，例如 doubao、chatgpt。</param>
 /// <param name="TotalMentions">主体提及总数。</param>
 /// <param name="Entries">主体声量（按名次，最多 topN 个）。</param>
-public sealed record McpShareSource(string Source, long TotalMentions, IReadOnlyList<McpShareEntry> Entries);
+public sealed record McpSharePlatform(string Platform, long TotalMentions, IReadOnlyList<McpShareEntry> Entries);
 
-/// <summary>品牌与竞品的声量份额。数据跨多个来源时，合并榜单为空，按来源分别见 Sources。</summary>
+/// <summary>品牌与竞品的声量份额。</summary>
 /// <param name="Window">快照窗口。</param>
-/// <param name="Entries">单一来源时的主体声量（最多 topN 个）。</param>
-/// <param name="Sources">各来源的声量。</param>
-public sealed record McpShareOfVoice(McpWindow Window, IReadOnlyList<McpShareEntry> Entries, IReadOnlyList<McpShareSource> Sources);
+/// <param name="Entries">全部平台合并的主体声量（最多 topN 个）。</param>
+/// <param name="Platforms">各平台的声量，每个平台一项。</param>
+public sealed record McpShareOfVoice(McpWindow Window, IReadOnlyList<McpShareEntry> Entries, IReadOnlyList<McpSharePlatform> Platforms);
 
 /// <summary>引用域名汇总。</summary>
 /// <param name="Domain">域名。</param>
@@ -248,16 +245,13 @@ public sealed record McpCitationDomainItem(string Domain, long CitationEvents, M
 /// <param name="NextCursor">下一页游标（需同时传回 snapshotToken）。</param>
 public sealed record McpCitationDomainPage(McpWindow Window, IReadOnlyList<McpCitationDomainItem> Items, string? NextCursor);
 
-/// <summary>授权品牌在同一快照上的全渠道汇总，仅包含指标与质量计数。</summary>
+/// <summary>授权品牌在同一快照上全部平台合并的汇总，仅包含指标与质量计数。</summary>
 /// <param name="Window">统计时间与快照。</param>
-/// <param name="CollectionScope">观测渠道范围。</param>
 /// <param name="Metrics">检测量、可见性和声量。</param>
 /// <param name="AnalysisPending">待分析回答数。</param>
 /// <param name="AnalysisFailed">分析失败回答数。</param>
 /// <param name="Reputation">口碑计数、分母与健康度。</param>
 /// <param name="Search">实际搜索词覆盖与事件数。</param>
 /// <param name="Citations">引用覆盖、域名与 URL 计数。</param>
-/// <param name="AnswerCountsByChannel">当前范围中各渠道成功且有正文的回答数，包含无法归类的 unknown。</param>
-public sealed record McpCollectionAnalytics(McpWindow Window, string CollectionScope, McpCoreMetrics Metrics,
-    long AnalysisPending, long AnalysisFailed, ReputationMetrics Reputation, FanOutMetrics Search, CitationDomainMetrics Citations,
-    IReadOnlyDictionary<string, long>? AnswerCountsByChannel);
+public sealed record McpCollectionAnalytics(McpWindow Window, McpCoreMetrics Metrics,
+    long AnalysisPending, long AnalysisFailed, ReputationMetrics Reputation, FanOutMetrics Search, CitationDomainMetrics Citations);

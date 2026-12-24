@@ -19,6 +19,10 @@ public sealed partial class AppCollectorPoolStore
     // ck_collector_submissions_citations_size.
     private const int SubmissionCitationsBytes = 262_144;
 
+    // The collector stops adding sources before the one that would pass SubmissionCitationsBytes. One source is smaller than this: title,
+    // site and URL have at most 2,815 characters (about 8.4 KB when all of them are Chinese), plus escapes.
+    private const int SubmissionCitationMaxBytes = 16_384;
+
     // ck_visibility_checks_search_size.
     private const int SearchQueriesBytes = 65_536;
 
@@ -51,7 +55,7 @@ public sealed partial class AppCollectorPoolStore
         }
     }
 
-    private static async Task<CollectorResultResponse?> SubmitAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string hash,
+    private async Task<CollectorResultResponse?> SubmitAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string hash,
         string citations, string? queries, bool lastAttempt, CancellationToken ct)
     {
         await AppChannelSchema.RequireEnrollmentAsync(c, t, ct);
@@ -74,11 +78,13 @@ public sealed partial class AppCollectorPoolStore
         }
         // From 075 the task's required answer mode is read as well (before it no task has one and the column is not referenced).
         var answerModes = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
+        // Likewise the citation rule from 093: before it, and for the tasks created before it, an answer needs no sources.
+        var citationRules = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
         var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(tenant_id), BIN_TO_UUID(run_id), BIN_TO_UUID(check_id), status, lease_owner, lease_version,
                    (lease_until IS NOT NULL AND lease_until > UTC_TIMESTAMP(6)), BIN_TO_UUID(lease_app_binding_id), question_snapshot,
                    COALESCE(prompt_rule_version, 0), region, DATE_FORMAT(UTC_TIMESTAMP(6), '%Y-%m-%dT%H:%i:%s.%fZ'),
-                   {(answerModes ? "required_answer_mode" : "NULL")}
+                   {(answerModes ? "required_answer_mode" : "NULL")}, platform_code, {(citationRules ? "citation_rule" : "NULL")}
             FROM collector_tasks WHERE id = UUID_TO_BIN(@task) FOR UPDATE;
             """, ct, task) ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
         var moved = !string.Equals(row[7], glance[0], StringComparison.OrdinalIgnoreCase);
@@ -89,17 +95,11 @@ public sealed partial class AppCollectorPoolStore
         if (AppResultRules.IsEcho(command.AnswerText, row[8]))
             throw new CollectorStoreException(AppResultRules.EchoCode, "回答与提问原文相同（回显），不是有效样本。", 400);
 
-        // design 2.5: a task with a required answer mode takes only a result whose confirmed mode is that mode. Like an echo the
-        // result is refused as a whole: nothing is written, nothing is settled (the check keeps its held reservation), and the
-        // lease running out counts as that attempt's failure, which puts the task back in the queue for another device.
-        // A task without a required mode ignores the field. It should never happen: the collector does not send otherwise.
-        if (AnswerModeRules.TryParse(row[12], out var required) && command.ConfirmedAnswerMode != required)
-            throw new CollectorStoreException(AppResultRules.AnswerModeMismatchCode,
-                $"任务要求以{(required == AnswerMode.Deep ? "深度思考" : "快速回答")}模式采集，结果{(command.ConfirmedAnswerMode is null ? "没有确认回答模式" : "确认的回答模式与之不同")}，不入库。", 400);
-
         var key = ("@key", (object)command.IdempotencyKey);
         var prior = await QuerySingleAsync(c, t, """
-            SELECT disposition, payload_hash FROM collector_result_submissions
+            SELECT disposition, payload_hash, JSON_VALUE(provider_metadata, '$.citationQuality.verdict'),
+                   JSON_VALUE(provider_metadata, '$.citationQuality.displayed'), JSON_VALUE(provider_metadata, '$.citationQuality.usable')
+            FROM collector_result_submissions
             WHERE collector_task_id = UUID_TO_BIN(@task) AND idempotency_key = @key LIMIT 1;
             """, ct, task, key);
         if (prior is not null)
@@ -107,8 +107,11 @@ public sealed partial class AppCollectorPoolStore
             if (!string.Equals(prior[1], hash, StringComparison.Ordinal))
                 throw new CollectorStoreException(AppResultRules.IdempotencyConflictCode, "该幂等键已用于内容不同的结果。", 409);
             await InsertResultAttemptAsync(c, t, command, row, "duplicate", null, null, ct);
-            // The sample exists only if the first submission was accepted.
-            return new CollectorResultResponse(CollectorResultDisposition.Duplicate, prior[0] == "accepted" ? checkId : null);
+            // The sample exists only if the first submission was accepted. One refused for its sources says so again: the first verdict stands.
+            var response = new CollectorResultResponse(CollectorResultDisposition.Duplicate, prior[0] == "accepted" ? checkId : null);
+            return prior[0] != "accepted" && prior[2].Length > 0
+                ? CitationsRefused(response, prior[3].Length == 0 ? null : Int(prior[3]), Int(prior[4]))
+                : response;
         }
 
         // The node must hold the current lease: its own node, a binding of that node, the same version, not expired; and
@@ -121,6 +124,24 @@ public sealed partial class AppCollectorPoolStore
             && string.Equals(binding.DeviceId, command.DeviceId, StringComparison.Ordinal)
             && (row[3] is "leased" or "collecting") && string.Equals(row[4], command.NodeId, StringComparison.Ordinal)
             && Int(row[5]) == command.LeaseVersion && Flag(row[6]) && check is not null && (check[0] is "pending" or "running");
+
+        // design 2.5: a task with a required answer mode takes only a result whose confirmed mode is that mode. Like an echo the
+        // result is refused as a whole: nothing is written, nothing is settled (the check keeps its held reservation), and the
+        // lease running out counts as that attempt's failure, which puts the task back in the queue for another device.
+        // Only a live lease is checked: a late or repeated result (whose task may ask for another mode by now) gets its audit row instead.
+        // A task without a required mode ignores the field. It should never happen: the collector does not send otherwise.
+        if (live && AnswerModeRules.TryParse(row[12], out var required) && command.ConfirmedAnswerMode != required)
+            throw new CollectorStoreException(AppResultRules.AnswerModeMismatchCode,
+                $"任务要求以{(required == AnswerMode.Deep ? "深度思考" : "快速回答")}模式采集，结果{(command.ConfirmedAnswerMode is null ? "没有确认回答模式" : "确认的回答模式与之不同")}，不入库。", 400);
+
+        // PRD 4.4: the sources decide whether the answer counts. Only a live result is judged; the excluded lists stay in the raw submission.
+        var platform = row[13];
+        var quality = live && row[14] == "1"
+            ? CitationQualityRules.Judge(command, platform, webTask, command.Citations.Count >= AppResultRules.MaxCitations
+                || StoredJsonBytes(citations) > SubmissionCitationsBytes - SubmissionCitationMaxBytes)
+            : null;
+        // What the task is now says nothing about an old lease: the audit row names the channel of the lease it was submitted under.
+        var auditWeb = live ? webTask : await LeaseWasWebAsync(c, t, command, ct) ?? webTask;
 
         // An expired submission is audit-only. It retains the client times as reported metadata and its server receipt time.
         DateTimeOffset? sampleSentAt = null;
@@ -142,11 +163,11 @@ public sealed partial class AppCollectorPoolStore
             VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@task), @version, @node, @region, @key, @hash, @disposition,
                  @answer, @citations, 'CN', @revision, @metadata, @completed, UTC_TIMESTAMP(6));
             """, ct, task, key, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenantId.ToString()), ("@version", command.LeaseVersion),
-            ("@node", command.NodeId), ("@region", row[10]), ("@hash", hash), ("@disposition", live ? "accepted" : "stale"),
+            ("@node", command.NodeId), ("@region", row[10]), ("@hash", hash), ("@disposition", live && quality is not { Qualified: false } ? "accepted" : "stale"),
             ("@answer", command.AnswerText), ("@citations", citations), ("@revision", command.CollectorBuildRevision),
             ("@metadata", JsonSerializer.Serialize(new
             {
-                channel = webTask ? WebNodeTaskChannel : AppChannel, executor = webTask ? WebNodeExecutor : null, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
+                channel = auditWeb ? WebNodeTaskChannel : AppChannel, executor = auditWeb ? WebNodeExecutor : null, sentAt = sampleSentAt?.UtcDateTime, reportedSentAt = command.SentAt.UtcDateTime,
                 reportedCompletedAt = command.CompletedAt.UtcDateTime, citationsStatus = AppContractNames.ToStorage(command.CitationsStatus),
                 citationsIssue = command.CitationsIssue, citationsPartial = command.CitationsPartial,
                 searchState = new
@@ -157,6 +178,13 @@ public sealed partial class AppCollectorPoolStore
                 device = new { deviceId = command.DeviceId, androidVersion = command.AndroidVersion, abi = command.Abi },
                 app = new { package = command.AppPackage, version = command.AppVersion },
                 screenshotSha256 = command.ScreenshotSha256,
+                // excludedList names the list that is no citation, so that readers of the raw submission leave it out too.
+                citationQuality = quality is null ? null : new
+                {
+                    displayed = quality.Displayed, usable = quality.Usable, verdict = AppContractNames.ToStorage(quality.Verdict),
+                    basis = AppContractNames.ToStorage(quality.Basis), minUsablePercent = CitationQualityRules.MinUsablePercent,
+                    excludedList = CitationQualityRules.ExcludesSearchResults(platform, webTask) ? CitationQualityRules.SearchResultsList : null,
+                },
             }, Stored)), ("@completed", sampleCompletedAt.UtcDateTime));
         if (!live)
         {
@@ -164,19 +192,35 @@ public sealed partial class AppCollectorPoolStore
             return new CollectorResultResponse(CollectorResultDisposition.Stale, null);
         }
 
+        var lease = binding!;
+        if (quality is not null)
+        {
+            await ExecuteAsync(c, t, """
+                UPDATE collector_app_device_attempts
+                SET citations_displayed = @displayed, citations_usable = @usable, citation_verdict = @verdict, citation_basis = @basis
+                WHERE task_id = UUID_TO_BIN(@task) AND lease_version = @version;
+                """, ct, task, ("@version", command.LeaseVersion), ("@displayed", quality.Displayed), ("@usable", quality.Usable),
+                ("@verdict", AppContractNames.ToStorage(quality.Verdict)), ("@basis", AppContractNames.ToStorage(quality.Basis)));
+            if (!quality.Qualified)
+            {
+                await RejectCitationsAsync(c, t, command, row, lease, quality, hash, ct);
+                return CitationsRefused(new CollectorResultResponse(CollectorResultDisposition.Stale, null), quality.Displayed, quality.Usable);
+            }
+            // The sample carries only the sources that count.
+            command = command with { Citations = CitationQualityRules.Counted(command.Citations, platform, webTask) };
+        }
+
         // Credits first (the account row), then the check, the analysis state and the run. A check without a held
         // reservation (it should not exist) is still a valid sample: it is recorded and nothing is charged.
-        var lease = binding!;
         // Web node test runs are created by a system administrator and are not charged (090, check provider domestic_collector):
         // nothing is held, nothing is captured. Web monitoring checks (web_collector, 12-21-web-channel-monitoring) were reserved when
-        // their slot was expanded and are captured here like App checks, under the web ledger reason.
+        // their slot was expanded and are captured here like App checks.
         var webMonitoring = webTask && MonitoringProviders.IsWeb(check![2]);
-        if ((!webTask || webMonitoring) && !await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct,
-                webMonitoring ? AppCreditReservations.WebCaptureReason : AppCreditReservations.CaptureReason))
+        if ((!webTask || webMonitoring) && !await AppCreditReservations.CaptureAsync(c, t, tenantId, checkId, ct))
             await InsertEventAsync(c, t, new AppEvent("result_without_reservation", NodeActor(command.NodeId), command.NodeId, lease.Id,
                 TaskId: command.TaskId, Detail: new { checkId, leaseVersion = command.LeaseVersion }), ct);
 
-        var (withUrl, metadata) = AppMetadata(command, lease, Int(row[9]), ResultMetadataBudgetBytes - Int(check![1]));
+        var (withUrl, metadata) = AppMetadata(command, lease, Int(row[9]), ResultMetadataBudgetBytes - Int(check![1]), quality);
         // result_metadata keeps whatever else is stored on the row; only its "app" member is written.
         await ExecuteAsync(c, t, """
             UPDATE visibility_checks
@@ -204,8 +248,8 @@ public sealed partial class AppCollectorPoolStore
                 ON DUPLICATE KEY UPDATE title = COALESCE(VALUES(title), title);
                 """, ct, ("@id", Guid.NewGuid().ToString()), ("@check", checkId.ToString()), ("@url", withUrl[i].Url),
                 ("@title", withUrl[i].Title), ("@domain", withUrl[i].Domain), ("@position", i + 1));
-        await ExecuteAsync(c, t, """
-            UPDATE collector_tasks SET status = 'succeeded', lease_owner = NULL, lease_until = NULL,
+        await ExecuteAsync(c, t, $"""
+            UPDATE collector_tasks SET status = 'succeeded', lease_owner = NULL, lease_until = NULL,{(citationRules ? " switch_at = NULL," : "")}
                 completed_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
             WHERE id = UUID_TO_BIN(@task);
             UPDATE collector_app_bindings SET last_success_at = UTC_TIMESTAMP(6), last_seen_at = UTC_TIMESTAMP(6), updated_at = UTC_TIMESTAMP(6)
@@ -215,6 +259,58 @@ public sealed partial class AppCollectorPoolStore
         await AnalysisEnqueue.QueueAsync(c, t, checkId, ct);
         await AppCollectionStore.UpdateRunStatusAsync(c, t, runId, ct);
         return new CollectorResultResponse(CollectorResultDisposition.Accepted, checkId);
+    }
+
+    private static CollectorResultResponse CitationsRefused(CollectorResultResponse response, int? displayed, int usable)
+        => response with
+        {
+            Reason = CitationQualityRules.UnqualifiedReason,
+            Citations = new AppCitationCounts(displayed, usable, CitationQualityRules.MinUsablePercent),
+        };
+
+    // Whether the lease a submission names was held by a web binding; null when there was no such lease.
+    private static async Task<bool?> LeaseWasWebAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, CancellationToken ct)
+    {
+        if (!await HasWebNodeAsync(c, t, ct)) return null;
+        var row = await QuerySingleAsync(c, t, """
+            SELECT b.channel FROM collector_app_device_attempts a JOIN collector_app_bindings b ON b.id = a.binding_id
+            WHERE a.task_id = UUID_TO_BIN(@task) AND a.lease_version = @version;
+            """, ct, ("@task", command.TaskId.ToString()), ("@version", command.LeaseVersion));
+        return row is null ? null : row[0] == WebBindingChannel;
+    }
+
+    /// <summary>
+    /// 引用不合格的结果（PRD 4.4）：这次尝试与任务记为 citation_incomplete；国内平台的主渠道任务转备用渠道重新采集，预留沿用
+    /// （<see cref="PlatformTaskTransfer"/>）；没有备用、备用不可用或已经在备用渠道时，检测记为未采集并退回预留的积分。不写回答与引用，不结算，
+    /// 也不影响绑定的状态与最近成功时间。原始提交与判定已写入 collector_result_submissions 和设备尝试行。同一渠道不再重新提问。
+    /// </summary>
+    private async Task RejectCitationsAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string[] taskRow,
+        LeaseBinding lease, CitationQuality quality, string hash, CancellationToken ct)
+    {
+        var code = AppContractNames.ToStorage(AppFailureCode.CitationIncomplete);
+        var task = ("@task", (object)command.TaskId.ToString());
+        await ExecuteAsync(c, t, """
+            UPDATE collector_app_device_attempts
+            SET failed_at = UTC_TIMESTAMP(6), failure_code = @code, send_state = 'sent', failure_phase = @phase, failure_detail = @detail
+            WHERE task_id = UUID_TO_BIN(@task) AND lease_version = @version;
+            UPDATE collector_tasks SET status = 'terminal_failed', lease_owner = NULL, lease_until = NULL, failure_count = failure_count + 1,
+                last_error_code = @code, last_error_message = @message, updated_at = UTC_TIMESTAMP(6)
+            WHERE id = UUID_TO_BIN(@task);
+            """, ct, task, ("@version", command.LeaseVersion), ("@code", code), ("@phase", AppContractNames.ToStorage(CollectorPhase.PostSend)),
+            ("@detail", quality.Verdict == CitationVerdict.None ? AppContractNames.ToStorage(AppFailureDetail.NoCitations) : null),
+            ("@message", "The answer does not have enough usable sources"));
+        await InsertResultAttemptAsync(c, t, command, taskRow, "failed", hash, lease.Id, ct, code);
+        await InsertEventAsync(c, t, new AppEvent("citation_rejected", NodeActor(command.NodeId), command.NodeId, lease.Id, taskRow[13], command.TaskId,
+            new
+            {
+                leaseVersion = command.LeaseVersion, displayed = quality.Displayed, usable = quality.Usable,
+                verdict = AppContractNames.ToStorage(quality.Verdict), basis = AppContractNames.ToStorage(quality.Basis),
+            }), ct);
+        if (!await PlatformTaskTransfer.TryTransferAsync(c, t, command.TaskId, PlatformRouteRules.CitationUnqualified, OpenTenants(),
+                new(NodeActor(command.NodeId), command.NodeId, lease.Id), ct))
+            await AppCollectionStore.MarkNotCollectedAsync(c, t, command.TaskId, Guid.Parse(taskRow[0]), Guid.Parse(taskRow[2]),
+                AppNotCollectedCodes.Citations, ct);
+        await AppCollectionStore.UpdateRunStatusAsync(c, t, Guid.Parse(taskRow[1]), ct);
     }
 
     // Bound the duration before arithmetic: even the full representable range of client timestamps cannot overflow server time.
@@ -236,7 +332,7 @@ public sealed partial class AppCollectorPoolStore
     /// 读取方不必再从条数差推断。
     /// </summary>
     internal static (List<(string Url, string Domain, string? Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
-        string deviceId, string accountLabel, int promptRuleVersion, int budgetBytes)
+        string deviceId, string accountLabel, int promptRuleVersion, int budgetBytes, CitationQuality? quality = null)
     {
         var withUrl = new List<(string Url, string Domain, string? Title)>();
         var without = new List<object>();
@@ -256,6 +352,9 @@ public sealed partial class AppCollectorPoolStore
                 citationsStatus = AppContractNames.ToStorage(command.CitationsStatus), citationsIssue = command.CitationsIssue,
                 queryAvailability = command.QueryAvailability, citationsPartial = command.CitationsPartial,
                 citationsTotal = command.Citations.Count, citationsWithUrl = withUrl.Count, sourcesWithoutUrl = without,
+                // The judged counts (PRD 4.4), for the customer's citation summary; an answer that was not judged has none, and a partial
+                // list nobody gave a total for leaves the total out.
+                citationsDisplayed = quality is { Basis: CitationBasis.SubmittedPartial } ? null : quality?.Displayed, citationsUsable = quality?.Usable,
                 // The member name is AppAnswerMetadataCodec.TruncatedMember, which the answer detail reads.
                 sourcesWithoutUrlTruncated = without.Count < withoutTotal,
                 screenshotSha256 = command.ScreenshotSha256, promptRuleVersion,
@@ -266,8 +365,8 @@ public sealed partial class AppCollectorPoolStore
     }
 
     private static (List<(string Url, string Domain, string? Title)> WithUrl, string Metadata) AppMetadata(AppResultCommand command,
-        LeaseBinding binding, int promptRuleVersion, int budgetBytes)
-        => AppMetadata(command, binding.DeviceId, binding.AccountLabel, promptRuleVersion, budgetBytes);
+        LeaseBinding binding, int promptRuleVersion, int budgetBytes, CitationQuality? quality)
+        => AppMetadata(command, binding.DeviceId, binding.AccountLabel, promptRuleVersion, budgetBytes, quality);
 
     /// <summary>
     /// JSON 文本写进 MySQL 的 JSON 列之后的字节数上界：MySQL 在每个逗号和冒号后面多写一个空格，非 ASCII 字符按 UTF-8 原样输出。
@@ -275,15 +374,15 @@ public sealed partial class AppCollectorPoolStore
     /// </summary>
     internal static int StoredJsonBytes(string json) => Encoding.UTF8.GetByteCount(json) + json.Count(character => character is ',' or ':');
 
-    // The attempt carries the binding only when the result was accepted: a stale or repeated submission names no binding.
+    // The attempt carries the binding only when the result was judged (accepted, or failed for its sources): a stale or repeated submission names no binding.
     private static Task<int> InsertResultAttemptAsync(MySqlConnection c, MySqlTransaction t, AppResultCommand command, string[] taskRow,
-        string eventKind, string? hash, Guid? bindingId, CancellationToken ct)
+        string eventKind, string? hash, Guid? bindingId, CancellationToken ct, string? errorCode = null)
         => ExecuteAsync(c, t, """
             INSERT INTO collector_attempts (id, tenant_id, collector_task_id, lease_version, node_id, region, event_kind, idempotency_key,
-                payload_hash, app_binding_id, created_at)
+                payload_hash, app_binding_id, error_code, created_at)
             VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@task), @version, @node, @region, @event, @key, @hash,
-                UUID_TO_BIN(@binding), UTC_TIMESTAMP(6));
+                UUID_TO_BIN(@binding), @error, UTC_TIMESTAMP(6));
             """, ct, ("@id", Guid.NewGuid().ToString()), ("@tenant", taskRow[0]), ("@task", command.TaskId.ToString()),
             ("@version", command.LeaseVersion), ("@node", command.NodeId), ("@region", taskRow[10]), ("@event", eventKind),
-            ("@key", command.IdempotencyKey), ("@hash", hash), ("@binding", bindingId?.ToString()));
+            ("@key", command.IdempotencyKey), ("@hash", hash), ("@binding", bindingId?.ToString()), ("@error", errorCode));
 }

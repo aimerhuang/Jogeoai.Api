@@ -19,7 +19,7 @@ public sealed record CollectionScheduleSelection(
 /// <param name="TargetKeys">有效目标键（<see cref="CollectionIdentity.TargetKey(CloroVisibilityTarget)"/>），互不重复且按序数排序。</param>
 public sealed record CollectionPromptTargets(Guid PromptId, IReadOnlyList<string> TargetKeys);
 
-/// <summary>定时采集计划的公开视图。</summary>
+/// <summary>一条已保存的定时采集计划，只在服务端使用；对外为 <see cref="PlatformScheduleView"/>。</summary>
 /// <param name="Id">计划标识。</param>
 /// <param name="SiteId">所属站点。</param>
 /// <param name="Name">计划名称。</param>

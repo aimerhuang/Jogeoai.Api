@@ -54,6 +54,15 @@ public sealed class AppCycleRunRulesTests
     }
 
     [Fact]
+    public void AnUnqualifiedAnswerIsItsOwnReasonOnlyUnderTheCitationRule()
+    {
+        // Before the failure count, which would call it "failed".
+        Assert.Equal(AppNotCollectedCodes.Citations, AppNotCollectedRules.Resolve(3, AppTaskBlockReasons.CreditInsufficient, "citation_incomplete", citationRule: true));
+        Assert.Equal(AppNotCollectedCodes.Failed, AppNotCollectedRules.Resolve(1, null, "citation_incomplete"));
+        Assert.Equal(AppNotCollectedCodes.Failed, AppNotCollectedRules.Resolve(1, null, "collection_timeout", citationRule: true));
+    }
+
+    [Fact]
     public void EveryNotCollectedCodeHasItsOwnShortChineseMessageAndTheBlockReasonsAreLeaseReasons()
     {
         var messages = AppNotCollectedCodes.All.Select(AppNotCollectedRules.Message).ToArray();
@@ -142,14 +151,14 @@ public sealed class AppCycleRunRulesTests
         Assert.Equal(new AppPromptEligibility(false, "EXCLUDED_BY_OPERATOR"), AppPromptRules.Eligibility("看看 https://example.com", true));
         Assert.DoesNotContain(AppPromptRules.ReasonExcludedByOperator, AppPromptRules.ReasonCodes);
 
-        // PromptView: the member is appended, optional, and left out of the JSON when it is not set (closed tenants).
+        // PromptView: the member is appended, optional, and left out of the JSON when it is not set.
         var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
         var prompt = new PromptView(Guid.NewGuid(), "q", 1, "zh-CN", true, [], "unbranded", "system", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
-        Assert.Null(prompt.AppEligibility);
-        Assert.DoesNotContain("appEligibility", JsonSerializer.Serialize(prompt, web), StringComparison.Ordinal);
-        var open = JsonSerializer.SerializeToNode(prompt with { AppEligibility = new(false, "TOO_LONG") }, web)!.AsObject();
-        Assert.Equal("appEligibility", open.Last().Key);
-        Assert.Equal("""{"eligible":false,"reasonCode":"TOO_LONG"}""", open["appEligibility"]!.ToJsonString());
+        Assert.Null(prompt.DomesticEligibility);
+        Assert.DoesNotContain("domesticEligibility", JsonSerializer.Serialize(prompt, web), StringComparison.Ordinal);
+        var open = JsonSerializer.SerializeToNode(prompt with { DomesticEligibility = new(false, DomesticIneligibleReason.TooLong) }, web)!.AsObject();
+        Assert.Contains("domesticEligibility", open.Select(member => member.Key));
+        Assert.Equal("""{"eligible":false,"reasonCode":"TOO_LONG"}""", open["domesticEligibility"]!.ToJsonString());
     }
 
     [Fact]
@@ -188,11 +197,12 @@ public sealed class AppCycleRunRulesTests
             .Elements("param").Single(p => (string?)p.Attribute("name") == name).Value;
         foreach (var text in new[]
                  {
-                     Param("PromptView", "AppEligibility"), Param("TeamMonitoringBrandView", "MonitoringStarted"),
+                     Param("PromptView", "DomesticEligibility"), Param("TeamMonitoringBrandView", "MonitoringStarted"),
                      Param("AppPromptEligibility", "Eligible"), Param("AppPromptEligibility", "ReasonCode"),
                      Param("AppPromptExclusionView", "Reason"), Param("AppPromptExclusionView", "RevokedAt"),
                  })
             Assert.Contains(text, c => c is >= '一' and <= '鿿');
-        Assert.Contains("App", Param("TeamMonitoringBrandView", "MonitoringStarted"), StringComparison.Ordinal);
+        // Customer-facing text names no channel (12-23-domestic-channel-unify PRD AC1).
+        Assert.DoesNotContain("App", Param("TeamMonitoringBrandView", "MonitoringStarted"), StringComparison.Ordinal);
     }
 }

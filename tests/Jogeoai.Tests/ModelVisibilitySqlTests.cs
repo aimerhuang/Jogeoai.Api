@@ -15,6 +15,8 @@ public sealed class ModelVisibilitySqlTests
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
     private static readonly SiteTargetWrite DeepSeekFast = new("deepseek_api", "deepseek", "api", "CN", "zh-CN");
     private static readonly SiteTargetWrite DeepSeekDeep = DeepSeekFast with { AnswerMode = AnswerMode.Deep };
+    private static readonly SiteTargetWrite Gemini = ChatGpt with { Engine = "gemini" };
+    private static readonly string GeminiKey = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "gemini", "en-US", "US", null));
     private static readonly string ChatGptKey = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US", null));
     private static readonly string DeepSeekKey = CollectionIdentity.TargetKey("deepseek_api", "deepseek", "api", "CN", "zh-CN");
 
@@ -80,23 +82,24 @@ public sealed class ModelVisibilitySqlTests
         try
         {
             var view = await store.GetSiteTargetsAsync(tenant, site);
-            await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [DeepSeekFast, ChatGpt], SiteTargetsScope.Monitoring));
+            await store.PutSiteTargetsAsync(tenant, site, new SiteTargetsWrite(view.ConfigVersion, [Gemini, ChatGpt], SiteTargetsScope.Monitoring));
             var before = (await store.GetPromptAsync(tenant, site, prompt))!;
             var scoped = await store.UpdatePromptAsync(tenant, site, prompt, new PromptPatch(ExpectedVersion: (int)before.ConfigVersion,
-                TargetKeys: [ChatGptKey, DeepSeekKey]));
-            Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), scoped.TargetKeys!);
+                PlatformKeys: ["chatgpt", "gemini"]));
+            Assert.Equal(new[] { ChatGptKey, GeminiKey }.Order(StringComparer.Ordinal), scoped.TargetKeys!);
 
-            await visibility.SetAsync("deepseek", false, null, TestAudit.Actor(Guid.NewGuid()), null);
+            await visibility.SetAsync("gemini", false, null, TestAudit.Actor(Guid.NewGuid()), null);
             var hidden = (await store.GetPromptAsync(tenant, site, prompt))!;
             Assert.Equal([ChatGptKey], hidden.TargetKeys!);
+            Assert.Equal(["chatgpt"], hidden.PlatformKeys!);
             // Saving the visible scope keeps the stored hidden key.
-            await store.UpdatePromptAsync(tenant, site, prompt, new PromptPatch(ExpectedVersion: (int)hidden.ConfigVersion, TargetKeys: [ChatGptKey]));
-            Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), await ScopeKeysAsync(cs, prompt));
+            await store.UpdatePromptAsync(tenant, site, prompt, new PromptPatch(ExpectedVersion: (int)hidden.ConfigVersion, PlatformKeys: ["chatgpt"]));
+            Assert.Equal(new[] { ChatGptKey, GeminiKey }.Order(StringComparer.Ordinal), await ScopeKeysAsync(cs, prompt));
 
-            await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null);
-            Assert.Equal(new[] { ChatGptKey, DeepSeekKey }.Order(StringComparer.Ordinal), (await store.GetPromptAsync(tenant, site, prompt))!.TargetKeys!);
+            await visibility.SetAsync("gemini", true, null, TestAudit.Actor(Guid.NewGuid()), null);
+            Assert.Equal(new[] { ChatGptKey, GeminiKey }.Order(StringComparer.Ordinal), (await store.GetPromptAsync(tenant, site, prompt))!.TargetKeys!);
         }
-        finally { await visibility.SetAsync("deepseek", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
+        finally { await visibility.SetAsync("gemini", true, null, TestAudit.Actor(Guid.NewGuid()), null); }
     }
 
     private static async Task<(Guid Tenant, Guid Site, Guid Prompt)> SeedAsync(string cs)

@@ -439,7 +439,7 @@ public sealed partial class AnalyticsQueryStore
                 snapshot.ReleaseId, snapshot.AnalysisVersion, snapshot.SubjectConfigVersion,
                 currentConfig != snapshot.SubjectConfigVersion, reader.GetString(0), reader.GetString(1),
                 reader.GetString(2), reader.GetString(3), reader.GetString(4), snapshot.ArrivalWatermark,
-                snapshot.AnalysisWatermark, "所选采集样本内实际观测，实际来源范围见筛选元数据；不代表跨来源均衡曝光。",
+                snapshot.AnalysisWatermark, "统计范围内实际观测到的回答，已合并各平台的全部回答；不代表各平台均衡曝光。",
                 snapshot.Filter.From - (snapshot.Filter.To - snapshot.Filter.From), snapshot.Filter.From);
         }
         catch (MySqlException exception) when (exception.Number == 1146)

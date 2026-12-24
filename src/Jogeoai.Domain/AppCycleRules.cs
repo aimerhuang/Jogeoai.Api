@@ -297,6 +297,7 @@ public static class AppNotCollectedRules
     /// <summary>
     /// 由任务截止时的状态得出未采集原因码（<see cref="AppNotCollectedCodes"/> 之一），按下列顺序判断：
     /// <list type="number">
+    /// <item>任务适用引用要求，且最近一次失败是引用不合格 → <see cref="AppNotCollectedCodes.Citations"/>；</item>
     /// <item>失败次数已达 <see cref="AppFailureRules.MaxTaskFailures"/>（多次尝试都失败；这只是原因的判断，不是重试上限）→ <see cref="AppNotCollectedCodes.Failed"/>；</item>
     /// <item>最近一次没领到的原因：余额不足 → <see cref="AppNotCollectedCodes.Credit"/>；绑定已停止 → <see cref="AppNotCollectedCodes.Binding"/>；
     /// 平台暂停或不可用 → <see cref="AppNotCollectedCodes.Platform"/>；契约异常的重试预算用尽 → <see cref="AppNotCollectedCodes.Failed"/>；</item>
@@ -311,8 +312,10 @@ public static class AppNotCollectedRules
     /// <param name="failureCount">任务计入次数的失败数（collector_tasks.failure_count）。</param>
     /// <param name="lastBlockReason">最近一次没领到的原因（collector_tasks.last_block_reason，<see cref="AppTaskBlockReasons"/>）；可空。</param>
     /// <param name="lastErrorCode">最近一次失败码（collector_tasks.last_error_code，<see cref="AppFailureCode"/> 的字符串）；可空。</param>
-    public static string Resolve(int failureCount, string? lastBlockReason, string? lastErrorCode)
+    /// <param name="citationRule">任务是否适用引用要求（collector_tasks.citation_rule）；旧任务为 false，原因的判断与从前相同。</param>
+    public static string Resolve(int failureCount, string? lastBlockReason, string? lastErrorCode, bool citationRule = false)
     {
+        if (citationRule && lastErrorCode == AppContractNames.ToStorage(AppFailureCode.CitationIncomplete)) return AppNotCollectedCodes.Citations;
         if (failureCount >= AppFailureRules.MaxTaskFailures) return AppNotCollectedCodes.Failed;
         switch (lastBlockReason?.Trim().ToLowerInvariant())
         {
@@ -332,15 +335,16 @@ public static class AppNotCollectedRules
         };
     }
 
-    /// <summary>未采集原因码对应的简短说明（visibility_checks.error_message）；未知的原因码返回通用说明。</summary>
+    /// <summary>未采集原因码对应的简短说明，写入 visibility_checks.error_message 与积分退回流水；不提及采集渠道。未知的原因码返回通用说明。</summary>
     /// <param name="code">未采集原因码。</param>
     public static string Message(string code) => code switch
     {
-        AppNotCollectedCodes.Capacity => "未采集：本周期内 App 采集容量不足，没有排到。",
+        AppNotCollectedCodes.Capacity => "未采集：本周期内采集容量不足，没有排到。",
         AppNotCollectedCodes.Credit => "未采集：本周期内可用积分不足。",
-        AppNotCollectedCodes.Binding => "未采集：本周期内该平台的 App 账号不可用（离线或需要人工处理）。",
-        AppNotCollectedCodes.Platform => "未采集：本周期内该平台的 App 采集被暂停或不可用。",
+        AppNotCollectedCodes.Binding => "未采集：本周期内该平台暂不可用。",
+        AppNotCollectedCodes.Platform => "未采集：本周期内该平台已暂停采集。",
         AppNotCollectedCodes.Failed => "未采集：本周期内尝试采集但都失败。",
-        _ => "未采集：本周期内没有完成 App 采集。",
+        AppNotCollectedCodes.Citations => "未采集：未获取到足够的引用来源。",
+        _ => "未采集：本周期内没有完成采集。",
     };
 }

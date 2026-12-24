@@ -192,6 +192,30 @@ public sealed class FreeCheckReportSqlTests
             "SELECT COUNT(*) FROM collector_tasks WHERE run_id=UUID_TO_BIN(@run) AND deadline_at<=UTC_TIMESTAMP(6)", run));
     }
 
+    // PRD 4.4: the free check follows the same citation rule. The answer is not collected at once, not asked again and not charged.
+    [FreeCheckMySqlFact]
+    public async Task AnAnswerWithoutSourcesIsNotCollectedAndReleasesItsCredits()
+    {
+        var f = await CreateAsync();
+        var (node, _) = await f.Pool.NodeAsync("free-check");
+        var binding = await f.Pool.BindAsync(node, "AI_Apps_4KB", "doubao");
+        await f.Pool.AgePlatformAsync("doubao", 600);
+        await f.Pool.ExecAsync("UPDATE collector_tasks SET created_at='2000-01-01' WHERE run_id=UUID_TO_BIN(@run)", ("@run", f.Run.ToString()));
+        var store = f.Pool.Store(FreeCheckDefinition.TenantId);
+        var task = (await store.LeaseAsync(new AppLeaseCommand(node, binding, 90))).Task!;
+        Assert.Equal((f.Run, AppCitationRule.Current), (task.RunId, task.CitationRule));
+        var result = await store.SubmitResultAsync(Result(node, task) with { Citations = [], CitationsStatus = AppCitationsStatus.Absent });
+        Assert.Equal((CollectorResultDisposition.Stale, CitationQualityRules.UnqualifiedReason), (result.Disposition, result.Reason));
+        Assert.Equal("cancelled|APP_NOT_COLLECTED_CITATIONS|released", await f.Pool.RowAsync("""
+            SELECT c.status, c.error_code, (SELECT status FROM monitoring_credit_items WHERE check_id=c.id) FROM visibility_checks c WHERE c.id=UUID_TO_BIN(@id);
+            """, ("@id", task.CheckId.ToString())));
+        Assert.Equal(1, (await f.Read()).CompletedChecks);
+        await f.Deadline();
+        var ready = await f.Read();
+        Assert.Equal("ready", ready.Status);
+        Assert.All(ready.Report!.Matrix, cell => Assert.Equal("not_collected", cell.Status));
+    }
+
     [FreeCheckMySqlFact]
     public async Task AllMissedNeedsNoSnapshotAndExpiredReportsReturnGone()
     {

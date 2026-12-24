@@ -23,7 +23,7 @@ public sealed class MonitoringRoundSettingsSqlTests
 {
     private const string MainName = PromptMonitoringIdentity.ScheduleName;
     private const string NightName = PromptMonitoringIdentity.NightScheduleName;
-    private const string AppName = PromptMonitoringIdentity.AppScheduleName;
+    private const string DomesticName = PromptMonitoringIdentity.DomesticScheduleName;
     private const string EveningName = PromptMonitoringIdentity.AppEveningScheduleName;
     private static readonly TimeZoneInfo Shanghai = CollectionScheduleCalendar.ParseTimeZone("Asia/Shanghai");
     private static readonly SiteTargetWrite ChatGpt = new("cloro", "chatgpt", "scraped", "US", "en-US");
@@ -62,6 +62,16 @@ public sealed class MonitoringRoundSettingsSqlTests
                 await store.SaveAsync(MonitoringRoundTimes.Default, null, Actor, null);
                 await ExecAsync(cs, "DELETE FROM admin_audit_events WHERE target_id = @target;", ("@target", MonitoringRoundSettingsStore.AuditTargetId));
             }
+        });
+
+    // The same with the configuration converted (094): the live plans of a brand are then its main plan and its domestic platform plan, which took
+    // the App plan's place (12-23-domestic-channel-unify design §7).
+    private static Task ConvertedRoundTimesAsync(Func<string, Func<Task<Guid>>, MonitoringRoundSettingsStore, Task> body)
+        => RoundTimesAsync(async (cs, seedTenant, store) =>
+        {
+            var restore = await PlatformCycleSqlTests.ConvertAsync(cs);
+            try { await body(cs, seedTenant, store); }
+            finally { await restore(); }
         });
 
     private static async Task<long> AuditCountAsync(string cs)
@@ -132,22 +142,23 @@ public sealed class MonitoringRoundSettingsSqlTests
     });
 
     // Daily round 12:01 → 10:30. The main plan had not run on 2000-01-03 (today at the new time, already past: the Worker runs it at
-    // once with today's key), the App plan had (tomorrow at the new time). The retired night and App evening plan rows are left alone
+    // once with today's key), the domestic plan had (tomorrow at the new time). The retired night and App evening plan rows are left alone
     // (time, next slot and version). A brand created afterwards gets the new time; a tenant cannot move the main plan's time but can
     // still change its zone, and cannot touch a retired plan at all.
     [AppChannelMySqlFact]
-    public Task SavingAlignsTheMainAndAppPlansFromTheirNextSlotAndNewPlansTakeTheNewTime() => RoundTimesAsync(async (cs, seedTenant, store) =>
+    public Task SavingAlignsTheMainAndDomesticPlansFromTheirNextSlotAndNewPlansTakeTheNewTime() => ConvertedRoundTimesAsync(async (cs, seedTenant, store) =>
     {
         var rig = Cycle.Build(cs, await seedTenant());
         var site = await SeedBrandAsync(cs, rig.Tenant, "轮次对齐", follows: false, locale: "zh-CN", created: "2026-06-11");
-        await rig.PutAsync(site, ChatGpt, GeminiDaily, App("doubao", MonitoringFrequency.Daily));
+        await rig.PutAsync(site, ChatGpt, GeminiDaily);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await SeedPromptAsync(cs, site);
         await rig.Service.EnsureAsync(rig.Tenant, site);
         var before = await PlansAsync(cs, site);
-        Assert.Equal(new[] { AppName, MainName }.Order(), before.Keys.Order());
-        Assert.Equal(("12:01", "12:01"), (before[MainName].LocalTime, before[AppName].LocalTime));
+        Assert.Equal(new[] { DomesticName, MainName }.Order(), before.Keys.Order());
+        Assert.Equal(("12:01", "12:01"), (before[MainName].LocalTime, before[DomesticName].LocalTime));
         await SetNextAsync(cs, before[MainName].Id, "2000-01-03 04:01:00");
-        await SetNextAsync(cs, before[AppName].Id, "2000-01-04 04:01:00");
+        await SetNextAsync(cs, before[DomesticName].Id, "2000-01-04 04:01:00");
         await InsertRetiredPlanAsync(cs, rig.Tenant, site, NightName, "00:05", null);
         await InsertRetiredPlanAsync(cs, rig.Tenant, site, EveningName, "21:11", "2099-01-01 00:00:00");
         before = await PlansAsync(cs, site);
@@ -156,20 +167,21 @@ public sealed class MonitoringRoundSettingsSqlTests
         Assert.True(saved.AlignedPlanCount >= 2, $"aligned {saved.AlignedPlanCount}");
         var after = await PlansAsync(cs, site);
         Assert.Equal(("10:30", "2000-01-03 02:30:00"), (after[MainName].LocalTime, after[MainName].Next));
-        Assert.Equal(("10:30", "2000-01-04 02:30:00"), (after[AppName].LocalTime, after[AppName].Next));
-        Assert.Equal((before[MainName].Version + 1, before[AppName].Version + 1), (after[MainName].Version, after[AppName].Version));
+        Assert.Equal(("10:30", "2000-01-04 02:30:00"), (after[DomesticName].LocalTime, after[DomesticName].Next));
+        Assert.Equal((before[MainName].Version + 1, before[DomesticName].Version + 1), (after[MainName].Version, after[DomesticName].Version));
         // Retired plans: not aligned.
         Assert.Equal(before[NightName], after[NightName]);
         Assert.Equal(before[EveningName], after[EveningName]);
 
         // A brand that starts monitoring now takes the new time for both plans, and gets no retired plan.
         var later = await SeedBrandAsync(cs, rig.Tenant, "轮次对齐之后", follows: false, locale: "zh-CN", created: "2026-06-11");
-        await rig.PutAsync(later, ChatGpt, GeminiDaily, App("doubao", MonitoringFrequency.Daily));
+        await rig.PutAsync(later, ChatGpt, GeminiDaily);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, later, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await SeedPromptAsync(cs, later);
         await rig.Service.EnsureAsync(rig.Tenant, later);
         var created = await PlansAsync(cs, later);
-        Assert.Equal(new[] { AppName, MainName }.Order(), created.Keys.Order());
-        Assert.Equal(("10:30", "10:30"), (created[MainName].LocalTime, created[AppName].LocalTime));
+        Assert.Equal(new[] { DomesticName, MainName }.Order(), created.Keys.Order());
+        Assert.Equal(("10:30", "10:30"), (created[MainName].LocalTime, created[DomesticName].LocalTime));
         var next = DateTime.SpecifyKind(DateTime.ParseExact(created[MainName].Next!, "yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), DateTimeKind.Utc);
         Assert.Equal(new TimeOnly(10, 30), TimeOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(next, Shanghai)));
 
@@ -190,27 +202,29 @@ public sealed class MonitoringRoundSettingsSqlTests
     // Moving the main round later after today's slot ran, then earlier before the next one: the Worker makes one regular slot per local
     // date, never a second one with the new time on a day that already ran (and never a key collision that would block the Worker).
     [AppChannelMySqlFact]
-    public Task TheWorkerMakesOneRegularSlotPerLocalDayAcrossChanges() => RoundTimesAsync(async (cs, seedTenant, store) =>
+    public Task TheWorkerMakesOneRegularSlotPerLocalDayAcrossChanges() => ConvertedRoundTimesAsync(async (cs, seedTenant, store) =>
     {
         var rig = Cycle.Build(cs, await seedTenant());
         var site = await SeedBrandAsync(cs, rig.Tenant, "轮次物化", follows: false, locale: "zh-CN", created: "2026-06-20");
-        await rig.PutAsync(site, App("doubao", MonitoringFrequency.Daily));
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await Cycle.SeedPromptAsync(cs, site, "物化用提问", 1);
-        var plan = await Cycle.StartAsync(rig, site);
+        await rig.Service.EnsureAsync(rig.Tenant, site);
+        var plan = await PlatformCycleSqlTests.PlanAsync(rig, site);
+        await PlatformCycleSqlTests.ParkAsync(rig, site);
 
         await SetNextAsync(cs, plan, "2000-01-03 04:01:00");
         Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(3, 4, 2), 10));
-        Assert.Equal("2000-01-04 04:01:00", (await PlansAsync(cs, site))[AppName].Next);
+        Assert.Equal("2000-01-04 04:01:00", (await PlansAsync(cs, site))[DomesticName].Next);
 
         // Later (12:01 → 18:00) after today's slot: nothing more today, tomorrow at 18:00.
         await store.SaveAsync(Times(18, 0), null, Actor, null);
-        Assert.Equal("2000-01-04 10:00:00", (await PlansAsync(cs, site))[AppName].Next);
+        Assert.Equal("2000-01-04 10:00:00", (await PlansAsync(cs, site))[DomesticName].Next);
         Assert.Equal(0, await rig.Schedules.MaterializeDueSlotsAsync(Utc(3, 11, 0), 10));
         Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(4, 10, 1), 10));
 
         // Earlier (18:00 → 10:30) before the next slot: the 5th runs at 10:30, once.
         await store.SaveAsync(Times(10, 30), null, Actor, null);
-        Assert.Equal("2000-01-05 02:30:00", (await PlansAsync(cs, site))[AppName].Next);
+        Assert.Equal("2000-01-05 02:30:00", (await PlansAsync(cs, site))[DomesticName].Next);
         Assert.Equal(1, await rig.Schedules.MaterializeDueSlotsAsync(Utc(5, 3, 0), 10));
         Assert.Equal(0, await rig.Schedules.MaterializeDueSlotsAsync(Utc(5, 11, 0), 10));
         Assert.Equal(["20000103T1201", "20000104T1800", "20000105T1030"], await RegularKeysAsync(cs, plan));
@@ -367,21 +381,21 @@ public sealed class MonitoringRoundSettingsSqlTests
             ("@run", run.ToString())))[0][0]);
     });
 
-    // The credit check of a main round still joins the main plan and the App plan at a changed time: with 30 of 40 credits neither runs,
+    // The credit check of a main round still joins the main plan and the domestic plan at a changed time: with 30 of 40 credits neither runs,
     // and the skip message names the round's own time.
     [AppChannelMySqlFact]
-    public Task TheRoundCreditCheckJoinsBothChannelsAtTheChangedTime() => RoundTimesAsync(async (cs, seedTenant, store) =>
+    public Task TheRoundCreditCheckJoinsForeignAndDomesticAtTheChangedTime() => ConvertedRoundTimesAsync(async (cs, seedTenant, store) =>
     {
         var rig = Cycle.Build(cs, await seedTenant());
         var site = await SeedBrandAsync(cs, rig.Tenant, "轮次合并积分", follows: false, locale: "zh-CN", created: "2026-06-11");
-        await rig.PutAsync(site, ChatGpt, App("doubao", MonitoringFrequency.Weekly));
+        await rig.PutAsync(site, ChatGpt);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Weekly, "2000-01-03", "doubao");
         await SeedPromptAsync(cs, site);
         await SeedPromptAsync(cs, site);
         var started = await rig.Service.EnsureAsync(rig.Tenant, site);
-        var (main, app) = (started.Schedule!.Id, started.AppSchedule!.Id);
+        var (main, app) = (started.Schedule!.Id, await PlatformCycleSqlTests.PlanAsync(rig, site));
+        await PlatformCycleSqlTests.ParkAsync(rig, site);
         await ExecAsync(cs, "UPDATE site_targets SET monitoring_enabled_at = '1999-01-01' WHERE site_id = UUID_TO_BIN(@site);", ("@site", site.ToString()));
-        await ExecAsync(cs, "UPDATE site_targets SET frequency_anchor = '2000-01-03' WHERE site_id = UUID_TO_BIN(@site) AND provider = 'app_collector';",
-            ("@site", site.ToString()));
 
         await store.SaveAsync(Times(10, 30), null, Actor, null);
         await SetNextAsync(cs, main, "2000-01-03 02:30:00");
@@ -399,10 +413,10 @@ public sealed class MonitoringRoundSettingsSqlTests
             WHERE p.site_id = UUID_TO_BIN(@site) AND s.local_slot_key = '20000103T1030';
             """, ("@site", site.ToString()));
         var byName = slots.ToDictionary(row => row[0]!, row => (Status: row[1]!, Code: row[2], Message: row[3]!));
-        Assert.Equal(("skipped", "CREDIT_INSUFFICIENT"), (byName[AppName].Status, byName[AppName].Code));
-        Assert.Contains("预计需要 40 积分", byName[AppName].Message, StringComparison.Ordinal);
+        Assert.Equal(("skipped", "CREDIT_INSUFFICIENT"), (byName[DomesticName].Status, byName[DomesticName].Code));
+        Assert.Contains("预计需要 40 积分", byName[DomesticName].Message, StringComparison.Ordinal);
         Assert.Equal(("skipped", "CREDIT_INSUFFICIENT"), (byName[MainName].Status, byName[MainName].Code));
-        Assert.Contains("同一轮（10:30）的App 采集因积分不足未执行", byName[MainName].Message, StringComparison.Ordinal);
+        Assert.Contains("同一轮（10:30）的国内平台因积分不足未执行", byName[MainName].Message, StringComparison.Ordinal);
     });
 
     // A regular App slot made at 12:01 and still pending when the main round moves to 10:30 stays a regular slot: it reserves its whole
@@ -420,7 +434,7 @@ public sealed class MonitoringRoundSettingsSqlTests
         Assert.Equal("20000103T1201", pending!.LocalSlotKey);
 
         await store.SaveAsync(Times(10, 30), null, Actor, null);
-        Assert.True(await rig.Schedules.ProcessSlotAsync(pending, rig.Runs));
+        Assert.True(await Cycle.ProcessAsync(rig, pending));
         var run = Guid.Parse((await RowsAsync(cs, """
             SELECT BIN_TO_UUID(run_id) FROM schedule_slots WHERE schedule_id = UUID_TO_BIN(@plan) AND local_slot_key = '20000103T1201';
             """, ("@plan", plan.ToString())))[0][0]!);
@@ -429,12 +443,6 @@ public sealed class MonitoringRoundSettingsSqlTests
             """, ("@run", run.ToString())));
         Assert.Equal(1L, await Cycle.CountAsync(cs, "SELECT COUNT(*) FROM monitoring_credit_reservations WHERE run_id = UUID_TO_BIN(@run);",
             ("@run", run.ToString())));
-
-        // 2000-01-03 23:00 Shanghai: the current daily cycle started at 10:30 under the new times; its slot (made at 12:01) and run are found.
-        var status = await new AppCollectionStatusQuery(new MySqlDatabase(cs), AppSiteTargetsSqlTests.OpenFor(rig.Tenant))
-            .GetAsync(rig.Tenant, site, Utc(3, 15, 0), default);
-        var current = Assert.Single(status.Targets).CurrentCycle!;
-        Assert.Equal((Utc(3, 2, 30), Utc(4, 2, 30), true, 2), (current.StartsAt, current.EndsAt, current.RunCreated, current.Planned));
     });
 
     // Without the table (the 087 rollback after a positive probe): every read is the defaults, the admin read and save answer 503.

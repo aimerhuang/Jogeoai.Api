@@ -28,14 +28,14 @@ public sealed class TeamApiDocumentationTests
         var viewer = new Fixture(role: "viewer");
         AssertError(await viewer.Credits.Usage(null, null, null, default), 403, "CONTENT_FORBIDDEN");
         Assert.Empty(viewer.UsageCalls);
-        var summary = Assert.IsType<OkObjectResult>(await viewer.Team.Summary(null, null, null, null, null, null, default));
+        var summary = Assert.IsType<OkObjectResult>(await viewer.Team.Summary(null, null, null, null, null, default));
         Assert.IsType<TeamSummaryView>(summary.Value);
         var request = Assert.Single(viewer.SummaryCalls);
         Assert.Equal((viewer.TenantId, viewer.UserId), (request.TenantId, request.UserId));
 
         var anonymous = new Fixture(authenticated: false);
         AssertError(await anonymous.Credits.Usage(null, null, null, default), 401, "AUTHENTICATION_REQUIRED");
-        AssertError(await anonymous.Team.Summary(null, null, null, null, null, null, default), 401, "AUTHENTICATION_REQUIRED");
+        AssertError(await anonymous.Team.Summary(null, null, null, null, null, default), 401, "AUTHENTICATION_REQUIRED");
         Assert.Empty(anonymous.UsageCalls);
         Assert.Empty(anonymous.SummaryCalls);
     }
@@ -57,16 +57,16 @@ public sealed class TeamApiDocumentationTests
         Assert.Null(Assert.Single(admin.UsageCalls).Actor);
 
         AssertError(await owner.Credits.Usage("2026/10/01", null, null, default), 400, "INVALID_TIME_RANGE");
-        AssertError(await owner.Team.Summary("2026-10-01", null, null, null, null, null, default), 400, "INVALID_TIME_RANGE");
+        AssertError(await owner.Team.Summary("2026-10-01", null, null, null, null, default), 400, "INVALID_TIME_RANGE");
         Assert.Single(owner.UsageCalls);
         Assert.Empty(owner.SummaryCalls);
 
         var siteId = Guid.NewGuid();
-        Assert.IsType<OkObjectResult>(await owner.Team.Summary("2026-10-01T00:00:00+08:00", "2026-10-08T00:00:00Z", "UTC", "cloro", "chatgpt", siteId, default));
+        Assert.IsType<OkObjectResult>(await owner.Team.Summary("2026-10-01T00:00:00+08:00", "2026-10-08T00:00:00Z", "UTC", "chatgpt", siteId, default));
         var summary = Assert.Single(owner.SummaryCalls).Request;
         Assert.Equal(DateTimeOffset.Parse("2026-09-30T16:00:00Z"), summary.From);
         Assert.Equal(DateTimeOffset.Parse("2026-10-08T00:00:00Z"), summary.To);
-        Assert.Equal(("UTC", "cloro", "chatgpt", siteId), (summary.TimeZone, summary.Provider, summary.Engine, summary.SiteId));
+        Assert.Equal(("UTC", "chatgpt", siteId), (summary.TimeZone, summary.Engine, summary.SiteId));
     }
 
     [Fact]
@@ -75,7 +75,7 @@ public sealed class TeamApiDocumentationTests
         var f = new Fixture();
         f.Failure = new CollectorStoreException("INVALID_TIME_ZONE", "timeZone 必须是有效的 IANA 时区。", 400);
         AssertError(await f.Credits.Usage(null, null, "Mars/Olympus", default), 400, "INVALID_TIME_ZONE");
-        AssertError(await f.Team.Summary(null, null, "Mars/Olympus", null, null, null, default), 400, "INVALID_TIME_ZONE");
+        AssertError(await f.Team.Summary(null, null, "Mars/Olympus", null, null, default), 400, "INVALID_TIME_ZONE");
     }
 
     [Fact]
@@ -112,7 +112,7 @@ public sealed class TeamApiDocumentationTests
             var paths = swagger.RootElement.GetProperty("paths");
             foreach (var (path, parameters) in new[]
             {
-                ("/api/v1/team/summary", new[] { "from", "to", "timeZone", "provider", "engine", "siteId" }),
+                ("/api/v1/team/summary", new[] { "from", "to", "timeZone", "engine", "siteId" }),
                 ("/api/v1/credits/usage", new[] { "from", "to", "timeZone" }),
             })
             {

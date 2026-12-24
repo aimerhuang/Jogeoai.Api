@@ -4,9 +4,17 @@
 >
 > **2026-11-03 增量**：`/prompts` 的「创建提问」已改为「新增监测问题」弹窗（Trellis `11-03-prompt-create-wizard`）。弹窗支持三种方式得到候选：AI 推荐（复用 `brand-research`）、核心词拓展（`POST .../prompt-suggestions/keyword`）、批量导入（每行一句或两行一组）。候选通过 `POST .../prompts/batch` 一次批量创建，同一事务内按名称新建或归入分组。每条提问可以单独保存 AI 平台范围（迁移 042：`prompts.target_scope` 与 `prompt_target_scopes`），编辑弹窗也能修改，列表按各提问自己的平台显示头像；创建前由 `POST .../prompt-monitoring/estimate` 预估每轮检测数与积分，与每日监控同一口径。042 已在本机 `jogeoai` 执行，部署顺序、已验证与未验证项见 README「新增监测问题弹窗与按提问平台范围」。本文下方的 018 原始 PRD 不涉及这些能力。
 
+## 平台范围与国内平台限制（2026-12-24，源码完成，未发布）
+
+- 提问范围按平台读写，字段为 `platformKeys`（例如 `doubao`、`chatgpt`），每个平台只出现一次，不区分渠道。提交旧字段 `targetKeys` 返回 409 `CONFIG_FORMAT_CHANGED`，不写入，提示刷新页面。
+- `targetScope=custom` 而 `platformKeys` 为空，表示当前没有可用平台，不等于全部。全系统停用或套餐不含的平台不返回，提交时省略不影响已保存的范围。
+- 超过 200 字，或含网址、换行、控制字符的提问，不在国内平台采集，国外平台照常。提问列表与详情返回 `domesticEligibility { eligible, reasonCode }`，原因为 `EMPTY`、`TOO_LONG`、`MULTILINE`、`CONTROL_CHARACTER`、`CONTAINS_URL` 或 `EXCLUDED_BY_OPERATOR`（被运营排除）。
+- 创建前的预估计入全部平台。请求可带 `domesticIneligibleCount`，即新提问中不能在国内平台采集的条数，国内平台按扣除后的条数计算。
+- 旧范围由迁移 094 换成平台范围，发布与回滚见[国内平台主备渠道](platform-collection-routes.md)。
+
 ## 批量创建的平台范围
 
-新增提问时选中品牌当前全部可选平台会保存为 `all`，范围表不写行；只选部分则保存为 `custom`。关闭的渠道、隐藏的模型和不可用的 App 入口不要求勾选。后续启用的新目标会自动进入 `all` 提问的后续有效时隙。自定义范围与当轮目标交集为空时，该提问在本轮产生零次检测，Worker 记录数量。单条创建与编辑的调用方继续使用原有范围契约。
+新增提问时选中品牌当前全部可选平台会保存为 `all`，范围表不写行；只选部分则保存为 `custom`。全系统停用或暂不可用的平台不要求勾选。后续启用的平台会自动进入 `all` 提问的后续有效时隙。自定义范围与当轮平台交集为空时，该提问在本轮产生零次检测，Worker 记录数量。单条创建与编辑的调用方继续使用原有范围契约。
 
 ## 存量自定义范围审计与修复
 
@@ -30,10 +38,10 @@ dotnet run --no-build --no-launch-profile --project src/Jogeoai.Worker -- --Prom
 
 证据为当前 `ManagementController`、`PromptMonitoringService`、`CollectionScheduleStore` 和 5260 的 `/openapi/v1.json`；对应任务 [实施计划](../.trellis/tasks/archive/2026-12/11-11-prompt-list-models-instant-collect/implement.md) 尚无 `verification.md`，以下区分代码合同与真实验收。
 
-- 新建启用提问、导入 / 批量创建中的实际新提问会尝试立即采集；修改已有启用提问的平台范围时只补新增模型，只减少模型不触发。不看该模型当天是否按频率到期；没有监控计划时先尝试建立计划和首轮，已暂停则不采集。
-- 写接口响应可带 `instantCollection`：`started`（已建运行，不代表回答已完成）、`already_collected`、`skipped`，以及 `runId`、`checkCount`、`estimatedCredits`、`reasonCode`、`message`、`shortfall`。批量结果新增 `createdPromptIds`。余额不足、服务不可用等采集失败不回滚提问保存。
-- 每条检测 10 积分，按提问 × 有效模型单元格 × 采样数计算；已有当天排队、运行中或成功的监控检测参与去重。主时隙展开会剔除当天已立即采集的对应项，全被剔除时跳过码为 `MONITORING_ALREADY_COLLECTED`；凌晨时隙不做这项剔除。
-- App 渠道（2026-11-27 源码，`11-27-app-first-cycle-now`）：立即采集本身仍不含 App 目标；提问写入（新建、导入、批量创建、编辑 / 启停）后另外同步 App 计划，当前周期还没排过的「提问 × App 平台」立即进入一个即时时隙，由 Worker 建任务，不等下一周。见 [App 渠道说明](app-channel.md) 第 0 节。
+- 新建启用提问、导入 / 批量创建中的实际新提问会尝试立即采集；修改已有启用提问的平台范围时只补新增平台，只减少平台不触发。不看该平台当天是否按频率到期；没有监控计划时先尝试建立计划和首轮，已暂停则不采集。
+- 写接口响应可带 `instantCollection`：`started`（已开始，不代表回答已完成）、`already_collected`、`skipped`，以及 `runId`、`checkCount`、`estimatedCredits`、`skippedForCredits`、`reasonCode`、`message`、`shortfall`。新版合计国内与国外平台；`runId` 只对应国外平台的运行，只开始国内平台时为空。批量结果新增 `createdPromptIds`。余额不足、服务不可用等采集失败不回滚提问保存。
+- 每条检测 10 积分。国外平台按提问 × 有效模型单元格 × 采样数计算，余额不够整批时不采；国内平台每条提问每个平台一次，按提问创建顺序够几条采几条。国外平台已有当天排队、运行中或成功的监控检测参与去重。主时隙展开会剔除当天已立即采集的对应项，全被剔除时跳过码为 `MONITORING_ALREADY_COLLECTED`；凌晨时隙不做这项剔除。
+- 国内平台（新版）：提问写入（新建、导入、批量创建、编辑 / 启停）后同步国内平台计划，本周期还没采的「提问 × 平台」进入一个即时时隙，由 Worker 建任务。定时采集即将开始或正在进行时返回 `SCHEDULED_SLOT_PENDING`，之后自动补上。响应是写入那一刻的判断，不预留国内平台的积分。旧版对应的是 App 计划，见 [App 渠道说明](app-channel.md) 第 0 节。
 - 不新增迁移；发布时 API 与 Worker 同版本（或先 Worker 后 API），避免旧 Worker 在主时隙重复采集。方案记录的主时隙展开与立即采集并发竞态仍待解决，见 [设计 §9](../.trellis/tasks/archive/2026-12/11-11-prompt-list-models-instant-collect/design.md)。
 - **已核对**：后端实现及 5260 公开字段存在。**pending**：本轮未运行定向单测 / 隔离 SQL、未验证真实创建到回答可见、积分、幂等重放及下个真实主时隙去重；未核对相邻前端的模型弹层和类型生成。不得把任务清单或 OpenAPI 存在当作这些验收已通过。
 

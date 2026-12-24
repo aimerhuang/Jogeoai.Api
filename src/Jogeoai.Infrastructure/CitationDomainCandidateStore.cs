@@ -97,12 +97,12 @@ public sealed partial class CitationDomainCandidateStore(MySqlDatabase database,
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        // 同一回答可能有多个分析版本，按回答去重；只计成功回答。
-        var rows = await QueryAsync(connection, null, """
+        // 同一回答可能有多个分析版本，按回答去重；只计成功回答，不计管理员的网页节点测试回答。
+        var rows = await QueryAsync(connection, null, $"""
             SELECT e.domain, COUNT(DISTINCT e.check_id)
             FROM citation_events e
             JOIN visibility_checks c ON c.id = e.check_id
-            WHERE c.captured_at >= @since AND c.status = 'succeeded'
+            WHERE c.captured_at >= @since AND c.status = 'succeeded' AND {TestRunSql.Exclude("c")}
             GROUP BY e.domain;
             """, r => (Domain: r.GetString(0), Answers: Convert.ToInt32(r.GetInt64(1))), cancellationToken, ("@since", since.UtcDateTime));
         var merged = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -202,12 +202,12 @@ public sealed partial class CitationDomainCandidateStore(MySqlDatabase database,
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         // 经 analysis_releases 进入 citation_events，以便使用 (release_id, domain, check_id) 索引。
-        var rows = await QueryAsync(connection, null, """
+        var rows = await QueryAsync(connection, null, $"""
             SELECT e.title, MAX(c.captured_at) AS latest
             FROM analysis_releases r
             JOIN citation_events e ON e.release_id = r.id AND e.domain = @domain
             JOIN visibility_checks c ON c.id = e.check_id
-            WHERE c.captured_at >= @since AND e.title IS NOT NULL AND TRIM(e.title) <> ''
+            WHERE c.captured_at >= @since AND e.title IS NOT NULL AND TRIM(e.title) <> '' AND {TestRunSql.Exclude("c")}
             GROUP BY e.title ORDER BY latest DESC, e.title LIMIT @limit;
             """, r => r.GetString(0), cancellationToken, ("@domain", domain), ("@since", since.UtcDateTime),
             ("@limit", Math.Clamp(limit, 1, 20)));

@@ -74,10 +74,11 @@ public sealed class AdminMonitoringRulesTests
     [InlineData(PromptMonitoringIdentity.AppScheduleName, "app", "app")]
     [InlineData(PromptMonitoringIdentity.AppEveningScheduleName, "app", "app_evening")]
     [InlineData(PromptMonitoringIdentity.WebScheduleName, "web", "web")]
+    [InlineData(PromptMonitoringIdentity.DomesticScheduleName, "domestic", "domestic")]
     [InlineData("每周竞品对比", "custom", "custom")]
     [InlineData("", "custom", "custom")]
     [InlineData(null, "custom", "custom")]
-    public void TheKindAndVariantComeOnlyFromTheFiveReservedNames(string? name, string kind, string variant)
+    public void TheKindAndVariantComeOnlyFromTheSixReservedNames(string? name, string kind, string variant)
     {
         Assert.Equal(kind, AdminMonitoringRules.ScheduleKind(name));
         Assert.Equal(variant, AdminMonitoringRules.ScheduleVariant(name));
@@ -89,6 +90,7 @@ public sealed class AdminMonitoringRulesTests
     [InlineData("jogeoai:auto-prompt-monitoring:APP:v1")]
     [InlineData("jogeoai:auto-prompt-monitoring:app-evening:V1")]
     [InlineData("jogeoai:auto-prompt-monitoring:WEB:v1")]
+    [InlineData("jogeoai:auto-prompt-monitoring:DOMESTIC:v1")]
     [InlineData(" jogeoai:auto-prompt-monitoring:v1")]
     public void AReservedNameInAnotherCaseOrWithSpacesIsCustom(string name)
     {
@@ -99,9 +101,9 @@ public sealed class AdminMonitoringRulesTests
     // ---- 「正常跳过」名单与异常 ----
 
     [Fact]
-    public void TheNormalSkipListHasExactlyFourCodes()
+    public void TheNormalSkipListHasExactlyFiveCodes()
         => Assert.Equal(
-            ["MONITORING_NOT_DUE", "MONITORING_ALREADY_COLLECTED", "INITIAL_RUN_ALREADY_EXECUTED", "SCHEDULE_DISABLED"],
+            ["MONITORING_NOT_DUE", "MONITORING_ALREADY_COLLECTED", "INITIAL_RUN_ALREADY_EXECUTED", "SCHEDULE_DISABLED", "PLAN_RETIRED"],
             AdminMonitoringRules.NormalSkipCodes);
 
     [Theory]
@@ -441,6 +443,7 @@ public sealed class AdminMonitoringRulesTests
         Assert.Null(AdminMonitoringRules.NormalizeKind(null));
         Assert.Null(AdminMonitoringRules.NormalizeKind(" "));
         Assert.Equal("app", AdminMonitoringRules.NormalizeKind("APP"));
+        Assert.Equal("domestic", AdminMonitoringRules.NormalizeKind("Domestic"));
         AssertInvalidQuery(() => AdminMonitoringRules.NormalizeKind("night"));
 
         Assert.Empty(AdminMonitoringRules.NormalizeOutcomes(null));
@@ -474,29 +477,33 @@ public sealed class AdminMonitoringRulesTests
     public void ChannelLabelsFollowMonitoringProviders(string provider, string channel)
         => Assert.Equal(channel, AdminMonitoringRules.Channel(provider));
 
+    // design 14.3 of 12-23-domestic-channel-unify: a platform target has no channel of its own and must not be taken for an official interface.
     [Fact]
-    public void GroupsAreOrderedByChannelThenCatalogThenProvider()
+    public void APlatformTargetHasNoChannelLabel()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => AdminMonitoringRules.Channel(DomesticPlatformDefinition.Provider));
+        Assert.DoesNotContain(DomesticPlatformDefinition.Provider, AdminMonitoringRules.RunProviders);
+        foreach (var channel in AdminMonitoringChannels.All)
+            Assert.All(AdminMonitoringRules.ChannelProviders(channel), provider => Assert.Equal(channel, AdminMonitoringRules.Channel(provider)));
+        Assert.Empty(AdminMonitoringRules.ChannelProviders("api"));
+    }
+
+    // Platform first, channel below it (12-23-domestic-channel-unify design 10; it was channel, model, provider).
+    [Fact]
+    public void RowsAreGroupedByPlatformInCatalogOrderThenByChannel()
     {
         Assert.Equal("unknown", AdminMonitoringRules.GroupProvider(null));
         Assert.Equal("unknown", AdminMonitoringRules.GroupProvider("  "));
         Assert.Equal("cloro", AdminMonitoringRules.GroupProvider(" cloro "));
-        Assert.Equal("豆包", AdminMonitoringRules.EngineName("doubao"));
-        Assert.Equal("mystery-model", AdminMonitoringRules.EngineName("mystery-model"));
 
-        (string Provider, string Engine)[] groups =
+        (string PlatformKey, string Channel, string Row)[] rows =
         [
-            ("domestic_collector", "doubao"), ("app_collector", "kimi"), ("cloro", "chatgpt"), ("packy_qwen", "qwen"),
-            ("cloro", "mystery-model"), ("doubao_api", "doubao"), ("app_collector", "doubao"), ("unknown", "deepseek"),
-            ("deepseek_api", "deepseek"),
+            ("doubao", "web", "w1"), ("mystery-model", "api", "m"), ("chatgpt", "api", "g"), ("doubao", "api", "a1"), ("kimi", "app", "k"), ("doubao", "app", "p1"),
         ];
-        var ordered = AdminMonitoringRules.OrderGroups(groups, group => group.Provider, group => group.Engine);
-        Assert.Equal(
-        [
-            ("doubao_api", "doubao"), ("deepseek_api", "deepseek"), ("unknown", "deepseek"), ("packy_qwen", "qwen"),
-            ("cloro", "chatgpt"), ("cloro", "mystery-model"),
-            ("app_collector", "doubao"), ("app_collector", "kimi"),
-            ("domestic_collector", "doubao"),
-        ], ordered);
+        var grouped = AdminMonitoringRules.GroupByPlatform(rows, (platform, channels) => $"{platform}:{string.Join("+", channels)}");
+        Assert.Equal(["doubao:a1+p1+w1", "kimi:k", "chatgpt:g", "mystery-model:m"], grouped);
+        Assert.Equal(["api", "app", "web"], AdminMonitoringRules.OrderChannels(["web", "app", "web", "api"]));
+        Assert.Empty(AdminMonitoringRules.OrderChannels([]));
     }
 
     [Fact]

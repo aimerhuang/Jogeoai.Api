@@ -93,18 +93,21 @@ public interface IAppCollectorAdminStore
     Task<bool> SetBindingLimitsAsync(Guid bindingId, int minIntervalSeconds, int? dailyQuota, Guid? operatorUserId,
         CancellationToken cancellationToken = default);
 
-    /// <summary>列出每个已知 App 平台（按 <see cref="AppChannelDefinition.Platforms"/> 的顺序）的闸门与入口状态。</summary>
+    /// <summary>列出每个已知平台（按 <see cref="AppChannelDefinition.Platforms"/> 的顺序）在一个渠道上的闸门与入口状态。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<IReadOnlyList<AppPlatformStateView>> ListPlatformsAsync(CancellationToken cancellationToken = default);
+    /// <param name="channel">渠道：App（默认）或网页端。</param>
+    Task<IReadOnlyList<AppPlatformStateView>> ListPlatformsAsync(CancellationToken cancellationToken = default, CycleChannel channel = CycleChannel.App);
 
     /// <summary>
-    /// 运营暂停平台（pause_reason = operator_paused）：之后该平台的领取返回 platform_paused。已暂停（含验证熔断）时返回 false，
+    /// 运营暂停一个平台的一个渠道（pause_reason = operator_paused）：之后该渠道的领取返回 platform_paused，新任务改用另一个可用的渠道。App 与网页端分别暂停。已暂停（含验证熔断）时返回 false，
     /// 保留原来的暂停原因，不写事件。不是 App 平台时返回 400 INVALID_PLATFORM。恢复用 <see cref="IAppCollectorPoolStore.ResumePlatformAsync"/>。
     /// </summary>
     /// <param name="platformCode">平台代码。</param>
     /// <param name="operatorUserId">执行操作的运营人员，写入审计事件。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<bool> PausePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default);
+    /// <param name="channel">渠道：App（默认）或网页端；网页端需要迁移 093，未执行时返回 503 PLATFORM_ROUTE_SCHEMA_NOT_MIGRATED。</param>
+    Task<bool> PausePlatformAsync(string platformCode, Guid? operatorUserId, CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App);
 
     /// <summary>
     /// 设置平台合计的领取间隔与 Asia/Shanghai 自然日的领取上限，下一次领取起生效。取值超出 <see cref="AppAdminRules"/> 的范围时返回
@@ -141,14 +144,15 @@ public interface IAppCollectorAdminStore
     /// <param name="cancellationToken">取消令牌。</param>
     Task<bool> SetPlatformAnswerModeControlAsync(string platformCode, bool enabled, AdminActor actor, CancellationToken cancellationToken = default);
 
-    /// <summary>每个已知 App 平台（按平台顺序）当前的待领取数与进行中数。</summary>
+    /// <summary>每个已知平台（按平台顺序）在一个渠道上当前的待领取数与进行中数；网页端含管理员测试运行的任务。</summary>
     /// <param name="cancellationToken">取消令牌。</param>
-    Task<IReadOnlyList<AppPlatformQueueView>> GetQueueAsync(CancellationToken cancellationToken = default);
+    /// <param name="channel">渠道：App（默认）或网页端。</param>
+    Task<IReadOnlyList<AppPlatformQueueView>> GetQueueAsync(CancellationToken cancellationToken = default, CycleChannel channel = CycleChannel.App);
 
     /// <summary>
-    /// 按任务标识读取一条 App 采集任务的尝试历史：任务当前的状态与最终结果，以及每一次租约（按租约版本升序）的节点、设备、绑定与账号代号、
+    /// 按任务标识读取一条 App 或网页节点采集任务的尝试历史（转备用前后两个渠道的尝试都在）：任务当前的状态与最终结果，以及每一次租约（按租约版本升序）的节点、设备、绑定与账号代号、
     /// 发送状态与发题时间、失败码，以及哪一次的结果被接受。只读，不加锁；不含提问原文或回答内容。
-    /// 任务不存在或不是 App 渠道的任务时返回 404 APP_TASK_NOT_FOUND；迁移 051 未部署时返回 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED。
+    /// 任务不存在或不是这两种任务时返回 404 APP_TASK_NOT_FOUND；迁移 051 未部署时返回 503 APP_CHANNEL_SCHEMA_NOT_MIGRATED。
     /// </summary>
     /// <param name="taskId">采集任务标识。</param>
     /// <param name="cancellationToken">取消令牌。</param>
@@ -179,7 +183,7 @@ public interface IAppCollectorAdminStore
 }
 
 /// <summary>
-/// App 渠道当前的告警信息（results.md 8.4 的六项，加上连续发题前失败的绑定）。运营接口的告警视图与每日汇报都调用它，所以两者的内容同源。只读，不加锁。
+/// 国内平台两个采集渠道（App 与网页端）当前的告警信息（results.md 8.4 的六项，加上连续发题前失败的绑定、待批准的绑定、掉线的模拟器与引用合格率过低的平台）。运营接口的告警视图与每日汇报都调用它，所以两者的内容同源。只读，不加锁。
 /// </summary>
 public interface IAppAlertQuery
 {

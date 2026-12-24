@@ -1,12 +1,12 @@
 namespace Jogeoai.Domain;
 
 /// <summary>
-/// 可见度分析的「监测问题 × 平台」矩阵：同一分析快照下，每个监测问题在每个平台（Provider + 引擎 + 采集模式）上的曝光分与排名。
+/// 可见度分析的「监测问题 × 平台」矩阵：同一分析快照下，每个监测问题在每个平台上的曝光分与排名。
 /// 单元格取值是所选时间范围内单条回答指标（与回答记录列表行同一口径）的平均值，并附逐日的代表回答，用于跳转到回答记录。
 /// </summary>
 /// <param name="Meta">统一快照元数据。</param>
 /// <param name="Summary">矩阵范围内的汇总指标。</param>
-/// <param name="Platforms">矩阵列：品牌当前监控目标与范围内有回答的平台的并集，按渠道（App、网页、API）再按引擎排序。</param>
+/// <param name="Platforms">矩阵列：品牌当前启用的平台与范围内有回答的平台的并集，每个平台一列，按目录顺序排列；目录中没有的历史平台按平台标识排在最后。</param>
 /// <param name="Rows">矩阵行：范围内有回答或正在采集的监测问题，按提问分组（「用户提问」页顺序，「未分组」在最后）再按问题正文排序。</param>
 public sealed record PromptMatrixView(AnalyticsMeta Meta, PromptMatrixSummary Summary,
     IReadOnlyList<PromptMatrixPlatform> Platforms, IReadOnlyList<PromptMatrixRow> Rows);
@@ -21,16 +21,11 @@ public sealed record PromptMatrixSummary(MetricRatio BrandMentionRate, MetricRat
     ExposureScore Exposure, MetricMean AverageRanking, long EligibleChecks);
 
 /// <summary>矩阵的一列平台。</summary>
-/// <param name="Key">平台身份键 provider|engine|captureMode，与单元格的 PlatformKey 对应。</param>
-/// <param name="Provider">接入方。</param>
-/// <param name="Engine">回答引擎。</param>
-/// <param name="CaptureMode">回答保存的采集模式。</param>
-/// <param name="Configured">是否为品牌当前启用的监控目标；为 false 时只是范围内有历史回答。</param>
-public sealed record PromptMatrixPlatform(string Key, string Provider, string Engine, string CaptureMode, bool Configured)
-{
-    /// <summary>采集渠道，由 Provider 推导：app_collector 为 app，web_collector（网页端）与 domestic_collector（旧桌面网页）为 web，其余为 api。</summary>
-    public CollectionChannel Channel => MonitoringProviders.Channel(Provider);
-}
+/// <param name="PlatformKey">平台标识，与单元格的 PlatformKey 对应。</param>
+/// <param name="Engine">平台标识，与 PlatformKey 同值。</param>
+/// <param name="DisplayName">平台名称。</param>
+/// <param name="Configured">品牌当前是否启用该平台；为 false 时只是范围内有历史回答。</param>
+public sealed record PromptMatrixPlatform(string PlatformKey, string Engine, string DisplayName, bool Configured);
 
 /// <summary>矩阵的一行监测问题。</summary>
 /// <param name="PromptId">监测问题标识。</param>
@@ -42,7 +37,7 @@ public sealed record PromptMatrixRow(Guid PromptId, string PromptText, Guid? Gro
     IReadOnlyList<PromptMatrixCell> Cells);
 
 /// <summary>某个监测问题在某个平台上的范围内表现。</summary>
-/// <param name="PlatformKey">平台身份键。</param>
+/// <param name="PlatformKey">平台标识。</param>
 /// <param name="State">
 /// mentioned：范围内至少一条回答提及本品牌；not_mentioned：有已完成分析的回答但均未提及；pending：有回答但分析尚未完成；
 /// running：范围内还没有回答、但当前有该问题在该平台上的采集正在排队或执行；no_data：平台已配置但范围内没有回答；
@@ -69,21 +64,17 @@ public sealed record PromptMatrixDay(DateOnly Date, Guid CheckId, string Mention
 
 /// <summary>正在排队或执行的检测，按监测问题与平台计数；不对外序列化。</summary>
 /// <param name="PromptId">监测问题标识。</param>
-/// <param name="PlatformKey">平台身份键。</param>
+/// <param name="PlatformKey">平台标识。</param>
 public readonly record struct PromptMatrixLiveCheck(Guid PromptId, string PlatformKey);
 
 /// <summary>矩阵列候选（品牌监控目标）；不对外序列化。</summary>
-/// <param name="Provider">接入方。</param>
-/// <param name="Engine">回答引擎。</param>
-/// <param name="CaptureMode">与回答口径对齐后的采集模式。</param>
+/// <param name="Engine">平台标识。</param>
 /// <param name="Enabled">是否启用。</param>
-public readonly record struct PromptMatrixTarget(string Provider, string Engine, string CaptureMode, bool Enabled);
+public readonly record struct PromptMatrixTarget(string Engine, bool Enabled);
 
 /// <summary>「监测问题 × 平台」矩阵的纯函数投影。</summary>
 public static class PromptMatrixProjector
 {
-    private static readonly CollectionChannel[] ChannelOrder = [CollectionChannel.App, CollectionChannel.Web, CollectionChannel.Api];
-
     /// <summary>
     /// 由回答事实构建矩阵。单元格的曝光分与名次逐条复用 <see cref="DashboardAnalyticsProjector.CheckBrandMetrics"/>（与回答记录列表行一致）再取平均。
     /// </summary>
@@ -104,31 +95,13 @@ public static class PromptMatrixProjector
         var metrics = facts.ToDictionary(f => f.CheckId,
             f => DashboardAnalyticsProjector.CheckBrandMetrics(f, configuration, stats.GetValueOrDefault(f.CheckId)));
 
-        // 列：启用的目标 + 有回答的平台；同一平台的多行目标（地区、回答模式）任一启用即为已配置。
-        var platforms = new Dictionary<string, PromptMatrixPlatform>(StringComparer.Ordinal);
-        foreach (var target in targets)
-        {
-            var key = PlatformIdentity.Key(target.Provider, target.Engine, target.CaptureMode);
-            if (platforms.TryGetValue(key, out var existing))
-            {
-                if (target.Enabled && !existing.Configured) platforms[key] = existing with { Configured = true };
-            }
-            else if (target.Enabled)
-                platforms[key] = new PromptMatrixPlatform(key, target.Provider, target.Engine, target.CaptureMode, true);
-        }
-        foreach (var fact in facts)
-        {
-            var key = PlatformIdentity.Key(fact.Provider, fact.Engine, fact.CaptureMode);
-            if (!platforms.ContainsKey(key))
-                platforms[key] = new PromptMatrixPlatform(key, fact.Provider, fact.Engine, fact.CaptureMode, false);
-        }
-        var columns = platforms.Values
-            .OrderBy(p => Array.IndexOf(ChannelOrder, p.Channel) is var i && i < 0 ? ChannelOrder.Length : i)
-            .ThenBy(p => p.Engine, StringComparer.Ordinal).ThenBy(p => p.Provider, StringComparer.Ordinal)
-            .ThenBy(p => p.CaptureMode, StringComparer.Ordinal)
-            .ToArray();
+        // 列：启用的平台 + 有回答的平台；同一平台的多行目标任一启用即为已配置。
+        var configured = targets.Where(t => t.Enabled).Select(t => PlatformIdentity.Key(t.Engine)).ToHashSet(StringComparer.Ordinal);
+        var platforms = configured.Concat(facts.Select(f => PlatformIdentity.Key(f.Engine))).ToHashSet(StringComparer.Ordinal);
+        var columns = PlatformIdentity.InOrder(platforms)
+            .Select(key => new PromptMatrixPlatform(key, key, PlatformIdentity.DisplayName(key), configured.Contains(key))).ToArray();
 
-        var running = live.Where(l => platforms.ContainsKey(l.PlatformKey)).ToHashSet();
+        var running = live.Where(l => platforms.Contains(l.PlatformKey)).ToHashSet();
         var byPrompt = facts.GroupBy(f => f.PromptId).ToDictionary(g => g.Key, g => g.ToArray());
         var promptIds = byPrompt.Keys.Concat(running.Select(l => l.PromptId)).Distinct().ToArray();
 
@@ -137,10 +110,10 @@ public static class PromptMatrixProjector
             var promptFacts = byPrompt.GetValueOrDefault(promptId) ?? [];
             var latest = promptFacts.OrderByDescending(f => f.CapturedAt).ThenByDescending(f => f.CheckId).FirstOrDefault();
             var group = groups.GetValueOrDefault(promptId);
-            var byPlatform = promptFacts.GroupBy(f => PlatformIdentity.Key(f.Provider, f.Engine, f.CaptureMode))
+            var byPlatform = promptFacts.GroupBy(f => PlatformIdentity.Key(f.Engine))
                 .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.Ordinal);
-            var cells = columns.Select(column => Cell(column, byPlatform.GetValueOrDefault(column.Key) ?? [],
-                running.Contains(new PromptMatrixLiveCheck(promptId, column.Key)), metrics, brand, zone)).ToArray();
+            var cells = columns.Select(column => Cell(column, byPlatform.GetValueOrDefault(column.PlatformKey) ?? [],
+                running.Contains(new PromptMatrixLiveCheck(promptId, column.PlatformKey)), metrics, brand, zone)).ToArray();
             return (Row: new PromptMatrixRow(promptId, latest?.PromptSnapshot ?? "", group?.GroupId, group?.Name, cells),
                 GroupOrder: group?.CreatedAt);
         })
@@ -162,7 +135,7 @@ public static class PromptMatrixProjector
         IReadOnlyDictionary<Guid, CheckBrandMetrics> metrics, Guid brand, TimeZoneInfo zone)
     {
         if (facts.Count == 0)
-            return new PromptMatrixCell(column.Key, running ? "running" : column.Configured ? "no_data" : "not_configured",
+            return new PromptMatrixCell(column.PlatformKey, running ? "running" : column.Configured ? "no_data" : "not_configured",
                 null, null, 0, 0, running, []);
         var states = facts.Select(f => MentionState(f, brand)).ToArray();
         var mentioned = states.LongCount(s => s == "mentioned");
@@ -179,7 +152,7 @@ public static class PromptMatrixProjector
                 return new PromptMatrixDay(g.Key, pick.CheckId, MentionState(pick, brand), m.Exposure.Value,
                     m.Ranking.Value is double rank ? (int)rank : null, g.LongCount());
             }).ToArray();
-        return new PromptMatrixCell(column.Key, state, exposures.Length == 0 ? null : exposures.Average(),
+        return new PromptMatrixCell(column.PlatformKey, state, exposures.Length == 0 ? null : exposures.Average(),
             ranks.Length == 0 ? null : ranks.Average(), facts.Count, mentioned, running, days);
     }
 

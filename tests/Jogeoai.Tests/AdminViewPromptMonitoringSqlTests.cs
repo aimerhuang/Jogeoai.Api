@@ -9,7 +9,7 @@ namespace Jogeoai.Tests;
 /// <summary>
 /// F4.1 读取层：系统管理员只读视角下 <c>GET sites/{siteId}/prompt-monitoring</c> 走 <see cref="Jogeoai.Application.IPromptMonitoringService.ReadAsync"/>，
 /// 不对账、不建计划、不插入时隙。隔离库 jogeoai_admin_view_test：造一个「读取就会对账」的品牌——有主计划，建计划之后又启用了一个监控目标、
-/// 新增了一个提问（主计划的选择已过时），App 渠道对该租户开放、品牌有 App 目标但没有 App 计划。先 ReadAsync，前后 site_targets、
+/// 新增了一个提问（主计划的选择已过时），品牌有国内平台目标但没有国内平台计划（用例期间把库置为已转换，结束时还原）。先 ReadAsync，前后 site_targets、
 /// collection_schedules、schedule_slots 里该品牌的行逐列相同；再 GetAsync 作对照组，collection_schedules 必须发生变化（否则造数无效）。
 /// 冻结的租户 ReadAsync 同样没有变化。每个用例只用自己新建的租户，结束时删除它的全部行。未设置 JOGEOAI_ADMIN_VIEW_TEST_CONNECTION 时跳过。
 /// </summary>
@@ -31,11 +31,11 @@ public sealed class AdminViewPromptMonitoringSqlTests(ITestOutputHelper output)
         await rig.Service.ReadAsync(tenant, site);
         Assert.Equal(before, await SnapshotAsync(cs, site));
 
-        // 对照组：成员读取会对账。主计划的选择被更新、App 计划被建立，collection_schedules 必须变化。
+        // 对照组：成员读取会对账。主计划的选择被更新、国内平台计划被建立，collection_schedules 必须变化。
         var get = await rig.Service.GetAsync(tenant, site);
         var after = await SnapshotAsync(cs, site);
         Assert.NotEqual(before.Plans, after.Plans);
-        Assert.True(after.Plans.Length > before.Plans.Length, "对照组没有建立 App 计划，造数无效。");
+        Assert.True(after.Plans.Length > before.Plans.Length, "对照组没有建立国内平台计划，造数无效。");
         output.WriteLine($"对照组：计划 {before.Plans.Length} → {after.Plans.Length} 行，时隙 {before.Slots.Length} → {after.Slots.Length} 行，"
             + $"目标行{(before.Targets.SequenceEqual(after.Targets) ? "未变" : "有变化")}。");
 
@@ -45,9 +45,9 @@ public sealed class AdminViewPromptMonitoringSqlTests(ITestOutputHelper output)
         Assert.Equal(read.Run?.RunId, get.Run?.RunId);
         Assert.Equal(read.Run?.Status, get.Run?.Status);
         Assert.Equal(read.Billing?.AvailableCredits, get.Billing?.AvailableCredits);
-        // 纯读看到的是对账之前已保存的状态：没有 App 计划，主计划的选择不含后来新增的提问。
-        Assert.Null(read.AppSchedule);
-        Assert.NotNull(get.AppSchedule);
+        // 纯读看到的是对账之前已保存的状态：没有国内平台计划，主计划的选择不含后来新增的提问。两条计划对外合成一条。
+        Assert.Equal(["chatgpt"], read.Schedule.Selection.PlatformKeys);
+        Assert.Equal(["doubao", "chatgpt"], get.Schedule!.Selection.PlatformKeys.Where(key => key != "gemini"));
         Assert.Equal(1, read.PromptIds.Count);
         Assert.Equal(2, get.PromptIds.Count);
     });
@@ -63,8 +63,7 @@ public sealed class AdminViewPromptMonitoringSqlTests(ITestOutputHelper output)
         var read = await rig.Service.ReadAsync(tenant, site);
 
         Assert.Equal(before, await SnapshotAsync(cs, site));
-        Assert.NotNull(read.Schedule);
-        Assert.Null(read.AppSchedule);
+        Assert.Equal(["chatgpt"], read.Schedule!.Selection.PlatformKeys);
     });
 
     [AdminViewDatabaseFact]
@@ -78,27 +77,26 @@ public sealed class AdminViewPromptMonitoringSqlTests(ITestOutputHelper output)
         Assert.Equal(("RESOURCE_NOT_FOUND", 404), (error.Code, error.StatusCode));
     });
 
-    // 一个读取就会对账的品牌：主计划已建立（含首轮），之后又启用了一个监控目标、新增了一个提问；App 目标在，App 计划被删掉
-    // （模拟「渠道开放之后还没被懒对账建立计划」的状态）。
+    // 一个读取就会对账的品牌：主计划已建立（含首轮），之后又启用了一个监控目标、新增了一个提问；国内平台目标在，国内平台计划被删掉
+    // （模拟「旧配置转换之后还没被懒对账建立计划」的状态）。
     private static async Task<(AppCycleRunSqlTests.Rig Rig, Guid Site)> SeedStaleBrandAsync(string cs, Guid tenant)
     {
         var rig = AppCycleRunSqlTests.Build(cs, tenant);
         var site = await SeedBrandAsync(cs, tenant, "只读视角纯读", follows: false, locale: "zh-CN", created: "2026-06-10");
-        await rig.PutAsync(site, ChatGpt, AppCycleRunSqlTests.App("doubao", MonitoringFrequency.Daily));
+        await rig.PutAsync(site, ChatGpt);
+        await PlatformCycleSqlTests.SeedTargetsAsync(rig, site, MonitoringFrequency.Daily, "2000-01-03", "doubao");
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "哪个记账工具好用？", 1);
         var started = await rig.Service.EnsureAsync(tenant, site);
-        Assert.NotNull(started.Schedule);
-        Assert.NotNull(started.AppSchedule);
+        Assert.Equal(["doubao", "chatgpt"], started.Schedule!.Selection.PlatformKeys);
 
         // Nothing must become due while the case runs, and the first round must not be picked up.
         await ExecAsync(cs, "UPDATE collection_schedules SET next_slot_at = next_slot_at + INTERVAL 1 DAY WHERE site_id = UUID_TO_BIN(@site) AND next_slot_at IS NOT NULL;",
             ("@site", site.ToString()));
         await ExecAsync(cs, """
             DELETE s FROM schedule_slots s JOIN collection_schedules p ON p.id = s.schedule_id
-            WHERE p.site_id = UUID_TO_BIN(@site) AND p.name IN (@app, @evening);
-            DELETE FROM collection_schedules WHERE site_id = UUID_TO_BIN(@site) AND name IN (@app, @evening);
-            """, ("@site", site.ToString()), ("@app", PromptMonitoringIdentity.AppScheduleName),
-            ("@evening", PromptMonitoringIdentity.AppEveningScheduleName));
+            WHERE p.site_id = UUID_TO_BIN(@site) AND p.name = @domestic;
+            DELETE FROM collection_schedules WHERE site_id = UUID_TO_BIN(@site) AND name = @domestic;
+            """, ("@site", site.ToString()), ("@domestic", PromptMonitoringIdentity.DomesticScheduleName));
         await SeedTargetAsync(cs, tenant, site, "cloro", "gemini", "US", "en-US", enabled: true);
         await AppCycleRunSqlTests.SeedPromptAsync(cs, site, "预算管理应用怎么选？", 2);
         return (rig, site);
@@ -151,14 +149,18 @@ public sealed class AdminViewPromptMonitoringSqlTests(ITestOutputHelper output)
     {
         var sql = new AdminTenantsSql(AdminViewDatabaseFactAttribute.Variable, AdminViewDatabaseFactAttribute.TestDatabase);
         var tenant = await sql.CreateTenantAsync("只读视角纯读测试");
+        var restore = await PlatformCycleSqlTests.ConvertAsync(sql.Connection);
         try
         {
+            // The trial plan has no foreign models (PlanModelRules, 2026-12-14); the brand monitors ChatGPT.
+            await sql.ExecAsync("UPDATE tenant_subscriptions SET plan_code = 'pro' WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
             await sql.ExecAsync("UPDATE credit_accounts SET available_credits = 1000, lifetime_granted = 1000 WHERE tenant_id = UUID_TO_BIN(@tenant);",
                 ("@tenant", tenant.ToString()));
             await body(sql, tenant);
         }
         finally
         {
+            await restore();
             await AppSiteTargetsSqlTests.DeleteTenantAsync(sql.Connection, tenant);
         }
     }

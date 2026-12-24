@@ -16,6 +16,10 @@ public enum CollectionChannel
     /// <summary>网页渠道：网页端（web_collector，网页节点采集，参与定时监控）与旧桌面网页采集（domestic_collector，只出现在目录里，不参与定时监控）。</summary>
     [JsonStringEnumMemberName("web")]
     Web,
+
+    /// <summary>国内平台目标（domestic_platform）：目标只到平台，实际由 App 还是网页端采集在生成任务时按主备设置决定，不会出现在回答记录上。</summary>
+    [JsonStringEnumMemberName("platform")]
+    Platform,
 }
 
 /// <summary>App 采集节点（一台电脑上的采集器）的状态。</summary>
@@ -194,7 +198,8 @@ public enum AppFailureCode
 
     /// <summary>
     /// 已读到回答但引用来源不完整（迁移 079，能力 failure-detail-v1）：处置与采集超时相同（绑定状态不变，任务重新排队），保留原失败码。
-    /// 旧采集端继续上报 collection_timeout。
+    /// 旧采集端继续上报 collection_timeout。任务适用引用要求（collector_tasks.citation_rule = 1，迁移 093）时是明确失败：
+    /// 不在同一渠道重新提问，任务终态。
     /// </summary>
     [JsonStringEnumMemberName("citation_incomplete")]
     CitationIncomplete,
@@ -255,6 +260,10 @@ public enum AppFailureDetail
     /// <summary>引用缺少链接。</summary>
     [JsonStringEnumMemberName("citation_url_missing")]
     CitationUrlMissing,
+
+    /// <summary>平台没有展示引用来源（只用于适用引用要求的任务）。</summary>
+    [JsonStringEnumMemberName("no_citations")]
+    NoCitations,
 
     /// <summary>回答在完成时限内没有结束。</summary>
     [JsonStringEnumMemberName("completion_deadline")]

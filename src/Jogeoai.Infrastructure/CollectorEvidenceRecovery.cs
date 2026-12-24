@@ -78,12 +78,17 @@ internal static class CollectorEvidenceRecovery
         AppAnswerView? app = null;
         if (!Supports(provider)) return new(queries, availability, links, titles, null);
         var isApp = AppShaped(provider);
+        using var data = Parse(providerMetadataJson);
+        var metadata = data?.RootElement ?? default;
+        // The list the intake did not count as citations (093, PRD 4.4: search results of DeepSeek and Kimi on the web).
+        var excluded = Text(Get(metadata, "citationQuality"), "excludedList");
         using var sources = Parse(citationsJson);
         if (sources?.RootElement is { ValueKind: JsonValueKind.Array } items)
         {
             var position = 0;
             foreach (var item in items.EnumerateArray())
             {
+                if (excluded is not null && Text(item, "list") == excluded) continue;
                 var title = Text(item, "title") ?? Text(item, "Title");
                 var url = item.ValueKind == JsonValueKind.String ? item.GetString() : Text(item, "url") ?? Text(item, "Url");
                 var normalized = url is null ? null : AppResultRules.NormalizeCitationUrl(url);
@@ -101,8 +106,6 @@ internal static class CollectorEvidenceRecovery
         // Legacy web writes did not persist searchQueries in the trusted submission payload.
         // Arbitrary web provider metadata is not a substitute for the observed search field.
         if (!isApp) return new(queries, availability, links, titles, null);
-        using var data = Parse(providerMetadataJson);
-        var metadata = data?.RootElement ?? default;
         var state = Get(metadata, "searchState");
         var terms = Get(state, "searchQueries");
         if (terms.ValueKind == JsonValueKind.Array)

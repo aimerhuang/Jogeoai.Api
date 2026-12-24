@@ -185,7 +185,7 @@ public sealed partial class AppLeaseSqlTests
             var d = await BindModesAsync(pool, node, "AVD_D", "doubao", capable: true);
             // The 24h activity of the alerts and the daily report (failure reports are counted from collector_attempts).
             var alerts = new AppAlertQuery(pool.Database, new AppCapacityQuery(pool.Database));
-            async Task<long> FailuresAsync() => (await alerts.GetAlertsAsync()).ActivityLast24Hours.Single(item => item.PlatformCode == "doubao").Failures;
+            async Task<long> FailuresAsync() => (await alerts.GetAlertsAsync()).ActivityLast24Hours.Single(item => item is { PlatformCode: "doubao", Channel: "app" }).Failures;
             var failuresBefore = await FailuresAsync();
             Task<AppLeaseResult> Lease(Guid binding) => store.LeaseAsync(new AppLeaseCommand(node, binding, 120));
             Task<AppFailureResult> Unconfirmed(Guid binding, AppLeasedTask task, CollectorPhase phase = CollectorPhase.PreSend, string? sendState = null)

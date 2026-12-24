@@ -16,11 +16,12 @@ internal static class AppTestSlots
         => slots.Where(slot => !IsAppInstant(slot)).ToArray();
 
     /// <summary>
-    /// An instant slot of an App plan or of a web plan (12-21-web-channel-monitoring): its key has 15 characters and its frozen
-    /// selection holds App targets only, or web targets only.
+    /// An instant slot of the domestic platform plan (12-23-domestic-channel-unify), or of the App or web plan it replaced: its key has 15 characters and its frozen
+    /// selection holds targets of that one plan only.
     /// </summary>
     public static bool IsAppInstant(PendingCollectionSlot slot)
         => AppCycleRules.IsInstantSlotKey(slot.LocalSlotKey) && slot.Selection.Targets.Count > 0
             && (slot.Selection.Targets.All(target => MonitoringProviders.IsApp(target.Provider))
-                || slot.Selection.Targets.All(target => MonitoringProviders.IsWeb(target.Provider)));
+                || slot.Selection.Targets.All(target => MonitoringProviders.IsWeb(target.Provider))
+                || slot.Selection.Targets.All(target => MonitoringProviders.IsDomesticPlatform(target.Provider)));
 }

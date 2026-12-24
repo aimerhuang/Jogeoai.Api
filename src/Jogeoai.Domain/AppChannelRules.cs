@@ -80,8 +80,11 @@ public static class AppNotCollectedCodes
     /// <summary>采集失败：尝试过但都失败，重试次数用尽。</summary>
     public const string Failed = "APP_NOT_COLLECTED_FAILED";
 
+    /// <summary>引用不合格：采到了回答，但没有引用来源，或可用来源不足要求的比例（<see cref="CitationQualityRules"/>）。</summary>
+    public const string Citations = "APP_NOT_COLLECTED_CITATIONS";
+
     /// <summary>全部未采集原因码。</summary>
-    public static IReadOnlyList<string> All { get; } = [Capacity, Credit, Binding, Platform, Failed];
+    public static IReadOnlyList<string> All { get; } = [Capacity, Credit, Binding, Platform, Failed, Citations];
 
     /// <summary>错误码是否为 App 未采集原因码（区分大小写）。</summary>
     /// <param name="errorCode">visibility_checks.error_code。</param>

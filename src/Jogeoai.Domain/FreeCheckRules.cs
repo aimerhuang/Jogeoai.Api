@@ -24,7 +24,7 @@ public static class FreeCheckRules
             $"{input.BrandName}和{input.CompetitorName}相比怎么样，哪个更值得选？"];
         for (var index = 0; index < prompts.Length; index++)
             if (!AppPromptRules.Evaluate(prompts[index]).Accepted)
-                throw new FreeCheckInputException(index < 2 ? "category" : "brandName", "当前输入无法生成符合 App 采集规则的提问。");
+                throw new FreeCheckInputException(index < 2 ? "category" : "brandName", "当前输入无法生成 AI 平台可以采集的提问。");
         return prompts;
     }
 

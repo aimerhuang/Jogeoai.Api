@@ -6,11 +6,11 @@ using static Jogeoai.Tests.CollectionCoverageSqlTests;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 隔离库（库名 jogeoai_answer_mode_*，需已执行 057 与 072）上的管理员「补采今日」API 渠道（task 12-15-model-reenable-admin-backfill）：
+/// 隔离库（库名 jogeoai_answer_mode_*，需已执行 057 与 072）上的管理员「补采今日」国外平台部分（task 12-15-model-reenable-admin-backfill）：
 /// 模型关闭期间错过当天 12:01 的品牌，只补该模型今天缺失的组合（其他模型失败的组合不补），运行键 = 品牌 × 模型 × 调用键摘要、按每日监控口径扣费、
 /// 写一条只含计数的审计；同一个键重试返回同一运行、不再扣费、不写审计；同一天换一个键再点不限次数，正在采集中的组合计数、不重复补采
 /// （12-17-backfill-today-regardless-collector）；整轮积分不够不建运行、余额不变，充值后再点照常补；还没到 12:01 没有可补；监控暂停、团队冻结、
-/// 今天已采到的品牌各自给出原因。后台「全局补采」的 API 渠道（全部模型）也在这里。品牌范围用内部重载限定在本用例的租户上（隔离库与其他测试类共用）。
+/// 今天已采到的品牌各自给出原因。后台「全局补采」的国外平台部分（全部模型）也在这里。品牌范围用内部重载限定在本用例的租户上（隔离库与其他测试类共用）。
 /// 未配置 JOGEOAI_ANSWER_MODE_TEST_CONNECTION 时跳过，绝不使用业务库 jogeoai。
 /// </summary>
 [Collection(InstantCollectionSqlCollection.Name)]
@@ -44,6 +44,9 @@ public sealed class ModelBackfillTodaySqlTests
             await ExecAsync(cs, "DELETE FROM admin_audit_events WHERE actor_user_id = UUID_TO_BIN(@actor);", ("@actor", actor.ToString()));
     }
 
+    // The counts of an audit row, for both administrators' backfills.
+    internal static readonly string[] AuditKeys = ["brandCount", "leasedCount", "queuedCount", "replayedCount", "requeuedCount", "skippedCount", "skippedForCredits"];
+
     private static string RunKey(Guid site, string engine, string key)
         => ModelBackfillTodayRules.RunKey(site, engine, ModelBackfillTodayRules.CallDigest(key));
 
@@ -63,14 +66,12 @@ public sealed class ModelBackfillTodaySqlTests
             var balance = await BalanceAsync(cs, tenant);
 
             var first = await Service(database).BackfillTodayAsync("Gemini", TestAudit.Actor(actor), " 重新开启 ", "model-backfill-0001", [tenant], null, default);
-            Assert.Equal(("gemini", 1, 1, 0, 0, 0, 0), (first.Engine, first.BrandCount, first.ApiStarted, first.AppQueued, first.CreditInsufficient,
-                first.Skipped, first.Replayed));
+            Assert.Equal("gemini", first.Engine);
             var item = Assert.Single(first.Items);
             Assert.Equal((tenant, "coverage-test", site, "Seed"), (item.TenantId, item.TenantName, item.SiteId, item.SiteName));
-            Assert.Equal((ModelBackfillChannelStatus.Started, (string?)null, 2, 20m, false),
-                (item.Api.Status, item.Api.ReasonCode, item.Api.PairCount, item.Api.EstimatedCredits, item.Api.Replayed));
-            // Gemini is not an App platform.
-            Assert.Equal(ModelBackfillChannelStatus.NotApplicable, item.App.Status);
+            Assert.Equal((CollectionBackfillStatus.Queued, (string?)null, 2, 20m, false),
+                (item.Result.Status, item.Result.ReasonCode, item.Result.QueuedCount, item.Result.EstimatedCredits, item.Result.Replayed));
+            Assert.Equal(["gemini"], item.Result.Platforms.Select(platform => platform.PlatformKey));
 
             // One run under the call's key, with the two Gemini pairs only: the failed ChatGPT pair is not part of it.
             var run = Assert.Single(await RowsAsync(cs, "SELECT BIN_TO_UUID(id), requested_by FROM visibility_runs WHERE idempotency_key=@key AND tenant_id=UUID_TO_BIN(@tenant);",
@@ -91,18 +92,17 @@ public sealed class ModelBackfillTodaySqlTests
                     audit[..6]);
                 var after = JsonDocument.Parse(audit[6]!).RootElement;
                 // The JSON column normalizes key order, so compare the key set only.
-                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "skipped", "webQueued", "webRequeued"],
+                Assert.Equal(AuditKeys,
                     after.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
-                Assert.Equal((1, 1, 0), (after.GetProperty("brandCount").GetInt32(), after.GetProperty("apiStarted").GetInt32(), after.GetProperty("appQueued").GetInt32()));
+                Assert.Equal((1, 2, 0), (after.GetProperty("brandCount").GetInt32(), after.GetProperty("queuedCount").GetInt32(), after.GetProperty("requeuedCount").GetInt32()));
                 Assert.DoesNotContain(site.ToString(), audit[6]!, StringComparison.OrdinalIgnoreCase);
             }
 
             // The same call retried (same key): the same run, nothing created or charged, no second audit row.
             var runs = await RunsAsync(cs, site);
             var second = await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, "model-backfill-0001", [tenant], null, default);
-            Assert.Equal((0, 0, 1), (second.ApiStarted, second.Skipped, second.Replayed));
-            var replay = Assert.Single(second.Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.Started, 2, true), (replay.Status, replay.PairCount, replay.Replayed));
+            var replay = Assert.Single(second.Items).Result;
+            Assert.Equal((CollectionBackfillStatus.Queued, 2, true), (replay.Status, replay.QueuedCount, replay.Replayed));
             Assert.Equal(runs, await RunsAsync(cs, site));
             Assert.Equal(balance - 20, await BalanceAsync(cs, tenant));
             Assert.Equal(await HasAuditTableAsync(cs) ? 1 : 0, (await AuditAsync(cs, actor)).Count);
@@ -110,16 +110,15 @@ public sealed class ModelBackfillTodaySqlTests
             // Another click the same day (no key: a new call, no daily limit): the two Gemini pairs are in progress (their checks are
             // pending), so nothing is collected twice; they are counted as in progress.
             var third = await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default);
-            var busy = Assert.Single(third.Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, 2, false),
+            var busy = Assert.Single(third.Items).Result;
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, 2, false),
                 (busy.Status, busy.ReasonCode, busy.LeasedCount, busy.Replayed));
-            Assert.Equal((0, 2, 1, 0), (third.ApiStarted, third.Leased, third.Skipped, third.Replayed));
             Assert.Equal(runs, await RunsAsync(cs, site));
             Assert.Equal(balance - 20, await BalanceAsync(cs, tenant));
 
             // The failed ChatGPT pair was left alone by the Gemini call: a ChatGPT call the same day backfills that pair alone.
             var chatGpt = await Service(database).BackfillTodayAsync("chatgpt", TestAudit.Actor(actor), null, null, [tenant], null, default);
-            Assert.Equal((ModelBackfillChannelStatus.Started, 1), (Assert.Single(chatGpt.Items).Api.Status, Assert.Single(chatGpt.Items).Api.PairCount));
+            Assert.Equal((CollectionBackfillStatus.Queued, 1), (Assert.Single(chatGpt.Items).Result.Status, chatGpt.Items[0].Result.QueuedCount));
         }
         finally
         {
@@ -139,24 +138,23 @@ public sealed class ModelBackfillTodaySqlTests
         try
         {
             // Before today's 12:01 slot exists: nothing is due yet, nothing is collected ahead of the schedule.
-            var early = Assert.Single((await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default)).Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill), (early.Status, early.ReasonCode));
+            var early = Assert.Single((await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default)).Items).Result;
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill), (early.Status, early.ReasonCode));
             Assert.Equal(0, await RunsAsync(cs, site));
 
             await ProcessSlotAsync(cs, database, plan, tenant, TodayKey(), new([.. prompts], [ChatGpt]));
             await ExecAsync(cs, "UPDATE credit_accounts SET available_credits=15 WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
             var poor = await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default);
-            Assert.Equal((0, 1, 0), (poor.ApiStarted, poor.CreditInsufficient, poor.Skipped));
-            var refused = Assert.Single(poor.Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.Skipped, "CREDIT_INSUFFICIENT", 2, 20m), (refused.Status, refused.ReasonCode, refused.PairCount, refused.EstimatedCredits));
+            var refused = Assert.Single(poor.Items).Result;
+            Assert.Equal((CollectionBackfillStatus.Skipped, "CREDIT_INSUFFICIENT", 2, 20m), (refused.Status, refused.ReasonCode, refused.SkippedForCredits, refused.EstimatedCredits));
             Assert.Equal(1, await RunsAsync(cs, site));
             Assert.Equal(15, await BalanceAsync(cs, tenant));
             Assert.Empty(await AuditAsync(cs, actor));
 
             // Nothing was written under the key: after a top-up the same day the backfill goes through.
             await ExecAsync(cs, "UPDATE credit_accounts SET available_credits=1000 WHERE tenant_id=UUID_TO_BIN(@tenant);", ("@tenant", tenant.ToString()));
-            var paid = Assert.Single((await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default)).Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.Started, 2, false), (paid.Status, paid.PairCount, paid.Replayed));
+            var paid = Assert.Single((await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [tenant], null, default)).Items).Result;
+            Assert.Equal((CollectionBackfillStatus.Queued, 2, false), (paid.Status, paid.QueuedCount, paid.Replayed));
             Assert.Equal(980, await BalanceAsync(cs, tenant));
         }
         finally
@@ -190,13 +188,12 @@ public sealed class ModelBackfillTodaySqlTests
             await ProcessSlotAsync(cs, database, donePlan, doneTenant, TodayKey(), new([.. donePrompts], [ChatGpt, Gemini]));
 
             var view = await Service(database).BackfillTodayAsync("gemini", TestAudit.Actor(actor), null, null, [pausedTenant, frozenTenant, doneTenant], null, default);
-            Assert.Equal((3, 0, 0, 3), (view.BrandCount, view.ApiStarted, view.CreditInsufficient, view.Skipped));
-            var bySite = view.Items.ToDictionary(item => item.SiteId);
-            Assert.Equal((ModelBackfillChannelStatus.Skipped, "MONITORING_PAUSED"), (bySite[pausedSite].Api.Status, bySite[pausedSite].Api.ReasonCode));
-            Assert.Equal((ModelBackfillChannelStatus.Skipped, TenantFreeze.Code), (bySite[frozenSite].Api.Status, bySite[frozenSite].Api.ReasonCode));
-            Assert.Equal((ModelBackfillChannelStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, 1),
-                (bySite[doneSite].Api.Status, bySite[doneSite].Api.ReasonCode, bySite[doneSite].Api.LeasedCount));
-            Assert.Equal(1, view.Leased);
+            var bySite = view.Items.ToDictionary(item => item.SiteId, item => item.Result);
+            Assert.Equal(3, bySite.Count);
+            Assert.Equal((CollectionBackfillStatus.Skipped, "MONITORING_PAUSED"), (bySite[pausedSite].Status, bySite[pausedSite].ReasonCode));
+            Assert.Equal((CollectionBackfillStatus.Skipped, TenantFreeze.Code), (bySite[frozenSite].Status, bySite[frozenSite].ReasonCode));
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill, 1),
+                (bySite[doneSite].Status, bySite[doneSite].ReasonCode, bySite[doneSite].LeasedCount));
             foreach (var site in new[] { pausedSite, frozenSite, doneSite }) Assert.Equal(1, await RunsAsync(cs, site));
             Assert.Empty(await AuditAsync(cs, actor));
         }
@@ -208,7 +205,7 @@ public sealed class ModelBackfillTodaySqlTests
         }
     }
 
-    // 后台「全局补采」的 API 渠道：同一套补采核心、不按模型过滤，运行键 admin-global-backfill:{品牌}:{调用键摘要}；同键重试不重复，
+    // 后台「全局补采」的国外平台部分：同一套补采核心、不按模型过滤，运行键 admin-global-backfill:{品牌}:{调用键摘要}；同键重试不重复，
     // 正在采集中的组合计数；审计 collection.global_backfill_today 只含计数。
     [AnswerModeMySqlFact]
     public async Task TheGlobalBackfillCollectsEveryMissingModelOfABrandOnceAndCountsPairsInProgress()
@@ -228,11 +225,8 @@ public sealed class ModelBackfillTodaySqlTests
 
             const string key = "global-backfill-0001";
             var first = await service.BackfillTodayAsync(TestAudit.Actor(actor), key, null, [tenant], null, default);
-            Assert.Equal((1, 1, 0, 0, 1, 0, 0, 0), (first.BrandCount, first.ApiStarted, first.AppQueued, first.AppRequeued, first.Leased,
-                first.CreditInsufficient, first.Skipped, first.Replayed));
-            var api = Assert.Single(first.Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.Started, 3, 30m, 1, false), (api.Status, api.PairCount, api.EstimatedCredits, api.LeasedCount, api.Replayed));
-            Assert.Equal(ModelBackfillChannelStatus.NotApplicable, first.Items[0].App.Status);
+            var api = Assert.Single(first.Items).Result;
+            Assert.Equal((CollectionBackfillStatus.Queued, 3, 30m, 1, false), (api.Status, api.QueuedCount, api.EstimatedCredits, api.LeasedCount, api.Replayed));
             var run = Assert.Single(await RowsAsync(cs, "SELECT BIN_TO_UUID(id) FROM visibility_runs WHERE idempotency_key=@key AND tenant_id=UUID_TO_BIN(@tenant);",
                 ("@key", GlobalBackfillTodayRules.RunKey(site, ModelBackfillTodayRules.CallDigest(key))), ("@tenant", tenant.ToString())));
             var pairs = (await RowsAsync(cs, """
@@ -245,17 +239,17 @@ public sealed class ModelBackfillTodaySqlTests
             {
                 var audit = Assert.Single(await AuditAsync(cs, actor));
                 Assert.Equal(new string?[] { AdminAuditActions.GlobalBackfillToday, AdminAuditTargetTypes.FeatureFlag, "all", null, null, null }, audit[..6]);
-                Assert.Equal(["apiStarted", "appQueued", "appRequeued", "brandCount", "creditInsufficient", "leased", "skipped", "webQueued", "webRequeued"],
+                Assert.Equal(AuditKeys,
                     JsonDocument.Parse(audit[6]!).RootElement.EnumerateObject().Select(p => p.Name).Order(StringComparer.Ordinal));
                 Assert.DoesNotContain(site.ToString(), audit[6]!, StringComparison.OrdinalIgnoreCase);
             }
 
             // The same request retried: the same run, nothing charged, no second audit row. A new call: everything is in progress.
             var runs = await RunsAsync(cs, site);
-            var retry = Assert.Single((await service.BackfillTodayAsync(TestAudit.Actor(actor), key, null, [tenant], null, default)).Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.Started, 3, true), (retry.Status, retry.PairCount, retry.Replayed));
-            var again = Assert.Single((await service.BackfillTodayAsync(TestAudit.Actor(actor), "global-backfill-0002", null, [tenant], null, default)).Items).Api;
-            Assert.Equal((ModelBackfillChannelStatus.NothingToBackfill, 4), (again.Status, again.LeasedCount));
+            var retry = Assert.Single((await service.BackfillTodayAsync(TestAudit.Actor(actor), key, null, [tenant], null, default)).Items).Result;
+            Assert.Equal((CollectionBackfillStatus.Queued, 3, true), (retry.Status, retry.QueuedCount, retry.Replayed));
+            var again = Assert.Single((await service.BackfillTodayAsync(TestAudit.Actor(actor), "global-backfill-0002", null, [tenant], null, default)).Items).Result;
+            Assert.Equal((CollectionBackfillStatus.NothingToBackfill, 4), (again.Status, again.LeasedCount));
             Assert.Equal(runs, await RunsAsync(cs, site));
             Assert.Equal(balance - 30, await BalanceAsync(cs, tenant));
             Assert.Equal(await HasAuditTableAsync(cs) ? 1 : 0, (await AuditAsync(cs, actor)).Count);

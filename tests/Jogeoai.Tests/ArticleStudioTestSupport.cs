@@ -29,9 +29,14 @@ internal static class StudioFakes
         => new(Metrics(eligible), entries.Select((entry, index) => new SubjectShareEntry(entry.Id, entry.Name, entry.Brand,
             entry.Mentions, MetricRatio.Of(entry.Mentions, 10), 1, index + 1)).ToArray());
 
+    // The merged board of the given platforms: the store counts every answer once, so the counts of the platforms add up.
     internal static ShareOfVoiceView Sov(params VoiceProjection[] groups)
-        => new(null!, Metrics(0), [], [], MetricRatio.Of(0, 0), [], Metrics(0),
-            groups.Select((group, index) => (Key: $"source-{index}", group)).ToDictionary(item => item.Key, item => item.group));
+    {
+        var entries = groups.SelectMany(group => group.Entries).GroupBy(entry => entry.SubjectId)
+            .Select(group => group.First() with { Mentions = group.Sum(entry => entry.Mentions) }).ToArray();
+        return new(null!, Metrics(groups.Sum(group => group.Metrics.EligibleChecks)), entries, entries, MetricRatio.Of(0, 0), [], Metrics(0),
+            groups.Select((group, index) => (Key: $"platform-{index}", group)).ToDictionary(item => item.Key, item => item.group));
+    }
 
     internal static ArticleGenerationWorkItem WorkItem(string? requirements = null, bool withoutRag = true,
         string pipeline = ArticleStudioLimits.StudioPipeline, Guid? promptId = null, bool includeCompetitors = false)

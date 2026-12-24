@@ -1,5 +1,11 @@
+import { APP_RESULT_LIMITS, estimatedJsonBytes } from "@aivc/contracts";
 import { describe, expect, it } from "vitest";
-import { isStorableCitationUrl, prepareAppCitations } from "./citation-completeness.ts";
+import {
+  isStorableCitationUrl,
+  judgeAppCitations,
+  prepareAppCitations,
+} from "./citation-completeness.ts";
+import type { AppChannelError } from "./failure.ts";
 
 const citation = (url: string | null, title = "来源") => ({ title, site: null, url });
 
@@ -171,5 +177,132 @@ describe("App citation completeness", () => {
   ])("rejects addresses the citation store cannot keep (%#)", (url) => {
     expect(isStorableCitationUrl(url)).toBe(false);
     expect(() => prepareAppCitations([citation(url)])).toThrow("citation_incomplete");
+  });
+});
+
+describe("citation rule of a leased task (PRD 4.4)", () => {
+  type Judged = Parameters<typeof judgeAppCitations>[0];
+  const rule = { minUsablePercent: 80 };
+  const judge = (record: Partial<Judged>) =>
+    judgeAppCitations({ citations: [], citationsStatus: "read", ...record }, rule);
+  const refusal = (record: Partial<Judged>) => {
+    try {
+      judge(record);
+    } catch (error) {
+      const { code, phase, cause, numbers } = error as AppChannelError;
+      return { code, phase, cause, numbers };
+    }
+    return undefined;
+  };
+  const failed = (cause: string, displayed?: number, usable?: number) => ({
+    code: "citation_incomplete",
+    phase: "post_send",
+    cause,
+    numbers: displayed === undefined ? undefined : { displayed, usable },
+  });
+  const rows = (usable: number, missing = 0) => [
+    ...Array.from({ length: usable }, (_, i) =>
+      citation(`https://source.example/${i}`, `来源${i}`),
+    ),
+    ...Array.from({ length: missing }, (_, i) => citation(null, `缺${i}`)),
+  ];
+
+  it("refuses an answer without sources, search results alone included", () => {
+    expect(refusal({ citationsStatus: "absent" })).toEqual(failed("no_citations", 0, 0));
+    expect(refusal({ citationsStatus: "not_declared" })).toEqual(failed("no_citations", 0, 0));
+    expect(
+      refusal({
+        citations: [{ ...citation("https://hit.example/1"), list: "search" }],
+        citationLists: [
+          { label: "search", status: "read", count: 1, searchResultsOnly: true, partial: true },
+          { label: "cited", status: "absent", count: 0 },
+        ],
+      }),
+    ).toEqual(failed("no_citations", 0, 0));
+  });
+
+  it("accepts exactly 80 percent, does not round up and counts a repeated source once", () => {
+    expect(judge({ citations: rows(8, 2) })).toMatchObject({ displayed: 10, usable: 8 });
+    expect(refusal({ citations: rows(7, 3) })).toEqual(failed("citation_url_missing", 10, 7));
+    expect(refusal({ citations: rows(7, 2) })).toEqual(failed("citation_url_missing", 9, 7));
+    // Eight rows of one address are one usable source of three.
+    const repeated = Array.from({ length: 8 }, (_, i) => citation("https://a.example", `行${i}`));
+    expect(refusal({ citations: [...repeated, ...rows(0, 2)] })).toEqual(
+      failed("citation_url_missing", 3, 1),
+    );
+    const sameMissing = [...rows(4), citation(null, "同一来源"), citation(null, "同一来源")];
+    expect(judge({ citations: sameMissing })).toMatchObject({ displayed: 5, usable: 4 });
+    // One address that cannot be stored, under two names, is one source.
+    const long = `https://long.example/${"x".repeat(800)}`;
+    expect(
+      judge({ citations: [...rows(4), citation(long, "甲"), citation(long, "乙")] }),
+    ).toMatchObject({ displayed: 5, usable: 4 });
+    expect(refusal({ citations: [...rows(1), citation("file:///x", "坏")] })).toEqual(
+      failed("citation_url_unusable", 2, 1),
+    );
+  });
+
+  it("leaves out what exceeds the submission limits without counting it as unread", () => {
+    const many = judge({ citations: rows(140) });
+    expect(many.citations).toHaveLength(100);
+    expect(many).toMatchObject({ displayed: 140, usable: 140, omitted: 40 });
+    const large = Array.from({ length: 100 }, (_, i) => ({
+      ...citation(`https://a.example/${i}/`.padEnd(750, "x"), "标".repeat(512)),
+      site: "站".repeat(255),
+    }));
+    const bytes = judge({ citations: large });
+    expect(bytes.citations.length).toBeLessThan(100);
+    expect(bytes.citations.length + bytes.omitted).toBe(100);
+    expect(estimatedJsonBytes(bytes.citations)).toBeLessThanOrEqual(
+      APP_RESULT_LIMITS.citationsEstimatedBytes,
+    );
+  });
+
+  it("judges a list read in part by the number the App states, and refuses it without one", () => {
+    const part = (usable: number, stated?: number) => ({
+      citations: rows(usable),
+      citationsPartial: true,
+      citationsStated: stated,
+    });
+    expect(judge(part(8, 10))).toMatchObject({ displayed: 10, usable: 8 });
+    expect(refusal(part(7, 10))).toEqual(failed("citation_list_partial", 10, 7));
+    expect(refusal(part(9))).toEqual(failed("citation_list_partial"));
+    expect(refusal({ citationsStatus: "unreadable" })).toEqual(failed("citation_list_unreadable"));
+    expect(refusal({ citationsStatus: "unreadable", citationsStated: 6 })).toEqual(
+      failed("citation_list_unreadable", 6, 0),
+    );
+    // Several lists: only the citation lists count.
+    const cited = rows(9).map((row) => ({ ...row, list: "cited" }));
+    const lists = (stated?: number) => ({
+      citations: cited,
+      citationLists: [
+        {
+          label: "search",
+          status: "unreadable" as const,
+          count: 0,
+          searchResultsOnly: true as const,
+        },
+        { label: "cited", status: "read" as const, count: 9, partial: true, stated },
+      ],
+    });
+    expect(judge(lists(11))).toMatchObject({ displayed: 11, usable: 9 });
+    expect(refusal(lists(12))).toEqual(failed("citation_list_partial", 12, 9));
+    expect(refusal(lists())).toEqual(failed("citation_list_partial"));
+  });
+
+  it("counts DeepSeek App sources however their address was read", () => {
+    // Single source list; addresses come from the browser or the system's app chooser.
+    const sources = Array.from({ length: 5 }, (_, i) => {
+      const url = `https://deepseek-source.example/${i}`;
+      return i < 4
+        ? { ...citation(url, `来源${i}`), link: { copied: url, restored: false } }
+        : { ...citation(null, `来源${i}`), link: { issue: "not_reached" as const } };
+    });
+    expect(judge({ citations: sources })).toMatchObject({
+      displayed: 5,
+      usable: 4,
+      omitted: 0,
+      citations: sources.slice(0, 4).map(({ title, url }) => ({ title, url, list: null })),
+    });
   });
 });

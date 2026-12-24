@@ -26,15 +26,16 @@ public sealed class DoubaoProviderOrchestrationTests
         Assert.Equal(("supported", "conditional", "conditional"), (row.AnswerCapability, row.CitationCapability, row.SearchQueryCapability));
     }
 
+    // 12-23-domestic-channel-unify design §7 / §11.1: the main plan collects foreign platforms only.
     [Fact]
-    public void MonitoringSelectionIncludesEnabledDoubaoTargetsButNeverDomesticOrDisabledOnes()
+    public void MonitoringSelectionLeavesOutEveryDomesticTarget()
     {
         var cloro = new CollectionTargetView(Guid.NewGuid(), "cloro", "chatgpt", "chatgpt", "scraped", "observed_surface", "US", "zh-CN",
             true, "available", "supported", "conditional", "conditional");
         var doubao = cloro with { TargetId = Guid.NewGuid(), Provider = "doubao_api", Engine = "doubao", CaptureMode = "api", Country = "CN" };
         var domestic = cloro with { TargetId = Guid.NewGuid(), Provider = "domestic_collector", Engine = "deepseek", CaptureMode = "consumer_web" };
         var selected = PromptMonitoringService.SelectMonitoringTargets([cloro, doubao, domestic, doubao with { Enabled = false, TargetId = Guid.NewGuid() }]);
-        Assert.Equal(new[] { cloro.TargetId, doubao.TargetId }, selected.Select(t => t.TargetId));
+        Assert.Equal(new[] { cloro.TargetId }, selected.Select(t => t.TargetId));
     }
 
     [Fact]

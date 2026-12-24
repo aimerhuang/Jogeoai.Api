@@ -27,7 +27,7 @@ public static class PublicRankingDefinition
         new("doubao", "doubao_api", "doubao", "豆包"),
         new("deepseek", "deepseek_api", "deepseek", "DeepSeek"),
         new("qwen", "packy_qwen", "qwen", "千问"),
-        new("yuanbao", "packy_yuanbao", "tencent_yuanbao", "元宝"),
+        new("yuanbao", "packy_yuanbao", "tencent_yuanbao", "腾讯元宝"),
         new("qingyan", "packy_glm", "zhipu_qingyan", "智谱清言"),
         new("kimi", "packy_kimi", "kimi", "Kimi"),
     ];

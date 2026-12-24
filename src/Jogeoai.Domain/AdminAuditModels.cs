@@ -154,6 +154,17 @@ public static class AdminAuditActions
     /// 目标 ID <c>monitoring_round_times</c>；摘要为每日监控时刻（mainLocalTime），after 另带本次对齐的计划数与调整截止的任务数。
     /// </summary>
     public const string MonitoringRoundTimesUpdate = "monitoring_round_times.update";
+
+    /// <summary>
+    /// 修改一个国内平台的主备渠道（迁移 093）；目标类型 <see cref="AdminAuditTargetTypes.FeatureFlag"/>，目标 ID 为平台代码；摘要为改动前后的主备设置。
+    /// </summary>
+    public const string PlatformRouteSet = "collection_route.set";
+
+    /// <summary>
+    /// 修改主渠道转备用的切换时刻（迁移 093）；目标类型 <see cref="AdminAuditTargetTypes.FeatureFlag"/>，目标 ID <c>collection_route_settings</c>；
+    /// 摘要为改动前后的小时数。
+    /// </summary>
+    public const string PlatformRouteSettingsSet = "collection_route_settings.set";
 }
 
 /// <summary>后台审计目标类型白名单（与迁移 072 的 CHECK 约束一致；collector 由迁移 074 加入，public_ranking 由迁移 076 加入，citation_domain 由迁移 078 加入）。</summary>

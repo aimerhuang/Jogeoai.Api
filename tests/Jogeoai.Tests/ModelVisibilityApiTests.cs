@@ -57,17 +57,15 @@ public sealed class ModelVisibilityApiTests
         // No body and no key at all are accepted: no reason, the service makes a key for this call.
         Assert.IsType<OkObjectResult>((await f.Controller.BackfillToday("doubao", null, null, default)).Result);
         Assert.Equal(("doubao", f.UserId, (string?)null, (string?)null), f.Backfill.Calls[1]);
-        // The JSON contract the admin page reads: camelCase members, channel statuses as their camelCase names.
-        var json = JsonSerializer.Serialize(view, new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        {
-            Converters = { new JsonStringEnumConverter() },
-        });
-        foreach (var member in new[] { "\"brandCount\":1", "\"apiStarted\":1", "\"appQueued\":0", "\"creditInsufficient\":0", "\"skipped\":0",
-                     "\"replayed\":0", "\"tenantName\":", "\"siteName\":", "\"status\":\"started\"",
-                     "\"status\":\"queued\"", "\"pairCount\":2", "\"estimatedCredits\":20", "\"appRequeued\":3", "\"leased\":1",
-                     "\"requeuedCount\":3", "\"leasedCount\":1", "\"pausedPlatforms\":[\"kimi\"]", "\"pausedPlatforms\":[]", "\"webQueued\":0",
-                     "\"webRequeued\":0", "\"status\":\"notApplicable\"" })
-            Assert.Contains(member, json, StringComparison.Ordinal);
+        // The JSON contract the admin page reads: the engine and one result per brand, no totals (design §9.5).
+        var json = JsonSerializer.SerializeToElement(view, new JsonSerializerOptions(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } });
+        Assert.Equal(["engine", "items"], json.EnumerateObject().Select(property => property.Name));
+        var item = Assert.Single(json.GetProperty("items").EnumerateArray());
+        Assert.Equal(["tenantId", "tenantName", "siteId", "siteName", "result"], item.EnumerateObject().Select(property => property.Name));
+        var result = item.GetProperty("result");
+        Assert.Equal(("partial", 2, 3, 1, 4), (result.GetProperty("status").GetString(), result.GetProperty("queuedCount").GetInt32(),
+            result.GetProperty("requeuedCount").GetInt32(), result.GetProperty("leasedCount").GetInt32(), result.GetProperty("skippedForCredits").GetInt32()));
+        Assert.Equal(["doubao", "chatgpt"], result.GetProperty("platforms").EnumerateArray().Select(platform => platform.GetProperty("platformKey").GetString()));
     }
 
     [Theory]
@@ -188,17 +186,11 @@ public sealed class ModelVisibilityApiTests
                 ("ModelVisibilityView", "group"), ("ModelVisibilityView", "order"), ("ModelVisibilityView", "enabled"),
                 ("ModelVisibilityView", "updatedAt"), ("ModelVisibilityView", "updatedBy"), ("ModelVisibilityView", "updatedByName"),
                 ("ModelVisibilityView", "affectedBrands"), ("ModelVisibilityUpdateRequest", "enabled"),
-                ("ModelVisibilityUpdateRequest", "expectedUpdatedAt"), ("AnalyticsFilter", "excludedEngines"),
-                ("ModelBackfillTodayRequest", "reason"), ("ModelBackfillTodayView", "engine"), ("ModelBackfillTodayView", "brandCount"),
-                ("ModelBackfillTodayView", "apiStarted"), ("ModelBackfillTodayView", "appQueued"), ("ModelBackfillTodayView", "creditInsufficient"),
-                ("ModelBackfillTodayView", "skipped"), ("ModelBackfillTodayView", "replayed"), ("ModelBackfillTodayView", "items"),
+                ("ModelVisibilityUpdateRequest", "expectedUpdatedAt"), ("PublicAnalyticsFilter", "excludedEngines"),
+                ("ModelBackfillTodayRequest", "reason"), ("ModelBackfillTodayView", "engine"), ("ModelBackfillTodayView", "items"),
                 ("ModelBackfillTodayItem", "tenantId"), ("ModelBackfillTodayItem", "tenantName"), ("ModelBackfillTodayItem", "siteId"),
-                ("ModelBackfillTodayItem", "siteName"), ("ModelBackfillTodayItem", "api"), ("ModelBackfillTodayItem", "app"),
-                ("ModelBackfillChannelResult", "status"), ("ModelBackfillChannelResult", "reasonCode"), ("ModelBackfillChannelResult", "message"),
-                ("ModelBackfillChannelResult", "pairCount"), ("ModelBackfillChannelResult", "estimatedCredits"), ("ModelBackfillChannelResult", "replayed"),
-                ("ModelBackfillChannelResult", "requeuedCount"), ("ModelBackfillChannelResult", "leasedCount"),
-                ("ModelBackfillChannelResult", "pausedPlatforms"), ("ModelBackfillTodayView", "appRequeued"), ("ModelBackfillTodayView", "leased"),
-                ("ModelBackfillTodayItem", "web"), ("ModelBackfillTodayView", "webQueued"), ("ModelBackfillTodayView", "webRequeued"),
+                ("ModelBackfillTodayItem", "siteName"), ("ModelBackfillTodayItem", "result"), ("CollectionBackfillView", "status"),
+                ("CollectionBackfillView", "platforms"), ("CollectionBackfillPlatformView", "platformKey"),
             })
             {
                 var properties = schemas.GetProperty(schema).GetProperty("properties");
@@ -208,9 +200,9 @@ public sealed class ModelVisibilityApiTests
             Assert.Equal(["domestic", "international"],
                 schemas.GetProperty("ModelGroup").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
             Assert.True(HasChinese(schemas.GetProperty("ModelGroup").GetProperty("description").GetString()));
-            Assert.Equal(["started", "queued", "nothingToBackfill", "skipped", "notApplicable"],
-                schemas.GetProperty("ModelBackfillChannelStatus").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
-            Assert.True(HasChinese(schemas.GetProperty("ModelBackfillChannelStatus").GetProperty("description").GetString()));
+            Assert.Equal(["queued", "partial", "nothing_to_backfill", "skipped", "not_applicable"],
+                schemas.GetProperty("CollectionBackfillStatus").GetProperty("enum").EnumerateArray().Select(e => e.GetString()));
+            Assert.True(HasChinese(schemas.GetProperty("CollectionBackfillStatus").GetProperty("description").GetString()));
         }
         finally { await app.StopAsync(); }
     }
@@ -298,16 +290,14 @@ public sealed class ModelVisibilityApiTests
         {
             Calls.Add((engine, actor.UserId, reason, idempotencyKey));
             if (Failure is not null) throw Failure;
-            var started = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Started, null, "已提交补采", 2, 20m, false);
-            var app = new ModelBackfillChannelResult(ModelBackfillChannelStatus.Queued, null, "已重新下发", 0, 0m, false)
-            {
-                RequeuedCount = 3, LeasedCount = 1, PausedPlatforms = ["kimi"],
-            };
-            var web = new ModelBackfillChannelResult(ModelBackfillChannelStatus.NotApplicable, null, "品牌没有该模型的网页端监控目标。", 0, 0m, false);
-            return Task.FromResult(new ModelBackfillTodayView(ModelCatalog.TryGet(engine)!.Engine, 1, 1, 0, 0, 0, 0,
-                [new ModelBackfillTodayItem(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", started, app, web)]) { AppRequeued = 3, Leased = 1 });
+            return Task.FromResult(new ModelBackfillTodayView(ModelCatalog.TryGet(engine)!.Engine, [new(Guid.NewGuid(), "团队", Guid.NewGuid(), "品牌", Partial())]));
         }
     }
+
+    // A brand whose domestic part went out and whose foreign part lacked the credits.
+    internal static CollectionBackfillView Partial() => CollectionBackfillRules.Combine(
+        CollectionBackfillRules.Of([new("chatgpt", 0, 0, 0, 4, CollectionBackfillRules.CreditInsufficientCode)]),
+        CollectionBackfillRules.Of([new("doubao", 2, 3, 1, 0, null)]), admin: true);
 
     public class AdminProxy : DispatchProxy
     {

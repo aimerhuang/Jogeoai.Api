@@ -47,7 +47,7 @@ public sealed partial class AppAnalyticsSqlTests
         foreach (var check in cancelled)
         {
             var detail = (await a.MonitoringAnswerDetailAsync(t, s, check, listed.Meta.SnapshotToken, null))!;
-            Assert.Equal(("cancelled", AppNotCollectedCodes.Capacity, CollectionChannel.App, false),
+            Assert.Equal(("cancelled", PublicReasonCodes.Capacity, CollectionChannel.App, false),
                 (detail.Status, detail.ErrorCode, detail.Channel, detail.AnswerPresent));
         }
         var succeeded = await a.MonitoringRecordsAsync(t, s, w.AppView with { Statuses = ["succeeded"] }, null, null, 100);
@@ -62,11 +62,13 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal((4L, 1L, MetricRatio.Of(1, 1)), (overview.Metrics.CheckCount, overview.Metrics.EligibleChecks, overview.Metrics.Visibility));
         Assert.Equal(0L, overview.Metrics.FailedChecks);
         var prompts = await a.PromptsAsync(t, s, w.AppView, null, null, 100, null);
-        // Prompt 1: doubao answered, kimi not collected. Prompt 2: nothing answered — checks, but no eligible one and no rate.
-        var first = prompts.Items.Single(row => row.PromptId == w.Prompts[0]);
-        Assert.Equal((2L, 1L, MetricRatio.Of(1, 1)), (first.CheckCount, first.EligibleChecks, first.Visibility));
-        var second = prompts.Items.Single(row => row.PromptId == w.Prompts[1]);
-        Assert.Equal((2L, 0L, MetricRatio.Of(0, 0)), (second.CheckCount, second.EligibleChecks, second.Visibility));
+        // One row per prompt and platform (12-23-domestic-channel-unify PRD 3.3). Prompt 1: doubao answered, kimi not collected.
+        // Prompt 2: nothing answered — checks, but no eligible one and no rate.
+        Assert.Equal(4, prompts.Items.Count);
+        var answered = prompts.Items.Single(row => row.PromptId == w.Prompts[0] && row.PlatformKey == "doubao");
+        Assert.Equal((1L, 1L, MetricRatio.Of(1, 1)), (answered.CheckCount, answered.EligibleChecks, answered.Visibility));
+        Assert.All(prompts.Items.Where(row => row != answered), row =>
+            Assert.Equal((1L, 0L, MetricRatio.Of(0, 0)), (row.CheckCount, row.EligibleChecks, row.Visibility)));
 
         // Every App check of kimi was not collected: the rates are null (no sample), never 0.
         var kimi = w.AppView with { Engines = ["kimi"] };

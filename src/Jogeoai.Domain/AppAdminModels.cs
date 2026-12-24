@@ -183,7 +183,7 @@ public sealed record AppBindingAdminView(Guid Id, string NodeId, string DeviceId
 
     /// <summary>
     /// 绑定渠道：app（手机 App 账号）或 web（网页节点的浏览器账号，迁移 090）；090 之前恒为 app。
-    /// 列表两种都列；App 的容量、候选、熔断与告警只统计 app。
+    /// 列表两种都列；候选与验证熔断只看 app，容量与告警按渠道分列。
     /// </summary>
     public string Channel { get; init; } = "app";
 }
@@ -193,7 +193,7 @@ public sealed record AppBindingAdminView(Guid Id, string NodeId, string DeviceId
 /// <param name="Binding">操作之后的绑定。</param>
 public sealed record AppBindingChange(bool Changed, AppBindingAdminView Binding);
 
-/// <summary>运营视图里的一个 App 平台的闸门与入口状态。</summary>
+/// <summary>运营视图里的一个平台在一个渠道上的闸门与入口状态。</summary>
 /// <param name="PlatformCode">平台代码。</param>
 /// <param name="DisplayName">平台显示名。</param>
 /// <param name="MinIntervalSeconds">兼容字段，固定 0，无平台派单间隔。</param>
@@ -209,6 +209,10 @@ public sealed record AppPlatformStateView(string PlatformCode, string DisplayNam
     DateTimeOffset? LastDispatchedAt, bool Paused, DateTimeOffset? PausedAt, string? PauseReason, bool EntryAvailable,
     string? UnavailableReason, bool EntryRestorable)
 {
+    /// <summary>渠道：app 或 web；两个渠道分别暂停。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public PlatformRouteChannel Channel { get; init; } = PlatformRouteChannel.App;
+
     /// <summary>
     /// 平台的深度思考开关（collector_app_platform_states.answer_mode_control，迁移 075）：true 时该平台的 App 任务都带要求的回答模式，
     /// 目录提供「开启深度思考」；false（默认）时不下发模式。未执行迁移 075 时为 false。
@@ -227,16 +231,21 @@ public sealed record AppPlatformStateView(string PlatformCode, string DisplayNam
 /// <param name="Platform">操作之后的平台。</param>
 public sealed record AppPlatformChange(bool Changed, AppPlatformStateView Platform);
 
-/// <summary>一个 App 平台的任务队列。</summary>
+/// <summary>一个平台在一个渠道上的任务队列。</summary>
 /// <param name="PlatformCode">平台代码。</param>
-/// <param name="Waiting">待领取：未过截止时点、尚未成功或终态、当前没有有效租约的 App 任务数（含退避中的任务和所属租户已关闭的任务）。</param>
-/// <param name="InProgress">进行中：持有未过期租约的 App 任务数。</param>
+/// <param name="Waiting">待领取：未过截止时点、尚未成功或终态、当前没有有效租约的任务数（含退避中的任务和所属租户已关闭的任务；网页端不含租约已过期的任务，它们不会再派发）。</param>
+/// <param name="InProgress">进行中：持有未过期租约的任务数。</param>
 public sealed record AppPlatformQueueView(string PlatformCode, long Waiting, long InProgress);
 
-/// <summary>一个 App 平台的容量与队列（运营视图）。</summary>
-/// <param name="Capacity">平台的周容量视图（design 6.5）。</param>
-/// <param name="Queue">平台当前的任务队列。</param>
-public sealed record AppPlatformCapacityQueueView(AppPlatformCapacity Capacity, AppPlatformQueueView Queue);
+/// <summary>一个平台的一个渠道的容量与队列（运营视图）。</summary>
+/// <param name="PlatformKey">平台代码。</param>
+/// <param name="Channel">渠道：app 或 web。</param>
+/// <param name="Paused">该平台在这个渠道上是否已暂停。</param>
+/// <param name="PauseReason">暂停原因：operator_paused 或 verification_breaker；未暂停时为空。</param>
+/// <param name="Capacity">该渠道的周容量视图（design 6.5）；周需求只含此刻由该渠道采集的部分。</param>
+/// <param name="Queue">该渠道当前的任务队列。</param>
+public sealed record AppPlatformCapacityQueueView(string PlatformKey, PlatformRouteChannel Channel, bool Paused, string? PauseReason,
+    AppPlatformCapacity Capacity, AppPlatformQueueView Queue);
 
 /// <summary>审计事件的筛选条件；为空的条件不筛选。时间按 occurred_at 的半开区间 [From, To)。</summary>
 /// <param name="From">起始时间（含）。</param>
@@ -262,7 +271,7 @@ public sealed record AppEventView(Guid Id, DateTimeOffset OccurredAt, string Eve
     Guid? TaskId, string Actor, System.Text.Json.JsonElement? Detail);
 
 /// <summary>
-/// 一条 App 采集任务的尝试历史（运营按任务标识追溯）：任务当前的状态与最终结果，以及每一次租约的设备、账号代号、发题与失败情况。
+/// 一条采集任务（App 或网页端）的尝试历史（运营按任务标识追溯）：任务当前的状态与最终结果，以及每一次租约的设备、账号代号、发题与失败情况。
 /// 只读；不含提问原文、回答内容或任何账号凭证。
 /// </summary>
 /// <param name="TaskId">采集任务标识。</param>
@@ -302,4 +311,8 @@ public sealed record AppTaskAttemptsView(Guid TaskId, string PlatformCode, strin
 /// <param name="FailureDetail">设备随失败上报的细因（迁移 079 之后的受限取值，例如 required_view_missing、citation_list_partial）；没有时为空。</param>
 public sealed record AppTaskAttemptView(int LeaseVersion, string NodeId, string DeviceId, Guid BindingId, string PlatformCode, string? AccountLabel,
     DateTimeOffset LeasedAt, DateTimeOffset LeaseUntil, string? SendState, DateTimeOffset? SentAt, string? FailureCode, DateTimeOffset? FailedAt,
-    bool Accepted, string? FailureDetail = null);
+    bool Accepted, string? FailureDetail = null)
+{
+    /// <summary>执行这次尝试的渠道：app 或 web；任务转备用后，之前的尝试仍是原来的渠道。</summary>
+    public string Channel { get; init; } = "app";
+}

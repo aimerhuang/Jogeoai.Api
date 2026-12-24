@@ -59,17 +59,20 @@ public sealed partial class AppCollectorPoolStore
     }
 
     /// <summary>第二把锁：平台行（049 为每个平台建了一行；缺行时按列默认值补建）。</summary>
-    private static async Task<PlatformRow> LockPlatformAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct)
+    private static async Task<PlatformRow> LockPlatformAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct,
+        CycleChannel channel = CycleChannel.App)
     {
-        const string sql = """
+        // The web channel's own gate rows arrive with 093.
+        if (channel == CycleChannel.Web) await PlatformRouteSchema.RequireAsync(c, t, ct);
+        var sql = $"""
             SELECT paused_at IS NOT NULL
-            FROM collector_app_platform_states WHERE platform_code = @platform FOR UPDATE;
+            FROM {PlatformStates(channel)} WHERE platform_code = @platform FOR UPDATE;
             """;
         var row = await QuerySingleAsync(c, t, sql, ct, ("@platform", platformCode));
         if (row is null)
         {
-            await ExecuteAsync(c, t, """
-                INSERT INTO collector_app_platform_states (platform_code, created_at, updated_at)
+            await ExecuteAsync(c, t, $"""
+                INSERT INTO {PlatformStates(channel)} (platform_code, created_at, updated_at)
                 VALUES (@platform, UTC_TIMESTAMP(6), UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE platform_code = platform_code;
                 """, ct, ("@platform", platformCode));
             row = await QuerySingleAsync(c, t, sql, ct, ("@platform", platformCode))
@@ -77,6 +80,14 @@ public sealed partial class AppCollectorPoolStore
         }
         return new PlatformRow(Flag(row[0]));
     }
+
+    // The gate rows of a channel's platforms: the App and the web channel are paused separately.
+    private static string PlatformStates(CycleChannel channel) => channel switch
+    {
+        CycleChannel.App => "collector_app_platform_states",
+        CycleChannel.Web => "collector_web_platform_states",
+        _ => throw new ArgumentOutOfRangeException(nameof(channel), channel, null),
+    };
 
     // The platform's entry of the channel (consumer_app by default; the web lease passes consumer_web).
     private static async Task<bool> EntryEnabledAsync(MySqlConnection c, MySqlTransaction t, string platformCode, CancellationToken ct,
@@ -387,12 +398,14 @@ public sealed partial class AppCollectorPoolStore
     private static async Task<AppLeasedTask> ReadLeasedTaskAsync(MySqlConnection c, MySqlTransaction t, Guid taskId, Guid bindingId, bool answerModes,
         CancellationToken ct)
     {
+        // 093: the citation rule of the task; before it there is none.
+        var citationRules = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
         var row = await QuerySingleAsync(c, t, $"""
             SELECT BIN_TO_UUID(task.id), BIN_TO_UUID(task.tenant_id), BIN_TO_UUID(task.run_id), BIN_TO_UUID(task.check_id),
                    BIN_TO_UUID(r.site_id), task.platform_code, e.entry_code, BIN_TO_UUID(chk.prompt_id), task.question_snapshot,
                    task.region, task.language, task.channel, COALESCE(task.prompt_rule_version, 0), {Iso("task.deadline_at")},
                    task.lease_version, {Iso("task.lease_until")}, {(answerModes ? "task.required_answer_mode" : "NULL")},
-                   JSON_EXTRACT(r.selection_snapshot, '$.app.backfill')
+                   JSON_EXTRACT(r.selection_snapshot, '$.app.backfill'), {(citationRules ? "task.citation_rule" : "NULL")}
             FROM collector_tasks task
             JOIN collector_platform_entries e ON e.id = task.platform_entry_id
             JOIN visibility_runs r ON r.id = task.run_id
@@ -401,7 +414,8 @@ public sealed partial class AppCollectorPoolStore
             """, ct, ("@task", taskId.ToString())) ?? throw new InvalidOperationException("领取的任务不存在。");
         return new AppLeasedTask(Guid.Parse(row[0]), Guid.Parse(row[1]), Guid.Parse(row[2]), Guid.Parse(row[3]), Guid.Parse(row[4]),
             row[5], row[6], Guid.Parse(row[7]), row[8], row[9], row[10], row[11], Int(row[12]), ParseIso(row[13]), Int(row[14]),
-            ParseIso(row[15]), bindingId, AnswerModeRules.TryParse(row[16], out var required) ? required : null, row[17] == "true");
+            ParseIso(row[15]), bindingId, AnswerModeRules.TryParse(row[16], out var required) ? required : null, row[17] == "true",
+            row[18] == "1" ? AppCitationRule.Current : null);
     }
 
     /// <inheritdoc />

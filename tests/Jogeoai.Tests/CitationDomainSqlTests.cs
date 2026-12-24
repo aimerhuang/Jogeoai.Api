@@ -354,7 +354,7 @@ public sealed class CitationDomainSqlTests(ITestOutputHelper output)
         Assert.Equal(3, onlyDomestic.Metrics.CitationEvents);
         // Old core KPI still includes core-complete legacy rows; no shared denominator change.
         var legacyOverview = await f.Store.OverviewAsync(f.Tenant, f.Site, new(), token);
-        Assert.Equal(4, legacyOverview.SourceGroups!.Values.Sum(group => group.Metrics.EligibleChecks));
+        Assert.Equal(4, legacyOverview.EngineGroups!.Values.Sum(group => group.Metrics.EligibleChecks));
         Assert.Equal(0, legacyOverview.Metrics.EligibleChecks); // legacy mixed-source top-level remains unavailable
         output.WriteLine("Executed SQL population: 7 candidates, 3 eligible incl zero-citation, 6 events; provider/filter/evidence/detail assertions passed.");
     }

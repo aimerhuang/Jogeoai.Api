@@ -34,5 +34,5 @@ internal static class DeviceSchema
     }
 
     internal static CollectorStoreException Missing()
-        => new(NotMigratedCode, "Cloro 安卓设备所需的迁移 062 尚未部署。", 503);
+        => new(NotMigratedCode, "浏览设备选择所需的迁移 062 尚未部署。", 503);
 }

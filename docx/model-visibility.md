@@ -1,21 +1,19 @@
 # 采集模型全系统显示开关
 
-Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配置」页按「国内模型 / 国际模型」两组管理采集模型。每个模型有一个「全系统显示」开关，控制该模型的新采集、配置可见性和旧版报表口径。
+Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配置」页按「国内模型 / 国际模型」两组管理采集模型。每个模型有一个「全系统显示」开关，控制该模型的新采集和配置可见性。
 
 > 2026-12-14：体验版租户另把 6 个国外大模型按租户叠加到同一排除判定（`CollectionExclusion.ForPlan`），口径与本文的全系统停用一致，错误码为 `PLAN_MODEL_NOT_INCLUDED`、说明为「不在当前套餐内」。分析与历史报表不叠加套餐限制。见 README「体验版只能采集国内大模型」。
 
+> **2026-12-23（源码与隔离库测试完成，未执行迁移 093/094，未发布）**：国内平台不再分渠道配置和采集，见[国内平台主备渠道](platform-collection-routes.md)。全系统停用仍对平台的主备渠道同时生效；「补采今日」的国内部分按平台处理，本文已按新源码改写。
+
 ## 用户可见行为
 
-- **后台**：「国内模型」7 行：豆包、DeepSeek、千问、智谱清言、Kimi、元宝、文心一言。文心没有 API 接入，显示「暂无 API 接入」。
+- **后台**：「国内模型」7 行：豆包、DeepSeek、千问、智谱清言、Kimi、腾讯元宝、文心一言。文心没有 API 接入，显示「暂无 API 接入」。
   「国际模型」顶部是「Cloro 共享接入」行（接口地址、key 池、编辑、测试），下面是 ChatGPT、Perplexity、Copilot、Gemini、Google AI Mode、Google AI Overview 6 行。
   关闭开关前，确认框会说明受影响的品牌数。关闭后该行置灰，并标「已在全系统隐藏」。
-- **采集配置与旧版报表**：禁用的模型不出现在以下位置：
-  - 目标目录、品牌监控配置、团队默认配置、提问平台范围；
-  - 概览 / 洞察 / 口碑 / 团队概览的模型筛选与指标；
-  - 回答记录的模型页签、品牌 App 采集状态、套餐卡片的模型图标。
-  - 旧 MCP 汇总工具（如 `get_monitoring_summary`）的指标也排除它。
-- **新版历史数据**：新版 Web 显式传 `collectionScope`，有历史回答的停用模型仍可在所选渠道中统计和下钻。只读 MCP 的 `get_collection_analytics` 默认使用 `all`，也支持按实际采集渠道筛选。见[全渠道统计说明](all-channel-analytics.md)。
-- **旧版报表**：回答记录「全部」列表与详情仍显示禁用模型的旧回答。新签发的旧版指标快照剔除该模型的历史样本，省略 `collectionScope` 的文章监控指标也按此计算。原有快照沿用签发时的范围，重新启用后新签发的快照恢复包含。
+- **配置**：禁用的模型不出现在平台目录、提问平台范围和套餐卡片的模型图标里。品牌监控配置与团队默认配置中未启用的也不出现，已启用的保留并显示「该平台暂不可用」。
+- **报表（新版）**：已采到的历史回答照常计入概览、洞察、口碑、团队汇总、回答记录和 MCP，禁用只影响以后的采集。见[全渠道统计说明](all-channel-analytics.md)。
+- **报表（旧版）**：094 执行前的版本，省略 `collectionScope` 的指标、文章监控和旧 MCP 汇总工具剔除禁用模型的历史样本；回答记录仍可查看。
 - **品牌配置不变**：禁用不修改品牌已勾选的目标、团队默认单元格、提问的自定义平台范围。保存其他改动时，服务端保留这些隐藏行。重新启用后，各品牌按原配置自动恢复采集与扣费。
 
 ## 与连接开关的区别
@@ -32,7 +30,7 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
   - 全部被剔除时，按 `MONITORING_SELECTION_EMPTY` 跳过。
 - App 计划、立即采集、手动 `POST /api/v1/visibility-runs`、国内网页采集运行、各类预估都同口径剔除。只选了禁用模型的手动运行或预览返回 400 `MODEL_DISABLED`。
 - 已建任务（禁用前在途的）不取消，按原流程结束。
-- 写入时新启用禁用模型（品牌目标、团队默认、提问范围）返回 400 `MODEL_DISABLED`；已启用的隐藏行原样重放不报错。
+- 品牌配置与团队默认新启用已停用的模型，返回 400 `PLATFORM_UNAVAILABLE`；已启用的保持启用，恢复后继续采集。
 - 20 个目标上限会把保留的隐藏启用行一并计入。原因是重新启用后这些行会立即参与时隙，超限会导致整轮跳过。
 
 ## 重新开启后补采今日（Trellis `12-15-model-reenable-admin-backfill`）
@@ -41,27 +39,19 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 
 为此，后台「模型配置」页在启用中的模型行提供「补采今日」按钮（`POST /api/v1/admin/model-visibility/{engine}/backfill-today`，仅系统管理员）：
 
-- **范围**：有该模型启用目标（任一渠道）的活动品牌，排除内部系统租户和已删除租户，所以「涉及品牌数」可能小于列表的 `affectedBrands`。
-- **只补该模型**：每个品牌只补这个模型今天应采但没有采到的组合（与品牌侧「一键补采」的覆盖统计口径相同），不顺带补其他模型。
-- **API 与 App 分开判断，先 API 后 App**：
-  - API：建一轮按每日监控计费的运行，积分不够时整轮不建、不预留（`CREDIT_INSUFFICIENT`）。
-  - App：本周期还开着的该模型任务（排队未领取、失败等待重试、重试预算暂停、租约已过期）原地重新下发为立即可领取（`requeuedCount`，不新建任务、不新增预留）；检测已作废或没有任务的组合插一个只含该模型组合的补采时隙，余额必须够这批新组合的预计积分才插入（品牌侧补采只要求够一次检测），不够时该品牌 App 部分整体不补；只重新下发时不检查余额。设备持有有效租约的组合跳过，计入 `leasedCount`「正在采集中」。暂停的平台照常下发，列入 `pausedPlatforms`。积分仍在采集端领取时逐条预留。（2026-12-17 起，见下文「2026-12-17 起的变化」。）
-- **跳过原因**：团队冻结 `TENANT_FROZEN`、套餐不含 `PLAN_MODEL_NOT_INCLUDED`、监控暂停 `MONITORING_PAUSED`、未开启 `MONITORING_NOT_STARTED`、定时采集进行中 `SCHEDULED_SLOT_PENDING`、今天已采到或还没到定时采集时间 `NOTHING_TO_BACKFILL`；App 另有 `APP_CHANNEL_NOT_OPEN`、`APP_PLATFORM_UNAVAILABLE`（2026-12-17 起平台暂停不再跳过，不再返回 `APP_PLATFORM_PAUSED`）。单个品牌出现内部错误时记 `BACKFILL_FAILED`，其余品牌继续处理。
-- **重复点击**（2026-12-17 起不限次数）：请求头 `Idempotency-Key` 可选（8–191 个字符），运行键为「品牌 × 模型 × 调用键摘要」（`admin-model-backfill:{siteId:N}:{engine}:{摘要}`）；同一个键重试只返回已发起的补采（`replayed`），不重复扣费；不带键时服务端每次生成新键，每次点击都按当时状态重新检查、只补当时还缺的。因积分不足或定时采集进行中被跳过的不写任何数据，之后再点会正常补。API 渠道与品牌侧「一键补采」互相计入同日去重。（12-15 版本的幂等键为「品牌 × 模型 × 品牌本地日期」，同一天只能发起一次，已取消。）
-- **同步执行**：逐品牌顺序处理，每个品牌最多等 5 秒品牌锁；品牌很多时请求较慢。
-- **审计**：只有实际新发起了 API 运行、App 时隙或重新下发了 App 任务才写一条 `collection.model_backfill_today`，只记计数（涉及品牌、API 发起、App 排队、App 重新下发 `appRequeued`、积分不足、其他跳过），不记品牌名单。补采按品牌逐个提交，审计在之后单独写入；审计写入失败时记 Error 日志，接口照常返回结果。
-- **部署**：没有迁移。先发布 API，再发布前端；Worker 不需要发布。
+- **范围**：启用了该平台的活动品牌，排除内部系统租户和已删除租户，所以涉及的品牌数可能小于列表的 `affectedBrands`。
+- **只补该平台**：只补本周期应采但没有采到的组合，不顺带补其他平台。
+- **国内与国外分开判断**：
+  - 国外平台建一轮按每日监控计费的运行，积分不够时整批不补。
+  - 国内平台按周期处理：正在采集的不动，没结束的任务重新下发，都已结束且未采到的新建任务，由系统选渠道。余额须覆盖全部新组合，否则该品牌的国内部分整体不补，没结束的任务也不重新下发。各状态的处理见[国内平台主备渠道](platform-collection-routes.md) §7。
+- **跳过原因**：团队冻结 `TENANT_FROZEN`、套餐不含 `PLAN_MODEL_NOT_INCLUDED`、监控暂停 `MONITORING_PAUSED`、未开启 `MONITORING_NOT_STARTED`、定时采集进行中或即将开始 `SCHEDULED_SLOT_PENDING`、积分不足 `CREDIT_INSUFFICIENT`、平台暂不可用 `PLATFORM_UNAVAILABLE`、没有可补的组合 `NOTHING_TO_BACKFILL`。单个品牌出现内部错误时记 `BACKFILL_FAILED`，其余品牌继续处理。
+- **重复点击**：不限次数。请求头 `Idempotency-Key` 可选（8–191 个字符）；同一个键重试返回已提交的补采（`replayed`），不重复扣费；不带键时每次点击都按当时状态重新检查。
+- **同步执行**：逐品牌顺序处理，品牌很多时请求较慢。
+- **审计**：只有实际新排队或重新下发了任务才写一条 `collection.model_backfill_today`，只记计数，不记品牌名单。审计写入失败时记 Error 日志，接口照常返回结果。
+- **部署**：按平台补采随 093 / 094 一起发布，API 与 Worker 须同时更新，见[国内平台主备渠道](platform-collection-routes.md) §9。
 - **未覆盖的路径**：套餐排除（`PLAN_MODEL_NOT_INCLUDED`）和 `BACKFILL_FAILED` 两个分支没有 SQL 用例。
-- **验证状态**：隔离库定向测试与夹具走查；2026-12-15 在本机库用临时 5280 API 真实核对了 API 渠道补采、重放与审计。App 渠道真实补采和积分不足的真实拒绝未核对。详情见 README。
-
-### 2026-12-17 起的变化（Trellis `12-17-backfill-today-regardless-collector`，未发布）
-
-- **不限次数**：见上文「重复点击」。前端改为每次点击生成一个新键，超时重试用同一个键。
-- **App 部分不受采集端状态影响**：与品牌侧补采、后台「全局补采」共用同一个 App 核心——开着的任务原地重新下发（只清 `next_attempt_at`、`last_block_reason`、`failure_count`，不动状态、租约、截止、检测与积分）、设备正在采的跳过、暂停平台照常下发；`APP_PLATFORM_PAUSED` 分支删除。只因平台没有可用入口而无可补时，该模型的 App 结果仍为 `skipped` / `APP_PLATFORM_UNAVAILABLE`。详见 [品牌监控配置 §10](brand-monitoring-config.md#10-复核与一键补采)。
-- **新增字段**：渠道结果 `requeuedCount`、`leasedCount`、`pausedPlatforms`；汇总 `appRequeued`、`leased`；审计摘要 `appRequeued`。
-- **全局版本**：后台任务监控页「全局补采」一次处理全部模型，见 [后台任务监控说明](admin-monitoring-overview.md)。
-- **部署**：没有迁移；只发布 API，再重新生成前端类型并发布前端；Worker 不需要发布。
-- **验证**：构建；隔离库（001–088）`ModelBackfillTodaySqlTests`、`ModelVisibilityApiTests` 等定向测试通过（合计 71 项）。本机 5260 未重建，真实页面未走查，未发布。
+- **全局版本**：后台任务监控页「全局补采」一次处理全部平台，见[后台任务监控说明](admin-monitoring-overview.md)。
+- **验证状态**：旧版在 2026-12-15 用临时 5280 API 真实核对过官方接口的补采、重放与审计。新版的平台级补采只有测试，未在真实环境核对。
 
 ## 接口
 
@@ -69,7 +59,7 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 |---|---|---|
 | GET | `/api/v1/admin/model-visibility` | 13 个模型：`engine`、`displayName`、`group`（`domestic`/`international`）、`order`、`enabled`、`updatedAt`、`updatedBy`、`updatedByName`、`affectedBrands` |
 | PUT | `/api/v1/admin/model-visibility/{engine}` | body `{ enabled, expectedUpdatedAt? }`；返回单行视图 |
-| POST | `/api/v1/admin/model-visibility/{engine}/backfill-today` | body 可省略 `{ reason? }`；请求头 `Idempotency-Key` 可选；body 可省略 `{ reason? }`；返回汇总（`brandCount`、`apiStarted`、`appQueued`、`appRequeued`、`leased`、`creditInsufficient`、`skipped`、`replayed`）与逐品牌 `items[]`（`api` / `app` 两个渠道的 `status`、`reasonCode`、`message`、`pairCount`、`estimatedCredits`、`replayed`、`requeuedCount`、`leasedCount`、`pausedPlatforms`）；模型停用时 400 `MODEL_DISABLED`，幂等键长度不符 400 `INVALID_IDEMPOTENCY_KEY` |
+| POST | `/api/v1/admin/model-visibility/{engine}/backfill-today` | body 可省略 `{ reason? }`；请求头 `Idempotency-Key` 可选。返回 `engine` 与逐品牌 `items[]`，没有顶层汇总；`items[].result` 的形状同品牌侧补采，`status` 另有 `partial`（国内与国外一部分已提交、一部分被跳过）和 `not_applicable`。模型停用时 400 `MODEL_DISABLED`，幂等键长度不符 400 `INVALID_IDEMPOTENCY_KEY` |
 
 仅系统管理员可调用，未登录返回 401 `AUTHENTICATION_REQUIRED`，非管理员返回 403 `ADMIN_REQUIRED`。
 
@@ -79,7 +69,7 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 | `MODEL_VISIBILITY_CONFLICT` | 409 | `expectedUpdatedAt` 已过期 |
 | `MODEL_VISIBILITY_SCHEMA_NOT_MIGRATED` | 503 | 057 未执行 |
 
-旧版分析快照在 `meta.filters.excludedEngines` 冻结签发时停用的模型。显式指定 `collectionScope` 的新快照保留历史样本。
+旧版分析快照在 `meta.filters.excludedEngines` 冻结签发时停用的模型；新版客户报表不剔除，也不返回这个字段。
 
 ## 迁移 057 与部署
 
@@ -92,7 +82,7 @@ Trellis `12-01-model-visibility-toggle`。系统管理员在后台「模型配�
 ## 已知限制
 
 - 若时隙在崩溃与重试之间可见性发生变化，重试找不到原 Run，时隙以 `RUN_IDEMPOTENCY_CONFLICT` 结束（与既有幂等行为一致）。
-- 提问的自定义范围全部属于禁用模型时，接口返回 `targetScope=custom`、`targetKeys=[]`，前端显示为「自定义（当前无可用平台）」。
+- 提问的自定义范围全部属于禁用模型时，接口返回 `targetScope=custom`、`platformKeys=[]`（旧版为 `targetKeys=[]`），前端显示为「自定义（当前无可用平台）」。
 - 后台运营页（App 账号池、采集器账号池、每日汇报）不随开关变化。
 
 ## 验证状态

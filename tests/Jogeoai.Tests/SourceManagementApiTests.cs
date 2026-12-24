@@ -33,7 +33,7 @@ public sealed class SourceManagementApiTests
         fixture.Content.Handlers[nameof(IContentStore.ListSourcesAsync)] = _ => Task.FromResult(EmptyPage);
         var controller = fixture.Sources();
         var result = Assert.IsType<OkObjectResult>(await controller.List(fixture.Site, "知乎", true, "chatgpt", 30, "owned",
-            "published_import", "citation_desc", "c1", 50, "all", CancellationToken.None));
+            "published_import", "citation_desc", "c1", 50, CancellationToken.None));
         Assert.Same(EmptyPage, result.Value);
         Assert.Equal(new object?[]
         {

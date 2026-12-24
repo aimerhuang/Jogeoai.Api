@@ -218,12 +218,11 @@ public sealed partial class ManagementStore
         var site = await LockSite(connection, transaction, tenantId, siteId, cancellationToken);
         if (site[2] != "active") throw Error("RESOURCE_NOT_FOUND", "工作区已归档。", 404);
         IReadOnlyList<string>? scope = null;
-        if (request.TargetKeys is not null)
+        if (request.PlatformKeys is not null)
         {
-            // Only scope writes depend on 042; requests without targetKeys keep working on an unmigrated database.
+            // Only scope writes depend on 042; requests without platformKeys keep working on an unmigrated database.
             await PromptTargetScopeSchema.RequireAsync(connection, transaction, cancellationToken);
-            scope = await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, request.TargetKeys, cancellationToken,
-                AppOpen(tenantId));
+            scope = await PromptMonitoringScale.CreationScopeAsync(connection, transaction, tenantId, siteId, request.PlatformKeys, cancellationToken);
         }
         if (request.Enabled)
             await SubscriptionLimitGuard.EnsurePromptsAsync(connection, transaction, tenantId, 1, cancellationToken);
@@ -241,16 +240,16 @@ public sealed partial class ManagementStore
         return (await GetPromptAsync(tenantId, siteId, id, cancellationToken))!;
     }
 
-    private static async Task<PromptView> ReadPrompt(MySqlConnection connection, MySqlTransaction? transaction, string[] row,
+    private static async Task<PromptView> ReadPrompt(MySqlConnection connection, MySqlTransaction? transaction, Guid tenantId, string[] row,
         IReadOnlySet<string> hiddenKeys, CancellationToken cancellationToken)
-        => (await ReadPrompts(connection, transaction, [row], hiddenKeys, cancellationToken))[0];
+        => (await ReadPrompts(connection, transaction, tenantId, [row], hiddenKeys, cancellationToken))[0];
 
     /// <summary>
     /// 把 <see cref="PromptProjection"/> 的行组装为视图：整页的标签与自定义目标范围各用一条查询读取，按行的原顺序返回。
     /// 每个版本内标签按快照名称、标签 id 排序，目标按 target_key 排序（与逐条读取相同）。
     /// </summary>
     private static async Task<IReadOnlyList<PromptView>> ReadPrompts(MySqlConnection connection, MySqlTransaction? transaction,
-        IReadOnlyList<string[]> rows, IReadOnlySet<string> hiddenKeys, CancellationToken cancellationToken)
+        Guid tenantId, IReadOnlyList<string[]> rows, IReadOnlySet<string> hiddenKeys, CancellationToken cancellationToken)
     {
         if (rows.Count == 0) return [];
         var versionIds = rows.Select(row => row[8]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -263,6 +262,7 @@ public sealed partial class ManagementStore
         var tags = tagRows.ToLookup(t => Guid.Parse(t[0]), t => new TagView(Guid.Parse(t[1]), t[2], t[3], uint.Parse(t[4])));
 
         var scopeKeys = new Dictionary<Guid, string[]>();
+        var platformKeys = new Dictionary<Guid, IReadOnlyList<string>>();
         foreach (var site in rows.Where(row => row[14] == "custom").GroupBy(row => row[7], StringComparer.OrdinalIgnoreCase))
         {
             var promptIds = site.Select(row => row[0]).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -272,8 +272,12 @@ public sealed partial class ManagementStore
                 WHERE site_id = UUID_TO_BIN(@site) AND prompt_id IN ({InList("@p", promptIds.Length)})
                 ORDER BY prompt_id, target_key;
                 """, cancellationToken, parameters);
+            var map = await PromptMonitoringScale.PlatformKeysAsync(connection, transaction, tenantId, Guid.Parse(site.Key), cancellationToken);
             foreach (var group in keyRows.GroupBy(r => Guid.Parse(r[0])))
+            {
                 scopeKeys[group.Key] = group.Select(r => r[1]).Where(key => !hiddenKeys.Contains(key)).ToArray();
+                platformKeys[group.Key] = map.PlatformsOf(scopeKeys[group.Key]);
+            }
         }
 
         return rows.Select(row =>
@@ -285,7 +289,8 @@ public sealed partial class ManagementStore
                 Utc(row[9]), Utc(row[10]), NullableUtc(row[11]), uint.Parse(row[12]),
                 string.IsNullOrEmpty(row[13]) ? null : Guid.Parse(row[13]),
                 custom ? "custom" : "all", custom ? scopeKeys.GetValueOrDefault(id, []) : null,
-                string.IsNullOrEmpty(row[15]) ? null : row[15]);
+                string.IsNullOrEmpty(row[15]) ? null : row[15],
+                PlatformKeys: custom ? platformKeys.GetValueOrDefault(id, []) : null);
         }).ToArray();
 
         static string InList(string prefix, int count)
@@ -309,16 +314,16 @@ public sealed partial class ManagementStore
         => PromptProjection(await PromptTargetScopeSchema.IsMigratedAsync(connection, transaction, cancellationToken));
 
     public async Task<PromptView?> GetPromptAsync(Guid tenantId, Guid siteId, Guid promptId, CancellationToken cancellationToken = default,
-        bool includeAppEligibility = false)
+        bool includeDomesticEligibility = false)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         var row = await Row(connection, null, await PromptProjectionAsync(connection, null, cancellationToken) + " AND p.id = UUID_TO_BIN(@id);", cancellationToken,
             ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()), ("@id", promptId.ToString()));
         if (row is null) return null;
-        var appExcluded = includeAppEligibility ? await AppExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
+        var excluded = includeDomesticEligibility ? await ExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
         var hiddenKeys = await PromptViewHiddenKeysAsync(connection, tenantId, siteId, row[14] == "custom", cancellationToken);
-        return WithAppEligibility(await ReadPrompt(connection, null, row, hiddenKeys.All, cancellationToken), appExcluded);
+        return WithDomesticEligibility(await ReadPrompt(connection, null, tenantId, row, hiddenKeys.All, cancellationToken), excluded);
     }
 
     private async Task<ModelVisibilityStore.HiddenTargetKeys> PromptViewHiddenKeysAsync(MySqlConnection connection,
@@ -329,19 +334,21 @@ public sealed partial class ManagementStore
             await ModelVisibilityStore.TenantExclusionAsync(database, tenantId, ct), ct);
     }
 
-    // Prompts with an active operator exclusion from the App channel; null when the prompt views of this tenant carry no
-    // appEligibility at all (the App channel is not open for it, or 049 is not applied), so their JSON stays as it was.
-    // Only the two prompt-management reads ask for it (includeAppEligibility); every internal caller gets the plain view.
-    private async Task<HashSet<Guid>?> AppExcludedPromptsAsync(MySqlConnection connection, Guid tenantId, Guid siteId,
+    // Prompts an operator excluded from the domestic platforms; null before 049, when the views carry no eligibility.
+    // Only the two prompt-management reads ask for it (includeDomesticEligibility); every internal caller gets the plain view.
+    private static async Task<HashSet<Guid>?> ExcludedPromptsAsync(MySqlConnection connection, Guid tenantId, Guid siteId,
         CancellationToken cancellationToken)
-        => AppOpen(tenantId) && await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken)
+        => await AppChannelSchema.IsMigratedAsync(connection, null, cancellationToken)
             ? await AppCollectionStore.ActiveExclusionsAsync(connection, null, tenantId, siteId, cancellationToken)
             : null;
 
-    // The same function the App cycle run uses to decide whether the prompt gets an App task.
-    private static PromptView WithAppEligibility(PromptView prompt, HashSet<Guid>? appExcluded)
-        => appExcluded is null ? prompt
-            : prompt with { AppEligibility = AppPromptRules.Eligibility(prompt.Content, appExcluded.Contains(prompt.PromptId)) };
+    // The same function the domestic cycle run uses to decide whether the prompt gets a task.
+    private static PromptView WithDomesticEligibility(PromptView prompt, HashSet<Guid>? excluded)
+    {
+        if (excluded is null) return prompt;
+        var result = AppPromptRules.Eligibility(prompt.Content, excluded.Contains(prompt.PromptId));
+        return prompt with { DomesticEligibility = DomesticPromptEligibility.Of(result) };
+    }
 
     public async Task<PromptSummaryView> SummarizePromptsAsync(Guid tenantId, Guid siteId,
         CancellationToken cancellationToken = default)
@@ -366,7 +373,7 @@ public sealed partial class ManagementStore
 
     public async Task<CursorPage<PromptView>> ListPromptsAsync(Guid tenantId, Guid siteId, string? search, Guid? tagId,
         string? cursor, int limit, CancellationToken cancellationToken = default, Guid? groupId = null, bool ungrouped = false,
-        bool includeAppEligibility = false)
+        bool includeDomesticEligibility = false)
     {
         if (limit is < 1 or > 100) throw Error("INVALID_LIMIT", "limit 必须在 1–100。", 400);
         if (groupId is not null && ungrouped) throw Error("INVALID_GROUP_FILTER", "groupId 与 ungrouped 不能同时指定。", 400);
@@ -417,11 +424,11 @@ public sealed partial class ManagementStore
         sql += " ORDER BY p.created_at, p.id LIMIT @limit;";
         var rows = await Rows(connection, null, sql, cancellationToken, parameters.ToArray());
         var result = new List<PromptView>();
-        var appExcluded = includeAppEligibility ? await AppExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
+        var excluded = includeDomesticEligibility ? await ExcludedPromptsAsync(connection, tenantId, siteId, cancellationToken) : null;
         var hiddenKeys = await PromptViewHiddenKeysAsync(connection, tenantId, siteId,
             rows.Take(limit).Any(row => row[14] == "custom"), cancellationToken);
-        foreach (var view in await ReadPrompts(connection, null, rows.Take(limit).ToArray(), hiddenKeys.All, cancellationToken))
-            result.Add(WithAppEligibility(view, appExcluded));
+        foreach (var view in await ReadPrompts(connection, null, tenantId, rows.Take(limit).ToArray(), hiddenKeys.All, cancellationToken))
+            result.Add(WithDomesticEligibility(view, excluded));
         string? next = null;
         if (rows.Count > limit)
         {
@@ -437,10 +444,10 @@ public sealed partial class ManagementStore
         if (request.ExpectedVersion is null) throw Error("CONFIG_VERSION_REQUIRED", "请提供 expectedVersion。", 400);
         if (request.GroupId is not null && request.ClearGroup)
             throw Error("INVALID_GROUP", "groupId 与 clearGroup 不能同时指定。", 400);
-        if (request.ResetTargetScope == true && request.TargetKeys is { Count: > 0 })
-            throw Error(PromptMonitoringScale.TargetInvalidCode, "resetTargetScope 与非空 targetKeys 不能同时指定。", 400);
-        // Omitted targetKeys keep the scope; an empty list or resetTargetScope=true restores 'all'.
-        var scopeChange = request.ResetTargetScope == true || request.TargetKeys is not null;
+        if (request.ResetTargetScope == true && request.PlatformKeys is { Count: > 0 })
+            throw Error(PromptMonitoringScale.TargetInvalidCode, "resetTargetScope 与非空 platformKeys 不能同时指定。", 400);
+        // Omitted platformKeys keep the scope; an empty list or resetTargetScope=true restores 'all'.
+        var scopeChange = request.ResetTargetScope == true || request.PlatformKeys is not null;
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -459,17 +466,16 @@ public sealed partial class ManagementStore
         if (scopeChange)
         {
             await PromptTargetScopeSchema.RequireAsync(connection, transaction, cancellationToken);
-            if (request.TargetKeys is { Count: > 0 } keys)
+            if (request.PlatformKeys is { Count: > 0 } keys)
             {
-                // 057 / 060: the stored custom scope decides which hidden keys (of a model disabled system-wide or of a closed
-                // channel) are kept and merged back.
+                // The stored custom scope decides which platforms the request cannot see (disabled system-wide) or that the brand has
+                // turned off are kept.
                 var stored = row[14] == "custom"
                     ? (await Rows(connection, transaction,
                         "SELECT target_key FROM prompt_target_scopes WHERE site_id = UUID_TO_BIN(@site) AND prompt_id = UUID_TO_BIN(@prompt);",
                         cancellationToken, ("@site", siteId.ToString()), ("@prompt", promptId.ToString()))).Select(r => r[0]).ToArray()
                     : [];
-                newScope = await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, keys, cancellationToken,
-                    AppOpen(tenantId), stored);
+                newScope = await PromptMonitoringScale.PlatformScopeAsync(connection, transaction, tenantId, siteId, keys, cancellationToken, stored);
             }
         }
         if (request.Enabled == true && !request.Archive && !Bool(row[4]))
@@ -569,8 +575,8 @@ public sealed partial class ManagementStore
     }
 
     /// <summary>导入幂等哈希：新增行字段为 null 时不参与序列化，旧客户端请求的哈希与改动前逐字节相同；请求级平台范围仅在提供时纳入。</summary>
-    internal static string ImportRequestHash(IReadOnlyList<PromptImportRow> rows, IReadOnlyList<string>? targetKeys)
-        => Hash(targetKeys is null ? JsonSerializer.Serialize(rows) : JsonSerializer.Serialize(new { Rows = rows, TargetKeys = targetKeys }));
+    internal static string ImportRequestHash(IReadOnlyList<PromptImportRow> rows, IReadOnlyList<string>? platformKeys)
+        => Hash(platformKeys is null ? JsonSerializer.Serialize(rows) : JsonSerializer.Serialize(new { Rows = rows, PlatformKeys = platformKeys }));
 
     public async Task<PromptImportPreviewView> PreviewImportAsync(Guid tenantId, Guid siteId, IReadOnlyList<PromptImportRow> rows,
         CancellationToken cancellationToken = default)
@@ -615,13 +621,13 @@ public sealed partial class ManagementStore
     }
 
     public async Task<PromptImportResult> ImportAsync(Guid tenantId, Guid siteId, IReadOnlyList<PromptImportRow> rows,
-        string idempotencyKey, CancellationToken cancellationToken = default, IReadOnlyList<string>? targetKeys = null)
+        string idempotencyKey, CancellationToken cancellationToken = default, IReadOnlyList<string>? platformKeys = null)
     {
         if (rows is null || rows.Count is < 1 or > 200 || rows.Any(row => row is null))
             throw Error("INVALID_IMPORT", "每批导入必须为 1–200 行。", 400);
         if (string.IsNullOrWhiteSpace(idempotencyKey) || idempotencyKey.Length is < 8 or > 191)
             throw Error("INVALID_IDEMPOTENCY_KEY", "幂等键长度必须为 8–191。", 400);
-        var hash = ImportRequestHash(rows, targetKeys);
+        var hash = ImportRequestHash(rows, platformKeys);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -630,7 +636,7 @@ public sealed partial class ManagementStore
         var site = await LockSite(connection, transaction, tenantId, siteId, cancellationToken);
         if (site[2] != "active") throw Error("RESOURCE_NOT_FOUND", "工作区已归档。", 404);
         // Platform scope and creation source need 042; old-style imports without them keep working before the migration.
-        if (targetKeys is not null || rows.Any(row => row.Source is not null))
+        if (platformKeys is not null || rows.Any(row => row.Source is not null))
             await PromptTargetScopeSchema.RequireAsync(connection, transaction, cancellationToken);
         var existing = await Row(connection, transaction, "SELECT request_hash, result FROM prompt_imports WHERE tenant_id = UUID_TO_BIN(@tenant) AND idempotency_key = @key;",
             cancellationToken, ("@tenant", tenantId.ToString()), ("@key", idempotencyKey));
@@ -641,14 +647,9 @@ public sealed partial class ManagementStore
             return JsonSerializer.Deserialize<PromptImportResult>(existing[1])!;
         }
         IReadOnlyList<string>? scope = null;
-        if (targetKeys is not null)
+        if (platformKeys is not null)
         {
-            var appOpen = AppOpen(tenantId);
-            var validated = await PromptMonitoringScale.ValidateTargetKeysAsync(connection, transaction, tenantId, siteId, targetKeys,
-                cancellationToken, appOpen);
-            var (required, optional) = await PromptMonitoringScale.FullScopeKeysAsync(connection, transaction, tenantId, siteId, appOpen,
-                cancellationToken);
-            if (!PromptMonitoringScale.IsFullScope(validated, required, optional)) scope = validated;
+            scope = await PromptMonitoringScale.CreationScopeAsync(connection, transaction, tenantId, siteId, platformKeys, cancellationToken);
         }
         var seen = new HashSet<string>(StringComparer.Ordinal);
         var duplicateCount = 0;

@@ -141,7 +141,7 @@ public interface IArticleMaterialSelectionService
 }
 
 /// <summary>文章生成选项目录。</summary>
-/// <param name="Targets">接口字段。</param>
+/// <param name="Targets">品牌已启用的目标平台，每个平台一项。</param>
 /// <param name="Prompts">接口字段。</param>
 /// <param name="ArticleTags">接口字段。</param>
 /// <param name="Languages">接口字段。</param>
@@ -154,7 +154,7 @@ public interface IArticleMaterialSelectionService
 /// <param name="Credits">接口字段。</param>
 /// <param name="Knowledge">接口字段。</param>
 /// <param name="Products">当前品牌已入库的产品信息，供「指定产品」下拉使用；归档产品不出现。</param>
-public sealed record ArticleGenerationOptionsView(IReadOnlyList<CollectionTargetView> Targets,
+public sealed record ArticleGenerationOptionsView(IReadOnlyList<ArticleTargetSummary> Targets,
     IReadOnlyList<PromptView> Prompts, IReadOnlyList<TagView> ArticleTags,
     IReadOnlyList<string> Languages, IReadOnlyList<string> Strategies,
     IReadOnlyList<string> LengthProfiles, IReadOnlyList<string> Styles,

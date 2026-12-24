@@ -25,6 +25,22 @@ export interface WebCitation {
   list: "inline" | "search_results";
 }
 
+/**
+ * What a platform's source panel lists. `references`: the sources of the answer, with the page's own
+ * count as their number. `search_results`: the pages a search returned (DeepSeek "搜索结果", Kimi's
+ * web_search steps); neither they nor their count are citations of the answer.
+ */
+export type WebPanelKind = "references" | "search_results";
+export const WEB_PANEL_KIND: Record<AppPlatformCode, WebPanelKind> = {
+  deepseek: "search_results",
+  kimi: "search_results",
+  doubao: "references",
+  tencent_yuanbao: "references",
+  qwen: "references",
+  ernie: "references",
+  zhipu_qingyan: "references",
+};
+
 export interface WebReadResult {
   answerText: string;
   citations: WebCitation[];
@@ -32,6 +48,8 @@ export interface WebReadResult {
   declaredSources: number | null;
   /** Search-result rows read (before de-duplication with inline links). */
   searchRead: number;
+  /** Panel rows as the page listed them, repeated addresses included. */
+  panelRows: number;
   inlineMarkers: number;
   webSearch: VisibleState;
   deepThinking: VisibleState;
@@ -94,6 +112,8 @@ interface Parts {
   answerText: string;
   inline: PageLink[];
   results: { url: string | null; title: string | null }[];
+  /** Panel rows before this reader dropped repeated addresses (default: it dropped none). */
+  panelRows?: number;
   declared: number | null;
   queries?: string[] | null;
   queryAvailability?: QueryAvailability;
@@ -121,6 +141,7 @@ function finish(parts: Parts): WebReadResult {
     ],
     declaredSources: parts.declared,
     searchRead: parts.results.length,
+    panelRows: parts.panelRows ?? parts.results.length,
     inlineMarkers: parts.inline.length,
     webSearch: parts.webSearch ?? "unknown",
     deepThinking: parts.deepThinking ?? "unknown",
@@ -216,6 +237,7 @@ const doubao: WebReader = async (page, question) => {
   let results: { url: string | null; title: string | null }[] = [];
   let queries: string[] | null = null;
   let queryAvailability: QueryAvailability = "not_exposed";
+  let panelRows = 0;
   if ((await blocks.count()) > 0) {
     const caption = await blocks.first().innerText();
     declared = firstNumber(caption, /参考\s*(\d+)\s*篇资料/u);
@@ -235,6 +257,7 @@ const doubao: WebReader = async (page, question) => {
       }`,
       { message, block },
     );
+    panelRows = read.rows.length;
     results = read.rows.filter((row, i, all) => all.findIndex((x) => x.url === row.url) === i);
     const parsed = [
       ...new Set(read.quoted.flatMap((t) => [...t.matchAll(/“([^”]+)”/gu)].map((m) => m[1] ?? ""))),
@@ -252,6 +275,7 @@ const doubao: WebReader = async (page, question) => {
     answerText,
     inline,
     results,
+    panelRows,
     declared,
     queries,
     queryAvailability,
@@ -385,6 +409,7 @@ const kimi: WebReader = async (page, question) => {
     answerText,
     inline,
     results,
+    panelRows: raw.length,
     declared: counts.length > 0 ? counts.reduce((a, b) => a + b, 0) : null,
     webSearch: counts.length > 0 ? "on" : "off",
     ownership: await lastUserMatches(
@@ -419,6 +444,7 @@ const ernie: WebReader = async (page, question) => {
     answerText,
     inline,
     results,
+    panelRows: refs.length,
     declared: null,
     webSearch: results.length > 0 ? "on" : "unknown",
     ownership: await lastUserMatches(
@@ -445,19 +471,20 @@ const zhipu: WebReader = async (page, question) => {
     .first();
   let declared: number | null = null;
   let results: { url: string | null; title: string | null }[] = [];
+  let panelRows = 0;
   if ((await trigger.count()) > 0) {
     declared = firstNumber(await trigger.innerText(), /(\d+)\s*个来源/u);
     // The panel also lists pages already cited inline: read every visible link outside the
     // answer body and outside Zhipu's own pages, not a before/after difference.
     await linksOpenedBy(page, trigger);
-    results = await inPage(
+    const links = await inPage<{ url: string; title: string | null }[]>(
       page,
-      `() => { const seen = new Set();
-        return [...document.querySelectorAll("a[href^='http']")]
+      `() => [...document.querySelectorAll("a[href^='http']")]
           .filter((a) => a.getClientRects().length > 0 && !a.closest(".markdown-body") && !/(^|\\.)(chatglm\\.cn|zhipuai\\.cn|bigmodel\\.cn)$/.test(new URL(a.href).hostname))
-          .filter((a) => !seen.has(a.href) && seen.add(a.href))
-          .map((a) => ({ url: a.href, title: (a.innerText || a.title || "").trim().split("\\n")[0] || null })); }`,
+          .map((a) => ({ url: a.href, title: (a.innerText || a.title || "").trim().split("\\n")[0] || null }))`,
     );
+    panelRows = links.length;
+    results = links.filter((row, i, all) => all.findIndex((x) => x.url === row.url) === i);
     await page.keyboard.press("Escape");
   }
   const modes = await modeWords(page, ["快速", "思考"]);
@@ -465,6 +492,7 @@ const zhipu: WebReader = async (page, question) => {
     answerText,
     inline,
     results,
+    panelRows,
     declared,
     webSearch: declared ? "on" : "unknown",
     deepThinking: modes.includes("快速") ? "off" : "unknown",

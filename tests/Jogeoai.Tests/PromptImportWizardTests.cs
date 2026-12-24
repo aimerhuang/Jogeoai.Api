@@ -72,12 +72,12 @@ public sealed class PromptImportWizardTests
         var request = JsonSerializer.Deserialize<PromptBatchCreateRequest>($$"""
             {"rows":[{"content":"AI 写作工具哪个好","locale":"zh-CN","groupName":"AI 写作工具","source":"keyword_expand"},
                      {"content":"X 品牌怎么样","locale":"zh-CN","groupId":"{{group}}","brandedStatus":"branded","source":"ai_recommend"}],
-             "targetKeys":["k1","k2"]}
+             "platformKeys":["k1","k2"]}
             """, Web)!;
         Assert.Equal(("AI 写作工具", "keyword_expand", (Guid?)null), (request.Rows[0].GroupName, request.Rows[0].Source, request.Rows[0].GroupId));
         Assert.Equal((group, "branded", "ai_recommend"), (request.Rows[1].GroupId!.Value, request.Rows[1].BrandedStatus, request.Rows[1].Source));
-        Assert.Equal(["k1", "k2"], request.TargetKeys);
-        Assert.Null(JsonSerializer.Deserialize<PromptBatchCreateRequest>("""{"rows":[{"content":"q"}]}""", Web)!.TargetKeys);
+        Assert.Equal(["k1", "k2"], request.PlatformKeys);
+        Assert.Null(JsonSerializer.Deserialize<PromptBatchCreateRequest>("""{"rows":[{"content":"q"}]}""", Web)!.PlatformKeys);
     }
 
     [Fact]
@@ -173,23 +173,22 @@ public sealed class PromptImportWizardTests
             foreach (var (schema, property) in new[]
             {
                 ("PromptImportRow", "groupId"), ("PromptImportRow", "groupName"), ("PromptImportRow", "brandedStatus"),
-                ("PromptImportRow", "source"), ("PromptBatchCreateRequest", "rows"), ("PromptBatchCreateRequest", "targetKeys"),
+                ("PromptImportRow", "source"), ("PromptBatchCreateRequest", "rows"), ("PromptBatchCreateRequest", "platformKeys"),
                 ("PromptImportRowResult", "groupResolution"), ("PromptImportRowResult", "groupId"),
-                ("PromptWrite", "targetKeys"), ("PromptPatch", "targetKeys"), ("PromptPatch", "resetTargetScope"),
-                ("PromptView", "targetScope"), ("PromptView", "targetKeys"), ("PromptView", "creationSource"),
+                ("PromptWrite", "platformKeys"), ("PromptPatch", "platformKeys"), ("PromptPatch", "resetTargetScope"),
+                ("PromptView", "targetScope"), ("PromptView", "platformKeys"), ("PromptView", "domesticEligibility"), ("PromptView", "creationSource"),
                 // 11-11 instant collection after new prompts / added models.
                 ("PromptView", "instantCollection"), ("PromptImportResult", "createdPromptIds"), ("PromptImportResult", "instantCollection"),
-                ("InstantCollectionView", "status"), ("InstantCollectionView", "runId"), ("InstantCollectionView", "checkCount"),
+                ("InstantCollectionView", "status"), ("InstantCollectionView", "skippedForCredits"), ("InstantCollectionView", "checkCount"),
                 ("InstantCollectionView", "estimatedCredits"), ("InstantCollectionView", "reasonCode"), ("InstantCollectionView", "message"),
                 ("InstantCollectionView", "shortfall"),
-                ("CollectionTargetView", "targetKey"), ("CollectionTargetView", "monitoringEligible"),
-                // 11-09 brand model modes: answer mode × frequency contract.
-                ("CollectionTargetView", "supportedAnswerModes"), ("CollectionTargetView", "defaultAnswerMode"),
-                ("CollectionTargetView", "answerMode"), ("CollectionTargetView", "frequency"), ("CollectionTargetView", "frequencyAnchor"),
-                ("SiteTargetWrite", "answerMode"), ("SiteTargetWrite", "frequency"), ("SiteTargetsWrite", "scope"),
+                // 12-23-domestic-channel-unify design §9.5: the platform-level configuration contract.
+                ("CollectionPlatformView", "platformKey"), ("CollectionPlatformView", "available"), ("CollectionPlatformView", "unavailableMessage"),
+                ("SitePlatformView", "enabled"), ("SitePlatformView", "frequency"), ("SitePlatformView", "frequencyAnchor"),
+                ("SitePlatformView", "checksPerPrompt"), ("SitePlatformWrite", "platformKey"), ("SitePlatformsWrite", "platforms"),
                 ("CloroTargetRequest", "answerMode"), ("CloroVisibilityCheckView", "answerMode"),
                 ("MonitoringRecordView", "answerMode"), ("MonitoringAnswerDetailView", "answerMode"),
-                ("PromptMonitoringEstimateRequest", "newPromptCount"), ("PromptMonitoringEstimateRequest", "targetKeys"),
+                ("PromptMonitoringEstimateRequest", "newPromptCount"), ("PromptMonitoringEstimateRequest", "platformKeys"), ("PromptMonitoringEstimateRequest", "domesticIneligibleCount"),
                 ("PromptMonitoringEstimateView", "unitPrice"), ("PromptMonitoringEstimateView", "sampleCount"),
                 ("PromptMonitoringEstimateView", "currentPromptCount"), ("PromptMonitoringEstimateView", "currentChecksPerRound"),
                 ("PromptMonitoringEstimateView", "currentCreditsPerRound"), ("PromptMonitoringEstimateView", "addedChecksPerRound"),
@@ -197,17 +196,13 @@ public sealed class PromptImportWizardTests
                 ("PromptMonitoringEstimateView", "totalCreditsPerRound"), ("PromptMonitoringEstimateView", "availableCredits"),
                 ("PromptMonitoringEstimateView", "shortfall"), ("PromptMonitoringEstimateView", "blockers"),
                 // 11-09 brand model modes: POST /sites/{siteId}/targets/estimate.
-                ("MonitoringTargetsEstimateRequest", "targets"),
-                ("MonitoringTargetsEstimateView", "promptCount"), ("MonitoringTargetsEstimateView", "weeklyChecks"),
-                ("MonitoringTargetsEstimateView", "weeklyCredits"), ("MonitoringTargetsEstimateView", "nextSlotChecks"),
-                ("MonitoringTargetsEstimateView", "nextSlotCredits"), ("MonitoringTargetsEstimateView", "cells"),
-                ("MonitoringTargetsEstimateView", "balance"), ("MonitoringTargetsEstimateView", "shortfall"),
-                ("MonitoringTargetsEstimateView", "blockers"), ("MonitoringTargetsEstimateView", "unitPrice"),
-                ("MonitoringTargetsEstimateView", "sampleCount"), ("MonitoringTargetsEstimateView", "nextSlotAt"),
-                ("MonitoringTargetsEstimateView", "nextSlotKind"),
-                ("MonitoringTargetCellEstimate", "targetKey"), ("MonitoringTargetCellEstimate", "engine"),
-                ("MonitoringTargetCellEstimate", "answerMode"), ("MonitoringTargetCellEstimate", "frequency"),
-                ("MonitoringTargetCellEstimate", "weeklyRuns"), ("MonitoringTargetCellEstimate", "promptCount"),
+                ("PlatformsEstimateRequest", "platforms"),
+                ("PlatformsEstimateView", "promptCount"), ("PlatformsEstimateView", "weeklyChecks"), ("PlatformsEstimateView", "weeklyCredits"),
+                ("PlatformsEstimateView", "nextSlotChecks"), ("PlatformsEstimateView", "nextSlotCredits"), ("PlatformsEstimateView", "nextSlotAt"),
+                ("PlatformsEstimateView", "balance"), ("PlatformsEstimateView", "shortfall"), ("PlatformsEstimateView", "blockers"),
+                ("PlatformsEstimateView", "scopeLimitedPrompts"), ("PlatformsEstimateView", "platforms"),
+                ("PlatformEstimateView", "platformKey"), ("PlatformEstimateView", "available"), ("PlatformEstimateView", "weeklyChecks"),
+                ("PlatformEstimateView", "expectedUncollected"),
             })
             {
                 var description = schemas.GetProperty(schema).GetProperty("properties").GetProperty(property);

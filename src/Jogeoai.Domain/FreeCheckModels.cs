@@ -4,13 +4,13 @@ namespace Jogeoai.Domain;
 /// <param name="BrandName">本品牌名称。</param><param name="Category">核心品类词。</param><param name="CompetitorName">竞品名称。</param>
 public sealed record FreeCheckInput(string BrandName, string Category, string CompetitorName);
 
-/// <summary>参与免费体检的 App 平台。</summary>
+/// <summary>参与免费体检的 AI 平台。</summary>
 /// <param name="Engine">平台代码。</param><param name="DisplayName">平台名称。</param>
 public sealed record FreeCheckPlatform(string Engine, string DisplayName);
 
 /// <summary>首页表单的可用性与当日剩余名额。</summary>
 /// <param name="Available">当前是否可以创建体检。</param><param name="ReasonCode">不可用的业务原因码。</param>
-/// <param name="Platforms">当前可用的 App 平台。</param><param name="QuestionCount">每份体检的提问数。</param>
+/// <param name="Platforms">当前可用的 AI 平台。</param><param name="QuestionCount">每份体检的提问数。</param>
 /// <param name="DailyRemaining">剩余全站名额。</param>
 public sealed record FreeCheckAvailability(bool Available, string? ReasonCode, IReadOnlyList<FreeCheckPlatform> Platforms,
     int QuestionCount, int DailyRemaining);
@@ -65,7 +65,7 @@ public sealed record FreeCheckDomainCount(string Domain, int Count);
 /// <param name="CompetitorMentioned">是否提及竞品，无有效分析时为空。</param><param name="CitationCount">来源总数，无法判断时为空。</param>
 /// <param name="Summary">公开的回答摘要，至多 120 个字符。</param><param name="Answer">完整回答，仅对已登录用户提供。</param>
 /// <param name="Citations">按原位置排列的带链接引用，仅对已登录用户提供。</param>
-/// <param name="SourcesWithoutUrl">App 实际保存的无链接来源，仅对已登录用户提供。</param>
+/// <param name="SourcesWithoutUrl">回答中没有链接的来源，仅对已登录用户提供。</param>
 public sealed record FreeCheckCell(int PromptIndex, string Engine, string DisplayName, string Status,
     bool? BrandMentioned, int? BrandRank, bool? CompetitorMentioned, int? CitationCount,
     string? Summary, string? Answer, IReadOnlyList<AnalysisCitationView>? Citations, IReadOnlyList<AppSourceWithoutUrlView>? SourcesWithoutUrl);

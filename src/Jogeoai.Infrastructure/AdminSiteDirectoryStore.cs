@@ -34,6 +34,12 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
           ORDER BY cs.created_at, cs.id LIMIT 1)
         """;
 
+    private const string DomesticPlanEnabledSql = """
+        (SELECT cs.enabled FROM collection_schedules cs
+          WHERE cs.tenant_id = s.tenant_id AND cs.site_id = s.id AND cs.name = @mon_domestic
+          ORDER BY cs.created_at, cs.id LIMIT 1)
+        """;
+
     private const string AppPlanEnabledSql = """
         (SELECT cs.enabled FROM collection_schedules cs
           WHERE cs.tenant_id = s.tenant_id AND cs.site_id = s.id AND cs.name = @mon_app
@@ -79,7 +85,8 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
 
     /// <summary>
     /// 每日监控状态表达式（design §4.5），取值见 <see cref="AdminSiteRules"/>：有主计划时按主计划的 enabled；
-    /// 没有主计划、租户在 App 开放范围里且有 App 计划时按 App 计划的 enabled；再没有时有网页端计划（全部租户）则按网页端计划的 enabled；
+    /// 没有主计划、有国内平台计划时按它的 enabled（它取代的 App 与网页端计划在转换时已停用，不能再代表品牌的状态）；都没有时，
+    /// 租户在 App 开放范围里且有 App 计划的按 App 计划的 enabled；再没有时有网页端计划（全部租户）则按网页端计划的 enabled；
     /// 其余为 none。凌晨计划和 App 晚间计划不参与。
     /// 外层查询必须把 <c>sites</c> 命名为 <c>s</c>；参数由 <see cref="AddMonitoringStateParameters"/> 绑定。
     /// </summary>
@@ -88,16 +95,17 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
     {
         var open = openTenants.IsEmpty ? "FALSE" : openTenants.Filter("s.tenant_id", "mon_open");
         return $"""
-            CASE COALESCE({MainPlanEnabledSql}, IF({open}, {AppPlanEnabledSql}, NULL), {WebPlanEnabledSql})
+            CASE COALESCE({MainPlanEnabledSql}, {DomesticPlanEnabledSql}, IF({open}, {AppPlanEnabledSql}, NULL), {WebPlanEnabledSql})
               WHEN 1 THEN '{AdminSiteRules.MonitoringEnabled}' WHEN 0 THEN '{AdminSiteRules.MonitoringPaused}'
               ELSE '{AdminSiteRules.MonitoringNone}' END
             """;
     }
 
-    /// <summary>绑定 <see cref="MonitoringStateSql"/> 用到的参数（三个计划名与开放名单）。</summary>
+    /// <summary>绑定 <see cref="MonitoringStateSql"/> 用到的参数（四个计划名与开放名单）。</summary>
     internal static void AddMonitoringStateParameters(List<(string Name, object? Value)> parameters, AppTenantScope openTenants)
     {
         parameters.Add(("@mon_main", PromptMonitoringIdentity.ScheduleName));
+        parameters.Add(("@mon_domestic", PromptMonitoringIdentity.DomesticScheduleName));
         parameters.Add(("@mon_app", PromptMonitoringIdentity.AppScheduleName));
         parameters.Add(("@mon_web", PromptMonitoringIdentity.WebScheduleName));
         parameters.AddRange(openTenants.Parameters("mon_open"));
@@ -208,11 +216,11 @@ public sealed class AdminSiteDirectoryStore(MySqlDatabase database, TimeProvider
             GROUP BY site_id;
             """, cancellationToken);
 
-    /// <summary>每个品牌启用的监控目标数（配置值）。没有行的品牌不在结果里。</summary>
+    /// <summary>每个品牌启用的监控平台数（配置值）：同一平台有多个启用的目标（例如桌面与安卓网页）只计一次。没有行的品牌不在结果里。</summary>
     internal static Task<Dictionary<Guid, int>> ReadEnabledTargetsAsync(MySqlConnection connection, IReadOnlyList<Guid> siteIds,
         CancellationToken cancellationToken)
         => ReadCountsAsync(connection, siteIds, ids => $"""
-            SELECT BIN_TO_UUID(site_id), COUNT(*) FROM site_targets
+            SELECT BIN_TO_UUID(site_id), COUNT(DISTINCT engine) FROM site_targets
             WHERE site_id IN ({ids}) AND enabled = TRUE
             GROUP BY site_id;
             """, cancellationToken);

@@ -58,6 +58,36 @@ public sealed class VisibilityRunPermissionTests
         Assert.Equal(1, f.Command.SampleCount);
     }
 
+    // 12-23-domestic-channel-unify design 9.3 / AC14: a web node test run is readable for system administrators only; for everyone else it does not exist.
+    [Theory]
+    [InlineData("owner", false, true)]
+    [InlineData("viewer", false, true)]
+    [InlineData("owner", true, false)]
+    public async Task AWebNodeTestRunIsReadByItsAdministratorOnly(string role, bool administrator, bool hidden)
+    {
+        var f = new Fixture(role) { SystemAdministrator = administrator, StoredRunProvider = "domestic_collector", StoredRunExecutor = "web_node" };
+        var run = (await f.Controller.Get(Guid.NewGuid(), default)).Result;
+        var checks = await f.Controller.Checks(Guid.NewGuid(), null);
+        if (hidden)
+        {
+            Assert.IsType<NotFoundResult>(run);
+            Assert.IsType<NotFoundResult>(checks);
+            return;
+        }
+        Assert.IsType<OkObjectResult>(run);
+        Assert.IsType<OkObjectResult>(checks);
+    }
+
+    // The old desktop web runs have no executor: every member of the team still reads them, without an administrator lookup.
+    [Fact]
+    public async Task AnOldDesktopWebRunIsReadByEveryMember()
+    {
+        var f = new Fixture("member") { StoredRunProvider = "domestic_collector" };
+        Assert.IsType<OkObjectResult>((await f.Controller.Get(Guid.NewGuid(), default)).Result);
+        Assert.IsType<OkObjectResult>(await f.Controller.Checks(Guid.NewGuid(), null));
+        Assert.DoesNotContain(nameof(IResearchStore.IsSystemAdministratorAsync), f.Calls);
+    }
+
     // RD1 + RD4: both API-provider shapes (targets; targetIds / previewId) charge, and the stored initiator is the session
     // user whatever the client sends. The spoofed values are the ones the same-day monitoring guards look for.
     [Theory]
@@ -360,86 +390,32 @@ public sealed class VisibilityRunPermissionTests
         Assert.DoesNotContain(nameof(ICloroVisibilityStore.CreateRunAsync), f.Calls);
     }
 
-    [Fact]
-    public async Task UnconfiguredDoubaoRejectsManualRunWithoutTouchingCloroOrCreatingAnything()
-    {
-        var f = new Fixture("owner");
-        AssertError((await f.Controller.Create(DoubaoRequest(f.Site), default)).Result!, 503, "DOUBAO_NOT_CONFIGURED");
-        Assert.Contains(nameof(IAnswerProviderSettingsStore.GetConfigurationAsync), f.Calls);
-        Assert.DoesNotContain(nameof(ICloroSettingsStore.GetAsync), f.Calls);
-        Assert.DoesNotContain(nameof(ICloroKeyPool.GetAvailabilityAsync), f.Calls);
-        Assert.DoesNotContain(nameof(ICloroVisibilityStore.CreateRunAsync), f.Calls);
-    }
-
-    [Fact]
-    public async Task ConfiguredDoubaoCreatesTheRunThroughTheSharedStoreEvenWhenCloroIsNotConfigured()
-    {
-        var f = new Fixture("owner") { DoubaoConfigured = true, SettingsEnabled = false, Availability = new(0, 0, null) };
-        var accepted = Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(DoubaoRequest(f.Site), default)).Result);
-        Assert.Same(f.Created, accepted.Value);
-        Assert.Equal("doubao_api", Assert.Single(f.Command!.Targets).Provider);
-        Assert.DoesNotContain(nameof(ICloroSettingsStore.GetAsync), f.Calls);
-    }
-
-    [Fact]
-    public async Task MixedCloroAndDoubaoRunChecksBothProviders()
-    {
-        var f = new Fixture("owner") { DoubaoConfigured = true, Availability = new(2, 0, DateTimeOffset.UtcNow.AddHours(1)) };
-        var request = DoubaoRequest(f.Site) with { Targets = [new("cloro", "chatgpt", "zh-CN", "US"), new("doubao_api", "doubao", "zh-CN", "CN")] };
-        AssertError((await f.Controller.Create(request, default)).Result!, 503, "CLORO_KEY_POOL_EXHAUSTED");
-        Assert.DoesNotContain(nameof(ICloroVisibilityStore.CreateRunAsync), f.Calls);
-    }
-
-    [Fact]
-    public async Task UnconfiguredDeepSeekRejectsManualRunWithItsOwnCode()
-    {
-        var f = new Fixture("owner");
-        var result = (await f.Controller.Create(DeepSeekRequest(f.Site), default)).Result!;
-        AssertError(result, 503, "DEEPSEEK_NOT_CONFIGURED");
-        Assert.Equal("DeepSeek服务尚未配置或未启用。",
-            JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString());
-        Assert.Equal(["deepseek_api"], f.SettingsLookups);
-        Assert.DoesNotContain(nameof(ICloroSettingsStore.GetAsync), f.Calls);
-        Assert.DoesNotContain(nameof(ICloroVisibilityStore.CreateRunAsync), f.Calls);
-    }
-
-    [Fact]
-    public async Task UnconfiguredDoubaoKeepsItsExactMessage()
-    {
-        var f = new Fixture("owner");
-        var result = (await f.Controller.Create(DoubaoRequest(f.Site), default)).Result!;
-        Assert.Equal("豆包服务尚未配置或未启用。",
-            JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString());
-    }
-
-    [Fact]
-    public async Task ConfiguredDeepSeekCreatesTheRunThroughTheSharedStore()
-    {
-        var f = new Fixture("owner") { DeepSeekConfigured = true, SettingsEnabled = false, Availability = new(0, 0, null) };
-        var accepted = Assert.IsType<AcceptedAtActionResult>((await f.Controller.Create(DeepSeekRequest(f.Site), default)).Result);
-        Assert.Same(f.Created, accepted.Value);
-        var target = Assert.Single(f.Command!.Targets);
-        Assert.Equal(("deepseek_api", "deepseek"), (target.Provider, target.Engine));
-        Assert.DoesNotContain(nameof(ICloroSettingsStore.GetAsync), f.Calls);
-    }
-
+    // 12-23-domestic-channel-unify design §9.3: a manual run never collects a domestic platform, however the target names it and whether or not a foreign
+    // one is named next to it. Refused before any provider, key pool or run store is asked, also when the model or the channel is closed.
     [Theory]
-    [InlineData(false, false, "DOUBAO_NOT_CONFIGURED")]
-    [InlineData(true, false, "DEEPSEEK_NOT_CONFIGURED")]
-    [InlineData(false, true, "DOUBAO_NOT_CONFIGURED")]
-    public async Task MixedDoubaoAndDeepSeekRunsCheckEveryProviderInRegistryOrder(bool doubao, bool deepSeek, string code)
+    [InlineData("doubao_api", "doubao", false)]
+    [InlineData("deepseek_api", "deepseek", true)]
+    [InlineData(" APP_COLLECTOR ", "doubao", true)]
+    [InlineData("web_collector", "ernie", false)]
+    [InlineData("domestic_collector", "kimi", false)]
+    [InlineData("domestic_platform", "doubao", true)]
+    public async Task ManualRunsRefuseDomesticPlatforms(string provider, string engine, bool mixed)
     {
-        var f = new Fixture("owner") { DoubaoConfigured = doubao, DeepSeekConfigured = deepSeek };
-        var request = DoubaoRequest(f.Site) with { Targets = [new("deepseek_api", "deepseek", "zh-CN", "CN"), new("doubao_api", "doubao", "zh-CN", "CN")] };
-        AssertError((await f.Controller.Create(request, default)).Result!, 503, code);
-        Assert.DoesNotContain(nameof(ICloroVisibilityStore.CreateRunAsync), f.Calls);
+        var f = new Fixture("member", exclusion: CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["doubao"]), [CollectionChannelSwitch.Api]))
+            { DoubaoConfigured = true, DeepSeekConfigured = true };
+        var request = Request(f.Site) with { Targets = mixed ? [new("cloro", "chatgpt", "zh-CN", "US"), new(provider, engine, "zh-CN", "CN")] : [new(provider, engine, "zh-CN", "CN")] };
+        var result = (await f.Controller.Create(request, default)).Result!;
+        AssertError(result, 400, "PLATFORM_MANUAL_RUN_UNSUPPORTED");
+        var message = JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString()!;
+        foreach (var word in new[] { "App", "网页端", "官方接口", "渠道" }) Assert.DoesNotContain(word, message, StringComparison.Ordinal);
+        Assert.Empty(f.RunStoreCalls);
+        Assert.Null(f.Command);
+        Assert.Empty(f.SettingsLookups);
+        Assert.DoesNotContain(nameof(ICloroKeyPool.GetAvailabilityAsync), f.Calls);
     }
 
     private static CreateVisibilityRunRequest PlatformsRequest(Guid site)
         => new(site, [Guid.NewGuid()], [new PlatformSelectionRequest("doubao", "doubao.web")]);
-
-    private static CreateVisibilityRunRequest DeepSeekRequest(Guid site)
-        => new(site, [Guid.NewGuid()], null, Targets: [new("deepseek_api", "deepseek", "zh-CN", "CN")]);
 
     // 057 review B: a preview is frozen as a whole. A disabled model in it is a 400 MODEL_DISABLED asking to re-preview, and the
     // run store (whose 409 PREVIEW_EXPIRED would otherwise answer a subset of the preview) is never called.
@@ -491,27 +467,6 @@ public sealed class VisibilityRunPermissionTests
         Assert.Contains("豆包", error.Message);
     }
 
-    // 060: a manual run that only names targets of a closed channel is refused with CHANNEL_DISABLED before any run store call;
-    // a mixed selection drops the closed channel's targets and runs the rest (Cloro is never closed by the API switch).
-    [Fact]
-    public async Task ManualRunOnlyOnAClosedChannelIsRefusedWithChannelDisabled()
-    {
-        var apiClosed = CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]);
-        var f = new Fixture("member", exclusion: apiClosed);
-        var result = (await f.Controller.Create(DoubaoRequest(f.Site), default)).Result!;
-        AssertError(result, 400, CollectionChannelRules.DisabledCode);
-        var message = JsonSerializer.SerializeToElement(((ObjectResult)result).Value).GetProperty("error").GetProperty("message").GetString();
-        Assert.Contains("国内 API 提问", message);
-        Assert.Empty(f.RunStoreCalls);
-        Assert.Null(f.Command);
-
-        // The same targets with the model disabled as well report the model first.
-        var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["doubao"]), [CollectionChannelSwitch.Api]);
-        var g = new Fixture("member", exclusion: both);
-        AssertError((await g.Controller.Create(DoubaoRequest(g.Site), default)).Result!, 400, ModelVisibilityRules.DisabledCode);
-        Assert.Empty(g.RunStoreCalls);
-    }
-
     [Fact]
     public async Task ManualRunDropsTheClosedChannelAndKeepsCloro()
     {
@@ -529,7 +484,7 @@ public sealed class VisibilityRunPermissionTests
             ResolvedTargets = [new("cloro", "chatgpt", "zh-CN", "US", "{}"), new("doubao_api", "doubao", "zh-CN", "CN", "{}")],
         };
         var preview = (await g.Controller.Create(Request(g.Site) with { Targets = null, PromptIds = null, PreviewId = Guid.NewGuid() }, default)).Result!;
-        AssertError(preview, 400, CollectionChannelRules.DisabledCode);
+        AssertError(preview, 400, PlatformConfigRules.UnavailableCode); // was CHANNEL_DISABLED: design 9.4
         Assert.Contains("重新预览", JsonSerializer.SerializeToElement(((ObjectResult)preview).Value).GetProperty("error").GetProperty("message").GetString());
         Assert.Empty(g.RunStoreCalls);
     }
@@ -542,17 +497,15 @@ public sealed class VisibilityRunPermissionTests
         var apiClosed = CollectionExclusion.Create(null, [CollectionChannelSwitch.Api]);
         Assert.Null(ManagementStore.PreviewExcludedError([chatGpt], apiClosed));
         var error = ManagementStore.PreviewExcludedError([chatGpt, doubao], apiClosed);
-        Assert.Equal((CollectionChannelRules.DisabledCode, 400), (error!.Code, error.StatusCode));
-        Assert.Contains("国内 API 提问", error.Message);
+        Assert.Equal((PlatformConfigRules.UnavailableCode, 400), (error!.Code, error.StatusCode)); // was CHANNEL_DISABLED: design 9.4
+        Assert.Contains("豆包", error.Message);
+        Assert.DoesNotContain("API", error.Message);
         var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["doubao"]), [CollectionChannelSwitch.Api]);
         Assert.Equal(ModelVisibilityRules.DisabledCode, ManagementStore.PreviewExcludedError([chatGpt, doubao], both)!.Code);
     }
 
     private static CreateVisibilityRunRequest Request(Guid site, string engine = "copilot")
         => new(site, [Guid.NewGuid()], null, Targets: [new("cloro", engine, "zh-CN", "US")]);
-    private static CreateVisibilityRunRequest DoubaoRequest(Guid site)
-        => new(site, [Guid.NewGuid()], null, Targets: [new("doubao_api", "doubao", "zh-CN", "CN")]);
-
     private static void AssertError(IActionResult result, int status, string code)
     {
         var response = Assert.IsAssignableFrom<ObjectResult>(result);
@@ -573,6 +526,8 @@ public sealed class VisibilityRunPermissionTests
         /// <summary>Calls on the two run stores only, as Interface.Method.</summary>
         internal List<string> RunStoreCalls { get; } = [];
         internal bool SystemAdministrator { get; set; }
+        internal string StoredRunProvider { get; set; } = "cloro";
+        internal string? StoredRunExecutor { get; set; }
         internal CollectorStoreException? AdministratorFailure { get; set; }
         internal CollectorStoreException? CreateFailure { get; set; }
         internal VisibilityRunReplay? Replay { get; set; }
@@ -640,8 +595,10 @@ public sealed class VisibilityRunPermissionTests
                     case nameof(ICloroVisibilityStore.CreateRunAsync):
                         Command = Assert.IsType<CreateCloroVisibilityRunCommand>(args[0]);
                         return CreateFailure is null ? Task.FromResult(Created) : Task.FromException<VisibilityRunCreated>(CreateFailure);
-                    case nameof(ICloroVisibilityStore.GetRunProviderAsync): return Task.FromResult<string?>("cloro");
-                    case nameof(ICloroVisibilityStore.GetRunAsync): return Task.FromResult<VisibilityRunSummary?>(new(Created.RunId, Site, "pending", 1, 0, 0, Created.CreatedAt, null, null, null, null));
+                    case nameof(ICloroVisibilityStore.GetRunProviderAsync): return Task.FromResult<string?>(StoredRunProvider);
+                    case nameof(ICloroVisibilityStore.GetRunAsync): return Task.FromResult<VisibilityRunSummary?>(new(Created.RunId, Site, "pending", 1, 0, 0, Created.CreatedAt, null, null, null, null,
+                        RequiredWebExecutor: StoredRunExecutor));
+                    case nameof(IVisibilityCollectorStore.GetChecksAsync): return Task.FromResult(new CursorPage<VisibilityCheckView>([], null));
                     default: throw new InvalidOperationException($"Unexpected store call: {method.Name}");
                 }
             };

@@ -334,7 +334,7 @@ public sealed class ArticleLinkMonitoringStore(
                    SUBSTRING_INDEX(GROUP_CONCAT(COALESCE(ce.title,'') ORDER BY c.captured_at, c.id SEPARATOR '
             """ + TitleSeparator + """
             '), '
-            """ + TitleSeparator + """
+            """ + TitleSeparator + $"""
             ', 1)
             FROM citation_events ce
             JOIN citation_classifications cc ON cc.release_id=ce.release_id AND cc.check_id=ce.check_id
@@ -347,6 +347,7 @@ public sealed class ArticleLinkMonitoringStore(
             WHERE ce.release_id=UUID_TO_BIN(@release) AND an.tenant_id=UUID_TO_BIN(@tenant) AND an.site_id=UUID_TO_BIN(@site)
               AND a.id>@watermark AND a.id<=@ceiling
               AND (@backfill_from IS NULL OR c.captured_at>=@backfill_from)
+              AND {TestRunSql.Exclude("c")}
             GROUP BY ce.url_hash, ce.normalized_url
             ORDER BY MIN(a.id), ce.url_hash
             LIMIT @limit;

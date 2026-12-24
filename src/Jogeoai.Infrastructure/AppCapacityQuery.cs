@@ -8,7 +8,7 @@ using static Jogeoai.Infrastructure.DomesticCollectorStore;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// App 各平台容量的数据读取（design 6.5）。计算在 <see cref="AppCapacityRules"/>；这里只把绑定、平台闸门、App 入口、实测成功次数和
+/// App 与网页端各平台容量的数据读取（design 6.5）。计算在 <see cref="AppCapacityRules"/>；这里只把绑定、平台闸门、App 入口、实测成功次数和
 /// 开放租户的需求读出来。预估在自己的只读事务里调用 <see cref="ReadAsync"/>；运营视图与每日汇报（阶段 8B）调用
 /// <see cref="GetPlatformCapacitiesAsync"/>。只读，不加锁。
 /// </summary>
@@ -17,20 +17,25 @@ namespace Jogeoai.Infrastructure;
 public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannelOptions>? appChannel = null) : IAppCapacityQuery
 {
     /// <inheritdoc />
-    public async Task<IReadOnlyList<AppPlatformCapacity>> GetPlatformCapacitiesAsync(CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<AppPlatformCapacity>> GetPlatformCapacitiesAsync(CancellationToken cancellationToken = default,
+        CycleChannel channel = CycleChannel.App)
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await AppChannelSchema.RequireAsync(connection, null, cancellationToken);
-        var snapshot = await ReadAsync(connection, null, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
+        var scope = appChannel?.Value.Scope() ?? AppTenantScope.Closed;
+        var snapshot = channel == CycleChannel.Web ? await ReadWebAsync(connection, null, cancellationToken, scope)
+            : await ReadAsync(connection, null, scope, cancellationToken);
         return AppChannelDefinition.Engines.Select(engine => AppCapacityRules.Compute(snapshot.Platforms[engine])).ToArray();
     }
 
     /// <summary>
     /// One brand's weekly demand on one platform: its enabled prompts that pass the App check and are in scope of the platform,
     /// times the weekly runs of the brand's App target frequency (<see cref="AppMonitoringEstimate.WeeklyDemand"/>).
+    /// <paramref name="RoundTasks"/>: the tasks one round can create for it, when all its prompts are due (domestic platform targets of a brand
+    /// whose plan is on; 0 otherwise).
     /// </summary>
-    internal sealed record BrandDemand(Guid TenantId, Guid SiteId, long Demand);
+    internal sealed record BrandDemand(Guid TenantId, Guid SiteId, long Demand, long RoundTasks = 0);
 
     /// <summary>
     /// Everything the capacity of every platform is computed from. <see cref="Platforms"/> carries the stored total demand;
@@ -60,6 +65,7 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     internal static async Task<Snapshot> ReadAsync(MySqlConnection c, MySqlTransaction? t, AppTenantScope openTenants, CancellationToken ct)
     {
         var demands = await DemandsAsync(c, t, openTenants, ct);
+        await AddPlatformDemandsAsync(c, t, CycleChannel.App, openTenants, demands, ct);
         // 075: on a platform whose deep-thinking switch is on every task carries a required answer mode, so only the bindings
         // that declared the mode switch can collect there; the others do not count (design 2.6). Without the switch, or before
         // 075, the query is the one it was.
@@ -82,18 +88,21 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
     /// <summary>
     /// 网页端各平台的容量输入（Trellis 12-21-web-channel-monitoring design 7 / 8）：与 <see cref="ReadAsync"/> 同一套公式
     /// （<see cref="AppCapacityRules"/>），但只看 channel = 'web' 的绑定（090 之前没有网页绑定，容量为 0），入口看 consumer_web
-    /// （不看 App 的平台暂停与深度思考开关），实测耗时只取网页绑定的成功结果；需求是全部租户（网页不设开放名单）里启用了该平台网页端目标
+    /// 与网页端自己的平台暂停（093，不看 App 的暂停与深度思考开关），实测耗时只取网页绑定的成功结果；需求是全部租户（网页不设开放名单）里启用了该平台网页端目标
     /// （web_collector）的活跃品牌的「通过静态检查、范围覆盖网页端目标键的启用提问数 × 该目标频率的每周次数」之和（App 人工排除不作用于网页）。
     /// 平台为 <see cref="WebChannelDefinition.Engines"/>（含文心）。只读，不加锁；预估在自己的只读事务里调用，用
     /// <see cref="Snapshot.ForBrand"/> 换上草稿品牌的需求，用 <see cref="AppCapacityRules.Compute"/> 得到各平台的视图。
     /// </summary>
-    internal static async Task<Snapshot> ReadWebAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)
+    internal static async Task<Snapshot> ReadWebAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct, AppTenantScope? openTenants = null)
     {
         var demands = await WebDemandsAsync(c, t, ct);
+        await AddPlatformDemandsAsync(c, t, CycleChannel.Web, openTenants ?? AppTenantScope.Closed, demands, ct);
         var webOnly = await AppBindingChannelSql.WebOnlyAsync(c, t, "b", ct);
+        var paused = await PlatformRouteSchema.IsMigratedAsync(c, t, ct)
+            ? " AND NOT EXISTS (SELECT 1 FROM collector_web_platform_states p WHERE p.platform_code = e.platform_code AND p.paused_at IS NOT NULL)" : "";
         var entries = (await QueryRowsAsync(c, t, $"""
                 SELECT DISTINCT e.platform_code FROM collector_platform_entries e
-                WHERE e.channel = '{WebChannelDefinition.CollectorChannel}' AND e.region = 'cn' AND e.enabled = TRUE;
+                WHERE e.channel = '{WebChannelDefinition.CollectorChannel}' AND e.region = 'cn' AND e.enabled = TRUE{paused};
                 """, ct)).Select(row => row[0]).ToHashSet(StringComparer.Ordinal);
         return await AssembleAsync(c, t, WebChannelDefinition.Engines, "", webOnly, entries, demands, ct);
     }
@@ -137,6 +146,39 @@ public sealed class AppCapacityQuery(MySqlDatabase database, IOptions<AppChannel
             demands.ToDictionary(pair => pair.Key, pair => pair.Value.Sum(demand => demand.Demand), StringComparer.Ordinal));
         return new Snapshot(inputs.ToDictionary(input => input.Platform, StringComparer.Ordinal),
             demands.ToDictionary(pair => pair.Key, pair => (IReadOnlyList<BrandDemand>)pair.Value, StringComparer.Ordinal));
+    }
+
+    // The demand of the domestic platform targets (12-23-domestic-channel-unify) falls on the channel each platform is collected on now, by its
+    // main / backup settings; the per-channel targets counted by the two readers around this one are all off once the configuration is converted.
+    // openTenants only decides which brands may use the App channel. Nothing is added before the conversion.
+    private static async Task AddPlatformDemandsAsync(MySqlConnection c, MySqlTransaction? t, CycleChannel channel, AppTenantScope openTenants,
+        Dictionary<string, List<BrandDemand>> result, CancellationToken ct)
+    {
+        if (!await PlatformRouteSchema.IsConvertedAsync(c, t, ct)) return;
+        var open = await PlatformRouteResolver.CurrentAsync(c, t, true, ct);
+        var closed = await PlatformRouteResolver.CurrentAsync(c, t, false, ct);
+        var targets = await QueryRowsAsync(c, t, """
+            SELECT BIN_TO_UUID(st.tenant_id), BIN_TO_UUID(st.site_id), st.engine, st.frequency,
+                   EXISTS (SELECT 1 FROM collection_schedules plan WHERE plan.site_id = st.site_id AND plan.name = @plan AND plan.enabled = TRUE)
+            FROM site_targets st
+            JOIN sites s ON s.id = st.site_id AND s.tenant_id = st.tenant_id
+            WHERE st.provider = @provider AND st.enabled = TRUE AND s.status = 'active'
+            ORDER BY st.tenant_id, st.site_id, st.engine;
+            """, ct, ("@provider", DomesticPlatformDefinition.Provider), ("@plan", PromptMonitoringIdentity.DomesticScheduleName));
+        foreach (var brand in targets.GroupBy(row => (Tenant: Guid.Parse(row[0]), Site: Guid.Parse(row[1]))))
+        {
+            var routes = openTenants.Contains(brand.Key.Tenant) ? open : closed;
+            var rows = brand.Where(row => routes.GetValueOrDefault(row[2])?.Channel == channel).ToArray();
+            if (rows.Length == 0) continue;
+            var prompts = await AppMonitoringEstimate.BrandPromptsAsync(c, t, brand.Key.Tenant, brand.Key.Site, ct);
+            foreach (var row in rows)
+            {
+                if (!result.TryGetValue(row[2], out var list)) result[row[2]] = list = [];
+                var demand = AppMonitoringEstimate.Demand(prompts, row[2], CycleChannel.Platform);
+                list.Add(new BrandDemand(brand.Key.Tenant, brand.Key.Site, AppMonitoringEstimate.WeeklyDemand(demand,
+                    MonitoringFrequencyRules.TryParse(row[3], out var frequency) ? frequency : MonitoringFrequency.Daily), Flag(row[4]) ? demand : 0));
+            }
+        }
     }
 
     private static async Task<Dictionary<string, List<BrandDemand>>> WebDemandsAsync(MySqlConnection c, MySqlTransaction? t, CancellationToken ct)

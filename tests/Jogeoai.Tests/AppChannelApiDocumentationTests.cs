@@ -22,7 +22,6 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
 {
     private const string CollectorPrefix = "/internal/collector/app/";
     private const string AdminPrefix = "/api/v1/admin/collector-app/";
-    private const string StatusPath = "/api/v1/sites/{siteId}/app-collection/status";
 
     private static readonly (string Path, string Method)[] CollectorOperations =
     [
@@ -84,7 +83,7 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
 
         // 1. 新增路由：两份文档里都存在；Swashbuckle 文档里有中文摘要、中文参数说明、中文请求体与 200/201 响应的成员说明。
         var visited = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var (path, method) in CollectorOperations.Concat(AdminOperations).Append((StatusPath, "get")))
+        foreach (var (path, method) in CollectorOperations.Concat(AdminOperations))
         {
             Assert.True(openApiPaths.TryGetProperty(path, out var openApiPath) && openApiPath.TryGetProperty(method, out _),
                 $"{method.ToUpperInvariant()} {path} missing from /openapi/v1.json");
@@ -121,30 +120,37 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         foreach (var property in new[] { "processStartedAt", "secondsSinceLastActivity", "deviceDetailSupported" }) Property("AppNodeView", property);
         foreach (var property in new[] { "terminalState", "detailState", "detailChangedAt", "activity", "activityPlatformCode", "activitySince" })
             Property("AppDeviceView", property);
-        Property("MonitoringTargetsEstimateView", "channels");   // POST /sites/{siteId}/targets/estimate
-        Property("TeamMonitoringBrandEstimate", "channels");     // POST /team/monitoring-config/estimate（每个品牌行）
-        foreach (var property in new[] { "captureMode", "channel", "errorCode" }) Property("MonitoringRecordView", property);
-        foreach (var property in new[] { "captureMode", "channel", "app", "sourcesWithoutUrl", "screenshot" }) Property("MonitoringAnswerDetailView", property);
-        Property("CreditUsageItem", "channel");                  // GET /credits/usage
+        // 平台级监控配置（12-23-domestic-channel-unify design §9.5）：目录、品牌配置、预估与团队配置，连同引用到的全部类型。
+        Property("CollectionPlatformCatalogView", "platforms");
+        foreach (var property in new[] { "configVersion", "followsTeamDefault", "platforms", "instantCollection" }) Property("SitePlatformsView", property);
+        foreach (var property in new[] { "expectedVersion", "platforms" }) Property("SitePlatformsWrite", property);
+        foreach (var property in new[] { "excludedPrompts", "scopeLimitedPrompts", "platforms" }) Property("PlatformsEstimateView", property);
+        foreach (var property in new[] { "platforms", "brands" }) Property("TeamMonitoringConfigView", property);
+        foreach (var property in new[] { "platformKeys", "domesticEligibility" }) Property("PromptView", property);
+        // 回答记录只返回平台与引用概况，不含渠道与采集环境（12-23-domestic-channel-unify design 9.3、9.5）。
+        foreach (var property in new[] { "platformKey", "displayName", "citationSummary", "errorCode" }) Property("MonitoringRecordView", property);
+        foreach (var property in new[] { "platformKey", "displayName", "citationSummary", "sourcesWithoutUrl", "screenshot" }) Property("MonitoringAnswerDetailView", property);
+        foreach (var property in new[] { "displayed", "usable", "status" }) Property("CitationSummaryView", property);
+        Assert.Equal(["read", "absent", "unreadable", "unknown"], EnumValues(schemas, "CitationSummaryStatus"));
+        foreach (var view in new[] { "MonitoringRecordView", "MonitoringAnswerDetailView", "MonitoringModelView", "PromptMatrixPlatform", "ReputationPlatformView",
+                     "ReputationPlatformWithoutData", "TeamBrandTarget", "PublicAnalyticsFilter", "AnalyticsMeta", "PromptPerformanceView", "PromptDetailView",
+                     "OverviewView", "VisibilityView", "ShareOfVoiceView", "AnalyticsEvidenceRow", "ArticleMonitoringEvidenceView", "ArticleDiscoverySummary",
+                     "ArticleMonitoringSummaryView" })
+            Assert.DoesNotContain(schemas.GetProperty(view).GetProperty("properties").EnumerateObject(), property => property.Name is "provider" or "captureMode"
+                or "channel" or "device" or "app" or "webSourceStatus" or "requiredWebExecutor" or "webCitationsTotal" or "providers" or "captureModes" or "devices"
+                or "excludedChannels" or "collectionScope" or "collectionScopeVersion" or "evidenceClasses" or "answerCountsByChannel" or "source"
+                or "sourceGroups" or "sourceTrends" or "evidenceBySource" or "competitorGapsBySource");
+        foreach (var view in new[] { "CreditUsageItem", "CreditUsageLatest" }) Property(view, "platformKey"); // GET /credits/usage
 
-        // 两个预估接口都返回带 channels 的类型。
-        Assert.EndsWith("/MonitoringTargetsEstimateView", ResponseRef(swaggerPaths, "/api/v1/sites/{siteId}/targets/estimate", "post"));
-        Assert.Contains("TeamMonitoringBrandEstimate", schemas.GetRawText());
+        // 两个预估接口都不再带渠道分项。
+        Assert.EndsWith("/PlatformsEstimateView", ResponseRef(swaggerPaths, "/api/v1/sites/{siteId}/targets/estimate", "post"));
+        Assert.False(schemas.GetProperty("TeamMonitoringBrandEstimate").GetProperty("properties").TryGetProperty("channels", out _));
+        foreach (var retired in new[] { "SiteTargetsView", "SiteTargetsWrite", "TeamMonitoringCellView", "MonitoringTargetsEstimateView", "MonitoringEstimateChannels", "AppPromptEligibility" })
+            Assert.False(schemas.TryGetProperty(retired, out _), retired);
 
-        // 引用域名汇总一族的 channel 参数：可选，只有 api 与 app，带中文说明。
-        const string domainSummary = "/api/v1/sites/{siteId}/analytics/citation-domain-summary";
-        foreach (var suffix in new[] { "", "/domains", "/evidence", "/urls", "/domain-detail", "/url-prompts" })
-        {
-            var channel = swaggerPaths.GetProperty(domainSummary + suffix).GetProperty("get").GetProperty("parameters").EnumerateArray()
-                .SingleOrDefault(parameter => parameter.GetProperty("name").GetString() == "channel");
-            if (channel.ValueKind != JsonValueKind.Object) { missing.Add($"GET {domainSummary}{suffix} parameter channel (absent)"); continue; }
-            Assert.False(channel.TryGetProperty("required", out var required) && required.GetBoolean());
-            Assert.Equal(["api", "app"], channel.GetProperty("schema").GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
-            if (!IsChinese(Description(channel))) missing.Add($"GET {domainSummary}{suffix} parameter channel");
-        }
-
-        // 渠道枚举的取值。
-        Assert.Equal(["api", "app", "web"], EnumValues(schemas, "CollectionChannel"));
+        // 渠道枚举只在服务端使用；品牌的 App 采集状态接口已删除，由 collection-coverage 取代（12-23-domestic-channel-unify design 9.3）。
+        Assert.False(schemas.TryGetProperty("CollectionChannel", out _));
+        Assert.False(swaggerPaths.TryGetProperty("/api/v1/sites/{siteId}/app-collection/status", out _));
         // 长截图存证（迁移 086）的状态与上传结果。
         foreach (var documentSchemas in new[] { nativeSchemas, schemas })
         {
@@ -156,7 +162,7 @@ public sealed class AppChannelApiDocumentationTests(ITestOutputHelper output)
         Assert.Empty(missing);
 
         var appPaths = openApiPaths.EnumerateObject().Count(path => path.Name.StartsWith(CollectorPrefix, StringComparison.Ordinal)
-            || path.Name.StartsWith(AdminPrefix, StringComparison.Ordinal) || path.Name == StatusPath);
+            || path.Name.StartsWith(AdminPrefix, StringComparison.Ordinal));
         output.WriteLine($"App channel paths in /openapi/v1.json: {appPaths}; schemas checked: {visited.Count}.");
 
         var destination = Environment.GetEnvironmentVariable("JOGEOAI_APP_CHANNEL_OPENAPI_OUTPUT");

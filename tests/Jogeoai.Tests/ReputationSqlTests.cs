@@ -80,11 +80,11 @@ public sealed partial class ReputationSqlTests
             Assert.True(score.PartialCoverage); // 4 / 7
             Assert.Equal(30, view.Trend.Count);
             Assert.Equal("INSUFFICIENT_SAMPLE", view.Comparison.UnavailableReason);
-            // 同一引擎 doubao 的 API 与网页抓取是两个平台；按已判定回答数降序、平台键升序。
-            Assert.Equal(new[] { "cloro|chatgpt|scraped", "domestic_collector|doubao|scraped", "doubao_api|doubao|api" },
+            // doubao 的 API 与网页回答合并为一个平台（12-23-domestic-channel-unify PRD 3.3）；按已判定回答数降序、平台标识升序。
+            Assert.Equal(new[] { "chatgpt", "doubao" },
                 view.Platforms.Select(p => p.PlatformKey));
             Assert.Equal(view.Platforms.Select(p => p.PlatformKey), view.Heatmap.Columns);
-            Assert.Equal(new[] { "cloro|perplexity|scraped" }, view.PlatformsWithoutData.Select(p => p.PlatformKey));
+            Assert.Equal(new[] { "perplexity" }, view.PlatformsWithoutData.Select(p => p.PlatformKey));
 
             // 同一快照：每个状态的聚合计数 = 回答列表同筛选总数。
             async Task<long> Count(string? sentiment, string? term = null, string? termPolarity = null)

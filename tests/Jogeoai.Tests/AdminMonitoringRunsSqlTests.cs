@@ -107,6 +107,68 @@ public sealed class AdminMonitoringRunsSqlTests
         Assert.False((await store.ListRunsAsync(new(TenantId: a))).Items[0].Tenant.IsSystemTenant);
     }
 
+    // 12-23-domestic-channel-unify design 9.5：平台、渠道、备用补采的筛选与行内容。国内平台轮次的目标只到平台，渠道与 Provider 以检测为准；
+    // 几个条件同时给出时必须由同一平台满足。
+    [AdminMonitoringDatabaseFact]
+    public async Task PlatformChannelAndBackupFiltersReadTheChecksOfDomesticRuns()
+    {
+        await using var s = await AdminMonitoringScope.CreateAsync();
+        var tenant = await s.TenantAsync("平台筛选");
+        var site = await s.BrandAsync(tenant, "平台筛选品牌");
+        var prompt = await s.PromptAsync(site);
+        async Task<Guid> Domestic(int age, params (string Platform, bool App, bool Backup)[] items)
+        {
+            var (run, targets) = await s.RunAsync(tenant, site, "running", Now.AddMinutes(-age), [.. items.Select(item => AdminMonitoringScope.Platform(item.Platform))]);
+            foreach (var (item, target) in items.Zip(targets))
+            {
+                var check = await s.CheckAsync(tenant, site, run, target, prompt, new(item.App ? "app_collector" : "web_collector", item.Platform, item.App ? "app" : "scraped",
+                    "observed_surface"), "pending", Now.AddMinutes(-age), null);
+                await s.CollectorTaskAsync(tenant, run, check, item.Platform, item.App ? "consumer_app" : "consumer_web", "pending", Now.AddMinutes(-age),
+                    routeRole: item.Backup ? "backup" : "primary");
+            }
+            return run;
+        }
+        // doubao 由 App 采、qwen 转到了 App 备用；doubao 转到网页备用；全部主渠道。
+        var mixed = await Domestic(10, ("doubao", true, false), ("qwen", true, true));
+        var moved = await Domestic(20, ("doubao", false, true), ("deepseek", true, false));
+        var plain = await Domestic(30, ("qwen", false, false), ("deepseek", true, false));
+        var foreign = (await s.RunAsync(tenant, site, "running", Now.AddMinutes(-40), [AdminMonitoringScope.Cloro, DeepseekApi])).Run;
+        var legacy = (await s.RunAsync(tenant, site, "running", Now.AddMinutes(-50), [AdminMonitoringScope.App])).Run;
+        var desktop = (await s.RunAsync(tenant, site, "running", Now.AddMinutes(-60), [AdminMonitoringScope.Web])).Run;
+        var store = s.Store(Now);
+        async Task<Guid[]> Ids(AdminMonitoringRunsQuery query) => (await store.ListRunsAsync(query)).Items.Select(item => item.RunId).ToArray();
+
+        Assert.Equal([mixed, moved, plain, foreign, legacy, desktop], await Ids(new()));
+        Assert.Equal([mixed, moved], await Ids(new(Platform: " DouBao ")));
+        Assert.Equal([moved, plain, foreign, desktop], await Ids(new(Platform: "deepseek")));
+        Assert.Equal([mixed, moved, plain, legacy], await Ids(new(Channel: "app")));
+        Assert.Equal([moved, plain, desktop], await Ids(new(Channel: "WEB")));
+        Assert.Equal([foreign], await Ids(new(Channel: "api")));
+        Assert.Equal([mixed, legacy], await Ids(new(Platform: "qwen", Channel: "app")));
+        Assert.Equal([moved], await Ids(new(Platform: "doubao", Channel: "web")));
+        Assert.Empty(await Ids(new(Platform: "doubao", Channel: "api")));
+        // Provider 改查检测：国内平台轮次按实际渠道命中，不再按目标上的 domestic_platform。
+        Assert.Equal([mixed, moved, plain, legacy], await Ids(new(Provider: "app_collector")));
+        Assert.Equal([moved, plain], await Ids(new(Provider: "web_collector")));
+        Assert.Empty(await Ids(new(Provider: "web_collector", Channel: "app")));
+        Assert.Equal([mixed, moved], await Ids(new(BackupOnly: true)));
+        Assert.Equal([mixed], await Ids(new(BackupOnly: true, Platform: "qwen")));
+        Assert.Equal([moved], await Ids(new(BackupOnly: true, Channel: "web")));
+        Assert.Empty(await Ids(new(BackupOnly: true, Platform: "doubao", Channel: "app")));
+        // 备用补采与 Provider 同时筛选时看补采的那条检测：mixed 的备用在 App、moved 的备用在网页端，moved 里由 App 采集的 deepseek 不算。
+        Assert.Equal([mixed], await Ids(new(BackupOnly: true, Provider: "app_collector")));
+        Assert.Equal([moved], await Ids(new(BackupOnly: true, Provider: "web_collector")));
+        Assert.Empty(await Ids(new(BackupOnly: true, Channel: "api")));
+        foreach (var invalid in new AdminMonitoringRunsQuery[] { new(Platform: "豆包"), new(Channel: "platform"), new(Provider: "domestic_platform") })
+            await AdminUsersSql.AssertCodeAsync("INVALID_QUERY", 400, () => store.ListRunsAsync(invalid));
+
+        var rows = (await store.ListRunsAsync(new())).Items.ToDictionary(item => item.RunId);
+        Assert.Equal(("app", "app_collector", 1L), (string.Join(",", rows[mixed].Channels), string.Join(",", rows[mixed].Providers), rows[mixed].BackupTasks));
+        Assert.Equal(("app,web", "app_collector,web_collector", 1L), (string.Join(",", rows[moved].Channels), string.Join(",", rows[moved].Providers), rows[moved].BackupTasks));
+        Assert.Equal(("app,web", 0L), (string.Join(",", rows[plain].Channels), rows[plain].BackupTasks));
+        Assert.Equal(("api", "cloro,deepseek_api", 0L), (string.Join(",", rows[foreign].Channels), string.Join(",", rows[foreign].Providers), rows[foreign].BackupTasks));
+    }
+
     // minFailureRate：只看已结束且总数大于 0 的轮次，边界相等时命中，未采集计入失败率；与 state=active 同传报错。
     // stuckMinutes：只看创建时间足够早的进行中轮次；与 state=finished 同传报错。
     [AdminMonitoringDatabaseFact]
@@ -257,7 +319,7 @@ public sealed class AdminMonitoringRunsSqlTests
         Assert.Equal(6, rows.Count);
         var apiRow = rows[api];
         Assert.Equal(["doubao_api", "deepseek_api"], apiRow.Providers);
-        Assert.Equal(("api", true, "partial_failed"), (apiRow.Channel, apiRow.FromSchedule, apiRow.Status));
+        Assert.Equal(("api", true, "partial_failed"), (Assert.Single(apiRow.Channels), apiRow.FromSchedule, apiRow.Status));
         Assert.Equal(new AdminMonitoringRunChecks(5, 2, 2, 0, 1), apiRow.Checks);
         Assert.Equal((Now.AddHours(-2), Now.AddHours(-2).AddMinutes(1), Now.AddHours(-1), 3600L, 0.6, "E_B"),
             (apiRow.CreatedAt, apiRow.StartedAt!.Value, apiRow.CompletedAt!.Value, apiRow.DurationSeconds, apiRow.FailureRate!.Value, apiRow.TopErrorCode));
@@ -267,17 +329,17 @@ public sealed class AdminMonitoringRunsSqlTests
         var appRow = rows[app];
         Assert.Equal(["app_collector"], appRow.Providers);
         Assert.Equal(("app", false, 1800L, (double?)null, (DateTimeOffset?)null, "APP_DEADLINE"),
-            (appRow.Channel, appRow.FromSchedule, appRow.DurationSeconds, appRow.FailureRate, appRow.CompletedAt, appRow.TopErrorCode));
+            (Assert.Single(appRow.Channels), appRow.FromSchedule, appRow.DurationSeconds, appRow.FailureRate, appRow.CompletedAt, appRow.TopErrorCode));
         Assert.Equal(new AdminMonitoringRunChecks(4, 1, 1, 2, 0), appRow.Checks);
 
         var webRow = rows[web];
         Assert.Equal(["domestic_collector"], webRow.Providers);
         Assert.Equal(("web", false, 2400L, "CAPTCHA", (DateTimeOffset?)null),
-            (webRow.Channel, webRow.FromSchedule, webRow.DurationSeconds, webRow.TopErrorCode, webRow.StartedAt));
+            (Assert.Single(webRow.Channels), webRow.FromSchedule, webRow.DurationSeconds, webRow.TopErrorCode, webRow.StartedAt));
         Assert.Equal(new AdminMonitoringRunChecks(3, 0, 3, 0, 0), webRow.Checks);
 
         Assert.Equal("A_FIRST", rows[tie].TopErrorCode);
         Assert.Equal("UNKNOWN", rows[unknown].TopErrorCode);
-        Assert.Equal(("api", (string?)null, 60L), (rows[clean].Channel, rows[clean].TopErrorCode, rows[clean].DurationSeconds));
+        Assert.Equal(("api", (string?)null, 60L), (Assert.Single(rows[clean].Channels), rows[clean].TopErrorCode, rows[clean].DurationSeconds));
     }
 }

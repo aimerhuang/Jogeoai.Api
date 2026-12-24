@@ -142,7 +142,7 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
         [FromQuery] string? cursor, [FromQuery] int limit = 50, [FromQuery] Guid? groupId = null,
         [FromQuery] bool ungrouped = false, CancellationToken cancellationToken = default)
         => Run(() => store.ListPromptsAsync(Tenant(), siteId, search, tagId, cursor, limit, cancellationToken, groupId, ungrouped,
-            includeAppEligibility: true));
+            includeDomesticEligibility: true));
 
     /// <summary>分页列出现有 Prompt 的分组，并返回筛选后的未分组数量。</summary>
     [HttpGet("sites/{siteId:guid}/prompt-groups"), ProducesResponseType<PromptGroupPage>(200)]
@@ -171,9 +171,10 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 创建追踪 Prompt。新建为启用状态时，立即对该提问 × 它的有效模型采集一轮（不看采集频率，每次检测 10 积分，当天已采集的组合不重复采集），
     /// 结果在响应的 instantCollection 中返回；余额不足、采集服务不可用等原因未立即采集时同样返回 201，原因见 instantCollection。
-    /// 提问保存后，当前 App 周期尚未覆盖的「提问 × App 平台」会立即进入一个即时时隙，由 Worker 建采集任务（仅限已开放 App 渠道的团队）。
+    /// 平台范围用 platformKeys（平台标识）；仍按旧格式提交 targetKeys 时返回 409 CONFIG_FORMAT_CHANGED，不做任何写入。
     /// </summary>
     [HttpPost("sites/{siteId:guid}/prompts"), ProducesResponseType<PromptView>(201)]
+    [RejectLegacyConfig("targetKeys")]
     public Task<IActionResult> CreatePrompt(Guid siteId, [FromBody] PromptWrite request, CancellationToken cancellationToken)
         => Execute(async () =>
         {
@@ -190,20 +191,21 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     [HttpGet("sites/{siteId:guid}/prompts/{promptId:guid}"), ProducesResponseType<PromptView>(200)]
     [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> GetPrompt(Guid siteId, Guid promptId, CancellationToken cancellationToken)
-        => Execute(async () => OkOrNotFound(await store.GetPromptAsync(Tenant(), siteId, promptId, cancellationToken, includeAppEligibility: true),
+        => Execute(async () => OkOrNotFound(await store.GetPromptAsync(Tenant(), siteId, promptId, cancellationToken, includeDomesticEligibility: true),
             "Prompt 不存在。"));
 
     /// <summary>
-    /// 编辑、启停或归档 Prompt；内容、标签或分类变化产生新版本。请求修改平台范围（targetKeys 或 resetTargetScope=true）且保存后新增了有效模型时，
+    /// 编辑、启停或归档 Prompt；内容、标签或分类变化产生新版本。请求修改平台范围（platformKeys 或 resetTargetScope=true）且保存后新增了有效模型时，
     /// 立即对该提问 × 新增模型补采一次（只减少模型不采集），结果在响应的 instantCollection 中返回；未立即采集不影响保存结果。
-    /// 提问保存后，当前 App 周期尚未覆盖的「提问 × App 平台」会立即进入一个即时时隙，由 Worker 建采集任务（仅限已开放 App 渠道的团队）。
+    /// 平台范围用 platformKeys（平台标识）；仍按旧格式提交 targetKeys 时返回 409 CONFIG_FORMAT_CHANGED，不做任何写入。
     /// </summary>
     [HttpPatch("sites/{siteId:guid}/prompts/{promptId:guid}"), ProducesResponseType<PromptView>(200)]
+    [RejectLegacyConfig("targetKeys")]
     public Task<IActionResult> PatchPrompt(Guid siteId, Guid promptId, [FromBody] PromptPatch request, CancellationToken cancellationToken)
         => Execute(async () =>
         {
             var tenantId = TenantForWrite();
-            var scopeChange = request is not null && (request.TargetKeys is not null || request.ResetTargetScope == true);
+            var scopeChange = request is not null && (request.PlatformKeys is not null || request.ResetTargetScope == true);
             // The update requires expectedVersion == the current config version, so a `before` read at that same version is
             // exactly the state the update replaced; any other version means the update fails (409) or the diff is skipped.
             var before = scopeChange && monitoring is not null
@@ -224,7 +226,6 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 按幂等键（Idempotency-Key 请求头）提交 Prompt 批量导入；行可带分组、品牌词分类与来源。实际新建了提问（createdPromptIds 非空）时，
     /// 立即对新提问 × 各自的有效模型采集一轮，结果在响应的 instantCollection 中返回；同一幂等键重放不会产生第二轮立即采集。
-    /// 提问保存后，当前 App 周期尚未覆盖的「提问 × App 平台」会立即进入一个即时时隙，由 Worker 建采集任务（仅限已开放 App 渠道的团队）。
     /// </summary>
     [HttpPost("sites/{siteId:guid}/prompts/import"), ProducesResponseType<PromptImportResult>(200)]
     public Task<IActionResult> Import(Guid siteId, [FromBody] IReadOnlyList<PromptImportRow> rows, CancellationToken cancellationToken)
@@ -239,18 +240,19 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     /// <summary>
     /// 批量创建监测问题（新增监测问题弹窗）：按幂等键（Idempotency-Key 请求头）一次创建全部行及需要新建的分组，并统一写入平台范围；
     /// 要么全部成功，要么全部回滚。超出套餐额度返回 409 PLAN_LIMIT_EXCEEDED；创建后每品牌超过 200 个启用问题或每轮超过 1000 次检测返回
-    /// 400 MONITORING_TOO_LARGE；平台无效返回 400 PROMPT_TARGET_INVALID；未执行迁移 042 返回 503 PROMPT_TARGET_SCHEMA_NOT_MIGRATED。
+    /// 400 MONITORING_TOO_LARGE；平台无效返回 400 PROMPT_TARGET_INVALID，套餐不含的平台返回 400 PLAN_MODEL_NOT_INCLUDED；未执行迁移 042 返回 503 PROMPT_TARGET_SCHEMA_NOT_MIGRATED。
     /// 创建成功后立即对实际新建的提问（createdPromptIds）× 各自的有效模型采集一轮（不看采集频率，每次检测 10 积分），结果在响应的 instantCollection 中返回；
     /// 余额不足或采集服务不可用时提问照常创建，原因见 instantCollection。同一幂等键重放不会产生第二轮立即采集。
-    /// 提问保存后，当前 App 周期尚未覆盖的「提问 × App 平台」会立即进入一个即时时隙，由 Worker 建采集任务（仅限已开放 App 渠道的团队）。
+    /// 平台范围用 platformKeys（平台标识）；仍按旧格式提交 targetKeys 时返回 409 CONFIG_FORMAT_CHANGED，不做任何写入。
     /// </summary>
     [HttpPost("sites/{siteId:guid}/prompts/batch"), ProducesResponseType<PromptImportResult>(200)]
+    [RejectLegacyConfig("targetKeys")]
     public Task<IActionResult> CreateBatch(Guid siteId, [FromBody] PromptBatchCreateRequest request, CancellationToken cancellationToken)
         => Execute(async () =>
         {
             var tenantId = TenantForWrite();
             var result = await store.ImportAsync(tenantId, siteId, request?.Rows!,
-                Request.Headers["Idempotency-Key"].FirstOrDefault() ?? "", cancellationToken, request?.TargetKeys);
+                Request.Headers["Idempotency-Key"].FirstOrDefault() ?? "", cancellationToken, request?.PlatformKeys);
             return Ok(await WithInstantCollection(tenantId, siteId, result, cancellationToken));
         });
 
@@ -267,59 +269,50 @@ public sealed class ManagementController(IManagementStore store, TenantContextRe
     }
 
     /// <summary>
-    /// 查询 Provider 采集目标目录和能力（含每个 Provider 支持的回答模式 supportedAnswerModes 与默认模式 defaultAnswerMode）。
-    /// App 渠道的目标行（channel = app）只对已开放 App 渠道的团队返回；未开放的团队看不到这些行，保存 App 目标返回 400 TARGET_NOT_ALLOWED。
-    /// App 目标行的 supportedAnswerModes 按平台给出：该平台已开放深度思考时为 [fast, deep]，并带上 deepThinkingExtraCredits
-    /// （开启深度思考时每条回答加收的积分）；否则为 [fast]，不返回该字段。
-    /// 国外模型（Cloro）在设置停用、未配置、key 额度全部用完或全部失效时为 unavailable，unavailableReason.code 分别为
-    /// CLORO_DISABLED、CLORO_NOT_CONFIGURED、CLORO_KEYS_EXHAUSTED、CLORO_KEYS_INVALID；仅因限流短暂冷却时仍为 available。
+    /// 查询可监控的 AI 平台目录：每个平台一项，带名称、分组、当前是否可用与每条回答的积分单价。暂不可用的平台也返回（available 为 false）；
+    /// 全系统停用或当前套餐不含的平台不返回。
     /// </summary>
-    [HttpGet("collection-targets"), ProducesResponseType<IReadOnlyList<CollectionTargetView>>(200)]
+    [HttpGet("collection-targets"), ProducesResponseType<CollectionPlatformCatalogView>(200)]
     [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> TargetCatalog(CancellationToken cancellationToken)
-        => Run(() => store.GetTargetCatalogAsync(cancellationToken, Tenant()));
+        => Run(() => store.GetPlatformCatalogAsync(Tenant(), cancellationToken));
 
     /// <summary>
-    /// 查询品牌的采集目标，含每个目标的回答模式、采集频率与频率锚点；同一模型的快速回答与深度思考是两个目标。
-    /// App 目标（provider=app_collector）每个平台只有一个，开启了深度思考时 answerMode 为 deep。
+    /// 查询品牌的监控配置：每个平台一项，带启用状态、采集频率与每条提问每轮的检测次数。返回目录中的全部平台，从未保存过的平台 enabled 为 false、
+    /// frequency 为空；已启用但不在目录中的平台排在最后，available 为 false。
     /// </summary>
-    [HttpGet("sites/{siteId:guid}/targets"), ProducesResponseType<SiteTargetsView>(200)]
+    [HttpGet("sites/{siteId:guid}/targets"), ProducesResponseType<SitePlatformsView>(200)]
     [AdminViewReadable(AdminViewArea.Configuration)]
     public Task<IActionResult> Targets(Guid siteId, CancellationToken cancellationToken)
-        => Run(() => store.GetSiteTargetsAsync(Tenant(), siteId, cancellationToken));
+        => Run(() => store.GetSitePlatformsAsync(Tenant(), siteId, cancellationToken));
 
     /// <summary>
-    /// 替换品牌目标集合，并保留旧 Target 的稳定标识。scope=all（默认）替换全部目标；scope=monitoring 只替换可参与每日监控的目标，国内网页采集目标保持原状。
-    /// 回答模式不受支持返回 400 ANSWER_MODE_UNSUPPORTED；频率无效返回 400 FREQUENCY_INVALID；目标（含回答模式）重复返回 400 DUPLICATE_TARGET；
-    /// 启用的每日监控目标超过 20 个返回 400 MONITORING_TOO_LARGE；版本不一致返回 409 CONFIG_VERSION_CONFLICT；
-    /// 使用非默认回答模式或非 daily 频率而迁移 047 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED；
-    /// App 目标（provider=app_collector）的 answerMode 为 deep 表示开启深度思考（同一个目标，目标键不变）：该平台未开放深度思考
-    /// （目录行的 supportedAnswerModes 不含 deep）时新开启返回 400 ANSWER_MODE_UNSUPPORTED，保存前已经开启的目标仍可保存、可以取消；
-    /// 迁移 075 未部署时返回 503 ANSWER_MODE_SCHEMA_NOT_MIGRATED。
-    /// 使用 every_three_days（3天1次），或 App 目标（provider=app_collector）使用 weekly 以外的频率（含省略频率时的 daily），
-    /// 而迁移 055 未部署时返回 503 FREQUENCY_SCHEMA_NOT_MIGRATED。
-    /// 保存成功后品牌变为单独配置（followsTeamDefault = false），不再接收团队默认监控配置的变更；可通过 POST targets/follow-default 恢复跟随。
+    /// 整组替换品牌的监控配置。省略的可用平台停用；已启用但暂不可用的平台保持启用，只有 enabled 为 false 才停用。
+    /// 新启用暂不可用的平台返回 400 PLATFORM_UNAVAILABLE，套餐不含的平台返回 400 PLAN_MODEL_NOT_INCLUDED；未知平台返回 400 TARGET_NOT_ALLOWED；平台重复返回 400 DUPLICATE_TARGET；
+    /// 频率无效返回 400 FREQUENCY_INVALID；版本不一致返回 409 CONFIG_VERSION_CONFLICT；按旧格式提交（targets）返回 409 CONFIG_FORMAT_CHANGED，
+    /// 不做任何写入；监控配置正在升级时启用国内平台返回 503 PLATFORM_CONVERSION_PENDING。
+    /// 保存成功后品牌变为单独配置（followsTeamDefault = false），可通过 POST targets/follow-default 恢复跟随。
+    /// 响应的 instantCollection 为国内平台的立即采集结果；国外平台从下一轮开始采集。品牌还没有开始监控时不返回该字段。
     /// </summary>
-    [HttpPut("sites/{siteId:guid}/targets"), ProducesResponseType<SiteTargetsView>(200)]
-    public Task<IActionResult> PutTargets(Guid siteId, [FromBody] SiteTargetsWrite request, CancellationToken cancellationToken)
-        => Run(() => store.PutSiteTargetsAsync(TenantForWrite(), siteId, request, cancellationToken, markIndividual: true));
+    [HttpPut("sites/{siteId:guid}/targets"), ProducesResponseType<SitePlatformsView>(200)]
+    [RejectLegacyConfig("targets")]
+    public Task<IActionResult> PutTargets(Guid siteId, [FromBody] SitePlatformsWrite request, CancellationToken cancellationToken)
+        => Run(() => store.PutSitePlatformsAsync(TenantForWrite(), siteId, request, cancellationToken));
 
     /// <summary>
-    /// 品牌恢复跟随团队默认监控配置：可监控目标立即替换为团队默认配置（国家 / 语言沿用品牌已有目标，不在默认配置中的可监控目标停用，
-    /// 国内网页采集目标不变），目标配置版本加 1，followsTeamDefault 变为 true；之后团队默认配置的变更会自动同步到该品牌。
-    /// 团队从未保存过默认配置时按主品牌（团队内最早创建的启用品牌）当前启用的监控单元格替换，主品牌没有启用的监控单元格时按系统基线
-    /// （ChatGPT 快速回答 1次/天）替换，与 GET /team/monitoring-config 显示的单元格相同。权限同保存品牌目标（所有者、管理员、成员；只读成员 403）。
-    /// App 单元格的「开启深度思考」一并替换；平台已不再开放深度思考时，品牌已经开启的保持深度，否则按快速回答替换。
-    /// 版本不一致返回 409 CONFIG_VERSION_CONFLICT；品牌已归档返回 404 RESOURCE_NOT_FOUND；迁移 048 未部署返回 503 TEAM_MONITORING_SCHEMA_NOT_MIGRATED。
+    /// 品牌恢复跟随团队默认监控配置：监控配置立即替换为团队默认配置，配置版本加 1，followsTeamDefault 变为 true；之后团队默认配置的变更会自动同步到该品牌。
+    /// 团队从未保存过默认配置时按主品牌（团队内最早创建的启用品牌）当前启用的平台替换，主品牌没有启用的平台时按系统基线替换，
+    /// 与 GET /team/monitoring-config 显示的相同。团队默认配置中暂不可用的平台不会新启用。权限同保存品牌配置（只读成员 403）。
+    /// 版本不一致返回 409 CONFIG_VERSION_CONFLICT；品牌已归档返回 404 RESOURCE_NOT_FOUND；监控配置正在升级时返回 503 PLATFORM_CONVERSION_PENDING。
     /// </summary>
     /// <param name="siteId">品牌工作区标识。</param>
-    /// <param name="request">品牌当前目标配置版本。</param>
+    /// <param name="request">品牌当前配置版本。</param>
     /// <param name="cancellationToken">取消令牌。</param>
-    [HttpPost("sites/{siteId:guid}/targets/follow-default"), ProducesResponseType<SiteTargetsView>(200)]
+    [HttpPost("sites/{siteId:guid}/targets/follow-default"), ProducesResponseType<SitePlatformsView>(200)]
     public Task<IActionResult> FollowTeamDefault(Guid siteId, [FromBody] FollowTeamDefaultRequest request, CancellationToken cancellationToken)
-        => Run(() => store.FollowTeamDefaultAsync(TenantForWrite("当前角色无权修改监控目标。"), siteId, request, cancellationToken));
+        => Run(() => store.FollowTeamDefaultPlatformsAsync(TenantForWrite("当前角色无权修改监控目标。"), siteId, request, cancellationToken));
 
-    /// <summary>固定 Prompt 版本、Target 与样本数并预览 Check 规模。所选 Target 属于已在全系统停用的模型时返回 400 MODEL_DISABLED，不创建预览。</summary>
+    /// <summary>固定 Prompt 版本、Target 与样本数并预览 Check 规模。国内平台不支持采集预览，返回 400 PLATFORM_MANUAL_RUN_UNSUPPORTED；所选 Target 属于已在全系统停用的模型时返回 400 MODEL_DISABLED，不创建预览。</summary>
     [HttpPost("sites/{siteId:guid}/collection-previews"), ProducesResponseType<CollectionPreviewView>(200)]
     public Task<IActionResult> CreatePreview(Guid siteId, [FromBody] CollectionSelection selection, CancellationToken cancellationToken)
         => Run(() => store.CreatePreviewAsync(Tenant(), siteId, selection, cancellationToken));

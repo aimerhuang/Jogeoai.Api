@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace Jogeoai.Domain;
 
-/// <summary>回答模式：模型以快速回答还是深度思考方式作答。每个 Provider 支持的模式由 <see cref="AnswerProviderDefinition.SupportedAnswerModes"/> 声明。</summary>
+/// <summary>回答模式：模型以快速回答还是深度思考方式作答。国内平台只有快速回答；深度思考只见于历史回答。</summary>
 public enum AnswerMode
 {
     /// <summary>快速回答：关闭或压低思考，直接作答。</summary>
@@ -16,7 +16,7 @@ public enum AnswerMode
 
 /// <summary>
 /// 监控单元格（品牌 × 模型 × 回答模式）的采集频率；时刻按品牌（团队）时区计算。每天只有一轮监控（每日监控时刻，默认 12:01，可在后台系统设置修改），
-/// 官方接口与手机 App 目标都支持这三种频率，都在这一轮采集；App 周期即相邻两个到期时隙之间（1 / 3 / 7 天）。
+/// 国内与国外平台都支持这三种频率，都在这一轮采集；周期即相邻两次到期之间（1 / 3 / 7 天）。
 /// 旧取值 twice_daily（1天2次）与 every_other_day（2天1次）已取消，写入时与其他未知取值一样返回 400。
 /// 成员的数值保持取消前的编号（1、2 不再定义），按数字提交的旧值不会被解释成别的频率。
 /// </summary>

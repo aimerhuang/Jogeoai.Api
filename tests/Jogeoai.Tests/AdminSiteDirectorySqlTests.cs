@@ -140,13 +140,15 @@ public sealed class AdminSiteDirectorySqlTests
         const string mainPlan = PromptMonitoringIdentity.ScheduleName;
         const string appPlan = PromptMonitoringIdentity.AppScheduleName;
 
-        // 计数：3 个活跃提问（另有停用、归档各 1 个），2 个启用目标（另有 1 个停用）。品牌归档不影响这两个数字。
+        // 计数：3 个活跃提问（另有停用、归档各 1 个），2 个启用的平台（另有 1 个停用；豆包有平台目标与旧渠道目标各一行，只计一次，
+        // 12-23-domestic-channel-unify PRD 6）。品牌归档不影响这两个数字。
         var counted = await s.BrandAsync(tenant, "取值-计数", status: "archived");
         for (var index = 0; index < 3; index++) await s.PromptAsync(counted);
         await s.PromptAsync(counted, enabled: false);
         await s.PromptAsync(counted, archived: true);
         await TeamMonitoringConfigSqlTests.SeedTargetAsync(s.Cs, tenant, counted, "cloro", "chatgpt", "US", "en-US", enabled: true);
         await TeamMonitoringConfigSqlTests.SeedTargetAsync(s.Cs, tenant, counted, "doubao_api", "doubao", "CN", "zh-CN", enabled: true);
+        await TeamMonitoringConfigSqlTests.SeedTargetAsync(s.Cs, tenant, counted, DomesticPlatformDefinition.Provider, "doubao", "CN", "zh-CN", enabled: true);
         await TeamMonitoringConfigSqlTests.SeedTargetAsync(s.Cs, tenant, counted, "cloro", "perplexity", "US", "en-US", enabled: false);
 
         // 每日监控状态的各种组合。
@@ -159,6 +161,12 @@ public sealed class AdminSiteDirectorySqlTests
         var mainWins = await s.BrandAsync(tenant, "取值-主计划暂停且 App 开启");
         var duplicated = await s.BrandAsync(tenant, "取值-两条主计划");
         var eveningOnly = await s.BrandAsync(tenant, "取值-只有 App 晚间计划");
+        // 只选国内平台的品牌没有主计划：按国内平台计划算，它取代的 App 计划已停用，不影响状态（12-23-domestic-channel-unify design 11.1）。
+        var domesticOn = await s.BrandAsync(tenant, "取值-只有国内平台计划");
+        var domesticOff = await s.BrandAsync(tenant, "取值-国内平台计划暂停");
+        await s.ScheduleAsync(tenant, domesticOn, PromptMonitoringIdentity.DomesticScheduleName, enabled: true);
+        await s.ScheduleAsync(tenant, domesticOn, appPlan, enabled: false);
+        await s.ScheduleAsync(tenant, domesticOff, PromptMonitoringIdentity.DomesticScheduleName, enabled: false);
         await s.ScheduleAsync(tenant, mainOn, mainPlan, enabled: true);
         await s.ScheduleAsync(tenant, mainOn, PromptMonitoringIdentity.NightScheduleName, enabled: false);
         await s.ScheduleAsync(tenant, mainOff, mainPlan, enabled: false);
@@ -181,6 +189,7 @@ public sealed class AdminSiteDirectorySqlTests
         {
             [mainOn] = "enabled", [mainOff] = "paused", [nothing] = "none", [nightOnly] = "none", [appOn] = "none", [appOff] = "none",
             [mainWins] = "paused", [duplicated] = "paused", [eveningOnly] = "none", [counted] = "none",
+            [domesticOn] = "enabled", [domesticOff] = "paused",
         };
         // 租户在 App 开放名单里时，没有主计划的品牌按 App 计划算；有主计划的仍按主计划。
         var whenOpen = new Dictionary<Guid, string>(whenClosed) { [appOn] = "enabled", [appOff] = "paused" };

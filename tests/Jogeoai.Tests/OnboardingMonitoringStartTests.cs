@@ -166,7 +166,7 @@ public sealed class OnboardingMonitoringStartTests
         public Task<PromptMonitoringView> ReadAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
-        public Task<MonitoringTargetsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, MonitoringTargetsEstimateRequest request,
+        public Task<PlatformsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, PlatformsEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<TeamMonitoringEstimateView> EstimateTeamMonitoringAsync(Guid tenantId, TeamMonitoringEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();

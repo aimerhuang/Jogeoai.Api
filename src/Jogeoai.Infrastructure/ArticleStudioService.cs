@@ -149,9 +149,9 @@ public sealed class ArticleStudioService(
             frozenCompetitors = performance.Competitors.Items.Select(item => new ArticleStudioFrozenCompetitor(item.SubjectId, item.Name,
                 item.Mentions, performance.Configured.FirstOrDefault(competitor => competitor.CompetitorId == item.SubjectId)?.Domains ?? [])).ToArray();
         }
-        // 文章工作台不提供 App 与网页端口径：冻结的目标快照不含已启用的 App 与网页端目标（否则它们会挤占前几个名额）。
+        // 目标按平台冻结：国内平台一个目标；按渠道区分的旧国内目标不再采集，不算目标平台。
         var targets = (await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken)).Items
-            .Where(target => target.Enabled && target.TargetId is not null && !MonitoringProviders.IsPlatformChannel(target.Provider))
+            .Where(target => target.Enabled && target.TargetId is not null && !MonitoringProviders.IsLegacyDomestic(target.Provider))
             .Take(ArticleStudioLimits.MaxTargets).ToArray();
         var submission = new ArticleStudioSubmission(requestHash, prompt, JsonSerializer.Serialize(targets, JsonOptions), language,
             ArticleStudioRules.StrategyFor(articleType), "medium", "professional", requirements, material.WithoutRag,
@@ -266,7 +266,7 @@ public sealed class ArticleStudioService(
     private sealed record Performance(ArticleOptimizationGoal Goal, ArticleStudioGoalBasis Basis, long BrandMentions,
         long EligibleChecks, ArticleStudioCompetitorsView Competitors, IReadOnlyList<CompetitorView> Configured);
 
-    /// <summary>近 7 天全来源表现：按来源分组的主体提及次数相加，推导优化目标并筛选前 8 名已配置竞品。</summary>
+    /// <summary>近 7 天全部平台的合并表现：推导优化目标并筛选前 8 名已配置竞品。</summary>
     private async Task<Performance> ReadPerformanceAsync(Guid tenantId, Guid siteId, Guid promptId, DateTimeOffset now,
         CancellationToken cancellationToken)
     {
@@ -274,21 +274,15 @@ public sealed class ArticleStudioService(
         var configured = active.ToDictionary(competitor => competitor.CompetitorId, competitor => competitor.Name);
         long eligible = 0, brandMentions = 0;
         var mentions = new Dictionary<Guid, long>();
-        var brandIds = new HashSet<Guid>();
         try
         {
-            // LeaderboardAsync rejects multi-source populations, so read the share-of-voice source groups
-            // (one projection per provider|captureMode|evidenceClass) and add the per-subject counts.
             var view = await analytics.ShareOfVoiceAsync(tenantId, siteId,
-                AnalyticsQueryStore.AllSourcesRequest(now.AddDays(-7), now, [promptId], "all"), null, 100, cancellationToken);
-            foreach (var group in (view.SourceGroups ?? new Dictionary<string, VoiceProjection>()).Values)
+                AnalyticsQueryStore.AllSourcesRequest(now.AddDays(-7), now, [promptId], AnalyticsCollectionScope.All), null, 100, cancellationToken);
+            eligible = view.Metrics.EligibleChecks;
+            foreach (var entry in view.Entries)
             {
-                eligible += group.Metrics.EligibleChecks;
-                foreach (var entry in group.Entries)
-                {
-                    if (entry.IsBrand) { brandIds.Add(entry.SubjectId); brandMentions += entry.Mentions; continue; }
-                    mentions[entry.SubjectId] = mentions.GetValueOrDefault(entry.SubjectId) + entry.Mentions;
-                }
+                if (entry.IsBrand) brandMentions += entry.Mentions;
+                else mentions[entry.SubjectId] = entry.Mentions;
             }
         }
         catch (CollectorStoreException)

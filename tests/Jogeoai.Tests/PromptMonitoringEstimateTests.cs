@@ -99,12 +99,39 @@ public sealed class PromptMonitoringEstimateTests
     [Fact]
     public void MissingPlatformsBlock()
     {
-        var noTargets = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1, []), 3, null, 0m, null, 2);
+        var noTargets = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1, []), 3, null, 0m, null, 2, platformsEnabled: false);
         Assert.Equal(["MONITORING_TARGETS_REQUIRED"], noTargets.Blockers);
         Assert.Equal(0L, noTargets.TotalChecksPerRound);
         var emptyScope = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1), 3, [], 0m, null, 2);
         Assert.Equal(["MONITORING_TARGETS_REQUIRED"], emptyScope.Blockers);
         Assert.Equal(0L, emptyScope.AddedChecksPerRound);
+        // Enabled but nothing available, or no prompt that may be asked there: figures are 0 and nothing blocks (design §9.5).
+        var unavailable = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1, []), 3, null, 0m, null, 2);
+        Assert.Equal((0L, 0), (unavailable.TotalChecksPerRound, unavailable.Blockers.Count));
+    }
+
+    // Design §9.5: domestic platforms count newPromptCount − domesticIneligibleCount, foreign ones every new prompt.
+    [Fact]
+    public void DomesticPlatformsLeaveOutTheIneligibleNewPrompts()
+    {
+        var doubao = CollectionIdentity.PlatformTargetKey("doubao");
+        var domestic = new PromptMonitoringScale.DomesticScale(4, [doubao, CollectionIdentity.PlatformTargetKey("kimi")]);
+        var all = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1), 5, null, 0m, null, 2, true, domestic, 2);
+        // Current: 2 × 2 foreign + 4 domestic; added: 5 × 2 foreign + 3 × 2 domestic.
+        Assert.Equal((8L, 16L, 24L, 2), (all.CurrentChecksPerRound, all.AddedChecksPerRound, all.TotalChecksPerRound, all.DomesticIneligibleCount));
+        var custom = PromptMonitoringScale.Estimate(Snapshot(2, 0, 1), 5, [GeminiKey, doubao], 0m, null, 2, true, domestic, 2);
+        Assert.Equal(5L + 3L, custom.AddedChecksPerRound);
+        Assert.Equal(0L, PromptMonitoringScale.Estimate(Snapshot(2, 0, 1), 5, [doubao], 0m, null, 2, true, domestic, 5).AddedChecksPerRound);
+    }
+
+    [Theory]
+    [InlineData(-1)]
+    [InlineData(6)]
+    public async Task IneligibleCountOutsideTheNewPromptsIsRejected(int count)
+    {
+        var error = await Assert.ThrowsAsync<CollectorStoreException>(() => new PromptMonitoringService(null!, null!, null!, null!)
+            .EstimateAsync(Guid.NewGuid(), Guid.NewGuid(), new PromptMonitoringEstimateRequest(5, null, count)));
+        Assert.Equal(("INVALID_ESTIMATE", 400), (error.Code, error.StatusCode));
     }
 
     [Fact]
@@ -114,9 +141,9 @@ public sealed class PromptMonitoringEstimateTests
             new JsonSerializerOptions(JsonSerializerDefaults.Web));
         foreach (var name in new[] { "unitPrice", "sampleCount", "currentPromptCount", "currentChecksPerRound", "currentCreditsPerRound",
                      "addedChecksPerRound", "addedCreditsPerRound", "totalChecksPerRound", "totalCreditsPerRound", "availableCredits",
-                     "shortfall", "blockers" })
+                     "shortfall", "blockers", "domesticIneligibleCount" })
             Assert.True(json.TryGetProperty(name, out _), name);
-        Assert.Equal(12, json.EnumerateObject().Count());
+        Assert.Equal(13, json.EnumerateObject().Count());
     }
 
     [Theory]
@@ -179,7 +206,7 @@ public sealed class PromptMonitoringEstimateTests
             if (Failure is not null) throw Failure;
             return Task.FromResult(new PromptMonitoringEstimateView(10m, 1, 0, 0, 0, 3, 30, 3, 30, 100, 0, []));
         }
-        public Task<MonitoringTargetsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, MonitoringTargetsEstimateRequest request,
+        public Task<PlatformsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, PlatformsEstimateRequest request,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();
         public Task<InstantCollectionView?> CollectNewPromptsAsync(Guid tenantId, Guid siteId, IReadOnlyList<Guid> promptIds,
             CancellationToken cancellationToken = default) => throw new NotSupportedException();

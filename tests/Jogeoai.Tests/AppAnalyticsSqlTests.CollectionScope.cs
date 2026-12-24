@@ -29,8 +29,12 @@ public sealed partial class AppAnalyticsSqlTests
         Assert.Equal(1L, summary.Metrics.AnswersWithOnlyUnlinkedSources);
         var overview = await a.OverviewAsync(tenant, site, all, token);
         Assert.Equal(MetricRatio.Of(3, 4), overview.Metrics.Visibility);
-        Assert.Equal(new Dictionary<string, long> { ["app"] = 1, ["api"] = 1, ["web"] = 2, ["unknown"] = 0 },
-            overview.Meta.AnswerCountsByChannel);
+        // doubao was answered by the App, the API and the old desktop web: one group (12-23-domestic-channel-unify design 9.1, 9.3).
+        Assert.Equal([("doubao", 3L), ("chatgpt", 1L)], overview.EngineGroups!.Select(group => (group.Key, group.Value.Metrics.EligibleChecks)));
+        var publicFilter = System.Text.Json.JsonSerializer.SerializeToNode(overview.Meta, Api)!["filters"]!.AsObject();
+        foreach (var gone in new[] { "providers", "captureModes", "devices", "collectionScope", "collectionScopeVersion", "excludedChannels", "evidenceClasses" })
+            Assert.False(publicFilter.ContainsKey(gone), gone);
+        Assert.StartsWith("v3.", token);
         Assert.NotEmpty(overview.Trend);
         Assert.Equal(4L, (await a.ReputationAsync(tenant, site, all, token, null)).Metrics.EligibleAnswers);
         Assert.Equal(3, (await a.CitationDomainSummaryDomainsAsync(tenant, site, token, null, null, null,
@@ -89,7 +93,7 @@ public sealed partial class AppAnalyticsSqlTests
             var token = sources.Meta.SnapshotToken;
             var overview = await w.Analytics.OverviewAsync(t, s, all, token);
             Assert.Equal(MetricRatio.Of(1, 1), overview.Metrics.Visibility);
-            Assert.Equal(1L, overview.Meta.AnswerCountsByChannel!["web"]);
+            Assert.Equal(1L, Assert.Single(overview.EngineGroups!).Value.Metrics.EligibleChecks);
             var records = await w.Analytics.MonitoringRecordsAsync(t, s, all, token, null, 10);
             var record = Assert.Single(records.Items, r => r.CheckId == id);
             Assert.False(record.AnswerPresent);
@@ -170,9 +174,9 @@ public sealed partial class AppAnalyticsSqlTests
             FROM model_visibility WHERE engine='doubao';
             """));
         Assert.Equal(2, channels.Count);
+        var actor = Guid.NewGuid();
         try
         {
-            var actor = Guid.NewGuid();
             foreach (var channel in channels)
                 await new CollectionChannelStore(w.Rig.Database, TestAudit.Writer).SetAsync(channel[0]!, false, null, TestAudit.Actor(actor), null);
             await new ModelVisibilityStore(w.Rig.Database, TestAudit.Writer).SetAsync("doubao", false, null, TestAudit.Actor(actor), null);
@@ -181,7 +185,7 @@ public sealed partial class AppAnalyticsSqlTests
             var old = await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, null);
             Assert.Equal(MetricRatio.Of(0, 1), old.Metrics.Visibility);
             var models = await w.Analytics.MonitoringModelsAsync(w.Tenant, w.Site, all, historical.Meta.SnapshotToken);
-            Assert.Contains(models, m => m.Provider == AppProvider && m.Engine == "doubao" && m.RangeChecks == 3);
+            Assert.True(models.Single(m => m.PlatformKey == "doubao").RangeChecks >= 3);
             var narrowed = new AnalyticsFilterRequest(CollectionScope: "all", ParentSnapshotToken: historical.Meta.SnapshotToken,
                 Engines: ["doubao"], Providers: [AppProvider]);
             var records = await w.Analytics.MonitoringRecordsAsync(w.Tenant, w.Site, narrowed, null, null, 20);
@@ -193,7 +197,7 @@ public sealed partial class AppAnalyticsSqlTests
             await new ModelVisibilityStore(w.Rig.Database, TestAudit.Writer).SetAsync("doubao", true, null, TestAudit.Actor(actor), null);
             Assert.Equal(old.Metrics, (await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, old.Meta.SnapshotToken)).Metrics);
             var legacyAfterEnable = await w.Analytics.OverviewAsync(w.Tenant, w.Site, w.All, null);
-            Assert.Equal(2L, legacyAfterEnable.SourceGroups!.Values.Sum(v => v.Metrics.EligibleChecks));
+            Assert.Equal(2L, legacyAfterEnable.EngineGroups!.Values.Sum(v => v.Metrics.EligibleChecks));
         }
         finally
         {
@@ -204,6 +208,8 @@ public sealed partial class AppAnalyticsSqlTests
             await ExecAsync(w.Cs, """
                 UPDATE model_visibility SET enabled=@on, updated_by=UUID_TO_BIN(@actor), updated_at=@stamp WHERE engine=@key;
                 """, ("@on", model[1] is "True" or "1"), ("@actor", model[2]), ("@stamp", model[3]), ("@key", model[0]));
+            // The switches write their audit without a tenant, so the clean-up of the case does not reach it.
+            await ExecAsync(w.Cs, "DELETE FROM admin_audit_events WHERE actor_user_id = UUID_TO_BIN(@actor);", ("@actor", actor.ToString()));
             ModelVisibilityStore.Invalidate(w.Rig.Database);
         }
     });

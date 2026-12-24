@@ -17,7 +17,7 @@ public sealed record AppOfflineNodeAlert(string NodeId, DateTimeOffset? LastActi
 /// <param name="OfflineSeconds">截至汇报时持续掉线的秒数。</param>
 public sealed record AppOfflineDeviceAlert(string NodeId, string? NodeName, string DeviceId, [property: AppUtcTimestamp] DateTimeOffset OfflineSince, long OfflineSeconds);
 
-/// <summary>停止的 App 绑定（已被运营批准过的；待批准的绑定见 <see cref="AppPendingApprovalBindingAlert"/>）。只含节点、设备、平台和账号代号，不含任何账号凭证。</summary>
+/// <summary>停止的绑定（App 账号或网页端账号；已被运营批准过的；待批准的绑定见 <see cref="AppPendingApprovalBindingAlert"/>）。只含节点、设备、平台和账号代号，不含任何账号凭证。</summary>
 /// <param name="BindingId">绑定标识。</param>
 /// <param name="NodeId">所属节点。</param>
 /// <param name="DeviceId">设备标识（AVD 名称）。</param>
@@ -27,10 +27,14 @@ public sealed record AppOfflineDeviceAlert(string NodeId, string? NodeName, stri
 /// <param name="StoppedAt">进入停止状态的时间。</param>
 /// <param name="StoppedSeconds">停止了多少秒（算到数据截止时刻）。</param>
 public sealed record AppStoppedBindingAlert(Guid BindingId, string NodeId, string DeviceId, string PlatformCode, string AccountLabel,
-    AppBindingStopReason StopReason, DateTimeOffset StoppedAt, long StoppedSeconds);
+    AppBindingStopReason StopReason, DateTimeOffset StoppedAt, long StoppedSeconds)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
 
 /// <summary>
-/// 待批准的 App 绑定：采集节点新登记、还没有被运营批准过。批准之前它不能领取任务，它的失败上报不写事件、不计入平台熔断。
+/// 待批准的绑定（App 账号或网页端账号）：采集节点新登记、还没有被运营批准过。批准之前它不能领取任务，它的失败上报不写事件、不计入平台熔断。
 /// 核对这台设备和账号确实是自己加的之后，调用恢复接口（POST bindings/{bindingId}/resume）批准；不认识的绑定可能意味着节点令牌泄露。
 /// 只含节点、设备、平台和账号代号。
 /// </summary>
@@ -41,39 +45,60 @@ public sealed record AppStoppedBindingAlert(Guid BindingId, string NodeId, strin
 /// <param name="AccountLabel">账号代号。</param>
 /// <param name="RegisteredAt">节点第一次上报这条绑定的时间。</param>
 public sealed record AppPendingApprovalBindingAlert(Guid BindingId, string NodeId, string DeviceId, string PlatformCode, string AccountLabel,
-    DateTimeOffset RegisteredAt);
+    DateTimeOffset RegisteredAt)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
 
-/// <summary>被暂停或 App 入口被判定为不可用的平台。入口种子即为停用、原因是 APP_CONTENT_UNREADABLE 的平台（文心一言）不在这里。</summary>
+/// <summary>一个渠道上被暂停或入口不可用的平台，每个「平台 + 渠道」一行。入口种子即为停用、原因是 APP_CONTENT_UNREADABLE 的平台（文心一言）不在这里。</summary>
 /// <param name="PlatformCode">平台代码。</param>
 /// <param name="Paused">平台是否被暂停。</param>
 /// <param name="PauseReason">暂停原因：operator_paused 或 verification_breaker；未暂停时为空。</param>
 /// <param name="PausedAt">暂停的时间；未暂停时为空。</param>
-/// <param name="Unavailable">平台的 App 入口是否不可用。</param>
+/// <param name="Unavailable">平台在该渠道上的入口是否不可用。</param>
 /// <param name="UnavailableReason">入口不可用的原因码；可用时为空。</param>
 public sealed record AppPlatformAlert(string PlatformCode, bool Paused, string? PauseReason, DateTimeOffset? PausedAt, bool Unavailable,
-    string? UnavailableReason);
+    string? UnavailableReason)
+{
+    /// <summary>渠道；加入网页端之前存档的汇报读作 app。</summary>
+    [System.ComponentModel.DataAnnotations.Required]
+    public PlatformRouteChannel Channel { get; init; } = PlatformRouteChannel.App;
+}
 
-/// <summary>过去 24 小时内被判定为未采集的 App 任务数（一个平台、一个原因一行）。</summary>
+/// <summary>过去 24 小时内被判定为未采集的监控任务数（一个平台、一个渠道、一个原因一行）；渠道是任务最终使用的渠道。</summary>
 /// <param name="PlatformCode">平台代码。</param>
 /// <param name="ReasonCode">未采集原因码（APP_NOT_COLLECTED_*）。</param>
 /// <param name="Count">任务数。</param>
-public sealed record AppNotCollectedCount(string PlatformCode, string ReasonCode, long Count);
+public sealed record AppNotCollectedCount(string PlatformCode, string ReasonCode, long Count)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
 
-/// <summary>一个 App 平台过去 24 小时的领取、成功与失败次数。</summary>
+/// <summary>一个平台在一个渠道上过去 24 小时的领取、成功与失败次数。</summary>
 /// <param name="PlatformCode">平台代码。</param>
 /// <param name="Leases">领取到任务的次数。</param>
 /// <param name="Successes">结果被接受的次数。</param>
 /// <param name="Failures">采集器带着任务上报的分类失败次数（不带任务的 probe 失败不写领取记录，不计在这里）。</param>
-/// <param name="LeaseExpirations">租约过期、既没有结果也没有失败上报、在之后被记一次失败的次数。</param>
-public sealed record AppPlatformActivity(string PlatformCode, long Leases, long Successes, long Failures, long LeaseExpirations);
+/// <param name="LeaseExpirations">租约过期、既没有结果也没有失败上报的次数；App 在任务重新领取时才记下，网页端在租约到期时即计入。</param>
+public sealed record AppPlatformActivity(string PlatformCode, long Leases, long Successes, long Failures, long LeaseExpirations)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
 
-/// <summary>一个 App 平台本周的容量占用。</summary>
+/// <summary>一个平台在一个渠道上本周的容量占用。</summary>
 /// <param name="Capacity">平台的周容量视图（design 6.5，与运营接口的容量视图相同）。</param>
 /// <param name="DemandPercent">周需求占周容量的百分比（四舍五入为整数）；周容量为 0 时为空。</param>
-public sealed record AppCapacityUsage(AppPlatformCapacity Capacity, int? DemandPercent);
+public sealed record AppCapacityUsage(AppPlatformCapacity Capacity, int? DemandPercent)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
 
 /// <summary>
-/// 最近连续在发题前失败的 App 绑定：过去 24 小时里它最近 <see cref="AppDailyReportRules.PreSendFailureStreak"/> 次已有结论的尝试都在发题前失败
+/// 最近连续在发题前失败的绑定（App 账号或网页端账号）：过去 24 小时里它最近 <see cref="AppDailyReportRules.PreSendFailureStreak"/> 次已有结论的尝试都在发题前失败
 /// （例如 App 界面改版后认不出发送界面）。没有自动熔断：这一项只是提示，不会停用绑定、暂停平台或改变任何状态；
 /// 这些任务已经逐条转给其他设备。只含节点、设备、平台、账号代号和失败码。
 /// </summary>
@@ -85,20 +110,34 @@ public sealed record AppCapacityUsage(AppPlatformCapacity Capacity, int? DemandP
 /// <param name="LastFailureCode">最近一次发题前失败的失败码。</param>
 /// <param name="LastFailedAt">最近一次发题前失败的上报时间。</param>
 public sealed record AppPreSendFailureAlert(Guid BindingId, string NodeId, string DeviceId, string PlatformCode, string AccountLabel,
-    string? LastFailureCode, DateTimeOffset LastFailedAt);
+    string? LastFailureCode, DateTimeOffset LastFailedAt)
+{
+    /// <summary>渠道：app 或 web；加入网页端之前存档的汇报读作 app。</summary>
+    public string Channel { get; init; } = "app";
+}
+
+/// <summary>引用合格率过低的一个「平台 + 渠道」（Trellis 12-23-domestic-channel-unify，PRD 6）：近 7 天合格率低于 50%，且至少有 10 次引用判定。只提示，不自动切换渠道。</summary>
+/// <param name="PlatformCode">平台代码。</param>
+/// <param name="Channel">渠道：app 或 web。</param>
+/// <param name="Judged">有引用判定的尝试数。</param>
+/// <param name="CitationRate">引用合格率，0–1。</param>
+/// <param name="NoCitations">没有引用来源的尝试数。</param>
+/// <param name="BelowMinimum">可用来源不足 80% 的尝试数。</param>
+public sealed record AppLowCitationAlert(string PlatformCode, string Channel, long Judged, double CitationRate, long NoCitations, long BelowMinimum);
 
 /// <summary>
-/// App 渠道当前的告警信息（results.md 8.4 的六项，加上连续发题前失败的绑定和待批准的绑定）。运营接口的告警视图与每日汇报读同一个查询。
+/// 国内平台两个采集渠道（App 与网页端）当前的告警信息（results.md 8.4 的六项，加上连续发题前失败的绑定、待批准的绑定、掉线的模拟器与引用合格率过低的平台），
+/// 按平台的各项都分渠道成行。运营接口的告警视图与每日汇报读同一个查询。
 /// 只含节点、设备、平台、账号代号和计数：不含提问原文、租户名称、品牌名称或任何账号凭证。
 /// </summary>
 /// <param name="AsOf">数据截止时刻（数据库的 UTC 时间）；失联时长、停止时长和“过去 24 小时”都按它计算。</param>
-/// <param name="HasAlerts">是否有告警：有失联节点、停止的绑定、暂停或不可用的平台、过去 24 小时有未采集的任务、有平台预计排不到、有绑定连续在发题前失败，或者有待批准的绑定。</param>
+/// <param name="HasAlerts">是否有告警：有失联节点、停止的绑定、暂停或不可用的平台、过去 24 小时有未采集的任务、有平台预计排不到、有绑定连续在发题前失败、有待批准的绑定、有掉线的模拟器，或者有引用合格率过低的平台。</param>
 /// <param name="OfflineNodes">失联的节点（超过 15 分钟没有出现）及失联时长，按节点标识排序。</param>
 /// <param name="StoppedBindings">停止的绑定及原因、停止了多久，按平台、节点、设备排序。不含待批准的绑定（它们单独列在 pendingApprovalBindings 里）。</param>
 /// <param name="Platforms">被暂停或判定不可用的平台，按平台顺序。</param>
 /// <param name="NotCollectedLast24Hours">过去 24 小时内未采集的任务数，按平台和原因分列。</param>
-/// <param name="ActivityLast24Hours">过去 24 小时的领取、成功、失败次数，每个已知平台一行。</param>
-/// <param name="Capacity">各平台本周的容量占用，每个已知平台一行。</param>
+/// <param name="ActivityLast24Hours">过去 24 小时的领取、成功、失败次数，每个已知平台的每个渠道一行（先 App 后网页端）。</param>
+/// <param name="Capacity">各平台本周的容量占用，每个已知平台的每个渠道一行（先 App 后网页端）。</param>
 public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnlyList<AppOfflineNodeAlert> OfflineNodes,
     IReadOnlyList<AppStoppedBindingAlert> StoppedBindings, IReadOnlyList<AppPlatformAlert> Platforms,
     IReadOnlyList<AppNotCollectedCount> NotCollectedLast24Hours, IReadOnlyList<AppPlatformActivity> ActivityLast24Hours,
@@ -118,6 +157,9 @@ public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnl
 
     /// <summary>持续掉线超过 15 分钟的模拟器；失联终端下的设备不重复列出，旧汇报读作空数组。</summary>
     public IReadOnlyList<AppOfflineDeviceAlert> OfflineDevices { get; init; } = [];
+
+    /// <summary>近 7 天引用合格率过低的平台与渠道；没有时为空数组（这一项加入之前存档的汇报、未执行迁移 093 时也是空数组）。只提示，不自动切换渠道。</summary>
+    public IReadOnlyList<AppLowCitationAlert> LowCitationRates { get; init; } = [];
 }
 
 /// <summary>每日告警汇报的历史列表中的一项（不含内容）。</summary>
@@ -200,13 +242,14 @@ public static class AppDailyReportRules
     /// <param name="preSendFailures">最近连续在发题前失败的绑定。</param>
     /// <param name="pendingApproval">待批准的绑定；不提供时按没有处理。</param>
     /// <param name="offlineDevices">掉线超过 15 分钟且终端仍有活动的模拟器。</param>
+    /// <param name="lowCitationRates">近 7 天引用合格率过低的平台与渠道。</param>
     public static bool HasAlerts(IReadOnlyCollection<AppOfflineNodeAlert> offline, IReadOnlyCollection<AppStoppedBindingAlert> stopped,
         IReadOnlyCollection<AppPlatformAlert> platforms, IEnumerable<AppNotCollectedCount> notCollected, IEnumerable<AppCapacityUsage> capacity,
         IReadOnlyCollection<AppPreSendFailureAlert> preSendFailures, IReadOnlyCollection<AppPendingApprovalBindingAlert>? pendingApproval = null,
-        IReadOnlyCollection<AppOfflineDeviceAlert>? offlineDevices = null)
+        IReadOnlyCollection<AppOfflineDeviceAlert>? offlineDevices = null, IReadOnlyCollection<AppLowCitationAlert>? lowCitationRates = null)
         => offline.Count > 0 || stopped.Count > 0 || platforms.Count > 0 || notCollected.Any(item => item.Count > 0)
            || capacity.Any(item => item.Capacity.ExpectedUncollected > 0) || preSendFailures.Count > 0 || pendingApproval is { Count: > 0 }
-           || offlineDevices is { Count: > 0 };
+           || offlineDevices is { Count: > 0 } || lowCitationRates is { Count: > 0 };
 
     /// <summary>周需求占周容量的百分比（四舍五入为整数）；周容量不大于 0 时为空。</summary>
     /// <param name="capacity">平台的容量视图。</param>
@@ -224,7 +267,7 @@ public static class AppDailyReportRules
     {
         ArgumentNullException.ThrowIfNull(alerts);
         var text = new StringBuilder();
-        text.Append("App 渠道每日汇报：").AppendLine(reportDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+        text.Append("采集渠道每日汇报：").AppendLine(reportDate.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
         text.Append("数据截至：").Append(Utc(alerts.AsOf)).AppendLine("（UTC）");
         if (!alerts.HasAlerts) text.AppendLine("结论：无告警。");
         else
@@ -240,6 +283,7 @@ public static class AppDailyReportRules
             if (alerts.PreSendFailures.Count > 0) parts.Add($"连续发题前失败的绑定 {alerts.PreSendFailures.Count} 条");
             if (alerts.OfflineDevices.Count > 0) parts.Add($"掉线的模拟器 {alerts.OfflineDevices.Count} 台");
             if (alerts.PendingApprovalBindings.Count > 0) parts.Add($"待批准的绑定 {alerts.PendingApprovalBindings.Count} 条");
+            if (alerts.LowCitationRates.Count > 0) parts.Add($"引用合格率过低的平台 {alerts.LowCitationRates.Count} 个");
             text.Append("结论：有告警（").Append(string.Join("，", parts)).AppendLine("）。");
         }
 
@@ -252,7 +296,7 @@ public static class AppDailyReportRules
         text.AppendLine().AppendLine("二、停止的绑定");
         if (alerts.StoppedBindings.Count == 0) text.AppendLine("  无");
         foreach (var binding in alerts.StoppedBindings)
-            text.Append("  - ").Append(Platform(binding.PlatformCode)).Append(' ').Append(binding.NodeId).Append(" / ").Append(binding.DeviceId)
+            text.Append("  - ").Append(Platform(binding.PlatformCode, binding.Channel)).Append(' ').Append(binding.NodeId).Append(" / ").Append(binding.DeviceId)
                 .Append(" / ").Append(binding.AccountLabel).Append("：").Append(AppContractNames.ToStorage(binding.StopReason))
                 .Append("，已停止 ").AppendLine(Duration(binding.StoppedSeconds));
 
@@ -263,17 +307,17 @@ public static class AppDailyReportRules
             var states = new List<string>();
             if (platform.Paused) states.Add($"已暂停（{platform.PauseReason}）");
             if (platform.Unavailable) states.Add($"入口不可用（{platform.UnavailableReason ?? "未注明原因"}）");
-            text.Append("  - ").Append(Platform(platform.PlatformCode)).Append("：").AppendLine(string.Join("，", states));
+            text.Append("  - ").Append(Platform(platform.PlatformCode, platform.Channel == PlatformRouteChannel.Web ? "web" : "app")).Append("：").AppendLine(string.Join("，", states));
         }
 
         text.AppendLine().AppendLine("四、过去 24 小时未采集的任务");
         if (!alerts.NotCollectedLast24Hours.Any(item => item.Count > 0)) text.AppendLine("  无");
         foreach (var item in alerts.NotCollectedLast24Hours.Where(item => item.Count > 0))
-            text.Append("  - ").Append(Platform(item.PlatformCode)).Append("：").Append(item.ReasonCode).Append(' ').AppendLine(Count(item.Count));
+            text.Append("  - ").Append(Platform(item.PlatformCode, item.Channel)).Append("：").Append(item.ReasonCode).Append(' ').AppendLine(Count(item.Count));
 
         text.AppendLine().AppendLine("五、过去 24 小时的领取 / 成功 / 失败");
         foreach (var item in alerts.ActivityLast24Hours)
-            text.Append("  - ").Append(Platform(item.PlatformCode)).Append("：领取 ").Append(Count(item.Leases)).Append("，成功 ")
+            text.Append("  - ").Append(Platform(item.PlatformCode, item.Channel)).Append("：领取 ").Append(Count(item.Leases)).Append("，成功 ")
                 .Append(Count(item.Successes)).Append("，失败 ").Append(Count(item.Failures)).Append("，租约过期 ")
                 .AppendLine(Count(item.LeaseExpirations));
 
@@ -281,7 +325,7 @@ public static class AppDailyReportRules
         foreach (var item in alerts.Capacity)
         {
             var capacity = item.Capacity;
-            text.Append("  - ").Append(Platform(capacity.Platform)).Append("：");
+            text.Append("  - ").Append(Platform(capacity.Platform, item.Channel)).Append("：");
             if (!capacity.Available) text.Append("入口不可用，");
             text.Append("需求 ").Append(Count(capacity.WeeklyDemand)).Append(" / 容量 ").Append(Count(capacity.WeeklyCapacity))
                 .Append(item.DemandPercent is { } percent ? $"（{percent}%）" : "").Append("，可用绑定 ").Append(capacity.ActiveBindings)
@@ -291,14 +335,14 @@ public static class AppDailyReportRules
         text.AppendLine().AppendLine($"七、连续发题前失败的绑定（最近 {PreSendFailureStreak} 次尝试都在发题前失败；只提示，不自动停用）");
         if (alerts.PreSendFailures.Count == 0) text.AppendLine("  无");
         foreach (var binding in alerts.PreSendFailures)
-            text.Append("  - ").Append(Platform(binding.PlatformCode)).Append(' ').Append(binding.NodeId).Append(" / ").Append(binding.DeviceId)
+            text.Append("  - ").Append(Platform(binding.PlatformCode, binding.Channel)).Append(' ').Append(binding.NodeId).Append(" / ").Append(binding.DeviceId)
                 .Append(" / ").Append(binding.AccountLabel).Append("：最近一次 ").Append(binding.LastFailureCode ?? "未注明失败码")
                 .Append("，").AppendLine(Utc(binding.LastFailedAt));
 
         text.AppendLine().AppendLine("八、待批准的绑定（新登记，批准前不能领取任务；核对后在后台调用恢复接口批准）");
         if (alerts.PendingApprovalBindings.Count == 0) text.AppendLine("  无");
         foreach (var binding in alerts.PendingApprovalBindings)
-            text.Append("  - ").Append(binding.NodeId).Append(" / ").Append(binding.DeviceId).Append(" / ").Append(Platform(binding.PlatformCode))
+            text.Append("  - ").Append(binding.NodeId).Append(" / ").Append(binding.DeviceId).Append(" / ").Append(Platform(binding.PlatformCode, binding.Channel))
                 .Append(" / ").Append(binding.AccountLabel).Append("：登记于 ").AppendLine(Utc(binding.RegisteredAt));
 
         text.AppendLine().AppendLine($"九、掉线的模拟器（超过 {NodeOfflineMinutes} 分钟）");
@@ -307,13 +351,21 @@ public static class AppDailyReportRules
             text.Append("  - ").Append(device.NodeName ?? device.NodeId).Append(" / ").Append(device.DeviceId)
                 .Append("，自 ").Append(Utc(device.OfflineSince)).Append(" 起掉线 ").Append(device.OfflineSeconds).AppendLine(" 秒");
 
+        text.AppendLine().AppendLine($"十、引用合格率过低的平台（近 {PlatformRouteRules.MetricsWindowDays} 天低于 {PlatformRouteRules.LowCitationRate:P0}；只提示，不自动切换渠道）");
+        if (alerts.LowCitationRates.Count == 0) text.AppendLine("  无");
+        foreach (var item in alerts.LowCitationRates)
+            text.Append("  - ").Append(Platform(item.PlatformCode, item.Channel)).Append("：合格率 ")
+                .Append(Math.Round(item.CitationRate * 100, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)).Append("%（判定 ")
+                .Append(Count(item.Judged)).Append(" 次，无引用 ").Append(Count(item.NoCitations)).Append("，不足 80% ").Append(Count(item.BelowMinimum)).AppendLine("）");
+
         var body = text.ToString();
         const string truncated = "\n……（正文过长，已截断；完整内容见汇报的告警信息）";
         return body.Length <= MaxBodyCharacters ? body : body[..(MaxBodyCharacters - truncated.Length)] + truncated;
     }
 
-    private static string Platform(string code)
-        => AppChannelDefinition.TryGetPlatform(code) is { } platform ? $"{platform.DisplayName}（{platform.Code}）" : code;
+    private static string Platform(string code, string channel)
+        => (AppChannelDefinition.TryGetPlatform(code) is { } platform ? $"{platform.DisplayName}（{platform.Code}）" : code)
+            + (channel == PlatformRouteRules.ChannelCode(CycleChannel.Web) ? " 网页端" : " App");
 
     private static string Utc(DateTimeOffset value) => value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", CultureInfo.InvariantCulture);
 

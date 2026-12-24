@@ -87,16 +87,17 @@ public static class CollectionChannelRules
     /// <param name="channel">渠道。</param>
     public static string Description(CollectionChannelSwitch channel) => channel switch
     {
-        CollectionChannelSwitch.Api => "豆包、DeepSeek、千问、智谱清言、Kimi、元宝的官方接口提问；不含经 Cloro 接入的国际模型。",
-        CollectionChannelSwitch.App => "在手机 App 中提问采集。",
+        CollectionChannelSwitch.Api => "国内平台的官方接口提问，现在只用于公开行业榜单；不影响品牌监控，也不含经 Cloro 接入的国际模型。",
+        CollectionChannelSwitch.App => "在手机 App 中提问采集；关闭后以它为主的国内平台在新任务上改用备用渠道，没有备用的停采，首页免费体检同时暂停。",
         CollectionChannelSwitch.CloroAndroid => "经 Cloro 在安卓手机上访问 Google AI Overview、Google AI Mode 的移动版页面采集。",
-        CollectionChannelSwitch.Web => "国内大模型网页端采集（网页节点）：豆包、DeepSeek、千问、智谱清言、Kimi、元宝、文心的网页版提问；打开后对全部租户生效。",
+        CollectionChannelSwitch.Web => "国内大模型网页端采集（网页节点）：豆包、DeepSeek、千问、智谱清言、Kimi、腾讯元宝、文心一言的网页版提问；关闭后以它为主的国内平台在新任务上改用备用渠道，没有备用的停采。",
         _ => throw new ArgumentOutOfRangeException(nameof(channel)),
     };
 
     /// <summary>
     /// Provider 受哪个渠道开关控制：app_collector 为 App；web_collector（国内大模型网页端）为 Web；已注册的国内官方接口 Provider（不含 Cloro）为 API；
-    /// Cloro 移动网页单独受 CloroAndroid 控制；Cloro 桌面网页、旧桌面网页采集（domestic_collector，含管理员发起的网页节点测试运行）与未注册的 Provider 返回空。
+    /// Cloro 移动网页单独受 CloroAndroid 控制；国内平台目标（domestic_platform）返回空：它能否采集由主备解析（<see cref="PlatformRouteRules"/>）
+    /// 按两个渠道的开关判断，不受单个开关控制；Cloro 桌面网页、旧桌面网页采集（domestic_collector，含管理员发起的网页节点测试运行）与未注册的 Provider 返回空。
     /// </summary>
     /// <param name="provider">Provider 标识（忽略首尾空白与大小写）。</param>
     /// <param name="device">Cloro 设备；桌面为默认。</param>
@@ -104,6 +105,8 @@ public static class CollectionChannelRules
     {
         if (CloroDeviceRules.IsAndroid(device) && string.Equals(provider?.Trim(), "cloro", StringComparison.OrdinalIgnoreCase))
             return CollectionChannelSwitch.CloroAndroid;
+        // Decided per channel when its tasks are created; never the 国内 API switch.
+        if (MonitoringProviders.IsDomesticPlatform(provider)) return null;
         if (MonitoringProviders.IsApp(provider)) return CollectionChannelSwitch.App;
         if (MonitoringProviders.IsWeb(provider)) return CollectionChannelSwitch.Web;
         return AnswerProviderDefinition.TryGet(provider) is { } definition && definition != AnswerProviderDefinition.Cloro
@@ -179,7 +182,7 @@ public static class CollectionChannelRules
 
     /// <summary>
     /// 新启用被排除目标时的 400：其中任一目标的模型已停用时报 <see cref="ModelVisibilityRules.DisabledCode"/>（只列这些模型），
-    /// 否则报 <see cref="DisabledCode"/>（列出已关闭的渠道）。<paramref name="refused"/> 为空时返回空。
+    /// 否则报 <see cref="PlatformConfigRules.UnavailableCode"/>（列出暂不可用的平台）。<paramref name="refused"/> 为空时返回空。
     /// </summary>
     /// <param name="refused">被拒绝的目标（引擎、Provider）。</param>
     /// <param name="exclusion">排除判定。</param>
@@ -192,7 +195,7 @@ public static class CollectionChannelRules
         var models = items.Where(i => exclusion.IsModelDisabled(i.Engine)).Select(i => i.Engine).ToArray();
         if (models.Length > 0)
             return new(exclusion.ModelErrorCode(models), $"模型（{ModelVisibilityRules.DisplayNames(models)}）{exclusion.ModelReason(models)}，{action}。", 400);
-        var channels = DisplayNames(items.Where(i => exclusion.IsTargetChannelDisabled(i.Provider, i.Engine, i.Device)).Select(i => (i.Provider, i.Device)));
-        return new(DisabledCode, $"采集渠道（{channels}）已在全系统关闭，{action}该渠道的目标。", 400);
+        // Told to customers: the platform is not available, not which channel of it is closed (design §9.4).
+        return new(PlatformConfigRules.UnavailableCode, $"平台（{ModelVisibilityRules.DisplayNames(items.Select(i => i.Engine))}）暂不可用，{action}。", 400);
     }
 }

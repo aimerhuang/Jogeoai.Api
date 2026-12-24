@@ -332,7 +332,7 @@ public sealed class CollectorResultIntakeTests
                 FROM visibility_checks c WHERE c.id=UUID_TO_BIN(@check);
                 """, ("@check", checkId.ToString())));
             Assert.Equal("unreadable", result[0]);
-            Assert.Equal(3, AppAnswerMetadataCodec.WebCitationTotal(result[1]));
+            Assert.Equal(3, AppAnswerMetadataCodec.ReadWebEvidence(result[1]).Total);
         }
 
         internal async Task AssertCheckAsync(Guid checkId, string queryAvailability, string[]? searchQueries)

@@ -153,6 +153,13 @@ public sealed class AppResultContractTests
         f.Submitted = new(CollectorResultDisposition.Stale, null);
         Assert.Equal("""{"disposition":"stale","sampleId":null}""",
             JsonSerializer.Serialize(Assert.IsType<OkObjectResult>((await f.Controller.Result(valid, default)).Result).Value, Json));
+        // PRD 4.4: an answer without enough sources is stale with a reason and the counts it was judged by.
+        f.Submitted = new(CollectorResultDisposition.Stale, null) { Reason = CitationQualityRules.UnqualifiedReason, Citations = new(10, 7, 80) };
+        Assert.Equal("""{"disposition":"stale","sampleId":null,"reason":"citation_unqualified","citations":{"displayed":10,"usable":7,"minUsablePercent":80}}""",
+            JsonSerializer.Serialize(Assert.IsType<OkObjectResult>((await f.Controller.Result(valid with { CitationsDisplayed = 10, CitationsOmitted = 0 }, default)).Result).Value, Json));
+        Assert.Equal((10, 0), (f.Last<AppResultCommand>().CitationsDisplayed, f.Last<AppResultCommand>().CitationsOmitted));
+        // The desktop web collector's response has the same type and does not grow these members.
+        Assert.DoesNotContain("reason", JsonSerializer.Serialize(f.Submitted, Json));
         foreach (var (code, status) in new[] { (AppResultRules.IdempotencyConflictCode, 409), (AppResultRules.EchoCode, 400), ("TASK_NOT_FOUND", 404),
             (AppResultRules.InvalidCode, 400), ("APP_CHANNEL_SCHEMA_NOT_MIGRATED", 503) })
         {
@@ -301,7 +308,9 @@ public sealed class AppResultContractTests
         Assert.Equal(new[] { ("https://www.sspai.com/post/1?x=1", "sspai.com", "带链接"), ("http://news.example.com/a", "news.example.com", "第二个链接") }, withUrl);
         var app = JsonSerializer.Deserialize<JsonElement>(json);
         Assert.Equal(["deviceId", "androidVersion", "appPackage", "appVersion", "accountLabel", "webSearch", "deepThinking", "citationsStatus",
-            "citationsIssue", "queryAvailability", "citationsPartial", "citationsTotal", "citationsWithUrl", "sourcesWithoutUrl", "sourcesWithoutUrlTruncated", "screenshotSha256", "promptRuleVersion"],
+            "citationsIssue", "queryAvailability", "citationsPartial", "citationsTotal", "citationsWithUrl", "sourcesWithoutUrl",
+            // 12-23-domestic-channel-unify design 9.5: the judged counts behind citationSummary.
+            "citationsDisplayed", "citationsUsable", "sourcesWithoutUrlTruncated", "screenshotSha256", "promptRuleVersion"],
             app.EnumerateObject().Select(member => member.Name));
         // implement 7.2: the block says explicitly whether the list of URL-less sources was cut; here all four are kept.
         Assert.Equal(JsonValueKind.False, app.GetProperty(AppAnswerMetadataCodec.TruncatedMember).ValueKind);

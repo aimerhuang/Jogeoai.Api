@@ -264,10 +264,11 @@ public sealed record AppLeaseCommand(string NodeId, Guid BindingId, int LeaseSec
 /// 为空时不控制模式（平台开关为 0 的快速任务、迁移 075 之前的全部任务）。
 /// </param>
 /// <param name="Backfill">是否由 App 补采运行新建；同一任务重领时该来源不变。</param>
+/// <param name="CitationRule">引用要求（collector_tasks.citation_rule，迁移 093）；为空时按旧规则处理。</param>
 public sealed record AppLeasedTask(Guid Id, Guid TenantId, Guid RunId, Guid CheckId, Guid SiteId, string PlatformCode,
     string PlatformEntryCode, Guid PromptId, string QuestionText, string Region, string Language, string Channel,
     int PromptRuleVersion, DateTimeOffset DeadlineAt, int LeaseVersion, DateTimeOffset LeaseExpiresAt, Guid BindingId,
-    AnswerMode? AnswerMode = null, bool Backfill = false);
+    AnswerMode? AnswerMode = null, bool Backfill = false, AppCitationRule? CitationRule = null);
 
 /// <summary>领取结果：领到任务时只有 <paramref name="Task"/>；没有领到时给出原因和建议的重试间隔。</summary>
 /// <param name="Task">领到的任务；没有时为空。</param>
@@ -291,8 +292,11 @@ public sealed record AppHeartbeatCommand(string NodeId, Guid TaskId, int LeaseVe
 /// <param name="SendState">任务尝试的发送状态：not_sent、sent 或 unknown；只用于设备冷却和审计，不决定任务去向。旧节点缺失时按 unknown 记录。</param>
 /// <param name="SentAt">仅 sent 时填写，必须与已有发送事实一致。</param>
 /// <param name="Detail">可选的失败细因（迁移 079）；未执行 079 时忽略。</param>
+/// <param name="CitationsDisplayed">引用不合格时平台展示的来源总数（0–10000），可空；只对适用引用要求的任务记录。</param>
+/// <param name="CitationsUsable">引用不合格时能拿到可用网址的来源数（0–10000），可空；同上。</param>
 public sealed record AppFailureCommand(string NodeId, Guid BindingId, AppFailureCode FailureCode, CollectorPhase Phase,
-    CollectorReportedTask? Task, string? SendState = null, DateTimeOffset? SentAt = null, AppFailureDetail? Detail = null);
+    CollectorReportedTask? Task, string? SendState = null, DateTimeOffset? SentAt = null, AppFailureDetail? Detail = null,
+    int? CitationsDisplayed = null, int? CitationsUsable = null);
 
 /// <summary>一次实际发题的不可变事实（按任务和租约版本幂等）。</summary>
 public sealed record AppSentCommand(string NodeId, Guid BindingId, Guid TaskId, int LeaseVersion, DateTimeOffset SentAt);
@@ -300,7 +304,7 @@ public sealed record AppSentCommand(string NodeId, Guid BindingId, Guid TaskId, 
 /// <summary>失败上报的处理结果。</summary>
 /// <param name="BindingStatus">处理后的绑定状态。</param>
 /// <param name="StopReason">绑定的停止原因；未停止时为空。</param>
-/// <param name="TaskDisposition">对上报任务的处理：重新排队（可由另一台设备领取）、终态（仅需要人工验证、App 拒绝模拟器、频率受限）、租约已不是当前租约；没有带任务时为空。</param>
+/// <param name="TaskDisposition">对上报任务的处理：重新排队（可由另一台设备领取，或已转到备用渠道）、终态（需要人工验证、App 拒绝模拟器、频率受限、网页端发题后失败，以及适用引用要求的任务引用不合格）、租约已不是当前租约；没有带任务时为空。</param>
 /// <param name="PlatformPaused">处理后平台是否处于暂停。</param>
 /// <param name="PlatformUnavailable">处理后平台的 App 入口是否不可用。</param>
 /// <param name="CooldownUntil">处理后绑定仍在生效的冷却截止时间（频率受限后到 Asia/Shanghai 当日结束）；不在冷却中时为空。</param>

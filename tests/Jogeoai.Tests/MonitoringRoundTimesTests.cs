@@ -55,12 +55,15 @@ public sealed class MonitoringRoundTimesTests
         Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.AppScheduleName));
         // The web plan (12-21-web-channel-monitoring) runs in the same round.
         Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.WebScheduleName));
+        // And the domestic platform plan that replaces the App and web plans (12-23-domestic-channel-unify).
+        Assert.Equal(Changed.Main, Changed.For(PromptMonitoringIdentity.DomesticScheduleName));
         // The retired night and App evening plans follow no round time any more.
         Assert.Null(Changed.For(PromptMonitoringIdentity.NightScheduleName));
         Assert.Null(Changed.For(PromptMonitoringIdentity.AppEveningScheduleName));
         Assert.Null(Changed.For("weekly report"));
         Assert.Null(Changed.For(null));
-        Assert.Equal([PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.AppScheduleName, PromptMonitoringIdentity.WebScheduleName],
+        Assert.Equal([PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.DomesticScheduleName, PromptMonitoringIdentity.AppScheduleName,
+                PromptMonitoringIdentity.WebScheduleName],
             MonitoringRoundTimes.SystemScheduleNames);
     }
 

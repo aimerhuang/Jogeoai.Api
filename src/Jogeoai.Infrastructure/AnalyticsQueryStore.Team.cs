@@ -31,9 +31,8 @@ public sealed partial class AnalyticsQueryStore
         var previousRanking = DashboardAnalyticsProjector.Ranking(previousEnriched, brand, stats);
         var previousExposure = DashboardAnalyticsProjector.AggregateExposure(previousEnriched, data.Configuration, stats);
         return new BrandPeriodMetrics(current, previous, ranking, previousRanking, exposure, previousExposure,
-            MonitoredPrompts(facts), MonitoredPrompts(previousEnriched), request.CollectionScope is null ? null :
-            facts.DistinctBy(f => (f.Provider, f.Engine)).Select(f => new TeamBrandTarget(f.Provider, f.Engine,
-                PlatformIdentity.DisplayName(f.Provider, f.Engine, f.CaptureMode))).ToArray());
+            MonitoredPrompts(facts), MonitoredPrompts(previousEnriched),
+            TeamBrandTarget.Of(facts.Select(f => f.Engine)));
     }
 
     /// <summary>区间内有合格回答（与 AnalyticsProjector.Compute 的合格条件一致）的去重提问数。</summary>

@@ -4,14 +4,23 @@ import { installedVerStr } from "camoufox-js/dist/pkgman.js";
 import {
   APP_RESULT_LIMITS,
   isUsableAppSourceUrl,
+  type AppCitationRule,
   type AppFailureRequest,
   type WebLeasedTask,
   type AppResultSubmission,
 } from "@aivc/contracts";
+import {
+  cappedCount,
+  countCitations,
+  isStorableCitationUrl,
+  meetsCitationRule,
+  withinCitationLimits,
+  type CitationCounts,
+} from "../app-channel/citation-completeness.ts";
 import { AppControlPlaneError, type AppControlPlaneClient } from "../app-channel/control-plane.ts";
 import type { BrowserContext } from "playwright-core";
 import { openAccount, webDataRoot, type WebAccount } from "./browser.ts";
-import { WEB_READERS, type WebCitation, type WebReadResult } from "./readers.ts";
+import { WEB_PANEL_KIND, WEB_READERS, type WebCitation, type WebReadResult } from "./readers.ts";
 import { prepareQuestion, sendAndSettle, WebSendError } from "./session.ts";
 
 // The resident web node (T4): leases web_node tasks for its browser accounts through the App node
@@ -34,9 +43,11 @@ interface SpoolEntry {
   leaseVersion: number;
   bindingId: string;
   alias: string;
-  state: "sending" | "result";
+  state: "sending" | "result" | "failure";
   sentAt: string;
   result?: AppResultSubmission;
+  // An answer whose sources did not meet the task's `citationRule`.
+  failure?: AppFailureRequest;
 }
 
 const spoolDir = () => path.join(webDataRoot(), "spool");
@@ -77,6 +88,68 @@ export function toSubmissionCitations(read: WebReadResult): {
 
 const listLabel = (citation: WebCitation) => citation.list;
 
+/**
+ * The sources of an answer to a task with a `citationRule` (PRD 4.4). Inline citations usually repeat
+ * rows of the panel, so the shown total is the larger of the page's own count and the sources seen in
+ * either place, each counted once; what the panel left unread is never added to both.
+ */
+export function judgeWebCitations(
+  platform: WebAccount["platform"],
+  read: WebReadResult,
+  rule: AppCitationRule,
+): CitationCounts & {
+  citations: AppResultSubmission["citations"];
+  omitted: number;
+  cause?: AppFailureRequest["failureDetail"];
+} {
+  const cited = WEB_PANEL_KIND[platform] === "references";
+  const row = (citation: WebCitation) => ({
+    title: citation.title?.trim().slice(0, APP_RESULT_LIMITS.titleChars) || null,
+    site: citation.site?.trim().slice(0, APP_RESULT_LIMITS.siteChars) || null,
+    url: citation.url,
+    list: citation.list === "inline" ? "inline" : "references",
+  });
+  const inline = read.citations.filter((citation) => citation.list === "inline").map(row);
+  const panel = cited
+    ? read.citations.filter((citation) => citation.list !== "inline").map(row)
+    : [];
+  const rows = [...inline, ...panel];
+  const { usable, others, distinct } = countCitations(rows);
+  let declared = (cited && read.declaredSources) || 0;
+  // The page counts a repeated source each time. With more rows than it declares, its rows are not
+  // one per source, and the number is taken as it is.
+  if (read.panelRows <= declared) declared -= read.panelRows - countCitations(panel).distinct;
+  const counts = { displayed: Math.max(declared, distinct), usable: usable.length };
+
+  const kept = withinCitationLimits(usable);
+  const seen = new Set<string>();
+  const unlinked = others.flatMap(({ title, site, list }) => {
+    const key = JSON.stringify([title, site]);
+    if ((!title && !site) || seen.has(key)) return [];
+    seen.add(key);
+    return [{ title, site, url: null, list }];
+  });
+  const result = {
+    ...counts,
+    citations: withinCitationLimits([...kept, ...unlinked]),
+    omitted: usable.length - kept.length,
+  };
+  if (meetsCitationRule(counts, rule)) return result;
+  return {
+    ...result,
+    cause:
+      counts.displayed === 0
+        ? "no_citations"
+        : rows.length === 0
+          ? "citation_list_unreadable"
+          : declared > distinct
+            ? "citation_list_partial"
+            : rows.some(({ url }) => url && !isStorableCitationUrl(url))
+              ? "citation_url_unusable"
+              : "citation_url_missing",
+  };
+}
+
 export function toSubmission(
   options: Pick<WebNodeOptions, "nodeId" | "revision">,
   task: WebLeasedTask,
@@ -85,10 +158,14 @@ export function toSubmission(
   sentAt: Date,
   completedAt: Date,
 ): AppResultSubmission {
-  const { citations, truncated } = toSubmissionCitations(read);
+  const judged = task.citationRule && judgeWebCitations(account.platform, read, task.citationRule);
+  const { citations, truncated } = judged
+    ? { citations: judged.citations, truncated: false }
+    : toSubmissionCitations(read);
   const unreadable = citations.length === 0 && (read.declaredSources ?? 0) > 0;
-  const partial =
-    truncated || (read.declaredSources !== null && read.searchRead < read.declaredSources);
+  const partial = judged
+    ? citations.length < judged.displayed
+    : truncated || (read.declaredSources !== null && read.searchRead < read.declaredSources);
   return {
     nodeId: options.nodeId,
     taskId: task.id,
@@ -100,6 +177,12 @@ export function toSubmission(
     answerText: read.answerText,
     citations,
     ...(partial && citations.length > 0 ? { citationsPartial: true } : {}),
+    ...(judged
+      ? {
+          citationsDisplayed: cappedCount(judged.displayed),
+          citationsOmitted: cappedCount(judged.omitted),
+        }
+      : {}),
     citationsStatus: citations.length > 0 ? "read" : unreadable ? "unreadable" : "absent",
     citationsIssue: unreadable ? "sources_not_read" : null,
     searchState: {
@@ -161,7 +244,10 @@ export class WebNode {
   async flushSpool(signal: AbortSignal) {
     let files: string[] = [];
     try {
-      files = readdirSync(spoolDir()).filter((f) => f.endsWith(".json"));
+      // Entries set aside below keep the .json suffix; matching them again would resend them each round.
+      files = readdirSync(spoolDir()).filter(
+        (f) => f.endsWith(".json") && !f.endsWith(".unresolved.json"),
+      );
     } catch {
       return;
     }
@@ -175,7 +261,11 @@ export class WebNode {
           this.options.log("spool_result_submitted", {
             taskId: entry.taskId,
             disposition: response.disposition,
+            ...(response.reason ? { reason: response.reason } : {}),
           });
+          rmSync(file);
+        } else if (entry.state === "failure" && entry.failure) {
+          await this.controlPlane.reportFailure(entry.failure, signal);
           rmSync(file);
         } else {
           await this.reportFailure(
@@ -351,6 +441,12 @@ export class WebNode {
         this.options.log("task_unowned_answer", { taskId: task.id, ownership: read.ownership });
         return;
       }
+      const judged =
+        task.citationRule && judgeWebCitations(account.platform, read, task.citationRule);
+      if (judged?.cause) {
+        await this.rejectCitations(account, bindingId, task, outcome.sentAt, judged, signal);
+        return;
+      }
       const result = toSubmission(
         this.options,
         task,
@@ -374,6 +470,7 @@ export class WebNode {
         this.options.log("result_submitted", {
           taskId: task.id,
           disposition: response.disposition,
+          ...(response.reason ? { reason: response.reason } : {}),
           citations: result.citations.length,
           declared: read.declaredSources,
         });
@@ -397,6 +494,50 @@ export class WebNode {
       clearInterval(heartbeat);
       this.inflight.delete(key);
       await context?.close().catch(() => undefined);
+    }
+  }
+
+  /** Reports an answer without enough usable sources; kept in the spool until it is delivered. */
+  private async rejectCitations(
+    account: WebAccount,
+    bindingId: string,
+    task: WebLeasedTask,
+    sentAt: Date,
+    judged: ReturnType<typeof judgeWebCitations>,
+    signal: AbortSignal,
+  ) {
+    const failure: AppFailureRequest = {
+      nodeId: this.options.nodeId,
+      bindingId,
+      failureCode: "citation_incomplete",
+      phase: "post_send",
+      sendState: "sent",
+      sentAt: iso(sentAt),
+      task: { taskId: task.id, leaseVersion: task.leaseVersion },
+      failureDetail: judged.cause,
+      citationsDisplayed: cappedCount(judged.displayed),
+      citationsUsable: cappedCount(judged.usable),
+    };
+    this.options.log("task_citations_incomplete", {
+      taskId: task.id,
+      detail: judged.cause,
+      displayed: judged.displayed,
+      usable: judged.usable,
+    });
+    writeSpool({
+      taskId: task.id,
+      leaseVersion: task.leaseVersion,
+      bindingId,
+      alias: account.alias,
+      state: "failure",
+      sentAt: iso(sentAt),
+      failure,
+    });
+    try {
+      await this.controlPlane.reportFailure(failure, signal);
+      rmSync(spoolFile(task.id, task.leaseVersion), { force: true });
+    } catch (error) {
+      this.options.log("failure_deferred", { taskId: task.id, error: describe(error) });
     }
   }
 

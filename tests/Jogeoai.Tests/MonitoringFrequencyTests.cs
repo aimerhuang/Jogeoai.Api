@@ -300,7 +300,8 @@ public sealed class MonitoringFrequencyTests
         Assert.Equal([PromptMonitoringIdentity.NightScheduleName, PromptMonitoringIdentity.AppEveningScheduleName],
             PromptMonitoringIdentity.RetiredScheduleNames);
         Assert.Equal([PromptMonitoringIdentity.ScheduleName, PromptMonitoringIdentity.NightScheduleName, PromptMonitoringIdentity.AppScheduleName,
-            PromptMonitoringIdentity.AppEveningScheduleName], PromptMonitoringIdentity.ReservedScheduleNames);
+            PromptMonitoringIdentity.AppEveningScheduleName, PromptMonitoringIdentity.WebScheduleName, PromptMonitoringIdentity.DomesticScheduleName],
+            PromptMonitoringIdentity.ReservedScheduleNames);
         foreach (var name in PromptMonitoringIdentity.RetiredScheduleNames)
         {
             Assert.True(PromptMonitoringIdentity.IsRetiredSchedule(name));

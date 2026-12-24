@@ -4,33 +4,54 @@ using Jogeoai.Infrastructure;
 
 namespace Jogeoai.Tests;
 
-/// <summary>按提问的 AI 平台范围：键校验、PATCH 互斥规则、目标视图的 targetKey / monitoringEligible 与契约默认值（无库）。</summary>
+/// <summary>按提问的 AI 平台范围（平台标识 ↔ 目标键，12-23-domestic-channel-unify design §2.2 / §9.5）：校验、保留规则、全选、PATCH 互斥规则与契约默认值（无库）。</summary>
 public sealed class PromptTargetScopeTests
 {
     private static readonly JsonSerializerOptions Web = new(JsonSerializerDefaults.Web);
     private static readonly string ChatGpt = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "chatgpt", "en-US", "US"));
     private static readonly string Gemini = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "gemini", "en-US", "US"));
-    private static readonly IReadOnlySet<string> Eligible = new HashSet<string>([ChatGpt, Gemini], StringComparer.Ordinal);
+    private static readonly string Doubao = CollectionIdentity.PlatformTargetKey("doubao");
+    private static readonly string AiMode = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "google-ai-mode", "en-US", "US"));
+    private static readonly string AiModeAndroid = CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "google-ai-mode", "en-US", "US", Device: "android"));
+
+    // Enabled: ChatGPT, Gemini, Google AI Mode (desktop and mobile rows) and 豆包. Kimi is known but off.
+    private static readonly PromptMonitoringScale.PlatformKeyMap Map = new(
+        new Dictionary<string, string[]> { ["chatgpt"] = [ChatGpt], ["gemini"] = [Gemini], ["google-ai-mode"] = [AiMode, AiModeAndroid], ["doubao"] = [Doubao] },
+        new Dictionary<string, string>
+        {
+            [ChatGpt] = "chatgpt", [Gemini] = "gemini", [AiMode] = "google-ai-mode", [AiModeAndroid] = "google-ai-mode", [Doubao] = "doubao",
+            [CollectionIdentity.AppTargetKey("doubao")] = "doubao", [CollectionIdentity.PlatformTargetKey("kimi")] = "kimi",
+        });
 
     [Fact]
-    public void ValidKeysAreReturnedSortedAndCopied()
+    public void PlatformsAreStoredAsTheKeysOfTheirEnabledRowsAndReadBackAsPlatforms()
     {
-        var input = new[] { Gemini, ChatGpt };
-        var result = PromptMonitoringScale.ValidateTargetKeys(input, Eligible);
-        Assert.Equal(new[] { ChatGpt, Gemini }.Order(StringComparer.Ordinal), result);
-        Assert.NotSame(input, result);
+        var keys = PromptMonitoringScale.PlatformScope([" Google-AI-Mode ", "doubao"], Map);
+        Assert.Equal(new[] { AiMode, AiModeAndroid, Doubao }.Order(StringComparer.Ordinal), keys);
+        // Catalog order, one entry per platform; a key of a replaced domestic channel reads as its platform, an unknown one is left out.
+        Assert.Equal(["doubao", "google-ai-mode"], Map.PlatformsOf([.. keys, CollectionIdentity.AppTargetKey("doubao"), "unknown"]));
     }
 
     [Fact]
-    public void FullScopeRequiresEveryAvailableKeyAndAcceptsUnavailableAppKeys()
+    public void AStoredPlatformTheBrandTurnedOffIsKeptAndADisabledModelIsKeptEvenWhenOmitted()
     {
-        var unavailableApp = CollectionIdentity.AppTargetKey("doubao");
-        var optional = new HashSet<string>([unavailableApp], StringComparer.Ordinal);
-        Assert.True(PromptMonitoringScale.IsFullScope([ChatGpt, Gemini], Eligible, optional));
-        Assert.True(PromptMonitoringScale.IsFullScope([ChatGpt, Gemini, unavailableApp], Eligible, optional));
-        Assert.False(PromptMonitoringScale.IsFullScope([Gemini, unavailableApp], Eligible, optional));
-        Assert.False(PromptMonitoringScale.IsFullScope([Gemini, ChatGpt, "unavailable-model"], Eligible, optional));
-        Assert.False(PromptMonitoringScale.IsFullScope([unavailableApp], new HashSet<string>(), optional));
+        var kimi = CollectionIdentity.PlatformTargetKey("kimi");
+        Assert.Equal(new[] { ChatGpt, kimi }.Order(StringComparer.Ordinal), PromptMonitoringScale.PlatformScope(["chatgpt", "kimi"], Map, [kimi]));
+        // The page never shows a model disabled system-wide in a scope, so omitting it is not a choice.
+        Assert.Equal(new[] { ChatGpt, Gemini }.Order(StringComparer.Ordinal),
+            PromptMonitoringScale.PlatformScope(["chatgpt"], Map, [Gemini, Doubao], new HashSet<string>([Gemini])));
+        // A closed device hides one key of a platform: with its other key shown the platform can be left out, without it it cannot.
+        var closed = new HashSet<string>([AiModeAndroid]);
+        Assert.Equal([ChatGpt], PromptMonitoringScale.PlatformScope(["chatgpt"], Map, [AiMode, AiModeAndroid], closed));
+        Assert.Equal(new[] { ChatGpt, AiModeAndroid }.Order(StringComparer.Ordinal), PromptMonitoringScale.PlatformScope(["chatgpt"], Map, [AiModeAndroid], closed));
+    }
+
+    [Fact]
+    public void FullScopeCoversEveryEnabledPlatform()
+    {
+        Assert.True(PromptMonitoringScale.CoversAll(["doubao", "chatgpt", "gemini", "google-ai-mode"], Map));
+        Assert.False(PromptMonitoringScale.CoversAll(["doubao", "chatgpt", "gemini"], Map));
+        Assert.False(PromptMonitoringScale.CoversAll([], new(new Dictionary<string, string[]>(), new Dictionary<string, string>())));
     }
 
     [Fact]
@@ -55,12 +76,10 @@ public sealed class PromptTargetScopeTests
     {
         var data = new TheoryData<string[]>
         {
-            Array.Empty<string>(),                                              // 空数组在创建时无效（恢复 all 只用于 PATCH）
-            new[] { ChatGpt, ChatGpt },                                         // 重复
-            new[] { " " },                                                      // 空白
-            new[] { CollectionIdentity.TargetKey("domestic_collector", "doubao", "consumer_web", "CN", "zh-CN") }, // 非每日监控目标
-            new[] { CollectionIdentity.TargetKey(new CloroVisibilityTarget("cloro", "copilot", "en-US", "US")) },  // 未启用
-            Enumerable.Range(0, 21).Select(i => $"{i:x64}").ToArray(),          // 超过 20 个
+            Array.Empty<string>(),              // 空数组在创建时无效（恢复 all 只用于 PATCH）
+            new[] { "chatgpt", " ChatGPT " },   // 重复
+            new[] { " " },                      // 空白
+            new[] { "kimi" },                   // 未启用
         };
         return data;
     }
@@ -69,8 +88,11 @@ public sealed class PromptTargetScopeTests
     [MemberData(nameof(InvalidKeySets))]
     public void InvalidKeySetsAreRejectedWithPromptTargetInvalid(string[] keys)
     {
-        var error = Assert.Throws<CollectorStoreException>(() => PromptMonitoringScale.ValidateTargetKeys(keys, Eligible));
+        var error = Assert.Throws<CollectorStoreException>(() => PromptMonitoringScale.PlatformScope(keys, Map));
         Assert.Equal(("PROMPT_TARGET_INVALID", 400), (error.Code, error.StatusCode));
+        // An unknown platform has its own code (design §9.5「写入错误」); a target key is not a platform.
+        var unknown = Assert.Throws<CollectorStoreException>(() => PromptMonitoringScale.PlatformScope([ChatGpt], Map));
+        Assert.Equal(("TARGET_NOT_ALLOWED", 400), (unknown.Code, unknown.StatusCode));
     }
 
     [Fact]
@@ -79,7 +101,7 @@ public sealed class PromptTargetScopeTests
         // Unreachable server: the mutual-exclusion check must fail first.
         var store = new ManagementStore(new MySqlDatabase("Server=127.0.0.1;Port=1;Database=none;User ID=none;Password=none;Connect Timeout=1"));
         var error = await Assert.ThrowsAsync<CollectorStoreException>(() => store.UpdatePromptAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
-            new PromptPatch(ExpectedVersion: 1, TargetKeys: [ChatGpt], ResetTargetScope: true)));
+            new PromptPatch(ExpectedVersion: 1, PlatformKeys: ["chatgpt"], ResetTargetScope: true)));
         Assert.Equal(("PROMPT_TARGET_INVALID", 400), (error.Code, error.StatusCode));
     }
 
@@ -87,14 +109,14 @@ public sealed class PromptTargetScopeTests
     public void PatchDistinguishesOmittedEmptyAndResetScopes()
     {
         var omitted = JsonSerializer.Deserialize<PromptPatch>("""{"expectedVersion":3,"content":"x"}""", Web)!;
-        Assert.Null(omitted.TargetKeys);
+        Assert.Null(omitted.PlatformKeys);
         Assert.Null(omitted.ResetTargetScope);
-        var empty = JsonSerializer.Deserialize<PromptPatch>("""{"expectedVersion":3,"targetKeys":[]}""", Web)!;
-        Assert.NotNull(empty.TargetKeys);
-        Assert.Empty(empty.TargetKeys!);
+        var empty = JsonSerializer.Deserialize<PromptPatch>("""{"expectedVersion":3,"platformKeys":[]}""", Web)!;
+        Assert.NotNull(empty.PlatformKeys);
+        Assert.Empty(empty.PlatformKeys!);
         Assert.True(JsonSerializer.Deserialize<PromptPatch>("""{"expectedVersion":3,"resetTargetScope":true}""", Web)!.ResetTargetScope);
-        var write = JsonSerializer.Deserialize<PromptWrite>($$"""{"content":"q","targetKeys":["{{Gemini}}"]}""", Web)!;
-        Assert.Equal([Gemini], write.TargetKeys);
+        var write = JsonSerializer.Deserialize<PromptWrite>("""{"content":"q","platformKeys":["gemini"]}""", Web)!;
+        Assert.Equal(["gemini"], write.PlatformKeys);
     }
 
     [Fact]
@@ -103,7 +125,8 @@ public sealed class PromptTargetScopeTests
         var view = new PromptView(Guid.NewGuid(), "q", 1, "en-US", true, [], "unbranded", "system", DateTimeOffset.UtcNow, DateTimeOffset.UtcNow);
         var json = JsonSerializer.SerializeToElement(view, Web);
         Assert.Equal("all", json.GetProperty("targetScope").GetString());
-        Assert.Equal(JsonValueKind.Null, json.GetProperty("targetKeys").ValueKind);
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("platformKeys").ValueKind);
+        Assert.False(json.TryGetProperty("targetKeys", out _));
         Assert.Equal(JsonValueKind.Null, json.GetProperty("creationSource").ValueKind);
     }
 

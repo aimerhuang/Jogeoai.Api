@@ -149,7 +149,7 @@ public sealed class OwnedDomainsApiTests
             { ControllerContext = new ControllerContext { HttpContext = Context } };
             return action switch
             {
-                "list" => controller.List(Site, "all", CancellationToken.None),
+                "list" => controller.List(Site, CancellationToken.None),
                 "add" => controller.Add(Site, new OwnedDomainCreateRequest("blog.acme.com", "博客", 3), CancellationToken.None),
                 "note" => controller.SetNote(Site, "acme.com", new OwnedDomainNoteRequest("官网"), CancellationToken.None),
                 "remove" => controller.Remove(Site, "blog.acme.com", 4, CancellationToken.None),

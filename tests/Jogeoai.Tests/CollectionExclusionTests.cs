@@ -202,13 +202,14 @@ public sealed class CollectionExclusionTests
         var both = CollectionExclusion.Create(ModelVisibilityRules.DisabledSet(["deepseek"]), [CollectionChannelSwitch.Api]);
         Assert.Null(CollectionChannelRules.NewlyEnabledError([], both));
         var channel = CollectionChannelRules.NewlyEnabledError([("doubao", "doubao_api", null)], both)!;
-        Assert.Equal((CollectionChannelRules.DisabledCode, 400), (channel.Code, channel.StatusCode));
-        Assert.Contains("国内 API 提问", channel.Message);
+        // Was CHANNEL_DISABLED naming the channel; customers are told the platform is not available (12-23-domestic-channel-unify design 9.4).
+        Assert.Equal((PlatformConfigRules.UnavailableCode, 400), (channel.Code, channel.StatusCode));
+        Assert.Equal("平台（豆包）暂不可用，不能新启用。", channel.Message);
         var model = CollectionChannelRules.NewlyEnabledError([("doubao", "doubao_api", null), ("deepseek", "deepseek_api", null)], both)!;
         Assert.Equal((ModelVisibilityRules.DisabledCode, 400), (model.Code, model.StatusCode));
         Assert.Contains("DeepSeek", model.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(model.Message, ManagementStore.ModelDisabled(["deepseek"]).Message);
-        Assert.Equal(CollectionChannelRules.DisabledCode,
+        Assert.Equal(PlatformConfigRules.UnavailableCode,
             CollectionChannelRules.NewlyEnabledError([("doubao", AppChannelDefinition.Provider, null)], AppClosed)!.Code);
     }
 

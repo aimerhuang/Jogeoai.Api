@@ -20,7 +20,7 @@ public sealed partial class AppLeaseSqlTests
     }
 
     [AppChannelMySqlFact]
-    public Task WebBindingsAreNeitherAppCapacityNorAppCandidatesNorAppAlerts() => PoolAsync(async (pool, seedTenant) =>
+    public Task WebBindingsAreNeitherAppCapacityNorAppCandidatesAndTheirAlertsNameTheirChannel() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var cycle = await CycleAsync(rig, "网页不占 App", 2, "deepseek");
@@ -41,16 +41,17 @@ public sealed partial class AppLeaseSqlTests
         Assert.Contains(snapshot.Candidates, candidate => candidate.BindingId == app);
         Assert.DoesNotContain(snapshot.Candidates, candidate => candidate.BindingId == web);
 
-        // Alerts: a stopped web account and a pending one are not App alerts; the App binding still is.
+        // Alerts: a stopped web account and a pending one are reported as the web channel's, the App binding as the App's (they were left out until
+        // 12-23-domestic-channel-unify, PRD 6: three platforms are now collected on the web first).
         var pending = await pool.Store().ReportBindingsAsync(new AppBindingReportCommand(node, "web-rev",
             [new AppBindingReport("deepseek-02", "deepseek", $"web-pending-{Guid.NewGuid():N}", "camoufox", "152.0.4", "152.0.4", "macOS", "ok", Channel: "web")]));
         var pendingWeb = Assert.Single(pending.Bindings).BindingId;
         Assert.True(await pool.Store().DisableBindingAsync(web, null));
         Assert.True(await pool.Store().DisableBindingAsync(app, null));
         var alerts = await new AppAlertQuery(pool.Database, new AppCapacityQuery(pool.Database)).GetAlertsAsync();
-        Assert.Contains(alerts.StoppedBindings, alert => alert.BindingId == app);
-        Assert.DoesNotContain(alerts.StoppedBindings, alert => alert.BindingId == web);
-        Assert.DoesNotContain(alerts.PendingApprovalBindings, alert => alert.BindingId == pendingWeb);
+        Assert.Equal("app", alerts.StoppedBindings.Single(alert => alert.BindingId == app).Channel);
+        Assert.Equal("web", alerts.StoppedBindings.Single(alert => alert.BindingId == web).Channel);
+        Assert.Equal("web", alerts.PendingApprovalBindings.Single(alert => alert.BindingId == pendingWeb).Channel);
 
         // The operator's binding list keeps both channels and says which is which.
         var listed = await pool.Store().ListBindingsAsync(node, null, null);
@@ -79,6 +80,14 @@ public sealed partial class AppLeaseSqlTests
         var appA = await pool.BindAsync(first, "AI_Apps_4KB", "qwen");
         Assert.False((await store.ReportFailureAsync(new AppFailureCommand(first, appA, AppFailureCode.ChallengeRequired, CollectorPhase.Probe, null))).PlatformPaused);
         Assert.Equal("0", await PausedAsync());
+
+        // The web side resumed within the window (093 pauses it on its own): the App's count goes on.
+        if (await pool.RowAsync("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'collector_web_platform_states';") == "1")
+        {
+            Assert.True((await store.PausePlatformAsync("qwen", null, default, CycleChannel.Web)));
+            Assert.True(await store.ResumePlatformAsync("qwen", null, default, CycleChannel.Web));
+            await pool.ExecAsync("DELETE FROM collector_web_platform_states WHERE platform_code = 'qwen';");
+        }
 
         // A second App binding trips it, as before.
         var appB = await pool.BindAsync(second, "AI_Apps_4KB", "qwen");
@@ -147,9 +156,11 @@ public sealed partial class AppLeaseSqlTests
             UPDATE visibility_checks SET status = 'cancelled', error_code = 'DEADLINE_REACHED' WHERE run_id = UUID_TO_BIN(@run) AND prompt_id = UUID_TO_BIN(@prompt);
             """, ("@web", WebChannelDefinition.Provider), ("@run", cycle.Run.ToString()), ("@prompt", cycle.Prompts[0].ToString()));
         var runs = new VisibilityRunQueryStore(pool.Database);
-        Assert.Equal(1, (await runs.CountWebNotCollectedAsync(rig.Tenant, [cycle.Run, Guid.NewGuid()]))[cycle.Run]);
-        Assert.Empty(await runs.CountWebNotCollectedAsync(Guid.NewGuid(), [cycle.Run]));
-        var listed = Assert.Single((await runs.ListSiteRunsAsync(rig.Tenant, cycle.Site, null, WebChannelDefinition.Provider, null, null, null, 10)).Items);
+        // One count for both channels, and no provider filter any more (12-23-domestic-channel-unify design 9.3).
+        Assert.Equal(1, (await rig.App.CountNotCollectedAsync(rig.Tenant, [cycle.Run, Guid.NewGuid()]))[cycle.Run]);
+        Assert.Empty(await rig.App.CountNotCollectedAsync(Guid.NewGuid(), [cycle.Run]));
+        var listed = Assert.Single((await runs.ListSiteRunsAsync(rig.Tenant, cycle.Site, null, null, null, null, 10)).Items);
+        Assert.Equal(["doubao"], listed.PlatformKeys);
         Assert.Equal((cycle.Run, WebChannelDefinition.Provider, 1), (listed.RunId, listed.Provider, listed.CancelledChecks));
     });
 }

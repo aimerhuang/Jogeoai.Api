@@ -112,11 +112,9 @@ public sealed partial class AppAnalyticsSqlTests
             var context = new DefaultHttpContext();
             context.Items[McpCallerContext.ItemKey] = new McpCallerContext(Guid.NewGuid(), world.Tenant, [world.Site]);
             var tools = new McpReadTools(world.Rig.Store, world.Analytics, new HttpContextAccessor { HttpContext = context }, NullLogger<McpReadTools>.Instance);
-            var mcp = await tools.GetCollectionAnalytics(world.Site, "all", world.From.ToString("O"), world.To.ToString("O"));
+            var mcp = await tools.GetCollectionAnalytics(world.Site, world.From.ToString("O"), world.To.ToString("O"));
             Assert.Equal(3L, mcp.Metrics.EligibleChecks);
-            Assert.NotNull(mcp.AnswerCountsByChannel);
-            Assert.Equal(2L, mcp.AnswerCountsByChannel["web"]);
-            Assert.Equal(1L, mcp.AnswerCountsByChannel["api"]);
+            Assert.Equal(3L, mcp.Reputation.EligibleAnswers);
             Assert.Equal(1L, mcp.Reputation.Score.Classified);
             Assert.Equal(100d, mcp.Reputation.Score.Health);
             var api = await world.Analytics.OverviewAsync(world.Tenant, world.Site, new(CollectionScope: "all"), mcp.Window.SnapshotToken);
