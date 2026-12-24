@@ -7,9 +7,9 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>
-/// 文章链接自动发现与每日监控计费的 MySQL 实现（迁移 027）。
+/// 文章链接自动发现的 MySQL 实现（迁移 027）；链接追踪不消耗积分。
 /// 发现按 analytics_check_arrivals.id 水位增量扫描已发布分析中 ownership='brand' 的引用；
-/// 计费与 019 提问监控同形：轮次 = 预留、项 = 每链接，reserve 账本为负数、capture 账本金额为 0。
+/// article_monitoring_rounds 只剩历史计费记录：不再开轮或结算，遗留的 held 轮次退回可用积分。
 /// </summary>
 public sealed class ArticleLinkMonitoringStore(
     MySqlDatabase database,
@@ -27,10 +27,6 @@ public sealed class ArticleLinkMonitoringStore(
 
     /// <summary>标题 GROUP_CONCAT 的分隔符：真实的 U+001F 控制字符（与 ContentStore.TagSeparator 同一做法）。</summary>
     private const string TitleSeparator = "\u001f";
-
-    /// <summary>可计费链接：追踪中且未归档的文章下未停用的发布链接（外层别名 p / a）。</summary>
-    private const string BillableLinkWhereSql =
-        "p.status='active' AND a.status='active' AND a.monitor_status='active'";
 
     private sealed record Candidate(string UrlHash, string NormalizedUrl, long FirstArrival, Guid FirstCheck, string? Title);
 
@@ -191,103 +187,21 @@ public sealed class ArticleLinkMonitoringStore(
     }
 
     /// <inheritdoc />
-    public async Task<int> OpenRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default)
-    {
-        await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
-        // 只为状态为 active 且未删除的租户开轮（开轮会预留积分）；冻结期间不开新轮，已开的轮次仍由 SettleRoundsAsync 结算。
-        var sites = await RowsAsync(connection, null, $"""
-            SELECT BIN_TO_UUID(s.tenant_id), BIN_TO_UUID(s.id), COALESCE(b.time_zone,'UTC')
-            FROM sites s
-            JOIN tenants t ON t.id=s.tenant_id AND t.status='active' AND t.deleted_at IS NULL
-            LEFT JOIN site_brand_settings b ON b.site_id=s.id AND b.tenant_id=s.tenant_id
-            WHERE s.status='active' AND (@site IS NULL OR s.id=UUID_TO_BIN(@site)) AND EXISTS (
-                SELECT 1 FROM content_publication_links p
-                JOIN content_articles a ON a.tenant_id=p.tenant_id AND a.site_id=p.site_id AND a.id=p.article_id
-                WHERE p.tenant_id=s.tenant_id AND p.site_id=s.id AND {BillableLinkWhereSql})
-            ORDER BY s.created_at, s.id;
-            """, cancellationToken, ("@site", siteId?.ToString()));
-        var opened = 0;
-        foreach (var site in sites)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var tenantId = Guid.Parse(site[0]); var currentSite = Guid.Parse(site[1]);
-            var zone = ArticleMonitoringCalendar.ResolveZone(site[2]);
-            var localDate = ArticleMonitoringCalendar.LocalDate(utcNow, zone);
-            var existing = await RowAsync(connection, null,
-                "SELECT 1 FROM article_monitoring_rounds WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site) AND local_date=@date;",
-                cancellationToken, ("@tenant", tenantId.ToString()), ("@site", currentSite.ToString()), ("@date", localDate.ToDateTime(TimeOnly.MinValue)));
-            if (existing is not null) continue;
-            try
-            {
-                if (await OpenRoundAsync(connection, tenantId, currentSite, localDate, zone.Equals(TimeZoneInfo.Utc) ? "UTC" : site[2], utcNow, cancellationToken))
-                    opened++;
-            }
-            catch (MySqlException exception) when (exception.Number == 1062)
-            {
-                // 另一个实例已为同一天开轮；唯一键 uq_article_monitoring_rounds_day 保证只扣一次。
-                logger.LogInformation("Article monitoring round for site {SiteId} on {LocalDate} already exists.", currentSite, localDate);
-            }
-        }
-        return opened;
-    }
-
-    /// <inheritdoc />
-    public async Task<int> SettleRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default)
+    public async Task<int> ReleaseHeldRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default)
     {
         await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
         var held = await RowsAsync(connection, null, """
-            SELECT BIN_TO_UUID(id), BIN_TO_UUID(tenant_id), local_date, time_zone
+            SELECT BIN_TO_UUID(id), BIN_TO_UUID(tenant_id)
             FROM article_monitoring_rounds WHERE status='held' AND (@site IS NULL OR site_id=UUID_TO_BIN(@site))
             ORDER BY local_date, created_at;
             """, cancellationToken, ("@site", siteId?.ToString()));
-        var settled = 0;
+        var released = 0;
         foreach (var row in held)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var localDate = DateOnly.FromDateTime(DateTime.Parse(row[2], CultureInfo.InvariantCulture));
-            var zone = ArticleMonitoringCalendar.ResolveZone(row[3]);
-            if (utcNow < ArticleMonitoringCalendar.NextLocalMidnightUtc(localDate, zone)) continue;
-            if (await SettleRoundAsync(connection, Guid.Parse(row[1]), Guid.Parse(row[0]), utcNow, cancellationToken)) settled++;
+            if (await ReleaseRoundAsync(connection, Guid.Parse(row[1]), Guid.Parse(row[0]), utcNow, cancellationToken)) released++;
         }
-        return settled;
-    }
-
-    /// <inheritdoc />
-    public async Task<ArticleMonitoringBillingView> BillingAsync(Guid tenantId, Guid siteId, DateTimeOffset utcNow,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = database.CreateConnection(); await connection.OpenAsync(cancellationToken);
-        var site = await RowAsync(connection, null, """
-            SELECT COALESCE(b.time_zone,'UTC') FROM sites s
-            LEFT JOIN site_brand_settings b ON b.site_id=s.id AND b.tenant_id=s.tenant_id
-            WHERE s.tenant_id=UUID_TO_BIN(@tenant) AND s.id=UUID_TO_BIN(@site);
-            """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
-        if (site is null) throw new CollectorStoreException("RESOURCE_NOT_FOUND", "品牌不存在。", 404);
-        var zone = ArticleMonitoringCalendar.ResolveZone(site[0]);
-        var zoneId = zone.Equals(TimeZoneInfo.Utc) ? "UTC" : site[0];
-        var billable = await RowAsync(connection, null, $"""
-            SELECT COUNT(*) FROM content_publication_links p
-            JOIN content_articles a ON a.tenant_id=p.tenant_id AND a.site_id=p.site_id AND a.id=p.article_id
-            WHERE p.tenant_id=UUID_TO_BIN(@tenant) AND p.site_id=UUID_TO_BIN(@site) AND {BillableLinkWhereSql};
-            """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
-        var billableCount = int.Parse(billable![0], CultureInfo.InvariantCulture);
-        var account = await RowAsync(connection, null,
-            "SELECT available_credits FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);",
-            cancellationToken, ("@tenant", tenantId.ToString()));
-        var available = account is null ? 0m : decimal.Parse(account[0], CultureInfo.InvariantCulture);
-        var rounds = (await RowsAsync(connection, null, """
-            SELECT BIN_TO_UUID(id), local_date, time_zone, status, link_count, estimated_credits, held_credits,
-                   captured_credits, released_credits, skip_code, skip_message, created_at, settled_at
-            FROM article_monitoring_rounds
-            WHERE tenant_id=UUID_TO_BIN(@tenant) AND site_id=UUID_TO_BIN(@site)
-            ORDER BY local_date DESC LIMIT 7;
-            """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString())))
-            .Select(ToRound).ToArray();
-        var today = ArticleMonitoringCalendar.LocalDate(utcNow, zone);
-        var todayRound = rounds.FirstOrDefault(round => round.LocalDate == today);
-        return new ArticleMonitoringBillingView(ArticleMonitoringPricing.UnitPrice, billableCount,
-            ArticleMonitoringPricing.Estimate(billableCount), available, zoneId,
-            todayRound?.Status ?? "none", todayRound, rounds);
+        return released;
     }
 
     private async Task<DiscoveryState> LoadOrResetStateAsync(MySqlConnection connection, Guid tenantId, Guid siteId,
@@ -392,75 +306,7 @@ public sealed class ArticleLinkMonitoringStore(
         return true;
     }
 
-    private static async Task<bool> OpenRoundAsync(MySqlConnection connection, Guid tenantId, Guid siteId, DateOnly localDate,
-        string timeZoneId, DateTimeOffset utcNow, CancellationToken cancellationToken)
-    {
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await ExecAsync(connection, transaction,
-            "INSERT IGNORE INTO credit_accounts (tenant_id, updated_at) VALUES (UUID_TO_BIN(@tenant), UTC_TIMESTAMP(6));",
-            cancellationToken, ("@tenant", tenantId.ToString()));
-        var account = await RowAsync(connection, transaction,
-            "SELECT available_credits FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant) FOR UPDATE;",
-            cancellationToken, ("@tenant", tenantId.ToString()));
-        var available = account is null ? 0m : decimal.Parse(account[0], CultureInfo.InvariantCulture);
-        var links = await RowsAsync(connection, transaction, $"""
-            SELECT BIN_TO_UUID(p.id), BIN_TO_UUID(p.article_id) FROM content_publication_links p
-            JOIN content_articles a ON a.tenant_id=p.tenant_id AND a.site_id=p.site_id AND a.id=p.article_id
-            WHERE p.tenant_id=UUID_TO_BIN(@tenant) AND p.site_id=UUID_TO_BIN(@site) AND {BillableLinkWhereSql}
-            ORDER BY p.created_at, p.id;
-            """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
-        if (links.Count == 0) { await transaction.RollbackAsync(cancellationToken); return false; }
-        var amount = ArticleMonitoringPricing.Estimate(links.Count);
-        var roundId = Guid.NewGuid();
-        if (available < amount)
-        {
-            await ExecAsync(connection, transaction, """
-                INSERT INTO article_monitoring_rounds
-                    (id, tenant_id, site_id, local_date, time_zone, unit_price, link_count, estimated_credits, held_credits,
-                     captured_credits, released_credits, status, skip_code, skip_message, created_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @date, @zone, @unit, @count, @amount, 0,
-                        0, 0, 'skipped', 'CREDIT_INSUFFICIENT', @message, @now);
-                """, cancellationToken, ("@id", roundId.ToString()), ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
-                ("@date", localDate.ToDateTime(TimeOnly.MinValue)), ("@zone", timeZoneId), ("@unit", ArticleMonitoringPricing.UnitPrice),
-                ("@count", links.Count), ("@amount", amount),
-                ("@message", $"本轮预计需要 {amount:0.###} 积分，当前可用 {available:0.###} 积分；今日已跳过，次日重试。"),
-                ("@now", utcNow.UtcDateTime));
-            await transaction.CommitAsync(cancellationToken);
-            return true;
-        }
-        await ExecAsync(connection, transaction, """
-            UPDATE credit_accounts
-            SET available_credits = available_credits - @amount, reserved_credits = reserved_credits + @amount,
-                version = version + 1, updated_at = UTC_TIMESTAMP(6)
-            WHERE tenant_id = UUID_TO_BIN(@tenant);
-            INSERT INTO article_monitoring_rounds
-                (id, tenant_id, site_id, local_date, time_zone, unit_price, link_count, estimated_credits, held_credits,
-                 captured_credits, released_credits, status, created_at)
-            VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), @date, @zone, @unit, @count, @amount, @amount,
-                    0, 0, 'held', @now);
-            INSERT INTO credit_ledger
-                (id, tenant_id, entry_type, amount, balance_after, article_monitoring_round_id, external_reference, reason, created_at)
-            SELECT UUID_TO_BIN(@ledger), tenant_id, 'reserve', -@amount, available_credits, UUID_TO_BIN(@id),
-                   CONCAT('article-monitoring:reserve:', @id_text), '文章链接每日监控预留', @now
-            FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);
-            """, cancellationToken, ("@amount", amount), ("@tenant", tenantId.ToString()), ("@id", roundId.ToString()),
-            ("@id_text", roundId.ToString("N")), ("@site", siteId.ToString()), ("@date", localDate.ToDateTime(TimeOnly.MinValue)),
-            ("@zone", timeZoneId), ("@unit", ArticleMonitoringPricing.UnitPrice), ("@count", links.Count),
-            ("@ledger", Guid.NewGuid().ToString()), ("@now", utcNow.UtcDateTime));
-        foreach (var link in links)
-        {
-            await ExecAsync(connection, transaction, """
-                INSERT INTO article_monitoring_round_items (id, tenant_id, site_id, round_id, article_id, publication_link_id, amount, status, created_at)
-                VALUES (UUID_TO_BIN(@id), UUID_TO_BIN(@tenant), UUID_TO_BIN(@site), UUID_TO_BIN(@round), UUID_TO_BIN(@article), UUID_TO_BIN(@link), @amount, 'held', @now);
-                """, cancellationToken, ("@id", Guid.NewGuid().ToString()), ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
-                ("@round", roundId.ToString()), ("@article", link[1]), ("@link", link[0]), ("@amount", ArticleMonitoringPricing.UnitPrice),
-                ("@now", utcNow.UtcDateTime));
-        }
-        await transaction.CommitAsync(cancellationToken);
-        return true;
-    }
-
-    private async Task<bool> SettleRoundAsync(MySqlConnection connection, Guid tenantId, Guid roundId, DateTimeOffset utcNow,
+    private async Task<bool> ReleaseRoundAsync(MySqlConnection connection, Guid tenantId, Guid roundId, DateTimeOffset utcNow,
         CancellationToken cancellationToken)
     {
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -473,40 +319,32 @@ public sealed class ArticleLinkMonitoringStore(
             "SELECT reserved_credits FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant) FOR UPDATE;",
             cancellationToken, ("@tenant", tenantId.ToString()));
         var reserved = account is null ? 0m : decimal.Parse(account[0], CultureInfo.InvariantCulture);
-        var capture = Math.Min(held, reserved);
-        var release = held - capture;
-        if (release > 0)
-            logger.LogError("Article monitoring round {RoundId} held {Held} credits but the account only reserves {Reserved}; recording the difference as released.",
+        // 预留余额不足时只退回实际仍被预留的部分，不凭空增加可用积分。
+        var release = Math.Min(held, reserved);
+        if (release < held)
+            logger.LogError("Article monitoring round {RoundId} held {Held} credits but the account only reserves {Reserved}; releasing the reserved part.",
                 roundId, held, reserved);
         await ExecAsync(connection, transaction, """
-            UPDATE article_monitoring_round_items SET status='captured', settled_at=@now
+            UPDATE article_monitoring_round_items SET status='released', settled_at=@now
             WHERE tenant_id=UUID_TO_BIN(@tenant) AND round_id=UUID_TO_BIN(@round) AND status='held';
             UPDATE credit_accounts
-            SET reserved_credits = reserved_credits - @capture, lifetime_captured = lifetime_captured + @capture,
+            SET available_credits = available_credits + @release, reserved_credits = reserved_credits - @release,
                 version = version + 1, updated_at = UTC_TIMESTAMP(6)
             WHERE tenant_id = UUID_TO_BIN(@tenant);
             INSERT INTO credit_ledger
                 (id, tenant_id, entry_type, amount, balance_after, article_monitoring_round_id, external_reference, reason, created_at)
-            SELECT UUID_TO_BIN(@ledger), tenant_id, 'capture', 0, available_credits, UUID_TO_BIN(@round),
-                   CONCAT('article-monitoring:capture:', @round_text), '文章链接每日监控结算', @now
+            SELECT UUID_TO_BIN(@ledger), tenant_id, 'release', @release, available_credits, UUID_TO_BIN(@round),
+                   CONCAT('article-monitoring:release:', @round_text), '文章链接追踪停止扣费，退回预留', @now
             FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);
             UPDATE article_monitoring_rounds
-            SET status=CASE WHEN @capture>0 THEN 'captured' ELSE 'released' END, held_credits=0, captured_credits=@capture,
-                released_credits=@release, settled_at=@now
+            SET status='released', held_credits=0, released_credits=@release, settled_at=@now
             WHERE tenant_id=UUID_TO_BIN(@tenant) AND id=UUID_TO_BIN(@round);
             """, cancellationToken, ("@now", utcNow.UtcDateTime), ("@tenant", tenantId.ToString()), ("@round", roundId.ToString()),
-            ("@round_text", roundId.ToString("N")), ("@capture", capture), ("@release", release), ("@ledger", Guid.NewGuid().ToString()));
+            ("@round_text", roundId.ToString("N")), ("@release", release), ("@ledger", Guid.NewGuid().ToString()));
         await transaction.CommitAsync(cancellationToken);
         return true;
     }
 
-    private static ArticleMonitoringRoundView ToRound(string[] row)
-        => new(Guid.Parse(row[0]), DateOnly.FromDateTime(DateTime.Parse(row[1], CultureInfo.InvariantCulture)), row[2], row[3],
-            int.Parse(row[4], CultureInfo.InvariantCulture), Dec(row[5]), Dec(row[6]), Dec(row[7]), Dec(row[8]),
-            string.IsNullOrWhiteSpace(row[9]) ? null : row[9], string.IsNullOrWhiteSpace(row[10]) ? null : row[10],
-            ParseDate(row[11]), ParseNullableDate(row[12]));
-
-    private static decimal Dec(string value) => decimal.Parse(value, CultureInfo.InvariantCulture);
     private static string? Trim(string? value, int max)
     {
         if (string.IsNullOrWhiteSpace(value)) return null;

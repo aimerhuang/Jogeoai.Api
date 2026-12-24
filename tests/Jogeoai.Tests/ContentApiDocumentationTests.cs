@@ -129,28 +129,21 @@ public sealed class ContentApiDocumentationTests
     }
 
     [Fact]
-    public async Task LinkMonitoringBillingAndDiscoveryContractsAreDocumentedInChinese()
+    public async Task LinkMonitoringBillingIsGoneAndDiscoveryContractsAreDocumentedInChinese()
     {
         var (openApi, swagger) = await LoadDocumentsAsync();
         using (openApi)
         using (swagger)
         {
+            // 链接追踪不消耗积分：计费接口已删除。
             foreach (var document in new[] { openApi, swagger })
-                Assert.EndsWith("/ArticleMonitoringBillingView", ResponseRef(Operation(document, BillingPath)));
-            var operation = swagger.RootElement.GetProperty("paths").GetProperty(BillingPath).GetProperty("get");
-            AssertChinese(operation.GetProperty("summary").GetString());
-            Assert.True(operation.GetProperty("responses").TryGetProperty("403", out _));
+                Assert.False(document.RootElement.GetProperty("paths").TryGetProperty(BillingPath, out _));
 
             var schemas = swagger.RootElement.GetProperty("components").GetProperty("schemas");
-            foreach (var schema in new[] { "ArticleMonitoringBillingView", "ArticleMonitoringRoundView", "ArticleDiscoverySummary" })
+            foreach (var schema in new[] { "ArticleDiscoverySummary" })
                 foreach (var property in schemas.GetProperty(schema).GetProperty("properties").EnumerateObject())
                     AssertChinese(property.Value.TryGetProperty("description", out var description) ? description.GetString() : null,
                         $"{schema}.{property.Name}");
-            // 必填信息来自 ASP.NET OpenAPI 文档（前端类型由它生成）；Swagger 文档只提供中文描述与字符串枚举。
-            var openSchemas = openApi.RootElement.GetProperty("components").GetProperty("schemas");
-            foreach (var name in new[] { "unitPrice", "billableLinkCount", "nextEstimate", "availableCredits", "todayStatus", "recentRounds" })
-                Assert.Contains(name, openSchemas.GetProperty("ArticleMonitoringBillingView").GetProperty("required")
-                    .EnumerateArray().Select(item => item.GetString()));
             AssertChinese(schemas.GetProperty("ArticleView").GetProperty("properties").GetProperty("discovery")
                 .GetProperty("description").GetString(), "ArticleView.discovery");
             var link = schemas.GetProperty("ArticlePublicationLinkView").GetProperty("properties");

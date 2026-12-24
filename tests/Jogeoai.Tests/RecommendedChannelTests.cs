@@ -248,7 +248,7 @@ public sealed class RecommendedChannelTests
         context.Items[SessionAuthenticationMiddleware.ContextItemKey] = new AuthenticatedRequestContext(
             new AuthUserView(Guid.NewGuid(), "viewer@fixture.test", "Viewer", "active",
                 [new TenantMembershipView(Tenant, "Team", "viewer", "active")]), Guid.NewGuid(), "fixture-token");
-        return new(new ArticleMonitoringQuery(analytics, null!), null!, new TenantContextResolver(new TestEnvironment()))
+        return new(new ArticleMonitoringQuery(analytics, null!), new TenantContextResolver(new TestEnvironment()))
         { ControllerContext = new ControllerContext { HttpContext = context } };
     }
 

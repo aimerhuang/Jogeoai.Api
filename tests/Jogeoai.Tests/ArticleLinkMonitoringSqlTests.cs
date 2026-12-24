@@ -10,7 +10,7 @@ using MySqlConnector;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 迁移 027 的隔离库用例：自动发现（去重、回溯窗口、水位、标题读取）与每日轮次（开轮、结算、余额不足、重放）。
+/// 迁移 027 的隔离库用例：自动发现（去重、回溯窗口、水位、标题读取）与停止扣费后遗留预占的退回。
 /// 只连接 JOGEOAI_CONTENT_TEST_CONNECTION 指向的、已执行 001–027 的独立测试库；未配置时跳过。
 /// </summary>
 public sealed class ArticleLinkMonitoringSqlTests
@@ -121,69 +121,39 @@ public sealed class ArticleLinkMonitoringSqlTests
     }
 
     [ContentMySqlFact]
-    public async Task DailyRoundReservesTenPerBillableLinkSettlesAfterLocalMidnightAndSkipsWhenInsufficient()
+    public async Task LeftoverHeldRoundIsReturnedToAvailableCreditsOnceAndNothingIsCaptured()
     {
         var f = await Fixture.CreateAsync();
         try
         {
             var now = DateTimeOffset.Parse("2026-10-20T03:00:00Z");
             var tracked = await f.ArticleAsync("已追踪两链接", now.AddHours(-3), monitor: "active");
-            await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, tracked, f.User, new ArticlePublicationLinkWrite("https://acme-link.test/a"));
-            await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, tracked, f.User, new ArticlePublicationLinkWrite("https://zhihu.com/p/a"));
-            var disabledOn = await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, tracked, f.User, new ArticlePublicationLinkWrite("https://acme-link.test/gone"));
-            await f.Store.DisablePublicationLinkAsync(f.Tenant, f.Site, tracked, disabledOn.LinkId, f.User);
-            var paused = await f.ArticleAsync("已暂停", now.AddHours(-3), monitor: "paused");
-            await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, paused, f.User, new ArticlePublicationLinkWrite("https://acme-link.test/paused"));
-            var inactive = await f.ArticleAsync("未追踪", now.AddHours(-3));
-            await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, inactive, f.User, new ArticlePublicationLinkWrite("https://acme-link.test/inactive"));
+            var first = await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, tracked, f.User, new ArticlePublicationLinkWrite("https://acme-link.test/a"));
+            var second = await f.Store.AddPublicationLinkAsync(f.Tenant, f.Site, tracked, f.User, new ArticlePublicationLinkWrite("https://zhihu.com/p/a"));
             await f.SetCreditsAsync(available: 25m, reserved: 0m);
 
-            // 2 条可计费链接（停用链接、暂停与未追踪文章不计）= 20 积分，余额 25 足够：先验证正常开轮与幂等。
-            Assert.Equal(1, await f.Monitoring.OpenRoundsAsync(now, f.Site));
-            Assert.Equal(0, await f.Monitoring.OpenRoundsAsync(now.AddMinutes(5), f.Site));
-            var billing = await f.Monitoring.BillingAsync(f.Tenant, f.Site, now);
-            Assert.Equal(10m, billing.UnitPrice);
-            Assert.Equal(2, billing.BillableLinkCount);
-            Assert.Equal(20m, billing.NextEstimate);
-            Assert.Equal(5m, billing.AvailableCredits);
-            Assert.Equal("held", billing.TodayStatus);
-            Assert.Equal(new DateOnly(2026, 10, 20), billing.Today!.LocalDate);
-            Assert.Equal((2, 20m, 20m, 0m), (billing.Today.LinkCount, billing.Today.EstimatedCredits, billing.Today.HeldCredits, billing.Today.CapturedCredits));
-            var account = await f.RowAsync("SELECT available_credits, reserved_credits, lifetime_captured FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);");
-            Assert.Equal(["5.000", "20.000", "0.000"], account!);
-            var reserve = await f.RowAsync("SELECT amount, external_reference FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='reserve';");
-            Assert.Equal("-20.000", reserve![0]);
-            Assert.StartsWith("article-monitoring:reserve:", reserve[1]);
-            Assert.Equal(2, await f.CountAsync("SELECT COUNT(*) FROM article_monitoring_round_items i JOIN article_monitoring_rounds r ON r.tenant_id=i.tenant_id AND r.id=i.round_id WHERE r.tenant_id=UUID_TO_BIN(@tenant) AND r.site_id=UUID_TO_BIN(@site) AND i.status='held';"));
+            // 追踪中的链接不再产生轮次、预占或流水。
+            Assert.Equal(0, await f.Monitoring.ReleaseHeldRoundsAsync(now, f.Site));
+            Assert.Equal(["25.000", "0.000", "0.000"], (await f.AccountAsync())!);
+            Assert.Equal(0, await f.CountAsync("SELECT COUNT(*) FROM article_monitoring_rounds WHERE tenant_id=UUID_TO_BIN(@tenant);"));
+            Assert.Equal(0, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant);"));
 
-            // 本地日（UTC）未结束不结算；跨日后结算一次，重跑不再结算。
-            Assert.Equal(0, await f.Monitoring.SettleRoundsAsync(DateTimeOffset.Parse("2026-10-20T23:59:00Z"), f.Site));
-            Assert.Equal(1, await f.Monitoring.SettleRoundsAsync(DateTimeOffset.Parse("2026-10-21T00:01:00Z"), f.Site));
-            Assert.Equal(0, await f.Monitoring.SettleRoundsAsync(DateTimeOffset.Parse("2026-10-21T00:02:00Z"), f.Site));
-            account = await f.RowAsync("SELECT available_credits, reserved_credits, lifetime_captured FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);");
-            Assert.Equal(["5.000", "0.000", "20.000"], account!);
-            var capture = await f.RowAsync("SELECT amount, BIN_TO_UUID(article_monitoring_round_id) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='capture';");
-            Assert.Equal("0.000", capture![0]);
-            Assert.False(string.IsNullOrWhiteSpace(capture[1]));
-            var usage = await f.Credits.UsageAsync(f.Tenant, null, new CreditUsageRequest(new DateOnly(2026, 10, 21), new DateOnly(2026, 10, 21), "UTC"));
-            var usageItem = Assert.Single(Assert.Single(usage.Days).Items);
-            Assert.Equal((CreditUsageType.ArticleMonitoring, 20m, 1), (usageItem.Type, usageItem.Credits, usageItem.Count));
+            // 旧版本留下的 held 轮次（2 条 × 10 积分）：当天即退回，不等本地日结束，也不计入累计消耗；重跑不重复退。
+            await f.HeldRoundAsync(new DateOnly(2026, 10, 20), tracked, [first.LinkId, second.LinkId], 20m);
+            await f.SetCreditsAsync(available: 5m, reserved: 20m);
+            Assert.Equal(1, await f.Monitoring.ReleaseHeldRoundsAsync(now, f.Site));
+            Assert.Equal(0, await f.Monitoring.ReleaseHeldRoundsAsync(now.AddDays(1), f.Site));
+            Assert.Equal(["25.000", "0.000", "0.000"], (await f.AccountAsync())!);
+            Assert.Equal(["released", "0.000", "0.000", "20.000"], (await f.RowAsync("SELECT status, held_credits, captured_credits, released_credits FROM article_monitoring_rounds WHERE tenant_id=UUID_TO_BIN(@tenant);"))!);
+            Assert.Equal(2, await f.CountAsync("SELECT COUNT(*) FROM article_monitoring_round_items WHERE tenant_id=UUID_TO_BIN(@tenant) AND status='released';"));
+            Assert.Equal(["release", "20.000", "25.000"], (await f.RowAsync("SELECT entry_type, amount, balance_after FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant);"))!);
+            Assert.Equal(1, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant);"));
 
-            // 次日：余额 5 < 20 → 跳过，不写账本；同日重跑不重复；补足余额后再次日正常开轮。
-            var nextDay = DateTimeOffset.Parse("2026-10-21T01:00:00Z");
-            Assert.Equal(1, await f.Monitoring.OpenRoundsAsync(nextDay, f.Site));
-            Assert.Equal(0, await f.Monitoring.OpenRoundsAsync(nextDay.AddHours(1), f.Site));
-            var skipped = await f.Monitoring.BillingAsync(f.Tenant, f.Site, nextDay);
-            Assert.Equal("skipped", skipped.TodayStatus);
-            Assert.Equal("CREDIT_INSUFFICIENT", skipped.Today!.SkipCode);
-            Assert.Contains("20", skipped.Today.SkipMessage);
-            Assert.Equal(2, skipped.RecentRounds.Count);
-            Assert.Equal(1, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='reserve';"));
-            await f.SetCreditsAsync(available: 100m, reserved: 0m);
-            Assert.Equal(1, await f.Monitoring.OpenRoundsAsync(DateTimeOffset.Parse("2026-10-22T01:00:00Z"), f.Site));
-            Assert.Equal(2, await f.CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id=UUID_TO_BIN(@tenant) AND entry_type='reserve';"));
-            var rounds = await f.Monitoring.BillingAsync(f.Tenant, f.Site, DateTimeOffset.Parse("2026-10-22T01:00:00Z"));
-            Assert.Equal(["held", "skipped", "captured"], rounds.RecentRounds.Select(round => round.Status).ToArray());
+            // 账户实际预留少于轮次记录时，只退回仍被预留的部分。
+            await f.HeldRoundAsync(new DateOnly(2026, 10, 21), tracked, [first.LinkId, second.LinkId], 20m);
+            await f.SetCreditsAsync(available: 5m, reserved: 8m);
+            Assert.Equal(1, await f.Monitoring.ReleaseHeldRoundsAsync(now.AddDays(1), f.Site));
+            Assert.Equal(["13.000", "0.000", "0.000"], (await f.AccountAsync())!);
         }
         finally { await f.CleanupAsync(); }
     }
@@ -212,7 +182,6 @@ public sealed class ArticleLinkMonitoringSqlTests
             var database = new MySqlDatabase(connection);
             Management = new ManagementStore(database);
             Store = new ContentStore(database, Management, null!, null!, null!, null!, null!);
-            Credits = new CreditStore(database, TestAudit.Writer);
             Reader = new FakeReader();
             Monitoring = new ArticleLinkMonitoringStore(database, Management, Reader, NullLogger<ArticleLinkMonitoringStore>.Instance);
         }
@@ -224,7 +193,6 @@ public sealed class ArticleLinkMonitoringSqlTests
         public Guid Prompt { get; private set; }
         public ManagementStore Management { get; }
         public ContentStore Store { get; }
-        public CreditStore Credits { get; }
         public FakeReader Reader { get; }
         public ArticleLinkMonitoringStore Monitoring { get; }
 
@@ -311,6 +279,26 @@ public sealed class ArticleLinkMonitoringSqlTests
         public Task SetCreditsAsync(decimal available, decimal reserved) => ExecAsync(
             "UPDATE credit_accounts SET available_credits=@available, reserved_credits=@reserved, updated_at=UTC_TIMESTAMP(6) WHERE tenant_id=UUID_TO_BIN(@tenant);",
             ("@available", available), ("@reserved", reserved), ("@tenant", Tenant.ToString()));
+
+        public Task<string[]?> AccountAsync()
+            => RowAsync("SELECT available_credits, reserved_credits, lifetime_captured FROM credit_accounts WHERE tenant_id=UUID_TO_BIN(@tenant);");
+
+        /// <summary>写入一条旧版本留下的 held 轮次与每链接明细（不改账户，由调用方设置余额）。</summary>
+        public async Task HeldRoundAsync(DateOnly date, Guid article, Guid[] links, decimal amount)
+        {
+            var round = Guid.NewGuid();
+            await ExecAsync("""
+                INSERT INTO article_monitoring_rounds (id,tenant_id,site_id,local_date,time_zone,unit_price,link_count,estimated_credits,held_credits,status,created_at)
+                VALUES (UUID_TO_BIN(@round),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),@date,'UTC',10,@count,@amount,@amount,'held',UTC_TIMESTAMP(6));
+                """, ("@round", round.ToString()), ("@tenant", Tenant.ToString()), ("@site", Site.ToString()),
+                ("@date", date.ToDateTime(TimeOnly.MinValue)), ("@count", links.Length), ("@amount", amount));
+            foreach (var link in links)
+                await ExecAsync("""
+                    INSERT INTO article_monitoring_round_items (id,tenant_id,site_id,round_id,article_id,publication_link_id,amount,status,created_at)
+                    VALUES (UUID_TO_BIN(UUID()),UUID_TO_BIN(@tenant),UUID_TO_BIN(@site),UUID_TO_BIN(@round),UUID_TO_BIN(@article),UUID_TO_BIN(@link),10,'held',UTC_TIMESTAMP(6));
+                    """, ("@tenant", Tenant.ToString()), ("@site", Site.ToString()), ("@round", round.ToString()),
+                    ("@article", article.ToString()), ("@link", link.ToString()));
+        }
 
         public async Task<string[]?> RowAsync(string sql)
         {

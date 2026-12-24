@@ -23,7 +23,7 @@ public sealed class SourceImportsController(IContentStore content, TenantContext
 
     /// <summary>确认导入：按同一规则重新校验后，只写入 ok（新建）与 reactivate（恢复）行，必须带 Idempotency-Key 请求头。</summary>
     /// <remarks>
-    /// 新建的信源是「手动导入」文章（published_import）加一条有效发布链接，追踪默认开启（进入文章监控计费口径），不抓取网页、不消耗积分。
+    /// 新建的信源是「手动导入」文章（published_import）加一条有效发布链接，追踪默认开启，不抓取网页、不消耗积分。
     /// 未填标题时先用规范化链接占位，后台稍后读取网页标题。填写发布日期时，链接发布时间记为站点时区当天 00:00，
     /// 引用统计从发布日期开始回算，但最早不超过导入前 30 天（历史引用只计入统计，不补收追踪费）；不填日期时从导入时刻开始统计。
     /// 确认时已是信源的行记为 skipped。行内容与预览不一致（requestHash 不匹配）返回 409 IMPORT_PREVIEW_STALE；

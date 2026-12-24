@@ -2,6 +2,23 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-24 16:17 重建 API / Worker（文章正文去掉引用与链接，v12）
+
+- **内容**：只含 v12（见[内容管理说明](content-management.md)「按文章类型生成」）。没有迁移。
+- **镜像由 `.local/typed-no-citation-20261224/deploy-src` 构建**：即下一条的 `deploy-src` 加本次改动的 4 个源码文件，不含国内平台主备渠道与系统告警。执行 093 / 094 之前仍不要对当前源码运行 `up -d --build`。
+- **部署**：重建前没有在途文章任务。API `8ab114014722`、Worker `c2d4bf7fc23f`；`/health/live`、`/health/ready` 200，启动后没有错误日志。
+- **测试**：在部署源码上定向测试 293 项通过、17 项因未设数据库连接跳过。
+- **真实生成**：榜单型一篇（任务 d19a4af9 / 文章 36932aa6），gpt-6.3-astra 第 1 次写成，154 秒，约 6,900 字；正文没有编号、来源段落、资料入口列、链接或网址，版本仍存有 8 条来源；可用积分 10,140 → 10,040。正文见 [ranking.md](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/no-citation-20261224/ranking.md)。对比型和科普选购型没有真实生成。
+- **回滚**：把两个 `pre-nocite-20261224` 镜像重新打成 `:local`，再 `up -d --no-build api worker`。
+
+## 2026-12-24 15:38 重建 API / Worker（链接追踪停止扣积分）
+
+- **内容**：只含链接追踪停止扣费（见[内容管理说明](content-management.md)的「链接自动发现」）。没有迁移。
+- **镜像不是由当前源码构建的**：当前源码还含国内平台主备渠道与系统告警，本机 `jogeoai` 未执行 093–095。镜像由 `.local/link-credit-removal/deploy-src` 构建，即 `.local/channel-unify/baseline-20261223/api`（PDB 源码哈希核对与上一版镜像一致）加本次改动的 8 个文件。执行 093 / 094 之前不要对当前源码运行 `up -d --build`。
+- **部署**：先停旧 Worker，再启动新 API `ee6a08dfec61`、Worker `17632ad0e193`。`/health/live`、`/health/ready` 200，OpenAPI 已没有 `article-monitoring/billing`。
+- **退回预占**：当天 99 条链接的 `held` 轮次改为 `released`，退回 990 积分；可用 9,150 → 10,140，预留 1,710 → 720，累计消耗不变。
+- **回滚**：把两个 `pre-linkfree-20261224` 镜像重新打成 `:local`，再 `up -d --no-build api worker`；旧版会恢复每日扣费。
+
 ## 2026-12-23 11:05 同时重建 API / Worker（删除文章 v4–v9 的旧核查代码）
 
 - **内容**：经用户同意删除参数卡与事实核查的源码 19 个文件、单测 11 个文件，备份在 `.local/typed-legacy-check-20261223/before-delete.tgz`。文章写法不变；只有一个写作模型时改由 480 秒总上限结束，见[定稿方案](../.trellis/tasks/12-22-article-typed-generation-p1-api/fix-design-9.md)。没有迁移。

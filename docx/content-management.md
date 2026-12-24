@@ -4,7 +4,7 @@
 
 ## 当前实现与使用
 
-文章属于租户下的品牌 Site。当前源码支持文章列表/详情（含后端派生阶段与页签计数）、手工编辑版本、标签、归档/恢复、Markdown 导出、发布链接登记/停用（服务端计算官网归属）、链接导入、RAG 素材预览、异步文章生成、引用汇总/证据、全品牌引用域名排行、共享积分账本，以及（2026-10-20 新增，依赖迁移 027）大模型回答引用品牌域名链接的自动建文与追踪链接的每日 10 积分计费。首期由用户人工发布文章后回填 URL；生成成功或登记链接都不能证明文章已经被 AI 引用。
+文章属于租户下的品牌 Site。当前源码支持文章列表/详情（含后端派生阶段与页签计数）、手工编辑版本、标签、归档/恢复、Markdown 导出、发布链接登记/停用（服务端计算官网归属）、链接导入、RAG 素材预览、异步文章生成、引用汇总/证据、全品牌引用域名排行、共享积分账本，以及（2026-10-20 新增，依赖迁移 027）大模型回答引用品牌域名链接的自动建文。链接追踪不消耗积分（2026-12-24 起）。首期由用户人工发布文章后回填 URL；生成成功或登记链接都不能证明文章已经被 AI 引用。
 
 内容接口要求真实登录会话及当前租户成员身份，匿名 `X-Tenant-Id` 不能替代身份。写操作拒绝 viewer；member 只能修改自己创建的文章，owner/admin 可管理同品牌文章。钱包和账本接口拒绝 viewer，member 的账本仅返回本人发起的记录；运营入账还要求系统管理员身份。这些是源码合同，完整的跨角色 HTTP 验收仍待补齐；生成选项中的 viewer 余额展示差异见下文。
 
@@ -63,7 +63,7 @@ Trellis `10-30-article-studio-backend-pipeline` 实现创作准备、生成提�
 
 Trellis `12-22-article-typed-generation-p1-api`（父任务 `12-22-article-typed-generation`）。文章创作（`studio_v1`）按问题选文章类型，每种类型按对应 skill 的原文写作。单价 100 积分、旧向导都不变。
 
-**v11 由用户 2026-12-23 确认采用**，见[定稿方案](../.trellis/tasks/12-22-article-typed-generation-p1-api/fix-design-9.md)，取代 v4–v9 的事实核查和 v10 的自写模板与框架核查。没有新迁移，API / Worker 须**同时**发布。本机 `jogeoai` 已于 2026-12-22 09:56 备份后执行 092，2026-12-23 10:13 同时重建为 v11（退回 v10 的镜像 `pre-typedv11-20261223`），用 `gpt-6.3-astra`（思考开启）真实生成三种类型各一篇，每篇 159–172 秒，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v11-skill-only-20261223.md)。其他环境未发布。前端的类型选择与「发布前核对」已于 2026-12-23 完成源码、定向测试、夹具走查和本机真实页面走查，并从页面真实提交生成一篇，见 [前端任务记录](../.trellis/tasks/12-22-article-typed-generation-p1-frontend/prd.md)，未发布。
+**v11 由用户 2026-12-23 确认采用**，见[定稿方案](../.trellis/tasks/12-22-article-typed-generation-p1-api/fix-design-9.md)，取代 v4–v9 的事实核查和 v10 的自写模板与框架核查。没有新迁移，API / Worker 须**同时**发布。本机 `jogeoai` 已于 2026-12-22 09:56 备份后执行 092，2026-12-23 10:13 同时重建为 v11（退回 v10 的镜像 `pre-typedv11-20261223`），用 `gpt-6.3-astra`（思考开启）真实生成三种类型各一篇，每篇 159–172 秒，见[核对记录](../.trellis/tasks/12-22-article-typed-generation-p1-api/research/real-generation-v11-skill-only-20261223.md)。其他环境未发布。前端的类型选择与「发布前核对」已于 2026-12-23 完成源码、定向测试、夹具走查和本机真实页面走查，并从页面真实提交生成一篇，见 [前端任务记录](../.trellis/tasks/archive/2026-12/12-22-article-typed-generation-p1-frontend/prd.md)，未发布。
 
 | 文章类型（`articleType`） | 策略键 | 问题特征 | 需要的可用竞品 |
 |---|---|---|---|
@@ -116,7 +116,7 @@ Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的�
 
 ## 当前 HTTP 接口
 
-下表中的品牌级路径均位于 `/api/v1/sites/{siteId}` 下。2026-10-06 运行中的 Swagger 可见共 23 个内容管理 HTTP 操作，均有中文 summary；2026-10-18 新增 `domain-rankings` 后为 24 个（临时实例 5281 核对；本机 5260 于 2026-10-19 09:54 重启后实查同为 24 个）；2026-10-20 源码新增 `article-monitoring/billing` 后为 25 个（本机 5260 于 2026-10-20 23:27 重启为该构建，Swagger 实查含 `billing` 路由与 `citation_discovered` 枚举）；2026-10-28 源码新增 `article-monitoring/recommended-channels` 后为 26 个（当日临时实例 5281 的 Swagger 已核对中文说明）。该接口依赖迁移 034 `citation_domain_types`，须先迁移再发布 API。
+下表中的品牌级路径均位于 `/api/v1/sites/{siteId}` 下。2026-10-06 运行中的 Swagger 可见共 23 个内容管理 HTTP 操作，均有中文 summary；2026-10-18 新增 `domain-rankings` 后为 24 个（临时实例 5281 核对；本机 5260 于 2026-10-19 09:54 重启后实查同为 24 个）；2026-10-20 源码新增 `article-monitoring/billing` 后为 25 个（本机 5260 于 2026-10-20 23:27 重启为该构建，Swagger 实查含 `billing` 路由与 `citation_discovered` 枚举）；2026-10-28 源码新增 `article-monitoring/recommended-channels` 后为 26 个（当日临时实例 5281 的 Swagger 已核对中文说明）；2026-12-24 源码删除 `article-monitoring/billing`。该接口依赖迁移 034 `citation_domain_types`，须先迁移再发布 API。
 
 | 方法 | 品牌级路径 | 用途 |
 |---|---|---|
@@ -149,7 +149,6 @@ Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的�
 | POST | `/content/owned-urls` | 把引用 URL 标记为自有：登记为有效发布链接（必要时新建导入文章，或恢复停用链接）；viewer 403；2026-11-09 新增 |
 | DELETE | `/content/owned-urls/{urlHash}` | 移除自有标记：停用该 URL 的全部有效链接，无剩余链接的导入文章归档；viewer 403；2026-11-09 新增 |
 | GET | `/article-monitoring/recommended-channels` | 内容详情「推荐渠道」：全品牌近 30 天引用中，域名类型字典（迁移 034）判定为媒体平台的非自有域名按平台合并后的 Top N（名称、图标域名、前往链接、引用次数）；2026-10-28 新增 |
-| GET | `/article-monitoring/billing` | 链接追踪计费摘要：单价、可计费链接数、下一轮预计、可用积分、今日轮次与最近 7 轮；viewer 403；2026-10-20 新增，依赖 027 |
 | GET | `/sources` | 信源清单：每行一条有效发布链接（全部来源类型），附全部历史的引用次数、各平台次数、最早 / 最近被引、自有域名命中与 `urlHash`；分段计数与总数。2026-12-18 新增 |
 | POST | `/source-imports/preview` | 信源导入预览：1–200 行 `{url, title?, publishedDate?}`，只校验与去重、不抓网页、不写库；2026-12-18 新增 |
 | POST | `/source-imports/confirm` | 按预览确认导入（`Idempotency-Key` 必填）；只写入 ok / reactivate 行；2026-12-18 新增 |
@@ -179,7 +178,7 @@ Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的�
 
 正文及版本元数据当前存于 MySQL。RAG 选择、资料版本、contextId、快照 hash 和依据被冻结到生成输入中；Worker 使用任务内的证据快照，不在执行时重新检索当前知识资料。预览过期或选择发生变化时需要重新预览，不能悄悄扩大资料范围。
 
-每篇成功生成文章消费 100 积分：提交预占，成功保存版本时 capture，失败或未开始任务取消时 release。多篇批次按逐篇结果结算。手工编辑、自动保存、图片上传、导入、导出及读取已有引用不消费积分；智能微调每次 40 积分（2026-10-30 源码，依赖 041，独立预占表 `article_refine_operations`，成功 capture、失败 release，`credits/usage` 类型 `article_refine`，2026-10-30 已实测一次成功扣费及同键重放）；提问监控计费（019）属于独立模块，见 [README](../README.md) 的提问管理迁移说明。**2026-10-20 起（迁移 027，本机已部署）追踪中的发布链接按品牌本地自然日每条 10 积分计费**，导入本身仍免费，但导入默认开启追踪，从次日轮次起计费；细则见下文「链接自动发现与每日计费」。账本追加写入；`reversal` 类型已经预留，但当前没有运营冲正接口。
+每篇成功生成文章消费 100 积分：提交预占，成功保存版本时 capture，失败或未开始任务取消时 release。多篇批次按逐篇结果结算。手工编辑、自动保存、图片上传、导入、导出及读取已有引用不消费积分；智能微调每次 40 积分（2026-10-30 源码，依赖 041，独立预占表 `article_refine_operations`，成功 capture、失败 release，`credits/usage` 类型 `article_refine`，2026-10-30 已实测一次成功扣费及同键重放）；提问监控计费（019）属于独立模块，见 [README](../README.md) 的提问管理迁移说明。**登记、导入与追踪发布链接都不消耗积分**（2026-12-24 用户决定，取代 2026-10-20 起的每条每日 10 积分），见下文「链接自动发现」。账本追加写入；`reversal` 类型已经预留，但当前没有运营冲正接口。
 
 [注册实现](../src/Jogeoai.Infrastructure/IdentityStore.cs) 要求邮箱验证码，并在创建用户及初始租户的同一事务创建积分账户、按免费体验版 `free_trial.signup_credits` 发放注册积分（024 的初始配置为 500），并写入 grant 流水，幂等引用为 `registration-{userId:N}`。不需要管理员为每次新注册手动发放初始积分；已有租户不会因部署代码自动补发。邮箱验证码流程及发送验证边界见 [注册引导说明](registration-onboarding.md)。
 
@@ -226,17 +225,19 @@ Trellis `10-30-article-editor-backend` 提供共用富文本编辑器所需的�
 
 验证记录（命令与结果见任务 [verification.md](../.trellis/tasks/archive/2026-12/10-18-fe-content-articles/verification.md)）：解决方案构建 0 错误；定向测试 61 项（55 项无库用例 + 隔离库 `jogeoai_content_test_20261018` 上 6 项 SQL 用例，2026-10-19 复跑全部通过；该临时库仍保留待确认后清理）；前端 6 个测试文件 141 项通过、`npm run build` 通过；2026-10-19 使用夹具预览（3005/5274）完成列表、右栏、新建弹窗、两步向导、生成进度轮询、详情编辑/版本/导出/登记链接/追踪启停、空态与 375 宽度走查。该次夹具预览未执行真实生成、Worker 消费和次日监控轮次（当时的 AC20）。后续本机真实生成与结算记录见前文。
 
-## 链接自动发现与每日计费（2026-10-20，迁移 027）
+## 链接自动发现（2026-10-20，迁移 027；2026-12-24 停止追踪扣费）
 
 Trellis 任务 `10-20-content-link-monitoring-backend`（父任务 `10-20-content-link-monitoring` 持有决定 D1–D8）。迁移 [027](../db/migrations/027_content_link_monitoring.sql) 只做加法：`content_articles.source_kind` 放宽为 `ai_generated / published_import / citation_discovered`；`content_publication_links` 增加 `discovered_check_id / discovered_at`；新表 `content_citation_discovery_state`（每品牌发现水位）、`article_monitoring_rounds`（每品牌每本地自然日一轮）、`article_monitoring_round_items`（每轮每链接一项）；`credit_ledger` 增加 `article_monitoring_round_id`。`entry_type` 不新增。
 
 | 能力 | 现状（源码） |
 |---|---|
 | 自动发现 | `ArticleLinkMonitoringWorker`（完整 Worker 模式注册，`ArticleLinkMonitoring:Enabled=false` 可关闭，默认每 5 分钟一轮）按 `analytics_check_arrivals.id` 水位扫描当前已发布 release 下 `citation_classifications.ownership='brand'` 的引用；首次（或已发布 release 变化后）回溯品牌时区近 30 个自然日。该 URL 在本品牌从未登记（含已停用）时建文：`source_kind='citation_discovered'`、`monitor_status='active'`、无正文版本、标题取引用标题或规范化 URL、`created_by` 为租户最早 owner、链接记录最早引用它的 Check。随后同一轮用 `ArticleSourceReader` 读取页面标题（每品牌每轮 ≤ 20 条、单条 15 秒），成功则替换仍为占位的标题并写 `read_status='ready'`，失败写原因且不再重试。发现不触发采集、不单独收费 |
-| 每日计费 | 可计费链接 = 未归档且 `monitor_status='active'` 文章下 `status='active'` 的发布链接（手动登记、导入、自动发现同价）。Worker 每轮为当天（`site_brand_settings.time_zone`，缺失为 UTC）尚无轮次的品牌开轮：锁 `credit_accounts` 行，N 条链接预占 10×N（账本 `reserve` 负数，`external_reference=article-monitoring:reserve:{roundId}`）；余额不足写 `status='skipped'`、`skip_code='CREDIT_INSUFFICIENT'`，不写账本，当天不重试、次日重评。次日 00:00 后结算：项与轮次 `captured`，`reserved_credits` 转 `lifetime_captured`，账本 `capture` 金额 0 并关联轮次（与 019 同口径，`credits/usage` 归为新类型 `article_monitoring`）。开轮后停用链接、暂停或归档不释放；当天新开启的链接次日起计费；跳过不改 `monitor_status`、不隐藏引用事实 |
-| 接口 | 列表行新增 `discovery`（`checkId / discoveredAt / provider / engine`），`sourceKind` 可筛选 `citation_discovered`；详情链接新增 `discoveredCheckId / discoveredAt`；`GET .../article-monitoring/billing` 返回 `ArticleMonitoringBillingView`（viewer 403）。前端需重新生成类型（子任务 `10-20-fe-content-link-monitoring`） |
+| 积分 | 不扣积分：不再开轮、预占或结算，也没有计费接口。`article_monitoring_rounds` / `article_monitoring_round_items` 与账本列只保留历史记录，`credits/usage` 的 `article_monitoring` 只反映历史消耗。Worker 每轮调用 `ReleaseHeldRoundsAsync`，把旧版本遗留的 `held` 轮次改为 `released` 并退回可用积分（账本 `release`，`external_reference=article-monitoring:release:{roundId}`），退完后不再写入。发布时先停旧 Worker 再启动新 Worker，否则旧进程仍会开轮扣费；不需要迁移 |
+| 接口 | 列表行新增 `discovery`（`checkId / discoveredAt / provider / engine`），`sourceKind` 可筛选 `citation_discovered`；详情链接新增 `discoveredCheckId / discoveredAt`。前端需重新生成类型（子任务 `10-20-fe-content-link-monitoring`） |
 
-验证记录（2026-10-20）：
+验证记录（2026-12-24，停止扣费）：`ArticleLinkMonitoring*`、`TenantFreezeArticleMonitoring*`、`ContentApiDocumentationTests`、`RecommendedChannel*`、`CreditUsageTests` 定向通过，退回预占的 SQL 在隔离库 `jogeoai_content_test_cu1223` 执行。本机已于当日部署，见[本机状态核对](local-state-verification.md)；其他环境未部署。
+
+验证记录（2026-10-20，含当时的计费，计费部分已废止）：
 
 ```bash
 dotnet build Jogeoai.slnx
@@ -282,7 +283,7 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 ## 域名详情自有标记与问题引用明细（2026-11-09，Trellis `11-09-content-domain-detail-ownership`）
 
 - 前端 `/content` 右栏去掉「文章标签」卡片；点击引用域名排行打开与概览相同的域名详情抽屉，文章排行显示「自有 / 非自有」并可「标记 / 移除」，「数据详情」按提问分组显示引用次数（`analytics/citation-domain-summary/url-prompts`）。
-- 标记复用发布链接（不新增表），因此会在内容列表出现 `published_import` 文章并进入链接追踪计费口径（与「导入链接」相同）；「我的引用次数」不回算标记前的历史引用。若同一 URL 已由生成类文章登记，「移除」只停用链接、不归档该文章。
+- 标记复用发布链接（不新增表），因此会在内容列表出现 `published_import` 文章并开启追踪（与「导入链接」相同）；「我的引用次数」不回算标记前的历史引用。若同一 URL 已由生成类文章登记，「移除」只停用链接、不归档该文章。
 - 待验收：viewer 页面走查、隔离库 SQL 测试（`ContentStoreSqlTests` 新增用例）。
 
 ## 信源管理（2026-12-18，迁移 089，Trellis `12-18-source-management`）
@@ -292,7 +293,7 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 - **信源 = 一条有效发布链接**（链接未停用、文章未归档），三类来源都列出：平台生成文章的发布链接带「平台生成」标记，导入和自动发现的文章只出现在信源管理。`/articles` 接口本身不变，内容管理由前端固定传 `sourceKind=ai_generated`；`TeamSummaryQuery` 的文章总数仍是全部文章。
 - **引用口径**：与文章列表相同（发布后、停用前、追踪窗口内、已发布分析版本），但不加 `citationDays` 窗口，统计全部历史。`engine` 筛选只保留被该平台引用过的行，且行内统计全部收窄到该平台（此时 `uncited` 恒为 0）；`totalLinks` / `citedLinks` 不受筛选影响。无值的行在排序中始终排最后。清单在内存中筛选、排序、分页，有效信源超过 10000 条时返回 422 `SOURCE_LIST_TOO_LARGE`；发布前需在目标库核对执行计划与上限。
 - **导入**：文本（每行「链接」「链接 | 标题」「链接 | 标题 | 日期」「链接 || 日期」）和 Excel 都先预览、再确认。确认复用自有标记的建文路径（`published_import`、开启追踪，与「导入链接」同样计费）。填写了发布日期时，`published_at` 记为站点时区当日 00:00，追踪窗口从 max(发布日期, 导入时刻 − 30 天) 开始，历史引用只计入统计、不补收追踪费（用户 2026-12-18 确认）；不填日期从导入时刻开始。不填标题时用规范化链接占位，交给 `ArticleLinkMonitoringWorker` 读取网页标题（与自动发现共用每轮 20 条上限）。幂等记录复用 `article_import_previews`，因此同一个 `Idempotency-Key` 不能同时用于旧的「导入链接」和信源导入（两边都 409）。旧接口 `article-imports/*` 保留，新前端不再使用。同一幂等键的并发确认先插入占位记录占住键，只写入一次，其余请求重放结果（2026-12-18 复核修复，隔离库并发测试覆盖）。恢复已移除的信源（`reactivate`）只在带日期时更新 `published_at`，不调整原追踪窗口，统计可能早于导入前 30 天。
-- **自有域名**：就是品牌配置的主域名和附加域名（与团队管理 · 品牌管理同一份配置），增删走与 `PATCH /sites/{id}` 相同的写入路径（`expectedVersion`、`CONFIG_VERSION_CONFLICT`、`SUBJECT_TERM_CONFLICT`、配置版本 +1 并触发全站分析重算）。同一事务内按新域名集合重算本站点全部发布链接的 `ownership_match`。新 release 发布后，自动发现会回溯近 30 天并为新域名下被引用的 URL 建文、开启追踪（每条每天 10 积分，用户 2026-12-18 确认保持现状，添加弹窗中写明）。增删域名与「登记发布链接」或 Worker 自动发现同时进行时，可能出现数据库检测到的死锁并回滚其中一方；增删域名一方没有自动重试，接口返回错误后重新提交即可。备注存 089 新表 `site_owned_domain_notes`；未迁移时备注返回 null、改备注 503 `OWNED_DOMAIN_NOTES_SCHEMA_NOT_MIGRATED`，增删照常（忽略备注）。
+- **自有域名**：就是品牌配置的主域名和附加域名（与团队管理 · 品牌管理同一份配置），增删走与 `PATCH /sites/{id}` 相同的写入路径（`expectedVersion`、`CONFIG_VERSION_CONFLICT`、`SUBJECT_TERM_CONFLICT`、配置版本 +1 并触发全站分析重算）。同一事务内按新域名集合重算本站点全部发布链接的 `ownership_match`。新 release 发布后，自动发现会回溯近 30 天并为新域名下被引用的 URL 建文、开启追踪（不消耗积分，添加弹窗中写明）。增删域名与「登记发布链接」或 Worker 自动发现同时进行时，可能出现数据库检测到的死锁并回滚其中一方；增删域名一方没有自动重试，接口返回错误后重新提交即可。备注存 089 新表 `site_owned_domain_notes`；未迁移时备注返回 null、改备注 503 `OWNED_DOMAIN_NOTES_SCHEMA_NOT_MIGRATED`，增删照常（忽略备注）。
 - **权限**：读取对品牌成员（含 viewer）开放；导入、模板、Excel 解析、增删域名、改备注只对 owner / admin / member 开放，viewer 403 `CONTENT_FORBIDDEN`。系统管理员只读视角不开放这些接口与页面。
 - **发布**：执行 089（应用账号、utf8mb4）→ **同时**发布 API / Worker（Worker 扩大了标题读取范围）→ 重新生成前端类型并发布前端。回滚：前端 → API / Worker → 089 回滚脚本。
 - **验证边界**（2026-12-18）：构建；不连库的定向测试与隔离库 `jogeoai_content_test_src1218` 上的 089 执行 / 重放 / 回滚 / 再执行及 SQL 测试；临时 5280 API（连隔离库）导出的 OpenAPI 中文摘要已核对；前端定向 vitest、构建与夹具走查。本机 `jogeoai` 已于 2026-12-18 18:34 备份后执行 089 并同时重建 API / Worker，真实只读接口与页面已核对（见[本机状态核对](local-state-verification.md) 2026-12-18 一节）；真实写操作、viewer 真实会话与执行计划未核对，未发布。
@@ -306,7 +307,7 @@ dotnet test tests/Jogeoai.Tests/Jogeoai.Tests.csproj --no-restore   --filter 'Fu
 | 导出合同（PRD §4.5） | 导出当前标题和正文：Markdown，或 2026-10-30 源码新增的 docx（未在 Word 中核对）；选定历史版本及勾选 SEO 信息未实现 |
 | 文章编辑器后端（10-30 子任务 B，AC-B1–AC-B7） | 本机已执行 041 并完成真实草稿 / 图片 / docx / 微调验收（AC-B7）；Word 打开与前端接入待验收（见上文「文章编辑器后端」） |
 | 自定义监控范围（PRD §8.1） | 当前为品牌观测范围；仅生成目标 / 自定义问题和平台范围未实现 |
-| 链接自动发现与每日计费真实链路（10-20 任务 AC-A12 / AC-P1 / AC-P2） | 本机已观察到自动建文 20 篇与当天轮次预占 200 积分（AC-P1 通过）；次日结算 `capture` 账本与 `credits/usage` 的 `article_monitoring` 项在该次记录中尚待核对（AC-P2）。页面标题读取在本机因代理 fake-ip 失败，其他环境待验。前端（`Jogeoai.web` `/content`）已接入来源徽标 / 筛选、发现信息、计费卡片与文案，夹具走查见 `10-20-fe-content-link-monitoring/verification.md`。09-29 PRD D07 / §8.1 的「监控不收费」已按本节修订 |
+| 链接自动发现（及已废止的每日计费）真实链路（10-20 任务 AC-A12 / AC-P1 / AC-P2） | 本机已观察到自动建文 20 篇与当天轮次预占 200 积分（AC-P1 通过）；次日结算 `capture` 账本与 `credits/usage` 的 `article_monitoring` 项在该次记录中尚待核对（AC-P2）。页面标题读取在本机因代理 fake-ip 失败，其他环境待验。前端（`Jogeoai.web` `/content`）已接入来源徽标 / 筛选、发现信息、计费卡片与文案，夹具走查见 `10-20-fe-content-link-monitoring/verification.md`。09-29 PRD D07 / §8.1 的「监控不收费」已按本节修订 |
 | viewer 积分展示（R01） | credits 接口有角色限制，但 `article-generation/options` 使用 RequireUser 并返回 Credits；完整角色隔离不能宣称已验收 |
 | 真实生成与账务（AC04–AC07 等） | 已记录单篇成功生成和 capture，以及失败后的积分释放。仍需按 058 模型列表补真实回退、批次部分成功、幂等与租约恢复的端到端证据 |
 | RAG / 导入 / 引用链路 | 在隔离环境补齐权限、资料更新、快照稳定、重复导入及多渠道引用对账 |

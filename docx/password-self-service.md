@@ -1,6 +1,6 @@
 # 自助找回密码与修改密码（迁移 084）
 
-用户可以自己通过注册邮箱重置密码，也可以登录后修改密码，不需要找管理员。需求、设计和实施计划见 Trellis 任务 `.trellis/tasks/12-15-password-selfservice/`（`prd.md`、`design.md`、`implement.md`、`verification.md`）。管理员发起的重置仍按 [后台用户管理说明](admin-user-management.md) 执行，两者共用同一张重置链接表和同一个确认接口。
+用户可以自己通过注册邮箱重置密码，也可以登录后修改密码，不需要找管理员。需求、设计和实施计划见 Trellis 任务 `.trellis/tasks/archive/2026-12/12-15-password-selfservice/`（`prd.md`、`design.md`、`implement.md`、`verification.md`）。管理员发起的重置仍按 [后台用户管理说明](admin-user-management.md) 执行，两者共用同一张重置链接表和同一个确认接口。
 
 **状态（2026-12-15）**
 - 已完成：后端、前端（`Jogeoai.web` 的 `/forgot-password`、`/account/security`，登录页和重置页的入口）；定向测试和隔离库 `jogeoai_admin_users_test`（001–084）上的 SQL 测试；夹具走查。

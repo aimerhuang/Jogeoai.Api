@@ -6,7 +6,7 @@ public sealed class ContentOwnedUrlsController(IContentStore store, TenantContex
 {
     /// <summary>标记 URL 为自有：已有有效发布链接时不变（unchanged）；只有已停用链接时恢复为有效、所属文章已归档则一并恢复（reactivated）；都没有时新建一篇导入文章与有效发布链接（created）。</summary>
     /// <remarks>
-    /// 新建的导入文章出现在内容管理列表，追踪默认开启并进入文章监控计费口径（与「导入链接」相同）；不抓取网页、不消耗积分。
+    /// 新建的导入文章出现在内容管理列表，追踪默认开启（与「导入链接」相同）；不抓取网页、不消耗积分。
     /// 标记后不会回算历史「我的引用次数」：只统计登记之后的引用。官网 / 外部归属沿用服务端按品牌域名计算的规则。
     /// 非法 URL 返回 400 INVALID_SOURCE_URL；只读成员返回 403 CONTENT_FORBIDDEN；品牌不存在返回 404。
     /// </remarks>

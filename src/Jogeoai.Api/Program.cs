@@ -241,7 +241,6 @@ builder.Services.AddSingleton<IArticleRefineService, ArticleRefineService>();
 builder.Services.AddSingleton<IContentImageService, ContentImageService>();
 builder.Services.AddSingleton<ICitationDomainTypeStore, CitationDomainTypeStore>();
 builder.Services.AddSingleton<IArticleMonitoringQuery, ArticleMonitoringQuery>();
-builder.Services.AddSingleton<IArticleLinkMonitoringStore, ArticleLinkMonitoringStore>();
 builder.Services.AddSingleton<ITeamSummaryQuery, TeamSummaryQuery>();
 // The per-provider timeout is persisted in MySQL (5–600 seconds) and enforced by OpenAiCompatibleResearchProvider with a linked
 // cancellation token.  A shorter HttpClient-wide timeout would silently cap valid database settings.

@@ -7,15 +7,12 @@ namespace Jogeoai.Tests;
 
 /// <summary>
 /// 租户冻结对文章链接监控的影响（M3 第 2 段，design §6.5，PRD D9），隔离库 jogeoai_admin_tenants_test：
-/// 冻结的租户不在引用发现的候选里，也不开新的每日轮次（不预留积分、不写跳过轮次）；冻结前已开的轮次照常结算；恢复后继续开轮。
+/// 冻结的租户不在引用发现的候选里，恢复后重新进入。
 /// 同一遍里其他租户不受影响。每个用例只用自己新建的租户与用户，结束时删除。未设置 JOGEOAI_ADMIN_TENANTS_TEST_CONNECTION 时跳过。
 /// </summary>
 [Collection(AdminTenantsSqlCollection.Name)]
 public sealed class TenantFreezeArticleMonitoringSqlTests
 {
-    private static readonly DateTimeOffset FirstDay = DateTimeOffset.Parse("2026-10-20T03:00:00Z");
-    private static readonly DateTimeOffset SecondDay = DateTimeOffset.Parse("2026-10-21T03:00:00Z");
-
     private sealed class UnusedReader : IArticleSourceReader
     {
         public Task<ArticleSourceReadResult> ReadAsync(string url, CancellationToken cancellationToken = default) => throw new NotSupportedException();
@@ -40,7 +37,7 @@ public sealed class TenantFreezeArticleMonitoringSqlTests
         public ContentStore Content { get; }
         public ArticleLinkMonitoringStore Monitoring { get; }
 
-        /// <summary>一个租户、一个品牌、一篇追踪中的文章和两条发布链接（每轮 20 积分），账户余额 100。</summary>
+        /// <summary>一个租户、一个品牌、一篇追踪中的文章和两条发布链接。</summary>
         public async Task<Brand> SeedBrandAsync(string name)
         {
             var tenant = await F.CreateTenantAsync(name);
@@ -66,26 +63,6 @@ public sealed class TenantFreezeArticleMonitoringSqlTests
         public Task<long> CountAsync(string sql, Brand brand)
             => F.ScalarAsync(sql, ("@tenant", brand.Tenant.ToString()), ("@site", brand.Site.ToString()));
 
-        /// <summary>轮次数 | 预留流水数 | 可用积分 | 预留中积分 | 累计扣减。</summary>
-        public async Task<string> AccountAsync(Brand brand)
-        {
-            var rounds = await CountAsync("SELECT COUNT(*) FROM article_monitoring_rounds WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);", brand);
-            var reserves = await CountAsync("SELECT COUNT(*) FROM credit_ledger WHERE tenant_id = UUID_TO_BIN(@tenant) AND entry_type = 'reserve';", brand);
-            var account = await F.ValueAsync("""
-                SELECT CONCAT_WS('|', available_credits, reserved_credits, lifetime_captured) FROM credit_accounts WHERE tenant_id = UUID_TO_BIN(@tenant);
-                """, ("@tenant", brand.Tenant.ToString()));
-            return $"rounds={rounds}|reserves={reserves}|{account}";
-        }
-
-        public async Task<string[]> RoundStatusesAsync(Brand brand)
-        {
-            var statuses = (string?)await F.ValueAsync("""
-                SELECT GROUP_CONCAT(CONCAT(DATE_FORMAT(local_date, '%Y-%m-%d'), ':', status) ORDER BY local_date SEPARATOR ',')
-                FROM article_monitoring_rounds WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);
-                """, ("@tenant", brand.Tenant.ToString()), ("@site", brand.Site.ToString()));
-            return string.IsNullOrEmpty(statuses) ? [] : statuses.Split(',');
-        }
-
         public async Task CleanupAsync()
         {
             foreach (var tenant in tenants) await AppSiteTargetsSqlTests.DeleteTenantAsync(F.Connection, tenant);
@@ -95,7 +72,7 @@ public sealed class TenantFreezeArticleMonitoringSqlTests
     }
 
     [AdminTenantsDatabaseFact]
-    public async Task AFrozenTenantLeavesTheCandidatesAndOpensNoRoundWhileItsOpenRoundStillSettles()
+    public async Task AFrozenTenantLeavesTheDiscoveryCandidatesUntilItIsRestored()
     {
         var rig = new Rig();
         try
@@ -103,42 +80,19 @@ public sealed class TenantFreezeArticleMonitoringSqlTests
             var brand = await rig.SeedBrandAsync("冻结文章监控");
             var neighbour = await rig.SeedBrandAsync("未冻结的邻居");
             var monitoring = rig.Monitoring;
-
-            // Active: the brand is a discovery candidate and its first daily round reserves 2 links × 10 credits.
             Assert.Contains((brand.Tenant, brand.Site), await monitoring.ListSitesAsync());
-            Assert.Equal(1, await monitoring.OpenRoundsAsync(FirstDay, brand.Site));
-            Assert.Equal("rounds=1|reserves=1|80.000|20.000|0.000", await rig.AccountAsync(brand));
-            Assert.Equal(new[] { "2026-10-20:held" }, await rig.RoundStatusesAsync(brand));
 
-            // Frozen: no discovery candidate and no round for the next day — nothing reserved, no skipped round either.
             await rig.F.SetTenantStatusAsync(brand.Tenant, TenantStatuses.Frozen);
             var candidates = await monitoring.ListSitesAsync();
             Assert.DoesNotContain((brand.Tenant, brand.Site), candidates);
             Assert.Contains((neighbour.Tenant, neighbour.Site), candidates);
-            Assert.Equal(0, await monitoring.OpenRoundsAsync(SecondDay, brand.Site));
-            Assert.Equal("rounds=1|reserves=1|80.000|20.000|0.000", await rig.AccountAsync(brand));
-            // The other tenant's round opens in the same state of the database.
-            Assert.Equal(1, await monitoring.OpenRoundsAsync(SecondDay, neighbour.Site));
-            Assert.Equal("rounds=1|reserves=1|80.000|20.000|0.000", await rig.AccountAsync(neighbour));
-
-            // Frozen: the round opened before the freeze is settled after its local day ends, as usual.
-            Assert.Equal(1, await monitoring.SettleRoundsAsync(DateTimeOffset.Parse("2026-10-21T00:01:00Z"), brand.Site));
-            Assert.Equal(new[] { "2026-10-20:captured" }, await rig.RoundStatusesAsync(brand));
-            Assert.Equal("rounds=1|reserves=1|80.000|0.000|20.000", await rig.AccountAsync(brand));
-            Assert.Equal(0, await monitoring.OpenRoundsAsync(SecondDay.AddHours(1), brand.Site));
-            Assert.Equal(new[] { "2026-10-20:captured" }, await rig.RoundStatusesAsync(brand));
 
             // Any other non-active status is no candidate either (the condition is "active and not deleted").
             await rig.F.SetTenantStatusAsync(brand.Tenant, "disabled");
             Assert.DoesNotContain((brand.Tenant, brand.Site), await monitoring.ListSitesAsync());
-            Assert.Equal(0, await monitoring.OpenRoundsAsync(SecondDay.AddHours(2), brand.Site));
 
-            // Restored: the brand is a candidate again and the round of the current day opens.
             await rig.F.SetTenantStatusAsync(brand.Tenant, TenantStatuses.Active);
             Assert.Contains((brand.Tenant, brand.Site), await monitoring.ListSitesAsync());
-            Assert.Equal(1, await monitoring.OpenRoundsAsync(SecondDay.AddHours(3), brand.Site));
-            Assert.Equal(new[] { "2026-10-20:captured", "2026-10-21:held" }, await rig.RoundStatusesAsync(brand));
-            Assert.Equal("rounds=2|reserves=2|60.000|20.000|20.000", await rig.AccountAsync(brand));
         }
         finally { await rig.CleanupAsync(); }
     }

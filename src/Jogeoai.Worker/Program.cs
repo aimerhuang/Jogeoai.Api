@@ -192,7 +192,7 @@ if (!researchOnly && !reputationOnly)
         builder.Services.AddSingleton<ICollectorHeartbeatCleanupStore, CollectorHeartbeatCleanupStore>();
         if (builder.Configuration.GetValue<bool?>($"{CollectorHeartbeatCleanupOptions.Section}:Enabled") ?? true)
             builder.Services.AddHostedService<CollectorHeartbeatCleanupWorker>();
-        // 文章链接自动发现与每日监控计费；依赖迁移 027，ArticleLinkMonitoring:Enabled=false 时不注册以便回滚。
+        // 文章链接自动发现（链接追踪不消耗积分）；依赖迁移 027，ArticleLinkMonitoring:Enabled=false 时不注册以便回滚。
         builder.Services.Configure<ArticleLinkMonitoringOptions>(builder.Configuration.GetSection("ArticleLinkMonitoring"));
         builder.Services.AddSingleton<IArticleLinkMonitoringStore, ArticleLinkMonitoringStore>();
         if (builder.Configuration.GetValue<bool?>("ArticleLinkMonitoring:Enabled") ?? true)

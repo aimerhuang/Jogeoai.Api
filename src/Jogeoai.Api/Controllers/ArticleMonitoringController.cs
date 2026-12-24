@@ -2,21 +2,9 @@ namespace Jogeoai.Api.Controllers;
 
 /// <summary>文章发布链接对应的引用趋势、域名排行和回答证据。</summary>
 [ApiController, Route("api/v1/sites/{siteId:guid}/article-monitoring")]
-public sealed class ArticleMonitoringController(IArticleMonitoringQuery query, IArticleLinkMonitoringStore linkMonitoring,
+public sealed class ArticleMonitoringController(IArticleMonitoringQuery query,
     TenantContextResolver tenantContext) : ContentControllerBase(tenantContext)
 {
-    /// <summary>读取文章链接追踪的计费摘要：单价、当前可计费链接数、下一轮预计消耗、可用积分、今日轮次与最近 7 轮。</summary>
-    /// <remarks>
-    /// 每条追踪中的有效发布链接按品牌本地自然日计费一次（10 积分）；开轮时预占，次日结算；余额不足时当天跳过（skipCode=CREDIT_INSUFFICIENT）并次日重试。
-    /// 当天新开启追踪的链接从次日起计费。viewer 角色返回 403 CONTENT_FORBIDDEN。
-    /// </remarks>
-    /// <param name="siteId">品牌工作区标识。</param>
-    /// <param name="cancellationToken">取消请求令牌。</param>
-    [HttpGet("billing"), ProducesResponseType<ArticleMonitoringBillingView>(200), ProducesResponseType<MonitoringAnswerErrorResponse>(401)]
-    [ProducesResponseType<MonitoringAnswerErrorResponse>(403), ProducesResponseType<MonitoringAnswerErrorResponse>(404)]
-    public Task<IActionResult> Billing(Guid siteId, CancellationToken cancellationToken)
-        => AsWriter(async user => Ok(await linkMonitoring.BillingAsync(user.TenantId, siteId, DateTimeOffset.UtcNow, cancellationToken)));
-
     /// <summary>读取文章引用汇总；不把零样本渲染成已验证的零引用。</summary>
     /// <param name="siteId">品牌工作区标识。</param>
     /// <param name="articleId">可选文章标识。</param>

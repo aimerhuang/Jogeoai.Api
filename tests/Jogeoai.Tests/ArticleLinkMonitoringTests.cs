@@ -9,21 +9,20 @@ using Microsoft.Extensions.Options;
 
 namespace Jogeoai.Tests;
 
-/// <summary>文章链接监控（迁移 027）的无库单测：日历换算、单价、来源枚举、迁移文本、用量归类与 Worker 调度。</summary>
+/// <summary>文章链接监控（迁移 027）的无库单测：日历换算、来源枚举、迁移文本、用量归类与 Worker 调度。</summary>
 public sealed class ArticleLinkMonitoringTests
 {
     private static readonly TimeZoneInfo Shanghai = TimeZoneInfo.FindSystemTimeZoneById("Asia/Shanghai");
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
     [Fact]
-    public void LocalDateAndNextMidnightFollowTheBrandTimeZone()
+    public void LocalDateAndBackfillFollowTheBrandTimeZone()
     {
-        // 2026-10-19 17:30Z 是上海 10-20 01:30；本地日 10-20 的次日 00:00 是 10-20 16:00Z。
+        // 2026-10-19 17:30Z 是上海 10-20 01:30。
         var now = DateTimeOffset.Parse("2026-10-19T17:30:00Z");
         Assert.Equal(new DateOnly(2026, 10, 20), ArticleMonitoringCalendar.LocalDate(now, Shanghai));
         Assert.Equal(new DateOnly(2026, 10, 19), ArticleMonitoringCalendar.LocalDate(now, TimeZoneInfo.Utc));
-        Assert.Equal(DateTimeOffset.Parse("2026-10-20T16:00:00Z"),
-            ArticleMonitoringCalendar.NextLocalMidnightUtc(new DateOnly(2026, 10, 20), Shanghai));
+        Assert.Equal(30, ArticleMonitoringCalendar.BackfillDays);
         // 回溯 30 个本地自然日：上海 10-20 往前 29 天 = 09-21 00:00 = 09-20 16:00Z。
         Assert.Equal(DateTimeOffset.Parse("2026-09-20T16:00:00Z"), ArticleMonitoringCalendar.BackfillFromUtc(now, Shanghai));
         Assert.Equal(TimeZoneInfo.Utc, ArticleMonitoringCalendar.ResolveZone("Not/AZone"));
@@ -44,15 +43,6 @@ public sealed class ArticleLinkMonitoringTests
         Assert.Equal(ArticleLinkMonitoringStore.OwnedClassification, owned.Ownership);
         var other = DetailedAnalyticsRules.Classify("https://zhihu.com/p/1", null, 2, config);
         Assert.NotEqual(ArticleLinkMonitoringStore.OwnedClassification, other.Ownership);
-    }
-
-    [Fact]
-    public void UnitPriceIsTenCreditsPerLinkPerDay()
-    {
-        Assert.Equal(10m, ArticleMonitoringPricing.UnitPrice);
-        Assert.Equal(30m, ArticleMonitoringPricing.Estimate(3));
-        Assert.Equal(0m, ArticleMonitoringPricing.Estimate(-1));
-        Assert.Equal(30, ArticleMonitoringPricing.BackfillDays);
     }
 
     [Fact]
@@ -102,7 +92,7 @@ public sealed class ArticleLinkMonitoringTests
     }
 
     [Fact]
-    public async Task WorkerPassContinuesPastAFailingSiteAndStillOpensAndSettlesRounds()
+    public async Task WorkerPassContinuesPastAFailingSiteAndReleasesLeftoverHolds()
     {
         var failing = (Guid.NewGuid(), Guid.NewGuid());
         var healthy = (Guid.NewGuid(), Guid.NewGuid());
@@ -110,11 +100,10 @@ public sealed class ArticleLinkMonitoringTests
         var worker = new ArticleLinkMonitoringWorker(NullLogger<ArticleLinkMonitoringWorker>.Instance, store,
             Options.Create(new ArticleLinkMonitoringOptions { TitleReadLimit = 7 }));
         var result = await worker.RunPassAsync(DateTimeOffset.Parse("2026-10-20T01:00:00Z"));
-        Assert.Equal(new ArticleLinkMonitoringPassResult(2, 2, 7, 1, 1), result);
+        Assert.Equal(new ArticleLinkMonitoringPassResult(2, 2, 7, 1), result);
         Assert.Equal([healthy.Item2], store.TitlesReadFor);
         Assert.Equal(7, store.TitleLimit);
-        Assert.Equal(1, store.OpenCalls);
-        Assert.Equal(1, store.SettleCalls);
+        Assert.Equal(1, store.ReleaseCalls);
     }
 
     private sealed class FakeStore(IReadOnlyList<(Guid TenantId, Guid SiteId)> sites) : IArticleLinkMonitoringStore
@@ -122,8 +111,7 @@ public sealed class ArticleLinkMonitoringTests
         public Guid? FailDiscoveryFor { get; init; }
         public List<Guid> TitlesReadFor { get; } = [];
         public int TitleLimit { get; private set; }
-        public int OpenCalls { get; private set; }
-        public int SettleCalls { get; private set; }
+        public int ReleaseCalls { get; private set; }
 
         public Task<IReadOnlyList<(Guid TenantId, Guid SiteId)>> ListSitesAsync(CancellationToken cancellationToken = default) => Task.FromResult(sites);
 
@@ -137,9 +125,6 @@ public sealed class ArticleLinkMonitoringTests
             TitlesReadFor.Add(siteId); TitleLimit = limit; return Task.FromResult(limit);
         }
 
-        public Task<int> OpenRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default) { Assert.Null(siteId); OpenCalls++; return Task.FromResult(1); }
-        public Task<int> SettleRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default) { Assert.Null(siteId); SettleCalls++; return Task.FromResult(1); }
-        public Task<ArticleMonitoringBillingView> BillingAsync(Guid tenantId, Guid siteId, DateTimeOffset utcNow, CancellationToken cancellationToken = default)
-            => throw new NotSupportedException();
+        public Task<int> ReleaseHeldRoundsAsync(DateTimeOffset utcNow, Guid? siteId = null, CancellationToken cancellationToken = default) { Assert.Null(siteId); ReleaseCalls++; return Task.FromResult(1); }
     }
 }

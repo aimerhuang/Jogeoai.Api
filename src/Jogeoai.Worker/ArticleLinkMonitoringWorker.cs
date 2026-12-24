@@ -7,7 +7,7 @@ namespace Jogeoai.Worker;
 /// <summary>文章链接监控 Worker 的配置。</summary>
 public sealed class ArticleLinkMonitoringOptions
 {
-    /// <summary>是否启用自动发现与每日计费；false 时不注册后台任务（回滚开关）。</summary>
+    /// <summary>是否启用自动发现；false 时不注册后台任务（回滚开关）。</summary>
     public bool Enabled { get; set; } = true;
 
     /// <summary>两轮处理之间的间隔；默认 5 分钟。</summary>
@@ -18,8 +18,8 @@ public sealed class ArticleLinkMonitoringOptions
 }
 
 /// <summary>
-/// 每轮依次：按品牌自动发现大模型回答引用的品牌域名链接并建文 → 读取待读标题 → 为当天开计费轮次并预占 →
-/// 结算本地自然日已结束的轮次。品牌之间互不阻塞，单品牌失败只记录日志。依赖迁移 027。
+/// 每轮依次：按品牌自动发现大模型回答引用的品牌域名链接并建文 → 读取待读标题；
+/// 最后退回停止扣费前遗留的积分预占。链接追踪不消耗积分。品牌之间互不阻塞，单品牌失败只记录日志。依赖迁移 027。
 /// </summary>
 public sealed class ArticleLinkMonitoringWorker(
     ILogger<ArticleLinkMonitoringWorker> logger,
@@ -51,17 +51,14 @@ public sealed class ArticleLinkMonitoringWorker(
                 logger.LogWarning("Citation discovery failed on site {SiteId} with {ExceptionType}.", siteId, exception.GetType().Name);
             }
         }
-        var opened = 0; var settled = 0;
-        try { opened = await store.OpenRoundsAsync(utcNow, null, cancellationToken); }
+        var released = 0;
+        try { released = await store.ReleaseHeldRoundsAsync(utcNow, null, cancellationToken); }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception exception) { logger.LogWarning("Opening article monitoring rounds failed with {ExceptionType}.", exception.GetType().Name); }
-        try { settled = await store.SettleRoundsAsync(utcNow, null, cancellationToken); }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
-        catch (Exception exception) { logger.LogWarning("Settling article monitoring rounds failed with {ExceptionType}.", exception.GetType().Name); }
-        if (discovered > 0 || opened > 0 || settled > 0)
-            logger.LogInformation("Article link monitoring pass: {Sites} sites, {Discovered} discovered, {Titles} titles read, {Opened} rounds opened, {Settled} rounds settled.",
-                sites.Count, discovered, titles, opened, settled);
-        return new ArticleLinkMonitoringPassResult(sites.Count, discovered, titles, opened, settled);
+        catch (Exception exception) { logger.LogWarning("Releasing held article monitoring rounds failed with {ExceptionType}.", exception.GetType().Name); }
+        if (discovered > 0 || released > 0)
+            logger.LogInformation("Article link monitoring pass: {Sites} sites, {Discovered} discovered, {Titles} titles read, {Released} held rounds released.",
+                sites.Count, discovered, titles, released);
+        return new ArticleLinkMonitoringPassResult(sites.Count, discovered, titles, released);
     }
 
     /// <inheritdoc />
