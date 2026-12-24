@@ -50,6 +50,11 @@ builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 // 未迁移时写操作照常执行并记警告日志，查询接口返回 503 ADMIN_AUDIT_SCHEMA_NOT_MIGRATED。
 builder.Services.AddSingleton<AdminAuditWriter>();
 builder.Services.AddSingleton<IAdminAuditStore, AdminAuditStore>();
+// 后台系统告警（迁移 095）：请求里只写内存缓冲，后台服务每 10 秒落库；未迁移时不落库，管理接口返回 503。
+builder.Services.AddSingleton<SystemAlertBuffer>();
+builder.Services.AddSingleton<ISystemAlertRecorder>(sp => sp.GetRequiredService<SystemAlertBuffer>());
+builder.Services.AddSingleton<ISystemAlertStore, SystemAlertStore>();
+builder.Services.AddHostedService<SystemAlertWriterService>();
 // 采集模型的全系统可见性开关（迁移 057）：后台 /api/v1/admin/model-visibility 读写；未迁移时读取视同全部启用、管理接口返回 503。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：后台 /api/v1/admin/collection-channels 读写；未迁移时读取视同两个渠道都开启、管理接口返回 503。
@@ -277,7 +282,7 @@ builder.Services.AddHealthChecks().AddAsyncCheck("mysql", async cancellationToke
 builder.Services.AddJogeoaiMcp();
 // /api/v1 等 Controller 默认要求服务端会话；匿名入口以 [AllowAnonymous] 显式标注，白名单由 SessionAuthorizationEndpointTests 维护。
 builder.Services.AddJogeoaiSessionAuthorization();
-builder.Services.AddControllers().AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
+builder.Services.AddControllers(options => options.Filters.Add<SystemAlertResultFilter>()).AddJsonOptions(options => options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
@@ -331,6 +336,8 @@ app.UseWhen(context => context.Request.Path.StartsWithSegments("/api/v1/public/v
 // 没有启用受信转发头时采集接口的应用内限流不生效：记录一行日志（Development 为 Information，其他环境为 Warning）。
 CollectorRateLimit.LogStartupState(app.Services, app.Environment);
 app.UseCors("Frontend");
+// 系统告警：在会话中间件之外，会话校验自身出错也能记录；不改变响应。
+app.UseMiddleware<SystemAlertMiddleware>();
 // User sessions are server-side records; this middleware only loads a valid
 // session into the request context and never trusts a client-supplied user ID.
 // /internal 与 /mcp 不使用用户会话：中间件对这两个前缀直接放行，不查 auth_sessions。

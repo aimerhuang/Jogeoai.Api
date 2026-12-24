@@ -12,7 +12,8 @@ using MySqlConnector;
 namespace Jogeoai.Infrastructure;
 
 /// <summary>发布版本、幂等工作项和可重试分析的 MySQL 实现。</summary>
-public sealed partial class AnalysisStore(MySqlDatabase database, ILogger<AnalysisStore>? logger = null) : IAnalysisStore
+public sealed partial class AnalysisStore(MySqlDatabase database, ILogger<AnalysisStore>? logger = null, ISystemAlertRecorder? alerts = null)
+    : IAnalysisStore
 {
     private sealed record Lease(Guid ReleaseId, Guid CheckId, Guid TenantId, Guid SiteId, int Version,
         int ConfigVersion, string Snapshot, string Answer, string DetailVersion, string UrlVersion, int LeaseVersion);
@@ -277,7 +278,14 @@ public sealed partial class AnalysisStore(MySqlDatabase database, ILogger<Analys
         command.Parameters.AddWithValue("@worker", workerId);
         command.Parameters.AddWithValue("@version", lease.LeaseVersion);
         command.Parameters.AddWithValue("@code", code);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0 || alerts is null) return;
+        // No attempts left (see ClaimEligibilitySql): nobody retries this answer and users are not told, so tell the administrators.
+        await using var attempts = new MySqlCommand(
+            "SELECT attempt_count FROM analysis_check_work WHERE release_id = UUID_TO_BIN(@release) AND check_id = UUID_TO_BIN(@check);", connection);
+        AddIds(attempts, lease);
+        if (Convert.ToInt32(await attempts.ExecuteScalarAsync(cancellationToken)) >= 5)
+            alerts.Record(new SystemAlertSignal(SystemAlertValues.SourceAnalysis, SystemAlertValues.SeverityError, code,
+                "回答分析重试 5 次仍失败，该回答未计入指标。", TenantId: lease.TenantId, SiteId: lease.SiteId));
     }
 
     private async Task RefreshJobAsync(Guid siteId, Guid releaseId, CancellationToken cancellationToken)

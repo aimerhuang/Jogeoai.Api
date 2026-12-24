@@ -92,6 +92,8 @@ public sealed class TenantFreezeEndpointTests(ITestOutputHelper output) : IAsync
         Add(admin, "AdminCitationDomainCandidatesController", "Approve", "BatchApprove", "Reject", "Requeue");
         // 后台「登录方式」（085）：全局的谷歌登录配置，不属于调用者的租户。
         Add(admin, "AdminAuthProvidersController", "Update");
+        // 后台「系统告警」（095）：全局告警的处理状态，不属于调用者的租户。
+        Add(admin, "AdminSystemAlertsController", "SetStatus");
 
         // 只写调用者本人的数据，不解析租户。
         Add(TenantFreezeExemption.UserScoped, "FreeCheckController", "Claim");

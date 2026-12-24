@@ -294,6 +294,12 @@ Trellis `12-16-monitoring-round-time-api`（父任务 `12-16-monitoring-round-ti
 
 发布：用应用账号以 utf8mb4 执行 072，再发布 API；Worker 随下次发布带上依赖注册。未迁移时写操作照常成功并记警告，查询返回 503 `ADMIN_AUDIT_SCHEMA_NOT_MIGRATED`。动作码表、字段与回滚见 [后台审计日志说明](docx/admin-audit-log.md)。
 
+## 后台系统告警（迁移 095；2026-12-24，源码、隔离库与临时进程验证；未在本机业务库执行，未发布）
+
+接口 5xx、报表接口拒绝前端请求（400）和回答分析重试耗尽，合并同类后显示在后台 `/admin/alerts`，不再提示普通用户；侧栏与「后台管理」入口显示未处理条数。系统管理员可以标记已处理或重新打开，写后台审计；处理后再次发生自动变回未处理。
+
+发布：先执行 095（应用账号、utf8mb4，依赖 072），再发布 API / Worker，最后发布前端。当前源码同时含未发布的国内平台主备渠道，须按它的顺序发布。未迁移时管理接口返回 503 `SYSTEM_ALERT_SCHEMA_NOT_MIGRATED`，其他功能不变。判定规则、字段与回滚见 [后台系统告警说明](docx/admin-system-alerts.md)。
+
 ## API 提速、内存与代码压缩（2026-12-07，源码与本机实测；本机 5260 的 API 容器已于 20:23 重建为新代码，Worker 未重建）
 
 Trellis `12-07-api-slim-perf`。公开契约不变：改动前后的 `/swagger/v1/swagger.json` 与 `/openapi/v1.json` 逐项相同，没有数据库迁移。

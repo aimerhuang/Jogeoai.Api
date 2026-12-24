@@ -120,3 +120,8 @@ internal sealed record PlatformRouteAuditSummary(int Version, string PrimaryChan
 
 /// <summary>collection_route_settings.set 的 before / after：一版切换时刻。</summary>
 internal sealed record PlatformRouteSettingsAuditSummary(int Version, int SwitchAfterHours);
+
+// System alerts (Trellis 12-24-admin-system-alerts). Target type system_alert; the target id is the alert id.
+
+/// <summary>system_alert.resolve / system_alert.reopen 的 before / after：状态、错误码与当时的累计次数。</summary>
+internal sealed record SystemAlertAuditSummary(string Status, string Code, long Occurrences);

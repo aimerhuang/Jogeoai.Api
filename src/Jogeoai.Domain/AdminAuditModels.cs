@@ -165,9 +165,15 @@ public static class AdminAuditActions
     /// 摘要为改动前后的小时数。
     /// </summary>
     public const string PlatformRouteSettingsSet = "collection_route_settings.set";
+
+    /// <summary>把系统告警标记为已处理（迁移 095）；目标类型 <see cref="AdminAuditTargetTypes.SystemAlert"/>，目标 ID 为告警标识。</summary>
+    public const string SystemAlertResolve = "system_alert.resolve";
+
+    /// <summary>重新打开已处理的系统告警（迁移 095）；目标同 <see cref="SystemAlertResolve"/>。</summary>
+    public const string SystemAlertReopen = "system_alert.reopen";
 }
 
-/// <summary>后台审计目标类型白名单（与迁移 072 的 CHECK 约束一致；collector 由迁移 074 加入，public_ranking 由迁移 076 加入，citation_domain 由迁移 078 加入）。</summary>
+/// <summary>后台审计目标类型白名单（与迁移 072 的 CHECK 约束一致；collector 由迁移 074 加入，public_ranking 由迁移 076 加入，citation_domain 由迁移 078 加入，system_alert 由迁移 095 加入）。</summary>
 public static class AdminAuditTargetTypes
 {
     /// <summary>用户（后台用户管理）。</summary>
@@ -205,9 +211,13 @@ public static class AdminAuditTargetTypes
 
     /// <summary>未分类引用域名的识别候选（迁移 078 起合法），目标标识为候选域名。</summary>
     public const string CitationDomain = "citation_domain";
+
+    /// <summary>系统告警（迁移 095 起合法），目标标识为告警 ID。</summary>
+    public const string SystemAlert = "system_alert";
+
     /// <summary>全部合法目标类型。</summary>
     public static IReadOnlyList<string> All { get; } = [User, Tenant, Site, Credit, Subscription, FeatureFlag, Impersonation, Plan, PlanCode, Collector,
-        PublicRanking, CitationDomain];
+        PublicRanking, CitationDomain, SystemAlert];
 
     /// <summary>是否为白名单内的目标类型（区分大小写，均为小写）。</summary>
     /// <param name="value">目标类型。</param>

@@ -80,6 +80,11 @@ builder.Services.AddSingleton<IResearchStore, ResearchStore>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 // 统一后台审计日志（迁移 072）：Worker 不调用后台写方法，但订阅 / 积分 / 开关 Store 的构造函数依赖 AdminAuditWriter，不注册会启动失败。
 builder.Services.AddSingleton<AdminAuditWriter>();
+// 后台系统告警（迁移 095）：回答分析重试耗尽时记录。先于其他后台服务注册，停机时最后停止，能写入它们最后记录的告警。
+builder.Services.AddSingleton<SystemAlertBuffer>();
+builder.Services.AddSingleton<ISystemAlertRecorder>(sp => sp.GetRequiredService<SystemAlertBuffer>());
+builder.Services.AddSingleton<ISystemAlertStore, SystemAlertStore>();
+builder.Services.AddHostedService<SystemAlertWriterService>();
 // 采集模型的全系统可见性（迁移 057）：Worker 的时隙与 App 计划在事务内直接读表剔除已禁用的模型；与 API 必须同批发布。
 builder.Services.AddSingleton<IModelVisibilityStore, ModelVisibilityStore>();
 // 采集渠道全局开关（迁移 060）：Worker 的时隙与 App 计划经 ModelVisibilityStore 在事务内直接读表剔除已关闭渠道；与 API 必须同批发布。
