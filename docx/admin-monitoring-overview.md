@@ -230,7 +230,7 @@
 
 `Jogeoai.web` 的 `/admin/monitoring`（`src/views/Admin/Monitoring/`，接口封装 `src/api/adminMonitoring.ts`）：「任务大盘」「轮次」「计划时隙」三个页签，顶部是 Cloro key 池状态和采集容量（App 与网页端分行；调用现有的 `GET /api/v1/providers/cloro/pool` 与 `GET /api/v1/admin/collector-app/capacity`，各自容错）和「包含系统租户」开关（URL `system=1`）。实时计数每 15 秒轮询 `part=live`，页面隐藏时暂停；轮次和时隙页只有手动刷新。「只读查看」入口等只读视角（F4.1）上线后再接入。
 
-平台口径的页面在前端独立分支 `feat/domestic-channel-unify` 开发，尚未合入 `Jogeoai.web`。
+平台口径的页面已于 2026-12-24 合入 `Jogeoai.web` 的 `main`（`2f9f34d`），须配合新后端使用，未发布。
 
 ## 发布与回滚
 
