@@ -45,6 +45,16 @@ function rejected(mutate: (config: Fixture) => void): string[] {
 }
 
 describe("ownership configuration schema", () => {
+  it("keeps stale Wenxin inventory visible but disabled for local trials", () => {
+    const config = bindingsFixture();
+    config.platforms.ernie = { ...config.platforms.kimi!, package: "com.baidu.newapp" };
+    config.bindings[0]!.platform = "ernie";
+    const [wenxin, backup] = resolveBindings(parseBindings(config));
+    expect(wenxin).toMatchObject({ platformCode: "ernie", enabled: false });
+    expect(wenxin?.disabledReason).toContain("Web-only");
+    expect(backup).toMatchObject({ platformCode: "kimi", enabled: true });
+  });
+
   it("permits only a completely empty explicit serve inventory", async () => {
     const empty = { version: 1, devices: [], platforms: {}, bindings: [] };
     const path = await bindingsFile(empty);

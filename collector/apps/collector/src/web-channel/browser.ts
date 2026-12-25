@@ -133,7 +133,15 @@ export async function openAccount(
     headless: false,
     args: identity.args,
     env: { ...hostEnv, ...identity.env },
-    firefoxUserPrefs: identity.firefoxUserPrefs as Record<string, string | number | boolean>,
+    firefoxUserPrefs: {
+      ...(identity.firefoxUserPrefs as Record<string, string | number | boolean>),
+      // On Windows, a fully covered window can stop acknowledging pointer events
+      // until uncovered. Keep rendering without bringing the window to the front.
+      // This is a host launch preference, not part of the stored account identity.
+      ...(process.platform === "win32" && {
+        "widget.windows.window_occlusion_tracking.enabled": false,
+      }),
+    },
     viewport: null,
   });
   return { context, digest: identityDigest(identity) };

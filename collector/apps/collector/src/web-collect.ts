@@ -12,11 +12,13 @@ import {
   webDataRoot,
   type WebAccount,
 } from "./web-channel/browser.ts";
+import { runTrial } from "./web-channel/trial.ts";
 import { WebNode } from "./web-channel/node.ts";
 
 // Web node commands (collector/docs/12-19-web-camoufox-cn/prd.md §4.3):
 //   init <platform> <alias>     generate the account's fixed identity (once)
 //   login <platform> <alias>    open the account's window; the operator logs in, then presses Enter here
+//   trial <platform> <alias> [--send]   check only unless explicitly sending one fixed test question
 //   activate                    exchange WEB_NODE_ACTIVATION_CODE for this computer's node credential
 //   serve                       lease and run web_node tasks for WEB_NODE_ACCOUNTS
 // Logins, CAPTCHAs and device verification are always done by a person in the window.
@@ -52,6 +54,16 @@ const log = (event: string, detail: Record<string, unknown> = {}) =>
 
 async function main() {
   const [command, platform, alias] = process.argv.slice(2);
+  if (command === "trial") {
+    const target = account(platform, alias);
+    const args = process.argv.slice(5);
+    if (args.length > 1 || (args.length === 1 && args[0] !== "--send"))
+      throw new Error("Usage: trial <platform> <alias> [--send]");
+    const result = await runTrial(target, args[0] === "--send");
+    log("trial", { platform, ...result });
+    if (result.status === "blocked" || result.status === "failed") process.exitCode = 1;
+    return;
+  }
   if (command === "init") {
     const result = await initIdentity(account(platform, alias), {
       maxWidth: Number(process.env.WEB_NODE_SCREEN_MAX_WIDTH ?? 1728),
@@ -135,7 +147,7 @@ async function main() {
     log("stopped");
     return;
   }
-  throw new Error("Usage: web-collect <init|login|activate|serve> [platform alias]");
+  throw new Error("Usage: web-collect <init|login|trial|activate|serve> [platform alias]");
 }
 
 function revision() {

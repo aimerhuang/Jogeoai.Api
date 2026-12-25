@@ -18,39 +18,51 @@ export interface PageLink {
 }
 
 /** Visible http(s) links with their visible text. */
-export const VISIBLE_LINKS = `() => [...document.querySelectorAll("a[href^='http']")]
-  .filter((a) => a.getClientRects().length > 0)
+export const VISIBLE_LINKS = `(exclude) => [...document.querySelectorAll("a[href^='http']")]
+  .filter((a) => a.getClientRects().length > 0 && (!exclude || !a.closest(exclude)))
   .map((a) => ({ url: a.href, text: (a.innerText || a.getAttribute("aria-label") || a.title || "").trim().replace(/\\s+/g, " ").slice(0, 300) }))`;
 
 /** Scrolls every right-hand scroll container one screen (loads lazily rendered source cards). */
-export const SCROLL_SIDE_PANELS = `() => document.querySelectorAll("*").forEach((e) => {
+export const SCROLL_SIDE_PANELS = `() => { let moved = false; document.querySelectorAll("*").forEach((e) => {
   const s = getComputedStyle(e);
   if ((s.overflowY === "auto" || s.overflowY === "scroll") && e.scrollHeight > e.clientHeight + 20
-      && e.getBoundingClientRect().left > window.innerWidth * 0.55) e.scrollTop += e.clientHeight;
-})`;
+      && e.getBoundingClientRect().left > window.innerWidth * 0.55) {
+    const before = e.scrollTop;
+    e.scrollTop += e.clientHeight;
+    if (e.scrollTop !== before) moved = true;
+  }
+}); return moved; }`;
 
 /**
  * Text of the last assistant message: the visible top-level `body` blocks joined by blank lines,
  * with the `ignore` parts hidden while reading (hidden blocks still return innerText, and innerText
  * of a detached clone loses its line breaks, so the live node is read).
  */
-export const READ_ANSWER = `({ message, body, ignore }) => {
+export const READ_ANSWER = `({ message, body, ignore, stripLinks }) => {
   const m = ${last("message")};
   if (!m) return null;
-  const hidden = ignore ? [...m.querySelectorAll(ignore)] : [];
-  hidden.forEach((e) => { e.dataset.webNodeDisplay = e.style.display; e.style.display = "none"; });
-  const parts = [...m.querySelectorAll(body)].filter((e) => e.getClientRects().length > 0);
-  const top = parts.filter((e) => !parts.some((o) => o !== e && o.contains(e)));
-  const text = top.map((e) => e.innerText.trim()).filter(Boolean).join("\\n\\n");
-  hidden.forEach((e) => { e.style.display = e.dataset.webNodeDisplay || ""; delete e.dataset.webNodeDisplay; });
-  return text;
+  const hidden = [...new Set([
+    ...(ignore ? [...m.querySelectorAll(ignore)] : []),
+    ...(stripLinks ? [...m.querySelectorAll(stripLinks)] : []),
+  ])];
+  const styles = hidden.map(e => e.getAttribute('style'));
+  try {
+    hidden.forEach(e => e.setAttribute('style', 'display:none!important'));
+    const parts = [...m.querySelectorAll(body)].filter((e) => e.getClientRects().length > 0);
+    const top = parts.filter((e) => !parts.some((o) => o !== e && o.contains(e)));
+    return top.map((e) => e.innerText.trim()).filter(Boolean).join("\\n\\n");
+  } finally {
+    hidden.forEach((e,i) => styles[i] === null ? e.removeAttribute('style') : e.setAttribute('style',styles[i]));
+  }
 }`;
 
 /** http(s) links inside the last assistant message. */
 export const INLINE_LINKS = `({ message, selector }) => {
   const m = ${last("message")};
   if (!m) return [];
-  return [...m.querySelectorAll(selector)].map((a) => ({ url: a.href, text: (a.innerText || "").trim().slice(0, 200) }))
+  return [...m.querySelectorAll(selector)]
+    .filter(a => /^(https?:)?[/][/]/i.test((a.getAttribute('href') || '').trim()))
+    .map((a) => ({ url: a.href, text: (a.innerText || "").trim().slice(0, 200) }))
     .filter((l) => /^https?:/.test(l.url));
 }`;
 

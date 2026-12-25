@@ -25,15 +25,15 @@ The attended batches `smoke-v11-20261116` and `full-v11-20261116` recorded 24 va
 samples on 2026-11-16, six each for Doubao, DeepSeek, Tencent Yuanbao and Qwen. Kimi and
 Qingyan were checked in separate batches. The table summarizes the collection and source behavior observed in those trials. [Device trial records](../../.trellis/tasks/11-15-local-emulator-app-collection/research/driver-spike.md)
 
-| Platform        | Status                                 | Note                                                                                                                                                                                                  |
-| --------------- | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Doubao          | collected (v1.1)                       | answer read from the hierarchy, sources by title; the App appends its own promotion text                                                                                                              |
-| DeepSeek        | collected (v1.1)                       | answer by the App's copy control, sources by site and title                                                                                                                                           |
-| Tencent Yuanbao | collected (v1.1)                       | answer by copy, sources by site and title                                                                                                                                                             |
-| Qwen            | collected (v1.1)                       | answer by copy; contract without a source section (the panel stays blank on the emulator)                                                                                                             |
-| Kimi            | collected (v1.1)                       | answer by copy (Markdown text); two source lists: `cited` (the sources entry at the end of the answer) and `search` (web-search results behind the tool steps at its start, with the search keywords) |
-| Zhipu Qingyan   | collected (v1.1)                       | answer by copy (plain text; a chart is copied as its source text); sources by title and link, no site name                                                                                            |
-| ERNIE           | adapter available, disabled by default | [Wenxin visual reader](#wenxin-visual-reader): plain text via Copy; titles and optional search URLs stay local                                                                                        |
+| Platform        | Status                    | Note                                                                                                                                                                                                  |
+| --------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Doubao          | collected (v1.1)          | answer read from the hierarchy, sources by title; the App appends its own promotion text                                                                                                              |
+| DeepSeek        | collected (v1.1)          | answer by the App's copy control, sources by site and title                                                                                                                                           |
+| Tencent Yuanbao | collected (v1.1)          | answer by copy, sources by site and title                                                                                                                                                             |
+| Qwen            | collected (v1.1)          | answer by copy; contract without a source section (the panel stays blank on the emulator)                                                                                                             |
+| Kimi            | collected (v1.1)          | answer by copy (Markdown text); two source lists: `cited` (the sources entry at the end of the answer) and `search` (web-search results behind the tool steps at its start, with the search keywords) |
+| Zhipu Qingyan   | collected (v1.1)          | answer by copy (plain text; a chart is copied as its source text); sources by title and link, no site name                                                                                            |
+| ERNIE           | web only, no App fallback | [Wenxin visual reader](#wenxin-visual-reader): historical trials only; keep App bindings disabled                                                                                                     |
 
 The two example ERNIE bindings still describe the old Android 15 trial. They are not
 approval to enable those devices or to reuse another device’s visual profile.
@@ -216,7 +216,10 @@ fails. A rate-limit notice stops the binding for the rest of that day.
 
 ## Wenxin visual reader
 
-`ernie` is opt-in. On 2026-12-15 an attended LDPlayer retest (Wenxin 5.24.0.10)
+**Historical procedure only.** The [2026-12-23 API routing decision](../12-19-web-camoufox-cn/default-channel-routing.md)
+limits `ernie` to web collection. Do not enable App bindings or run App trials or backfills.
+
+On 2026-12-15 an attended LDPlayer retest (Wenxin 5.24.0.10)
 used the reader on five existing chats, not a fresh send or a control-plane lease.
 All five answers matched ignoring whitespace (three exactly) and all 85 search titles
 matched in order. Three lists finished the link pass without assistance. The reader
@@ -230,8 +233,14 @@ Search sheets stay out of the image; do not use the native idle control as its b
 
 1. Review `com.baidu.newapp` with a person present. Keep the private `ernie.json` and
    any images outside Git. Only an exact version and locale match with a non-future
-   review is accepted. Use the actual portrait screenshot dimensions, not the emulator's
-   landscape configuration. The private inventory must use that reviewed version.
+   review is accepted. Use the dimensions of the actual foreground chat screenshot, not
+   the emulator's configured resolution. On 2026-12-23 the same version opened in landscape
+   rather than the previously reviewed portrait layout. If `wenxin_viewport` occurs, first
+   check for an update dialog or open drawer, then compare the unobstructed WebView and
+   screenshot to the reviewed orientation. Re-review both glyphs, search capsule and body
+   crop together; never just swap width and height or weaken the guard. See the
+   [local verification](../12-19-web-camoufox-cn/verification.md#文心一言主备渠道复核2026-12-23).
+   The private inventory must use that reviewed version.
 2. `loggedIn.open` is a single tap on the top-left drawer (skip if already open).
    Require a positive member marker there. `newConversation.steps` taps **新建对话**
    and should wait for the new-chat title. Declare a literal `emptyMarker.text` greeting,

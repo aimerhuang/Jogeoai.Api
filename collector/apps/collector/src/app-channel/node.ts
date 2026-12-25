@@ -1,5 +1,6 @@
 import { ScreenshotOutbox } from "./screenshot-outbox.ts";
 import { lockDevice } from "../device-foreground.ts";
+import { primaryFirst, webOnly } from "../platform-routes.ts";
 import { createHash, randomUUID } from "node:crypto";
 import type {
   AppCandidateKind,
@@ -347,7 +348,7 @@ const matchesEvidenceBinding = (record: AppRecord, binding: ResolvedBinding): bo
   record.accountLabel === binding.accountLabel;
 
 interface BindingSlot {
-  binding: ResolvedBinding;
+  binding: ResolvedBinding & { platformCode: AppPlatformCode };
   remote?: RemoteBinding;
   nextLeaseAt: number;
   revision: number;
@@ -374,11 +375,15 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   const intervals =
     options.runtime ?? new RuntimeIntervals(log, { heartbeatMs: settings.reportIntervalMs });
 
-  // Only App platforms the control plane knows; the bindings file schema is wider.
-  const enabled = options.bindings.filter(
-    (binding): binding is ResolvedBinding & { platformCode: AppPlatformCode } =>
-      binding.enabled && appPlatformCodeSchema.safeParse(binding.platformCode).success,
-  );
+  // A stale/private inventory must not advertise a web-only platform as an App fallback.
+  const enabled = options.bindings.filter((binding): binding is BindingSlot["binding"] => {
+    if (!binding.enabled) return false;
+    const platform = appPlatformCodeSchema.safeParse(binding.platformCode).data;
+    if (!platform) return false;
+    if (!webOnly(platform)) return true;
+    log({ event: "app_binding_web_only", device: binding.device.id, platform });
+    return false;
+  });
   const slots = new Map<string, BindingSlot>(
     enabled.map((binding) => [binding.key, { binding, nextLeaseAt: 0, revision: 0 }]),
   );
@@ -1356,6 +1361,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         platformNextAt.get(binding.platformCode) ?? 0,
         bindingNextAt.get(binding.key) ?? 0,
       );
+    let followUpSends = 0;
     let staleSend = false;
     const markStale = () => {
       staleSend = true;
@@ -1447,7 +1453,10 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
                   guardFollowUp();
                 },
                 guard: guardFollowUp,
-                noteSent,
+                noteSent: (sentAt) => {
+                  noteSent(sentAt);
+                  followUpSends++;
+                },
               }
             : undefined,
         onSent: () => undefined,
@@ -1463,7 +1472,9 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         outcome.failureCode === "collection_timeout" &&
         outcome.failureCause === "platform_declined"
       ) {
-        const streak = (declines.get(binding.platformCode) ?? 0) + 1;
+        // Each Qwen continuation required a confirmed busy reply to the preceding
+        // send. Count those replies plus the final refusal, not just the single lease.
+        const streak = (declines.get(binding.platformCode) ?? 0) + followUpSends + 1;
         declines.set(binding.platformCode, streak);
         const pause = backoffStep(DECLINED_BACKOFF_MS, streak);
         platformNextAt.set(
@@ -1473,6 +1484,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
         log({
           event: "app_platform_backoff",
           platform: binding.platformCode,
+          streak,
           retryInSeconds: pause / 1000,
         });
       } else if (outcome.status === "valid") declines.delete(binding.platformCode);
@@ -1704,7 +1716,11 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
   };
 
   const deviceLoop = async (deviceId: string) => {
-    const mine = [...slots.values()].filter((slot) => slot.binding.device.id === deviceId);
+    const mine = primaryFirst(
+      [...slots.values()].filter((slot) => slot.binding.device.id === deviceId),
+      "app",
+      (slot) => slot.binding.platformCode,
+    );
     let cursor = 0;
     while (!stopping) {
       const at = now().getTime();
@@ -1978,8 +1994,7 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       )
         unavailable.set(slot.binding.key, {
           deviceId,
-          // Slots hold only bindings of App platforms (`enabled` above).
-          platformCode: slot.binding.platformCode as AppPlatformCode,
+          platformCode: slot.binding.platformCode,
         });
     }
     // Hints naming a device or platform this node has no binding for (never expected under the
@@ -2148,7 +2163,13 @@ export async function runNode(options: NodeOptions): Promise<NodeResult> {
       streak = 0;
       if (stopping || capabilityLost) break;
       let taken = 0;
-      for (const candidate of response.candidates) {
+      const candidates = primaryFirst(
+        response.candidates,
+        "app",
+        (candidate) =>
+          slots.get(`${candidate.deviceId}/${candidate.platformCode}`)?.binding.platformCode,
+      );
+      for (const candidate of candidates) {
         const kind = appCandidateKindSchema.safeParse(candidate.kind).data;
         const slot = slots.get(`${candidate.deviceId}/${candidate.platformCode}`);
         const reason = !kind

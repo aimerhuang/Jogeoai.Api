@@ -76,40 +76,49 @@ function scenario(layout: NonNullable<typeof contract.longScreenshot> = rule) {
 }
 
 describe("reviewed long screenshot", () => {
-  it("reconstructs every pixel row in order, appends the de-duplicated source sheet and masks both surfaces", async () => {
-    const { shot, driver, change } = scenario();
-    change(panel, image(220));
-    await shot.source(panel, true);
-    change(panel, image(285));
-    await shot.source(panel, false);
-    change(end, image(120));
-    const png = PNG.sync.read(await shot.render("question", true));
+  it("keeps only the verified question box above the masked answer, even with a legacy sheet layout", async () => {
+    const { shot, driver } = scenario();
+    const png = PNG.sync.read(await shot.render("question"));
     expect(driver.swipe).toHaveBeenCalledTimes(2);
     expect(driver.swipe).toHaveBeenCalledWith("down", 1, viewport, "screenshot");
     expect(png.width).toBe(80);
-    expect(png.height).toBe(202 + 165);
+    expect(png.height).toBe(192);
     for (let y = 0; y < png.height; y++) {
       const row = y * png.width * 4;
-      expect(png.data[row + 32]).toBe((y < 202 ? y + 8 : y - 202 + 220) % 256);
+      expect(png.data[row + 32]).toBe(y + 8);
+      expect(png.data[row + 60 * 4]).toBe(y < 12 ? 255 : y + 8);
       expect(png.data.readUInt32BE(row)).toBe(0xffffffff);
       expect(png.data.readUInt32BE(row + 76 * 4)).toBe(0xffffffff);
     }
   });
-  it("replaces header shadows in both directions even after a short final drag", async () => {
+  it("does not upload an answer alone when a privacy mask covers the question", async () => {
+    const { shot, change } = scenario({
+      ...rule,
+      conversation: {
+        ...area,
+        masks: [...area.masks, { left: 16, top: 18, right: 64, bottom: 30 }],
+      },
+    });
+    change(
+      tree(
+        "chat",
+        `<node package="${pkg}" text="question" resource-id="question" bounds="[16,18][64,30]"/>
+      <node package="${pkg}" resource-id="end" bounds="[16,90][64,100]"/>`,
+      ),
+      image(0),
+    );
+    await expect(shot.render("question")).rejects.toThrow("blank_question");
+  });
+  it("keeps the complete question once across a shadowed join after a short final drag", async () => {
     const { shot, change, driver } = scenario({
       ...rule,
       conversation: { ...area, topShadow: 8, scrollBottom: 105 },
-      sources: { ...rule.sources, topShadow: 8 },
     });
     const shaded = (offset: number) => {
       const png = PNG.sync.read(image(offset));
       png.data.fill(0, 10 * png.width * 4, 18 * png.width * 4);
       return PNG.sync.write(png);
     };
-    change(panel, image(160));
-    await shot.source(panel, true);
-    change(panel, shaded(220));
-    await shot.source(panel, false);
     change(end, shaded(70));
     const clipped = tree(
       "chat",
@@ -119,24 +128,134 @@ describe("reviewed long screenshot", () => {
       .mockReset()
       .mockImplementationOnce(() => change(clipped, shaded(10)))
       .mockImplementationOnce(() => change(start, shaded(0)));
-    const png = PNG.sync.read(await shot.render("question", true));
+    const png = PNG.sync.read(await shot.render("question"));
     expect(driver.swipe).toHaveBeenCalledTimes(2);
-    expect(png.height).toBe(312);
-    for (let y = 0; y < png.height; y++)
-      expect(png.data[y * png.width * 4 + 32]).toBe((y + 8) % 256);
+    expect(png.height).toBe(142);
+    for (let y = 0; y < png.height; y++) expect(png.data[y * png.width * 4 + 32]).toBe(y + 8);
   });
+  it.each([8, 9, 40])(
+    "ignores repeated questions only outside the chat column: %i",
+    async (right) => {
+      const { shot, change } = scenario();
+      change(
+        tree(
+          "chat",
+          `<node package="${pkg}" text="question" resource-id="question" bounds="[1,18][${right},30]"/>
+         <node package="${pkg}" text="question" resource-id="question" bounds="[16,18][64,30]"/>
+         <node package="${pkg}" resource-id="end" bounds="[16,90][64,100]"/>`,
+        ),
+        image(0),
+      );
+      const result = shot.render("question");
+      if (right === viewport.left) expect(PNG.sync.read(await result).height).toBe(72);
+      else await expect(result).rejects.toThrow("ambiguous_question");
+    },
+  );
   it("rejects a join with less than 20% overlap outside the header shadow", async () => {
     const { shot, change, driver } = scenario({ ...rule, conversation: { ...area, topShadow: 8 } });
     change(end, image(73));
     driver.swipe.mockReset().mockImplementationOnce(() => change(start, image(0)));
-    await expect(shot.render("question", false)).rejects.toThrow("no_overlap");
+    await expect(shot.render("question")).rejects.toThrow("no_overlap");
   });
-  it("keeps the action row but excludes floating controls from earlier views", async () => {
+  it("rejects a citation sheet overlay even if the chat marker is still visible", async () => {
+    const { shot, change, driver } = scenario();
+    change(
+      tree("chat", `<node package="${pkg}" resource-id="${pkg}:id/bottom_sheet_title"/>`),
+      image(120),
+    );
+    await expect(shot.render("question")).rejects.toThrow("unexpected_screen");
+    expect(driver.screenshotBytes).not.toHaveBeenCalled();
+  });
+  it("masks a separate citation entry without erasing neighboring answer rows", async () => {
+    const { shot, change } = scenario();
+    change(
+      tree(
+        "chat",
+        `<node package="${pkg}" text="question" resource-id="question" bounds="[16,18][64,30]"/>
+      <node package="${pkg}" resource-id="${pkg}:id/ll_reference_title" bounds="[16,50][64,60]"/>
+      <node package="${pkg}" resource-id="end" bounds="[16,90][64,100]"/>`,
+      ),
+      image(0),
+    );
+    const png = PNG.sync.read(await shot.render("question"));
+    expect(png.height).toBe(72);
+    for (let y = 0; y < png.height; y++)
+      expect(png.data[y * png.width * 4 + 32]).toBe(y >= 32 && y < 42 ? 255 : y + 8);
+  });
+  it.each([false, true])("masks source button icons but not sibling text: %s", async (hasText) => {
+    const { shot, change } = scenario();
+    change(
+      tree(
+        "chat",
+        `<node package="${pkg}" text="question" resource-id="question" bounds="[16,18][64,30]"/>
+        <node package="${pkg}" clickable="true" bounds="[16,46][72,66]">
+          <node package="${pkg}" text="${hasText ? "answer" : ""}" bounds="[16,50][30,60]"/>
+          <node package="${pkg}" resource-id="${pkg}:id/ll_reference_title" bounds="[32,50][64,60]"/>
+        </node>
+        <node package="${pkg}" resource-id="end" bounds="[16,90][64,100]"/>`,
+      ),
+      image(0),
+    );
+    const png = PNG.sync.read(await shot.render("question"));
+    for (let y = 0; y < png.height; y++) {
+      expect(png.data[y * png.width * 4 + 32]).toBe(!hasText && y >= 28 && y < 48 ? 255 : y + 8);
+      expect(png.data[y * png.width * 4 + 112]).toBe(
+        (hasText ? y >= 32 && y < 42 : y >= 28 && y < 48) ? 255 : y + 8,
+      );
+    }
+  });
+  it("excludes both the action row and floating controls from earlier views", async () => {
     const layout = { ...rule, conversation: { ...area, scrollBottom: 95 } };
     const { shot, driver } = scenario(layout);
-    const png = PNG.sync.read(await shot.render("question", false));
+    const png = PNG.sync.read(await shot.render("question"));
     expect(driver.swipe).toHaveBeenCalledWith("down", 1, { ...viewport, bottom: 95 }, "screenshot");
-    expect(png.height).toBe(202);
+    expect(png.height).toBe(192);
+    for (let y = 0; y < png.height; y++) expect(png.data[y * png.width * 4 + 32]).toBe(y + 8);
+  });
+  it.each([true, false])(
+    "waits for a copy toast to clear without capturing through it: %s",
+    async (clears) => {
+      const { shot, screen, driver } = scenario();
+      const toast = tree("chat", '<node package="other" class="android.widget.Toast"/>');
+      if (clears) screen.snapshot.mockResolvedValueOnce(toast);
+      else screen.snapshot.mockResolvedValue(toast);
+      if (clears) {
+        await expect(shot.render("question")).resolves.toBeInstanceOf(Buffer);
+        expect(screen.pause).toHaveBeenCalledTimes(1);
+        expect(driver.screenshotBytes).toHaveBeenCalledTimes(3);
+      } else {
+        await expect(shot.render("question")).rejects.toThrow("unexpected_screen");
+        expect(driver.screenshotBytes).not.toHaveBeenCalled();
+        expect(driver.swipe).not.toHaveBeenCalled();
+      }
+    },
+  );
+  it.each([undefined, 105, 111])(
+    "requires a verified in-crop body end when controls are below the crop: %s",
+    async (bottom) => {
+      const { shot, change } = scenario();
+      change(
+        tree("chat", `<node package="${pkg}" resource-id="end" bounds="[16,112][64,120]"/>`),
+        image(120),
+      );
+      const result = shot.render("question", () => ({ top: 40, bottom }));
+      if (bottom !== 105) await expect(result).rejects.toThrow("end_missing");
+      else {
+        const png = PNG.sync.read(await result);
+        expect(png.height).toBe(197);
+        expect(png.data[32]).toBe(8);
+        expect(png.data[12 * png.width * 4 + 32]).toBe(30);
+        expect(png.data[(png.height - 1) * png.width * 4 + 32]).toBe(214);
+      }
+    },
+  );
+  it("uses a settled repaint at the same position without another swipe", async () => {
+    const { shot, driver } = scenario();
+    driver.screenshotBytes.mockResolvedValueOnce(image(120)).mockResolvedValueOnce(image(0));
+    const png = PNG.sync.read(await shot.render("question"));
+    expect(driver.swipe).toHaveBeenCalledTimes(2);
+    expect(driver.screenshotBytes).toHaveBeenCalledTimes(4);
+    expect(png.height).toBe(192);
     for (let y = 0; y < png.height; y++) expect(png.data[y * png.width * 4 + 32]).toBe(y + 8);
   });
   it.each(["inline", "static", "wide", "seam", "other changes", "foreign"])(
@@ -161,13 +280,13 @@ describe("reviewed long screenshot", () => {
         driver.foregroundPackage.mockImplementation(async () =>
           screen.snapshot.mock.calls.length >= 5 ? "other" : pkg,
         );
-      const result = shot.render("question", false);
+      const result = shot.render("question");
       if (kind !== "inline") {
         await expect(result).rejects.toThrow(kind === "foreign" ? "unstable_frame" : "no_overlap");
         return;
       }
       const png = PNG.sync.read(await result);
-      expect(png.height).toBe(202);
+      expect(png.height).toBe(192);
       for (let y = 0; y < png.height; y++) expect(png.data[y * png.width * 4 + 48]).toBe(y + 8);
     },
   );
@@ -183,19 +302,40 @@ describe("reviewed long screenshot", () => {
       .mockResolvedValueOnce(image(75))
       .mockResolvedValueOnce(moving(240))
       .mockResolvedValueOnce(moving(241));
-    const png = PNG.sync.read(await shot.render("question", false));
-    expect(png.height).toBe(157);
+    const png = PNG.sync.read(await shot.render("question"));
+    expect(png.height).toBe(147);
     for (let y = 0; y < png.height; y++) expect(png.data[y * png.width * 4 + 48]).toBe(y + 8);
   });
-  it("scales a composite over 30000 px as a whole instead of truncating the last source", async () => {
-    const { shot, change } = scenario();
-    change(panel, image(220));
-    for (let i = 0; i < 300; i++) await shot.source(panel, true);
-    change(end, image(120));
-    const png = PNG.sync.read(await shot.render("question", true));
-    expect([png.width, png.height]).toEqual([40, 15101]);
+  it("scales an answer over 30000 px without truncating its last line", async () => {
+    const { shot, change, driver } = scenario({
+      ...rule,
+      height: 1200,
+      maxSwipes: 40,
+      conversation: { ...area, masks: [], hide: [], viewport: { ...viewport, bottom: 1110 } },
+    });
+    let offset = 32000;
+    const tall = () => {
+      const frame = new PNG({ width: 96, height: 1200 });
+      for (let y = 0; y < frame.height; y++)
+        frame.data.fill(
+          Buffer.from([(offset + y - 10) % 256, (offset + y - 10) >> 8, 32, 255]),
+          y * 384,
+          (y + 1) * 384,
+        );
+      return PNG.sync.write(frame);
+    };
+    change(
+      tree("chat", `<node package="${pkg}" resource-id="end" bounds="[16,1090][64,1100]"/>`),
+      tall(),
+    );
+    driver.swipe.mockReset().mockImplementation(() => {
+      offset -= 800;
+      change(offset ? tree("chat") : start, tall());
+    });
+    const png = PNG.sync.read(await shot.render("question"));
+    expect([png.width, png.height]).toEqual([40, 16536]);
     expect(png.data[16]).toBe(8);
-    expect(png.data[(png.height - 1) * png.width * 4 + 16]).toBe((220 + 98) % 256);
+    expect(png.data[(png.height - 1) * png.width * 4 + 16]).toBe(33078 % 256);
   });
   it.each([
     "wrong question",
@@ -206,7 +346,6 @@ describe("reviewed long screenshot", () => {
     "blank",
     "ambiguous",
     "no overlap",
-    "missing panel",
     "blocker",
   ])("fails closed: %s", async (kind) => {
     const { shot, driver, screen, change, controller } = scenario();
@@ -223,19 +362,8 @@ describe("reviewed long screenshot", () => {
     }
     if (kind === "no overlap")
       driver.swipe.mockReset().mockImplementation(() => change(start, image(0)));
-    await expect(
-      shot.render(kind === "wrong question" ? "other" : "question", kind === "missing panel"),
-    ).rejects.toThrow();
-    if (
-      [
-        "wrong size",
-        "changed screen",
-        "foreign package",
-        "cancelled",
-        "missing panel",
-        "blocker",
-      ].includes(kind)
-    )
+    await expect(shot.render(kind === "wrong question" ? "other" : "question")).rejects.toThrow();
+    if (["wrong size", "changed screen", "foreign package", "cancelled", "blocker"].includes(kind))
       expect(driver.swipe).not.toHaveBeenCalled();
   });
   it("rejects unreviewed geometry and missing mask declarations", () => {

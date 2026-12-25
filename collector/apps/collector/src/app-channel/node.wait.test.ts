@@ -383,6 +383,53 @@ async function start(
   return started;
 }
 
+describe("App platform routes", () => {
+  const backup = bindingOf(DEVICE_A, "doubao");
+  const onDevice = (platformCode: "ernie" | "zhipu_qingyan" | "tencent_yuanbao") => ({
+    ...bindingOf(DEVICE_A, "kimi"),
+    platformCode,
+    key: `${DEVICE_A}/${platformCode}`,
+  });
+
+  it.each(["zhipu_qingyan", "tencent_yuanbao"] as const)(
+    "polls %s before an App backup without dropping the backup in legacy mode",
+    async (platform) => {
+      const primary = onDevice(platform);
+      const node = await start({ bindings: [backup, primary], dispatchMode: "legacy" });
+      expect(node.cp.routes<{ bindingId: string }>("leases").map((item) => item.bindingId)).toEqual(
+        [bindingIdOf(primary), bindingIdOf(backup)],
+      );
+    },
+  );
+
+  it("prefers an App primary on competing hints but takes a standalone backup hint", async () => {
+    const primary = onDevice("zhipu_qingyan");
+    const node = await start({ bindings: [backup, primary] });
+    node.cp.offer(hint(backup), hint(primary));
+    await node.advance(0);
+    expect(node.cp.routes("leases")).toMatchObject([{ bindingId: bindingIdOf(primary) }]);
+    node.cp.offer(hint(backup));
+    await node.advance(1000);
+    expect(node.cp.routes("leases")).toMatchObject([
+      { bindingId: bindingIdOf(primary) },
+      { bindingId: bindingIdOf(backup) },
+    ]);
+  });
+
+  it("ignores an enabled Wenxin App binding and stale hints for it", async () => {
+    const wenxin = onDevice("ernie");
+    const node = await start({ bindings: [wenxin, backup] });
+    expect(node.cp.routes("bindings/report")).toMatchObject([
+      { bindings: [{ platformCode: "doubao" }] },
+    ]);
+    node.cp.offer(hint(wenxin));
+    await node.advance(0);
+    expect(node.cp.routes("leases")).toEqual([]);
+    expect(node.preflights).toEqual([]);
+    expect(node.events("app_binding_web_only")).toHaveLength(1);
+  });
+});
+
 describe("wait mode: idle (prd C2)", () => {
   it("only sends heartbeats and one wait at a time for an hour: no scan, lock or lease", async () => {
     const node = await start({
@@ -1088,6 +1135,53 @@ describe("terminal send pacing", () => {
     });
     expect(node.cp.routes("leases")).toEqual([]);
   });
+
+  it.each([0, 1, 2])(
+    "backs off across devices after %i declined Qwen continuations",
+    async (count) => {
+      const bindings = [a, b].map((binding) => ({
+        ...binding,
+        platformCode: "qwen" as const,
+        key: `${binding.device.id}/qwen`,
+      }));
+      const node = await start({
+        bindings,
+        pacing,
+        attempt: async (request) => {
+          await request.onSendIntent!();
+          await request.onConfirmedSend!(new Date().toISOString());
+          if (request.binding.device.id === DEVICE_B)
+            return { ...failed("collection_timeout"), phase: "post_send" };
+          const follow = request.qwenFollowUp!;
+          for (let i = 0; i < count; i++) {
+            await follow.wait();
+            follow.noteSent(new Date().toISOString());
+          }
+          return {
+            ...failed("collection_timeout"),
+            phase: "post_send",
+            failureCause: "platform_declined",
+          };
+        },
+      });
+      node.cp.queue.push(...bindings.map((binding) => taskFor(binding)));
+      node.cp.offer(hint(bindings[0]!));
+      await node.advance(count * 5 * MINUTE + 1000);
+      const pause = 120 * 2 ** count;
+      expect(node.events("app_platform_backoff")).toMatchObject([
+        { platform: "qwen", retryInSeconds: pause },
+      ]);
+      expect(node.cp.routes("sent")).toHaveLength(1);
+      await node.advance((pause - 10) * 1000);
+      node.cp.offer(hint(bindings[1]!));
+      await node.advance(1000);
+      expect(node.attempts).toHaveLength(1);
+      await node.advance(30_000);
+      node.cp.offer(hint(bindings[1]!));
+      await node.advance(1000);
+      expect(node.attempts).toHaveLength(2);
+    },
+  );
 
   it("backs off repeated queue refusals across devices and caps the pause at 15 minutes", async () => {
     const node = await start({

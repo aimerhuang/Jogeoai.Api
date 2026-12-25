@@ -2,6 +2,23 @@ import { AppControlPlaneError, type AppControlPlane } from "./control-plane.ts";
 import type { EvidenceStore, TaskState } from "./evidence.ts";
 
 type Upload = NonNullable<TaskState["screenshotUpload"]>;
+
+/** Shared by both collectors using the node screenshot endpoint. */
+export function screenshotRetryDelay(error: AppControlPlaneError, attempts: number) {
+  const { status, code } = error;
+  const retry =
+    error.kind === "unavailable" ||
+    status === 408 ||
+    status === 429 ||
+    status === 401 ||
+    status === 403 ||
+    (status === 400 && code === "APP_SCREENSHOT_CORRUPTED");
+  if (!retry || attempts >= 36) return null;
+  return Math.max(
+    Math.min(error.retryAfterMs ?? 0, 7 * 86400_000),
+    Math.min(6 * 3600_000, 30_000 * 2 ** (attempts - 1)),
+  );
+}
 interface Dependencies {
   nodeId: string;
   client: AppControlPlane;
@@ -115,21 +132,11 @@ export class ScreenshotOutbox {
       return { ...upload, attempts, status: "stored" };
     } catch (error) {
       if (!(error instanceof AppControlPlaneError)) return stopped;
-      const { status, code } = error;
+      const { status } = error;
       if (status === 401 || status === 403) refused(error);
       log({ event: "app_screenshot_refused", task: taskId, leaseVersion, status });
-      const retry =
-        error.kind === "unavailable" ||
-        status === 408 ||
-        status === 429 ||
-        status === 401 ||
-        status === 403 ||
-        (status === 400 && code === "APP_SCREENSHOT_CORRUPTED");
-      if (!retry || attempts >= 36) return stopped;
-      const delay = Math.max(
-        Math.min(error.retryAfterMs ?? 0, 7 * 86400_000),
-        Math.min(6 * 3600_000, 30_000 * 2 ** (attempts - 1)),
-      );
+      const delay = screenshotRetryDelay(error, attempts);
+      if (delay === null) return stopped;
       const nextAt = new Date(now().getTime() + delay).toISOString();
       if (status === 429) this.deferUntil = Date.parse(nextAt);
       return { status: "pending", sha256, attempts, nextAt };

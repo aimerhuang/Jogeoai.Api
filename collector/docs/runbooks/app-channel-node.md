@@ -257,21 +257,36 @@ only to explicit or negotiated **legacy** operation.
 ### Qwen busy replies
 
 On a leased Qwen App task, only the reviewed, exact `declined` notice beginning with
-「当前访问人数过多」 allows a continuation. The collector keeps the conversation and sends
-「？？」, then 「？？？」 only if the same notice returns. Each send waits for both terminal
+「当前访问人数过多」 allows a continuation. Two consecutive completion polls (normally 3 seconds
+apart) must see a busy reply with the current message and its action row, and no generation
+indicator. A transient notice alone does not start a cooldown. The collector keeps the conversation
+and sends 「？？」, then 「？？？」 only if the same notice returns. Each send waits for both terminal
 clocks (normally 300–360 seconds per device), occupies the Qwen slot and counts in the
 ledger. Lease renewal continues. A stop, expired lease, changed conversation, login,
 verification, quota notice or unconfirmed send prevents further input. Local trials do not
 continue. A non-empty editor blocks a follow-up unless the single matching native EditText
 explicitly reports that it is showing a hint, and the hint and both live text reads agree.
 An actual draft, even if it matches the hint literally, is never cleared for a follow-up.
-Look for `app_qwen_follow_up_wait` and `app_qwen_follow_up_sent`.
+
+After waiting, the current message must still be visible. For the second wait the original question
+must also appear before 「？？」; punctuation alone cannot establish the conversation. If the reply
+has completed or is generating, the collector resumes the normal completion and citation checks
+without typing or sending again. An ambiguous conversation is not used as a result.
+
+`app_qwen_busy_confirmed` records the number of prior follow-ups (0, 1 or 2). Compare it with
+`app_qwen_follow_up_wait`, `app_qwen_follow_up_sent` and `app_qwen_reply_recovered` (a late
+reply reached completion, not proof of valid citations or server acceptance). Check the final
+`app_result_submitted` disposition separately.
 
 Only the latest turn supplies the answer and footnotes. There is one task, one original
 question, one `sentAt` report and at most one accepted result. Persistent busy replies
-use `platform_declined` and the existing platform backoff. For a task without a
-`citationRule`, a completed answer with no citations is valid (`citationsStatus: "absent"`,
-`citations: []`), including when the App shows a search summary but no inline citations. Missing required URLs, unresolved footnotes
+use `platform_declined`. On this failure, the terminal counts the original refusal and each
+follow-up refusal in the platform streak (`app_platform_backoff`): with no prior streak, three
+refusals delay new Qwen leases on this terminal for 8 minutes, not 2. The cap is 15 minutes.
+Other platforms and the control plane's retry budget are unchanged. For a task without a
+`citationRule`, a completed Qwen answer with no
+citations is valid (`citationsStatus: "absent"`, `citations: []`), including when the App
+shows a search summary but no inline citations. Missing required URLs, unresolved footnotes
 and incomplete lists are not evidence of zero citations.
 
 ### Doubao answer and source checks

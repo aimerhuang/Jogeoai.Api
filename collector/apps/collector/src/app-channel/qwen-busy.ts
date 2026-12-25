@@ -56,6 +56,9 @@ export class QwenTurn {
       declines.some(({ marker }) => matchesSelector(node, marker)),
     );
     if (refusal) {
+      // A refusal is not the start of a long answer. Require the message again if
+      // the notice disappears; unrelated copy controls cannot establish recovery.
+      this.seen = false;
       if (!isQwenBusyNotice(refusal.text)) return "declined";
       const busy = declines.some(
         ({ marker }) => marker.text === refusal.text && matchesSelector(refusal, marker),

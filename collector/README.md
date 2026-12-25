@@ -8,6 +8,12 @@ This repository runs a control plane and regional collectors for monitoring ques
 | Real Web    | Being rebuilt (2026-12-19): Camoufox, several accounts with one fixed identity each, the seven domestic platforms from a CN egress, results shaped like the App channel. See [the new Web PRD](docs/12-19-web-camoufox-cn/prd.md). The old adapters and their runbooks are withdrawn; the code stays only until it is replaced. |
 | Android App | `collector:app:run` runs an attended local trial. Once an operator starts it with terminal credentials, `collector:app:serve` runs unattended and takes its tasks from the Jogeoai control plane.                                                                                                                               |
 
+The [seven-platform routing table](docs/12-19-web-camoufox-cn/default-channel-routing.md) puts
+DeepSeek, Qwen, Kimi and Doubao on Web first, Qingyan and Yuanbao on App first, and Wenxin on
+Web only. Nodes prioritize their primary platforms when polling. Only the API assigns a task's
+channel or switches it to a backup. Compare an exported admin route list with these preferences
+using `pnpm -s collector:routes:plan` on stdin; it never changes the server.
+
 The App node [counts first leases separately from retries](docs/runbooks/app-channel-node.md#logs).
 A new backfill task counts once as new work, even if an earlier task for that question failed.
 
@@ -27,18 +33,21 @@ A missing Kimi control [pauses only that binding](docs/runbooks/app-channel-node
 The API, not this node, chooses first leases before retries on the same platform. Yuanbao closes a
 leftover source reader or list before starting the next conversation.
 
-The [Wenxin App reader](docs/runbooks/app-channel-local.md#wenxin-visual-reader) (`ernie`)
-copies plain-text answers and keeps ordered search titles, including repeated titles.
-An optional second pass reads article addresses from the in-app browser. Missing addresses
-stay null. These search results are local evidence, not citations. The reader requires
-a private visual contract and remains disabled by default.
+The [historical Wenxin App reader](docs/runbooks/app-channel-local.md#wenxin-visual-reader)
+is retained for reference only. Keep `ernie` App bindings disabled. Its historical search
+results are local evidence, not citations.
 
 [App answer long screenshots](docs/runbooks/app-answer-screenshot.md) are opt-in per reviewed
-layout (`APP_COLLECTOR_LONG_SCREENSHOT=on`). Trials keep the redacted PNG local; `serve`
-queues it separately after the API accepts the answer (migration 086). Diagnostic screenshots
-are never uploaded. On 2026-12-16 one live node enabled eight reviewed device/App layouts
-after local checks on existing conversations. Registration and leasing succeeded; screenshot
-storage still needs a receipt from a new accepted task.
+layout (`APP_COLLECTOR_LONG_SCREENSHOT=on`). New images include the verified question box
+and answer body, not the action row. Citation lists are read as data, not
+photographed. Trials keep the redacted PNG local; `serve` queues it separately after the API
+accepts the answer (migration 086). Diagnostic screenshots are never uploaded. A binding
+without a reviewed layout still collects answers and logs `layout_missing` when enabled.
+
+[Web answer screenshots](docs/12-19-web-camoufox-cn/prd.md#33-网页回答长截图) are automatic
+on all seven Camoufox platforms, including backup routes. `collector:web:trial --send` saves the
+question-and-answer PNG locally; `collector:web:serve` declares its hash and sends the image only after result
+acceptance. This is independent of the App switch. Keep `WEB_NODE_DATA_DIR` private and outside Git.
 
 The Android browser mode (`collector:android-web:*`) was removed on 2026-12-11; the LDPlayer emulators now serve the Android App channel only.
 
@@ -57,7 +66,9 @@ Playwright is pinned to 1.62.1; no browser is launched by the Mock Collector. Do
 
 The Web and App collectors send the approved question verbatim, including whitespace.
 Only the resident Qwen App node may [continue a busy conversation](docs/runbooks/app-channel-node.md#qwen-busy-replies)
-on the original lease. For a task without a `citationRule`, a complete answer without citations is
+on the original lease. It confirms the busy reply twice, checks for a late answer before sending
+again, and counts each refused turn when backing off after a failed task.
+For a task without a `citationRule`, a complete answer without citations is
 submitted with an empty list (except from Doubao on the App channel, where it fails).
 A platform can answer without searching. For recovery of older Web results, questions
 sent between the introduction of the prefix on 2026-10-23 and its removal on 2026-11-16

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { lstat, readFile } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
-import { platformCodeSchema } from "@aivc/contracts";
+import { appPlatformCodeSchema, platformCodeSchema } from "@aivc/contracts";
 import { z } from "zod";
 import { collectorDirectory } from "../collector-directory.ts";
+import { webOnly } from "../platform-routes.ts";
 import { AppSetupError, setupIssues } from "./failure.ts";
 
 // Ownership configuration (PRD FR-A1, design §3): which App on which emulator belongs to which
@@ -196,6 +197,11 @@ export function resolveBindings(config: AppBindings): ResolvedBinding[] {
     // Both lookups are guaranteed by the schema's cross-reference rules.
     const device = config.devices.find((item) => item.id === binding.device)!;
     const platform = config.platforms[binding.platform]!;
+    // Keep the inventory for historical reports, but never run a web-only App locally.
+    const domestic = appPlatformCodeSchema.safeParse(binding.platform).data;
+    const disabledReason =
+      binding.disabledReason ??
+      (domestic && webOnly(domestic) ? "Web-only platform; App collection disabled" : undefined);
     return {
       key: bindingKey(binding.device, binding.platform),
       device,
@@ -203,8 +209,8 @@ export function resolveBindings(config: AppBindings): ResolvedBinding[] {
       package: platform.package,
       reviewedAppVersion: binding.reviewedAppVersion,
       accountLabel: binding.accountLabel,
-      enabled: binding.enabled,
-      ...(binding.disabledReason === undefined ? {} : { disabledReason: binding.disabledReason }),
+      enabled: binding.enabled && disabledReason === undefined,
+      ...(disabledReason === undefined ? {} : { disabledReason }),
       limits: {
         minIntervalSeconds: binding.minIntervalSeconds,
         hourlyQuota: binding.hourlyQuota ?? null,

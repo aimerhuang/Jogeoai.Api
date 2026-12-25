@@ -573,7 +573,7 @@ describe("Wenxin leased collection", () => {
     for (const scenario of ["shot_delayed", "shot_short"] as const) {
       const { events, png } = await collect(scenario);
       expect(events.filter((e) => e === "send")).toHaveLength(1);
-      expect(png?.height).toBe(scenario === "shot_short" ? 210 : 490);
+      expect(png?.height).toBe(scenario === "shot_short" ? 170 : 450);
       if (scenario === "shot_short") expect(events).not.toContain("screenshot_drag");
     }
   });
@@ -582,7 +582,7 @@ describe("Wenxin leased collection", () => {
     expect(outcome.failureCode).toBe("challenge_required");
     expect(events).toEqual(["new", "intent", "send", "confirmed", "ledger"]);
   });
-  it("stitches the verified question to the settled toolbar, excluding search sheets and the composer", async () => {
+  it("keeps the verified bubble and body but not the settled toolbar", async () => {
     const { record, events, png } = await collect("shot_ok");
     expect(events).toEqual([
       "new",
@@ -597,7 +597,8 @@ describe("Wenxin leased collection", () => {
     expect(record.longScreenshot?.file).toBe("answer.png");
     expect(record.citations).toEqual([]);
     expect(record.searchPages).toHaveLength(3);
-    expect(png?.height).toBe(280 + 240 - 30);
+    expect(png?.height).toBe(280 + 200 - 30);
+    expect(png?.data.readUInt32BE((25 * 1080 + 700) * 4)).toBe(0xff);
     for (let y = 100; y <= 455; y++) expect(png?.data[((y - 30) * 1080 + 500) * 4]).toBe(y % 256);
   });
   it.each([

@@ -1788,8 +1788,10 @@ describe("one collection attempt", () => {
     expect(h.logs.map((line) => line.event)).toEqual([
       "app_attempt_started",
       "app_attempt_sent",
+      "app_screenshot_skipped",
       "app_attempt_finished",
     ]);
+    expect(h.logs.at(-2)).toMatchObject({ reason: "disabled" });
     expect(h.logs.at(-1)).toMatchObject({
       status: "valid",
       citations: 1,
@@ -4347,7 +4349,10 @@ describe("links of the sources", () => {
         }
       }
       const urls = ["https://example.com/expired/1", "https://example.com/expired/2"];
-      const h = await harness({
+      // Windows cannot open the POSIX-only evidence root. Keep the same record and
+      // failure assertions there, and the on-disk round trip on supported hosts.
+      const setup = process.platform === "win32" ? syntheticHarness : harness;
+      const h = await setup({
         platformCode: "qwen",
         recording: "off",
         app: {
@@ -4394,7 +4399,7 @@ describe("links of the sources", () => {
       expect(outcome).toMatchObject(
         failNext ? { status: "failed", failureCode: "citation_incomplete" } : { status: "valid" },
       );
-      const [record] = await h.records();
+      const [record] = typeof h.records === "function" ? await h.records() : h.records;
       expect(record!.citations.map(({ url }) => url)).toEqual(urls);
       if (failNext)
         expect(record).toMatchObject({ citationsPartial: true, citationsStatus: "unreadable" });
@@ -5112,6 +5117,55 @@ describe("links of the sources", () => {
     expect((await h.records())[0]!.citations.map((row) => row.url)).toEqual(links);
     expect(h.app.sent).toEqual([QUESTION]);
   });
+
+  it.each([
+    { total: 16, after: 2, changed: false },
+    { total: 52, after: 22, changed: false },
+    { total: 2, after: 1, changed: true },
+  ])(
+    "resumes Doubao after returning below the reference entry ($after/$total, changed=$changed)",
+    async ({ total, after, changed }) => {
+      let restored = false;
+      const links = Array.from({ length: total }, (_, i) => `https://example.com/ref/${i}`);
+      const h = await syntheticHarness({
+        platformCode: "doubao",
+        recording: "off",
+        app: {
+          sourcePages: true,
+          pageReturnsToChat: true,
+          citations: links.map((link, i) => ({ title: `合成来源${i}`, link })),
+        },
+        contract: (contract) =>
+          Object.assign(contract.citations, {
+            entry: { id: "com.larus.nova:id/tv_reference_title" },
+            entrySwipe: { swipe: "down", max: 3 },
+            links: { ...linksFixture(), reopenFromAnswer: {} },
+          }),
+        screen: (screen, app) => {
+          if (app.pagesOpened.length !== after) return screen;
+          const viewport = (nodes: MockNode[]): MockNode[] =>
+            nodes
+              .filter(
+                (n) => n.text !== QUESTION && (restored || !n.id?.endsWith("/tv_reference_title")),
+              )
+              .map((n) =>
+                changed && n.id?.endsWith("/tv_reference_title")
+                  ? { ...n, text: "参考 9 篇资料" }
+                  : { ...n, children: n.children && viewport(n.children) },
+              );
+          return { ...screen, nodes: viewport(screen.nodes) };
+        },
+      });
+      h.hooks.intercept = (method) => {
+        if (method === "swipe" && h.app.pagesOpened.length === after) restored = true;
+      };
+      await h.collect();
+      expect(restored).toBe(true);
+      expect(h.app.sent).toEqual([QUESTION]);
+      expect(h.app.pagesOpened).toHaveLength(changed ? after : total);
+      if (!changed) expect(h.records[0]!.citations.map((row) => row.url)).toEqual(links);
+    },
+  );
 
   it.each([false, true])(
     "waits for the article on the existing copy retry and bounds a stuck spinner (stuck=%s)",
@@ -7312,10 +7366,14 @@ describe("Qwen busy continuation", () => {
       text?: string;
       footnotes?: "none" | "broken";
       loseContext?: boolean;
+      recover?: "next_poll" | "after_wait" | "streaming";
+      quotaAfterWait?: boolean;
     } = {},
   ) => {
     const oldCopy = vi.fn();
-    let changed = false;
+    let waits = 0;
+    let busySince: number | undefined;
+    let resumedAt: number | undefined;
     const h = await syntheticHarness({
       recording: "off",
       platformCode: "qwen",
@@ -7333,6 +7391,7 @@ describe("Qwen busy continuation", () => {
             searchSummary: {},
           };
         }
+        c.completion.generating = { id: id("generating") };
         c.completion.notices = [
           { marker: { text: busy }, as: "declined" },
           { marker: { text: quota }, as: "rate_limited" },
@@ -7342,10 +7401,15 @@ describe("Qwen busy continuation", () => {
         ...screen,
         nodes: screen.nodes.map((node) => {
           if (node.id !== id("message_list") || !app.sent.length) return node;
+          const now = h.clock.now().getTime();
+          const nextPoll =
+            options.recover === "next_poll" && busySince !== undefined && now > busySince;
+          const changed = options.loseContext && (nextPoll || waits >= busyRounds);
+          const streaming = resumedAt === now;
           const prior = app.sent
             .slice(0, -1)
             .flatMap((text) => [
-              { text },
+              { text: changed && text === QUESTION ? "另一会话" : text },
               { text: busy, className: "android.widget.TextView", hasClickableSpan: true },
               { id: id("msg_action_copy"), onTap: oldCopy },
               { id: id("msg_action_regenerate") },
@@ -7353,15 +7417,26 @@ describe("Qwen busy continuation", () => {
           const current = node.children!.map((row) => {
             if (changed && row.text === QUESTION) return { ...row, text: "另一会话" };
             if (row.text !== answer) return row;
-            if (app.sent.length <= busyRounds) return { ...row, text: options.text ?? busy };
+            if (app.sent.length <= busyRounds) {
+              busySince ??= now;
+              const recovered =
+                nextPoll ||
+                ((options.recover === "after_wait" || options.recover === "streaming") &&
+                  waits >= busyRounds);
+              if (!recovered) return { ...row, text: options.text ?? busy };
+            }
             return { ...row, hasClickableSpan: options.footnotes === "broken" };
           });
           return {
             ...node,
             children: [
               ...prior,
-              ...(options.hidden && prior.length ? [] : current),
-              ...(options.quota ? [{ text: quota }] : []),
+              ...(streaming
+                ? [{ text: app.sent.at(-1)! }, { id: id("generating") }]
+                : options.hidden && prior.length
+                  ? []
+                  : current),
+              ...(options.quota || (options.quotaAfterWait && waits) ? [{ text: quota }] : []),
             ],
           };
         }),
@@ -7380,7 +7455,8 @@ describe("Qwen busy continuation", () => {
     }
     const confirmed = vi.fn(async () => {});
     const wait = vi.fn(async () => {
-      changed = !!options.loseContext;
+      waits++;
+      if (options.recover === "streaming") resumedAt = h.clock.now().getTime();
     });
     const noteSent = vi.fn();
     const stop = new AbortController();
@@ -7394,6 +7470,59 @@ describe("Qwen busy continuation", () => {
       });
     return { ...h, ask, confirmed, wait, noteSent, stop, oldCopy };
   };
+
+  it("lets a transient busy bubble settle before reserving a follow-up", async () => {
+    const h = await setup(1, { recover: "next_poll" });
+    expect(await h.ask()).toMatchObject({ status: "valid" });
+    expect(h.wait).not.toHaveBeenCalled();
+    expect(h.logs.some((line) => line.event === "app_qwen_busy_confirmed")).toBe(false);
+    expect(h.app.sent).toEqual([QUESTION]);
+    expect(h.records[0]?.answerText).toBe(answer);
+  });
+  it("waits for a reply which is still generating when the send clock opens", async () => {
+    const h = await setup(1, { recover: "streaming" });
+    expect(await h.ask()).toMatchObject({ status: "valid" });
+    expect(h.app.sent).toEqual([QUESTION]);
+    expect(h.records[0]?.answerText).toBe(answer);
+  });
+  it("does not accept unrelated controls when the original busy bubble disappears", async () => {
+    const h = await setup(1, { recover: "next_poll", loseContext: true });
+    expect(await h.ask()).toMatchObject({ failureCause: "completion_deadline" });
+    expect(h.wait).not.toHaveBeenCalled();
+    expect(h.app.sent).toEqual([QUESTION]);
+  });
+  it.each([1, 2])("reads a late reply during cooldown %i without another send", async (round) => {
+    const h = await setup(round, { recover: "after_wait", footnotes: "none" });
+    expect(await h.ask()).toMatchObject({ status: "valid" });
+    expect(h.app.sent).toEqual([QUESTION, "？？"].slice(0, round));
+    expect(h.ledger).toHaveLength(round);
+    expect(h.confirmed).toHaveBeenCalledTimes(1);
+    expect(h.noteSent).toHaveBeenCalledTimes(round - 1);
+    expect(h.logs).toContainEqual(
+      expect.objectContaining({ event: "app_qwen_reply_recovered", followUps: round - 1 }),
+    );
+    expect(h.oldCopy).not.toHaveBeenCalled();
+    expect(h.records[0]).toMatchObject({
+      questionText: QUESTION,
+      answerText: answer,
+      citationsStatus: "absent",
+    });
+  });
+  it.each([1, 2])(
+    "rejects a different conversation at cooldown %i even with the same follow-up",
+    async (round) => {
+      const h = await setup(round, { recover: "after_wait", loseContext: true });
+      expect(await h.ask()).toMatchObject({ failureCause: "platform_declined" });
+      expect(h.app.sent).toEqual([QUESTION, "？？"].slice(0, round));
+    },
+  );
+  it("keeps quota and citation checks on late replies", async () => {
+    const limited = await setup(1, { recover: "after_wait", quotaAfterWait: true });
+    expect(await limited.ask()).toMatchObject({ failureCode: "rate_limited" });
+    const broken = await setup(1, { recover: "after_wait", footnotes: "broken" });
+    expect(await broken.ask()).toMatchObject({ failureCode: "citation_incomplete" });
+    for (const h of [broken, limited]) expect(h.app.sent).toEqual([QUESTION]);
+  });
 
   it.each([1, 2])(
     "keeps the original question and only copies the last of %i retries",
@@ -7465,6 +7594,11 @@ describe("Qwen busy continuation", () => {
     const h = await setup(3);
     expect(await h.ask()).toMatchObject({ failureCause: "platform_declined", phase: "post_send" });
     expect(h.app.sent).toEqual([QUESTION, "？？", "？？？"]);
+    expect(
+      h.logs
+        .filter((line) => line.event === "app_qwen_busy_confirmed")
+        .map((line) => line.followUps),
+    ).toEqual([0, 1, 2]);
     expect(h.confirmed).toHaveBeenCalledTimes(1);
   });
   it("does not treat an old action row as the new answer", async () => {
@@ -7933,6 +8067,7 @@ describe("Doubao long screenshot", () => {
     "different version",
     "missing panel rule",
     "clipped source",
+    "trailing source",
   ])("isolates diagnostic captures and keeps a single valid answer: %s", async (kind) => {
     const surface = (name: string) => ({
       marker: { id: `${MOCK_PACKAGE}:id/${name}` },
@@ -7950,7 +8085,11 @@ describe("Doubao long screenshot", () => {
       platformCode: "doubao",
       panelUrls: true,
       features: { longScreenshot: kind !== "disabled" },
-      app: { answer: ["合成回答"], citations: [{ title: "来源", url: "https://example.org/a" }] },
+      app: {
+        answer: ["合成回答"],
+        sourceEntryAtEnd: kind === "trailing source",
+        citations: [{ title: "来源", url: "https://example.org/a" }],
+      },
       contract: (c) => {
         if (kind === "different version") c.appVersions = ["1.0.0"];
         if (kind !== "missing contract")
@@ -7992,9 +8131,18 @@ describe("Doubao long screenshot", () => {
     const record = h.records[0]!;
     expect(record.screenshot?.file).toBe("final.png");
     expect(record.answerText).toBe("合成回答");
-    if (kind === "enabled" || kind === "sliding panel") {
+    expect(record.citations).toMatchObject([{ title: "来源", url: "https://example.org/a" }]);
+    if (
+      [
+        "enabled",
+        "sliding panel",
+        "missing panel rule",
+        "clipped source",
+        "trailing source",
+      ].includes(kind)
+    ) {
       expect(sliding).toBe(false);
-      expect(frames).toBe(2);
+      expect(frames).toBe(1);
       const bytes = await readFile(join(h.directory, "answer.png"));
       expect(record.longScreenshot).toEqual({
         file: "answer.png",
@@ -8002,13 +8150,22 @@ describe("Doubao long screenshot", () => {
         sha256: createHash("sha256").update(bytes).digest("hex"),
       });
       const png = PNG.sync.read(bytes);
-      expect(png.data[0]).toBe(2);
+      expect(png.height).toBe(200); // Question and answer, not the source entry or controls.
+      expect(png.data[0]).toBe(1);
       expect(png.data.at(-4)).toBe(1);
     } else {
       expect(record.longScreenshot).toBeNull();
       expect(await readdir(h.directory)).not.toContain("answer.png");
-      if (kind === "clipped source") expect(frames).toBe(1);
-      else if (kind !== "bad png") expect(frames).toBe(0);
+      if (kind !== "bad png") expect(frames).toBe(0);
+      const reason = {
+        disabled: "disabled",
+        "missing contract": "layout_missing",
+        "different version": "layout_mismatch",
+        "bad png": "dimensions",
+      }[kind];
+      expect(h.logs).toContainEqual(
+        expect.objectContaining({ event: "app_screenshot_skipped", reason }),
+      );
     }
   });
 });
@@ -8065,6 +8222,93 @@ describe("citation rule of a leased task", () => {
     expect(outcome).not.toHaveProperty("citationCounts");
     for (const key of ["citationRule", "citationCounts", "citationsStated"])
       expect(h.records[0]).not.toHaveProperty(key);
+  });
+
+  it("waits for a counted Doubao list that populates after the normal step deadline", async () => {
+    let openedAt: number | undefined;
+    let now = () => 0;
+    const h = await syntheticHarness({
+      platformCode: "doubao",
+      recording: "off",
+      panelUrls: true,
+      timings: { stepTimeoutMs: 10_000 },
+      app: { citations: [{ title: "合成迟到条目", url: "https://example.org/late" }] },
+      contract: ({ citations }) =>
+        Object.assign(citations, {
+          entry: { id: "com.larus.nova:id/tv_reference_title" },
+          count: { from: "entry", pattern: "参考\\s*(\\d+)\\s*篇资料" },
+          close: { back: true },
+        }),
+      screen: (screen) => {
+        const title = screen.nodes.find((n) => n.id?.endsWith("/bottom_sheet_title"));
+        if (!title) return screen;
+        openedAt ??= now();
+        return now() - openedAt >= 13_000 ? screen : { ...screen, nodes: [title] };
+      },
+    });
+    now = () => h.clock.now().getTime();
+    expect((await h.collect(undefined, { ...leased, citationRule })).status).toBe("valid");
+    expect(h.logs.some((l) => l.event === "app_doubao_citation_recheck")).toBe(false);
+    expect(h.app.sent).toEqual([QUESTION]);
+    expect(h.records[0]?.citations[0]?.url).toBe("https://example.org/late");
+  });
+
+  it.each([true, false])(
+    "reopens a counted Doubao list that showed only its header (loaded=%s)",
+    async (loaded) => {
+      let retried = () => false;
+      const h = await syntheticHarness({
+        platformCode: "doubao",
+        recording: "off",
+        panelUrls: true,
+        app: { citations: [{ title: "合成条目", url: "https://example.org/item" }] },
+        contract: ({ citations }) =>
+          Object.assign(citations, {
+            entry: { id: "com.larus.nova:id/tv_reference_title" },
+            count: { from: "entry", pattern: "参考\\s*(\\d+)\\s*篇资料" },
+            close: { back: true },
+          }),
+        screen: (screen) => {
+          const title = screen.nodes.find((n) => n.id === "com.larus.nova:id/bottom_sheet_title");
+          return !title || (loaded && retried()) ? screen : { ...screen, nodes: [title] };
+        },
+      });
+      retried = () => h.logs.some((l) => l.event === "app_doubao_citation_recheck");
+      const result = await h.collect(undefined, { ...leased, citationRule });
+      expect(h.logs.filter((l) => l.event === "app_doubao_citation_recheck")).toHaveLength(1);
+      expect(h.app.sent).toEqual([QUESTION]);
+      expect(result.status).toBe(loaded ? "valid" : "failed");
+      expect(h.records[0]?.citations).toHaveLength(loaded ? 1 : 0);
+      if (!loaded) expect(h.records[0]?.citationsIssue).toBe("citation_count");
+    },
+  );
+
+  it("rechecks delayed Qwen citations on the completed turn without another send", async () => {
+    let retried = () => false;
+    const h = await syntheticHarness({
+      platformCode: "qwen",
+      recording: "off",
+      panelUrls: true,
+      app: { citations: [{ title: "合成条目", url: "https://example.org/item" }] },
+      screen: (screen) =>
+        retried()
+          ? screen
+          : {
+              ...screen,
+              nodes: screen.nodes.map((n) => ({
+                ...n,
+                children: n.children?.filter(
+                  (c) => c.id !== "com.larus.nova:id/ll_reference_title",
+                ),
+              })),
+            },
+    });
+    retried = () => h.logs.some((l) => l.event === "app_qwen_citation_recheck");
+    const result = await h.collect(undefined, { ...leased, citationRule });
+    expect(h.logs.filter((l) => l.event === "app_qwen_citation_recheck")).toHaveLength(1);
+    expect(h.app.sent).toEqual([QUESTION]);
+    expect(result.status).toBe("valid");
+    expect(h.records[0]?.citations.map((c) => c.url)).toEqual(["https://example.org/item"]);
   });
 
   it.each([

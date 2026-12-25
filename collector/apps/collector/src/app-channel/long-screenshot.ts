@@ -15,7 +15,7 @@ import {
 } from "./wenxin-screenshot.ts";
 import type { AppContract } from "./contract.ts";
 
-// Coordinates are physical pixels in one reviewed portrait layout. Never scale a privacy mask
+// Coordinates are physical pixels in one reviewed layout. Never scale a privacy mask
 // to fit a different device. Fixed chrome, status and composer must be outside the viewport.
 const pixel = z.number().int().min(0).max(4096);
 const rectangle = z
@@ -43,6 +43,7 @@ export const longScreenshotSchema = z
           scrollBottom === undefined ||
           (scrollBottom >= viewport.top + 64 && scrollBottom < viewport.bottom),
       ),
+    // Legacy reviewed layouts remain readable. Never capture a source sheet.
     sources: surface.optional(),
     maxSwipes: z.number().int().min(1).max(40),
   })
@@ -245,8 +246,7 @@ function overlap(
   return match || fail("no_overlap");
 }
 
-// Keep only the new rows after each join, in display order. Capture conversations from the
-// confirmed end back to the exact sent question. Panels are already scanned top to bottom.
+// Keep only new rows while moving from the confirmed end back to the exact sent question.
 class Strip {
   readonly parts: Buffer[] = [];
   private last?: Frame;
@@ -254,35 +254,38 @@ class Strip {
     private readonly topShadow = 0,
     private readonly webView = false,
   ) {}
-  add(frame: Frame, backwards: boolean, first = 0, end = frame.height, checkMotion = false) {
-    let start = first,
-      stop = end;
+  add(frame: Frame, end: number, checkMotion = false) {
+    let stop = end;
     // Some apps paint a translucent header shadow over the top of each scrolling view.
     // Keep those rows once from the upper frame, not the darkened copy in the lower one.
     // The verified overlap must still cover 20% of a frame *outside* the shadow.
     let replaced = 0;
     if (this.last) {
-      if (backwards) {
-        const shared = overlap(frame, this.last, this.topShadow, checkMotion, this.webView);
-        stop -= shared - this.topShadow;
-        replaced = this.topShadow * frame.width * 4;
-      } else start += overlap(this.last, frame, this.topShadow);
+      const shared = overlap(frame, this.last, this.topShadow, checkMotion, this.webView);
+      stop -= shared - this.topShadow;
+      replaced = this.topShadow * frame.width * 4;
     }
-    if (stop <= start || (replaced && replaced >= this.parts[0]!.length)) fail("invalid_crop");
+    if (stop <= 0 || (replaced && replaced >= this.parts[0]!.length)) fail("invalid_crop");
     if (replaced) this.parts[0] = this.parts[0]!.subarray(replaced);
-    const rows = Buffer.from(frame.data.subarray(start * frame.width * 4, stop * frame.width * 4));
-    if (backwards) this.parts.unshift(rows);
-    else this.parts.push(rows);
+    const rows = Buffer.from(frame.data.subarray(0, stop * frame.width * 4));
+    this.parts.unshift(rows);
     this.last = frame;
     return (rows.length - replaced) / 4;
   }
-  finish() {
+  finish(first: number) {
+    // A short last drag can put the question's lower edge inside the overlap.
+    // Trim across the verified join, not just within the newly prepended rows.
+    let skip = first * this.last!.width * 4;
+    while (this.parts.length && skip >= this.parts[0]!.length) skip -= this.parts.shift()!.length;
+    if (!this.parts.length || skip < 0) fail("invalid_crop");
+    this.parts[0] = this.parts[0]!.subarray(skip);
     this.last = undefined;
+    return this.parts;
   }
 }
 
 // Deflate asynchronously; yield while copying tall images so task heartbeats can still run.
-async function encode(parts: Buffer[], width: number): Promise<Buffer> {
+export async function encodeAnswerPng(parts: Buffer[], width: number): Promise<Buffer> {
   const height = parts.reduce((total, p) => total + p.length, 0) / (width * 4);
   for (let scale = Math.max(1, Math.ceil(height / limits.height)); scale <= 4; scale *= 2) {
     const out = new PNG({
@@ -318,7 +321,6 @@ async function encode(parts: Buffer[], width: number): Promise<Buffer> {
 }
 
 export class LongScreenshot {
-  private readonly panels: Strip[] = [];
   private pixels = 0;
   private elapsed = 0;
   private disabled?: string;
@@ -337,13 +339,25 @@ export class LongScreenshot {
   private async frame(surface: Surface, root: UiNode, phase: "sent" | "end" | "scroll" = "scroll") {
     this.check();
     const { driver, contract } = this.screen;
+    const paths = Array.isArray(contract.citations)
+      ? contract.citations
+      : contract.citations
+        ? [contract.citations]
+        : [];
     const safe = (tree: UiNode) => {
       const markers = findNodes(tree, surface.marker);
       if (
         markers.length !== 1 ||
         markers[0]?.packageName !== contract.package ||
-        [...descendants(tree)].some((n) => n.packageName && n.packageName !== contract.package) ||
-        contract.popups.some((p) => findNodes(tree, p.marker).length)
+        [...descendants(tree)].some(
+          (n) =>
+            n.className === "android.widget.Toast" ||
+            (n.packageName && n.packageName !== contract.package),
+        ) ||
+        contract.popups.some((p) => findNodes(tree, p.marker).length) ||
+        paths.some(
+          (p) => findNodes(tree, p.panel).length || (p.via && findNodes(tree, p.via.panel).length),
+        )
       )
         fail("unexpected_screen");
     };
@@ -361,7 +375,43 @@ export class LongScreenshot {
     )
       fail("unstable_frame");
     const image = decode(bytes, this.rule);
-    const frame = crop(image, surface, root);
+    // Some copy-only readers expose a separate source button inside the chat.
+    // Mask only specifically identified entries, never generic text views or spans.
+    const entries = paths.flatMap(
+      ({ entry, entryAfterQuestion, inlineFootnotes, searchResultsOnly }) =>
+        !searchResultsOnly &&
+        !entryAfterQuestion &&
+        !inlineFootnotes &&
+        (entry.id || entry.text || entry.desc || entry.textMatches || entry.descMatches)
+          ? [entry]
+          : [],
+    );
+    // The selector may identify only the label inside a source button. Its site
+    // icons and chevron are painted by the clickable row, outside the label.
+    const masks = [...surface.masks];
+    for (const selector of entries) {
+      for (const node of findNodes(root, selector)) {
+        const b = node.bounds;
+        if (!b || b.right <= b.left || b.bottom <= b.top) return fail("mask_bounds");
+        const parent = node.parent;
+        const row = parent?.bounds;
+        // Never promote the mask to a container holding answer text or a whole chat.
+        const button =
+          !node.clickable &&
+          parent?.clickable &&
+          row &&
+          row.top <= b.top &&
+          row.bottom >= b.bottom &&
+          row.left <= b.left &&
+          row.right >= b.right &&
+          row.bottom - row.top <= 3 * (b.bottom - b.top) &&
+          !parent.text &&
+          !parent.desc &&
+          ![...descendants(parent)].some((n) => n !== node && (n.text || n.desc || n.clickable));
+        masks.push(button ? row : b);
+      }
+    }
+    const frame = crop(image, { ...surface, masks }, root);
     if ("wenxinBubble" in this.rule.question) {
       const reader = this.screen.wenxin;
       if (!reader || contract.answer.method !== "wenxin") return fail("unexpected_screen");
@@ -422,42 +472,14 @@ export class LongScreenshot {
     }
   }
 
-  rejectPanel() {
-    this.disabled ??= "source_outside_crop";
-    this.panels.length = 0;
-  }
-
-  // Piggyback on the normal read of each citation panel, never reopen a link or tap for a photo.
-  async source(root: UiNode, first: boolean) {
-    if (this.disabled) return;
-    const started = performance.now();
-    try {
-      const surface = this.rule.sources;
-      if (!surface) return fail("missing_source_rule");
-      if (first) {
-        this.panels.at(-1)?.finish();
-        this.panels.push(new Strip(surface.topShadow));
-      }
-      this.pixels += this.panels.at(-1)!.add(await this.frame(surface, root), false);
-      this.check();
-    } catch (error) {
-      this.disabled = screenshotIssue(error);
-      this.panels.length = 0;
-      throw error;
-    } finally {
-      this.elapsed += performance.now() - started;
-    }
-  }
-
-  async render(question: string, hasCitations: boolean): Promise<Buffer> {
+  async render(
+    question: string,
+    bodyBounds?: (root: UiNode) => { top?: number; bottom?: number },
+  ): Promise<Buffer> {
     this.check();
-    const capturedSources = this.panels.length > 0;
-    if (hasCitations !== capturedSources) return fail("missing_sources");
-    this.panels.at(-1)?.finish();
     const { conversation, maxSwipes } = this.rule;
     const { viewport } = conversation;
-    // Keep the complete action row at the end, but exclude the floating jump-to-end button
-    // from every earlier frame. The upper frame is therefore never taller than the lower.
+    // Locate the action row at the end. Exclude floating controls from earlier frames.
     const scrolling =
       conversation.scrollBottom === undefined
         ? conversation
@@ -477,8 +499,18 @@ export class LongScreenshot {
     for (let i = 0; i <= maxSwipes; i++) {
       this.check();
       if (performance.now() > deadline) return fail("capture_budget");
-      const root = await this.screen.snapshot();
-      const frame = await this.frame(
+      let root = await this.screen.snapshot();
+      // A copy confirmation may temporarily cover the answer. Wait without interacting;
+      // never ignore an overlay or capture through it, even if it has no bounds.
+      for (let retry = 0; i === 0 && retry < 4; retry++) {
+        if (![...descendants(root)].some((n) => n.className === "android.widget.Toast")) break;
+        await this.screen.assertHealthy();
+        await this.screen.pause(500);
+        this.check();
+        if (performance.now() > deadline) return fail("capture_budget");
+        root = await this.screen.snapshot();
+      }
+      let frame = await this.frame(
         i === 0 ? conversation : scrolling,
         root,
         i === 0 ? "end" : "scroll",
@@ -492,13 +524,18 @@ export class LongScreenshot {
           markers.length !== 1 ||
           !box ||
           box.bottom <= box.top ||
-          box.bottom > viewport.bottom ||
-          box.top < viewport.top ||
+          box.top <= viewport.top ||
+          box.bottom > this.rule.height ||
           (awayFromEnd && findNodes(root, awayFromEnd).length) ||
           (generating && findNodes(root, generating).length)
         )
           return fail("end_missing");
-        end = box.bottom - viewport.top;
+        // A control may extend below the privacy crop. Only accept an off-crop top
+        // when the verified last answer text itself ends inside the reviewed region.
+        const bottom = bodyBounds?.(root).bottom ?? box.top;
+        if (bottom > box.top || bottom > viewport.bottom || bottom <= viewport.top)
+          return fail("end_missing");
+        end = bottom - viewport.top;
       }
       let box: Bounds | null | undefined;
       if (webView) {
@@ -509,9 +546,14 @@ export class LongScreenshot {
           return fail("question_changed");
         box = frame.question?.bounds;
       } else {
-        const questions = findNodes(root, anchor).filter(
-          (n) => normalized(n.text) === sent || normalized(n.desc) === sent,
-        );
+        const questions = findNodes(root, anchor).filter((n) => {
+          // A landscape history rail can repeat the sent text. Ignore only rows proven
+          // wholly outside the reviewed chat column. Ambiguity inside it still fails.
+          const b = n.bounds;
+          if (b && b.right > b.left && (b.right <= viewport.left || b.left >= viewport.right))
+            return false;
+          return normalized(n.text) === sent || normalized(n.desc) === sent;
+        });
         if (questions.length > 1) return fail("ambiguous_question");
         box = questions[0]?.bounds;
       }
@@ -524,21 +566,43 @@ export class LongScreenshot {
         box.left >= viewport.left &&
         box.right <= viewport.right;
       if (performance.now() > deadline) return fail("capture_budget");
-      const first = atStart && box ? box.top - viewport.top : 0;
       try {
-        this.pixels += strip.add(frame, true, first, end);
+        this.pixels += strip.add(frame, end);
       } catch (error) {
         if (webView || screenshotIssue(error) !== "no_overlap") throw error;
-        frame.motion = motionBounds(frame, await this.frame(scrolling, root));
-        this.pixels += strip.add(frame, true, first, end, true);
+        // Android may finish painting the swipe after the hierarchy settles. Try
+        // an exact join on the guarded second shot before testing local motion.
+        const repeat = await this.frame(scrolling, root);
+        try {
+          this.pixels += strip.add(repeat, end);
+          frame = repeat;
+        } catch (retryError) {
+          if (screenshotIssue(retryError) !== "no_overlap") throw retryError;
+          frame.motion = motionBounds(frame, repeat);
+          this.pixels += strip.add(frame, end, true);
+        }
       }
       this.check();
-      if (atStart) {
-        strip.finish();
-        const result = await encode(
-          [...strip.parts, ...this.panels.flatMap((panel) => panel.parts)],
-          frame.width,
-        );
+      if (atStart && box) {
+        const first = bodyBounds?.(root).top ?? box.bottom;
+        if (first < box.bottom || first > viewport.top + end) return fail("invalid_crop");
+        // Keep the verified question, not the rest of its row (avatar, account
+        // controls) or any tools between it and a confirmed first answer view.
+        const parts = strip.finish(first - viewport.top);
+        const stride = frame.width * 4;
+        const bubble = Buffer.alloc((box.bottom - box.top) * stride, 255);
+        const left = (box.left - viewport.left) * 4;
+        const right = (box.right - viewport.left) * 4;
+        let painted = false;
+        for (let y = box.top; y < box.bottom; y++) {
+          const row = (y - viewport.top) * stride;
+          frame.data.copy(bubble, (y - box.top) * stride + left, row + left, row + right);
+          for (let x = left; !painted && x < right; x += 4)
+            painted = frame.data.readUInt32LE(row + x) !== bubble.readUInt32LE(left);
+        }
+        if (!painted) return fail("blank_question");
+        parts.unshift(bubble);
+        const result = await encodeAnswerPng(parts, frame.width);
         this.check();
         return result;
       }
