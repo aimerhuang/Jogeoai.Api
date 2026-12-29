@@ -97,6 +97,7 @@ public interface IAppCollectorPoolStore
     /// 只有需要人工验证、App 拒绝模拟器和频率受限使任务进入终态：对应的检测立即置为未采集，它预留的积分在同一事务里释放。
     /// 适用引用要求的任务（迁移 093）上报引用不合格，以及网页端发题后的失败，同样终态。
     /// 没能确认回答模式（answer_mode_unconfirmed）只能在发题前上报，其他阶段返回 400 INVALID_FAILURE；绑定不变，任务重新排队，预留不结算。
+    /// 任务已经不存在（访客要求删除了体检）时与租约过期相同，返回 stale，不报错。
     /// </summary>
     /// <param name="command">失败上报。</param>
     /// <param name="cancellationToken">取消令牌。</param>

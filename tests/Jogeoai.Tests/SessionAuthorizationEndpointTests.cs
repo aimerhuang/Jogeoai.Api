@@ -54,6 +54,9 @@ public sealed class SessionAuthorizationEndpointTests : IAsyncLifetime
         ("FreeCheckController", "Availability"),
         ("FreeCheckController", "Create"),
         ("FreeCheckController", "Get"),
+        // 首页官网诊断：访客没有会话；只读取公开网页，不入库，按客户端 IP 限流（site-check、site-check-read），另有进程内并发上限、缓存与每日分析名额。
+        ("SiteCheckController", "Create"),
+        ("SiteCheckController", "Get"),
         // 官网首页「最新文章」：只返回已发布文章的公开字段。
         ("PublicBlogArticlesController", "Latest"),
         // 官网文章的对外页面（不在 /api/v1 下）：服务端输出的 HTML、图片、sitemap 与 robots，对所有访客相同。

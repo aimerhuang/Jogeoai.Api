@@ -57,8 +57,9 @@ chmod 600 deploy/.env
 | `COLLECTOR_APP_TENANT_ID_0` | 单个开放 App 渠道的租户 GUID，可留空 |
 | `APP_CHANNEL_OPEN_TO_ALL_TENANTS` | `true` 时 App 渠道对全部租户开放，不再看租户名单；默认 `false`。API 与 Worker 用同一个值。发布国内平台主备渠道前必须为 `true`，否则名单外的团队用不了 App |
 | `COLLECTOR_APP_TENANT_IDS` | 可填写多个租户 GUID，用逗号、分号或空格分隔。与上一项合并，两项都留空时对所有租户关闭。修改后用 Compose 重新创建 API 和 Worker 容器 |
-| `EMAIL_*` | 注册验证码和重置密码邮件共用的 SMTP；密码填 SMTP 授权码 |
-| `PASSWORD_RESET_SITE_URL` | 管理员触发的重置密码链接所用的前端地址（如 `https://app.example.com`），只传给 api 容器（`Auth__PasswordReset__SiteUrl`）。链接为 `{地址}/reset-password#token=…`。留空时两个重置接口返回 503 `PASSWORD_RESET_NOT_CONFIGURED`；不会退回到 `Blog:SiteUrl`。依赖迁移 073，见 [后台用户管理说明](admin-user-management.md) |
+| `EMAIL_*` | 注册验证码、重置密码和免费体检报告邮件共用的 SMTP；密码填 SMTP 授权码。缺失时免费体检入口不可用 |
+| `FREE_CHECK_*` | 首页免费体检的开关、名额与时效，只传给 api 容器。`FREE_CHECK_CAPTCHA_*` 是提交前的人机验证：`PROVIDER` 为 `none` 或 `aliyun`，取值无效或 `aliyun` 缺项时 API 拒绝启动。见 [免费体检说明](free-visibility-check.md) |
+| `PASSWORD_RESET_SITE_URL` | 邮件里前端链接的站点地址（如 `https://app.example.com`），只传给 api 容器（`Auth__PasswordReset__SiteUrl`）。重置密码链接为 `{地址}/reset-password#token=…`，体检报告链接为 `{地址}/check/…`。留空时两个重置接口返回 503 `PASSWORD_RESET_NOT_CONFIGURED`，免费体检入口也不可用；不会退回到 `Blog:SiteUrl`。依赖迁移 073，见 [后台用户管理说明](admin-user-management.md) |
 | `JOGEOAI_TAG` | 镜像标签；升级和回滚都靠它 |
 | `JOGEOAI_SUBNET` | compose 网络的网段，默认 `172.30.250.0/24`。同一个值也传给 API，作为受信代理网段（`ForwardedHeaders__KnownNetworks__0`）。只在和宿主机已有网段冲突时才改 |
 | `FRONTEND_PROXY_IP` | 前端服务器访问后端网关时的出口 IP（单个 IP，不是网段），传给 API 作为受信代理（`ForwardedHeaders__KnownProxies__0`）。留空表示只信任宿主机网关这一跳，API 看到的浏览器流量来源是前端服务器 IP |
@@ -72,7 +73,7 @@ chmod 600 deploy/.env
 
 先核对目标项目和卷。本地与服务器 Compose 都默认使用项目名 `jogeoai`。同机已有开发栈时，在服务器的 `deploy/.env` 设置独立的 `COMPOSE_PROJECT_NAME`、无冲突的网段和空闲的 `API_PORT`。
 
-- **全新 MySQL 卷。** [Dockerfile.mysql](../deploy/Dockerfile.mysql) 把 `db/migrations/*.sql` 全部打入镜像，当前为 001–094。空库执行到 094 时没有可转换的数据，直接进入平台配置状态，不需要清单和确认。默认入口只在空卷首次启动时按文件名用 utf8mb4 执行，包含 063。即使三个回填数都是零，063 也会写入一次性完成标记，后来重放不会补入新增数据。用于正式发布时按下例推迟 063。
+- **全新 MySQL 卷。** [Dockerfile.mysql](../deploy/Dockerfile.mysql) 把 `db/migrations/*.sql` 全部打入镜像，当前为 001–096。空库执行到 094 时没有可转换的数据，直接进入平台配置状态，不需要清单和确认。默认入口只在空卷首次启动时按文件名用 utf8mb4 执行，包含 063。即使三个回填数都是零，063 也会写入一次性完成标记，后来重放不会补入新增数据。用于正式发布时按下例推迟 063。
 - **已有业务库或恢复备份。** 已初始化的数据卷不会自动补迁移。先按 2.5 节核实备份和实际结构，完成本次发布的前置迁移，再启 API 和 Worker。
 
 在全新生产卷首次启动前，在部署机的 `deploy/` 下准备一个仅含 SQL 注释的普通文件 `defer-063.sql`，并将下列 Compose 覆盖保存为 `deploy/compose.defer-063.yml`。它只覆盖镜像内 063 的初始化文件，062、064 和完成标记脚本仍按序执行。下列挂载方案未在生产服务器实测。

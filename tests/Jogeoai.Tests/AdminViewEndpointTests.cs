@@ -311,7 +311,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     // ---- 放行清单（波次 5） ----
 
     /// <summary>
-    /// 只读视角的放行清单（Controller 类型名, 方法名）→ 分组，按 action 逐条列（设计 7.1–7.4，59 个）。新增放行必须同时改 action 上的
+    /// 只读视角的放行清单（Controller 类型名, 方法名）→ 分组，按 action 逐条列（设计 7.1–7.4 与之后的登记，61 个）。新增放行必须同时改 action 上的
     /// <see cref="AdminViewReadableAttribute"/>、这里和 authorization.md 的表；会写库的 GET 加进来之前先写明它写什么。
     /// </summary>
     private static readonly IReadOnlyDictionary<(string Controller, string Action), AdminViewArea> Readable = BuildReadable();
@@ -345,6 +345,8 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
             "CitationUrls", "CitationUrlDetail", "CitationDomains", "CitationDomainDetail", "CitationChanges", "CompetitorCitationGaps",
             "GoogleInternal", "CitationEvidence", "CitationDomainSummary", "CitationDomainSummaryDomains", "CitationDomainSummaryUrls",
             "CitationDomainSummaryEvidence", "CitationDomainSummaryDetail", "CitationDomainSummaryUrlPrompts");
+        // 官网诊断报告（097，12-28-site-report-management）：列表、详情与已付费报告的 PDF，只读，不扣积分；可用积分按 viewer 口径为空。
+        Add(AdminViewArea.Analytics, "SiteReportController", "List", "Get", "Pdf");
         // 7.4 账号（1）：只返回管理员自己的资料，不含目标租户数据。
         Add(AdminViewArea.Account, "AuthController", "Me");
         return result;
@@ -354,7 +356,8 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
     public void ReadableEndpointsMatchTheReviewedList()
     {
         // 58: app-collection/status is gone (12-23-domestic-channel-unify design 9.3).
-        Assert.Equal(58, Readable.Count);
+        // 61: the three GETs of the website diagnosis reports (12-28-site-report-management).
+        Assert.Equal(61, Readable.Count);
         var endpoints = host.ControllerEndpoints();
         var seen = new HashSet<(string Controller, string Action)>();
         var problems = new List<string>();
@@ -497,6 +500,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
             new PromptMonitoringBillingView(1, 1, 1, 10m, 10m, 100m, 0m, 0m, 0m, "active"))));
         Handle<ITeamSummaryQuery>(nameof(ITeamSummaryQuery.SummaryAsync), _ => Task.FromResult(Blank<TeamSummaryView>()));
         Handle<IManagementStore>(nameof(IManagementStore.GetTeamMonitoringConfigAsync), _ => Task.FromResult(Blank<TeamMonitoringConfigView>()));
+        Handle<ISiteReportService>(nameof(ISiteReportService.ListAsync), _ => Task.FromResult(new SiteReportListView([], 50m, 100m, [])));
         Handle<ISubscriptionStore>(nameof(ISubscriptionStore.GetAsync), _ => Task.FromResult(Blank<TenantSubscriptionView>()));
         Handle<ISubscriptionStore>(nameof(ISubscriptionStore.ListPlansAsync), _ => Task.FromResult<IReadOnlyList<SubscriptionPlanView>>([]));
 
@@ -513,6 +517,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
                      ($"/api/v1/sites/{site}/prompt-monitoring", "PromptMonitoringController.Get"),
                      ("/api/v1/team/summary", "TeamController.Summary"),
                      ("/api/v1/team/monitoring-config", "TeamController.MonitoringConfig"),
+                     ($"/api/v1/sites/{site}/site-reports", "SiteReportController.List"),
                      ("/api/v1/subscription", "SubscriptionController.Current"),
                      ("/api/v1/plans", "SubscriptionController.Plans"),
                  })
@@ -741,7 +746,7 @@ public sealed class AdminViewEndpointTests(ITestOutputHelper output) : IAsyncLif
         /// <summary>放行接口所在 Controller 的依赖里，除上面几个之外的接口。</summary>
         private static readonly Type[] ReadDependencies =
         [
-            typeof(IPromptMonitoringService), typeof(ICollectionScheduleStore), typeof(ITeamSummaryQuery), typeof(ISubscriptionStore),
+            typeof(ISiteReportService), typeof(IPromptMonitoringService), typeof(ICollectionScheduleStore), typeof(ITeamSummaryQuery), typeof(ISubscriptionStore),
             typeof(IAnalyticsQueryStore), typeof(IAnalysisStore), typeof(ICloroVisibilityStore), typeof(ICloroSettingsStore), typeof(ICloroKeyPool),
             typeof(IAnswerProviderSettingsStore), typeof(IVisibilityRunQueryStore), typeof(IAppCollectionStore), typeof(IModelVisibilityStore),
             typeof(ICollectionCoverageService), typeof(IMonitoringRoundSettingsStore),

@@ -80,8 +80,48 @@ public sealed class FreeCheckRulesTests
         Assert.False(FreeCheckRules.Stalled([failed], 3600, 0));
     }
 
+    [Fact]
+    public void TheCheckAsksExactlyTheThreePlatformsTheUserChose() =>
+        Assert.Equal(["deepseek", "doubao", "tencent_yuanbao"], FreeCheckDefinition.EligibleEngines.Order(StringComparer.Ordinal));
+
+    [Theory]
+    [InlineData("buyer@example.test", "b***@example.test")]
+    [InlineData("a@b.cn", "a***@b.cn")]
+    [InlineData("@example.test", "***")]
+    [InlineData("nothing", "***")]
+    public void TheMaskedAddressShowsOnlyTheFirstCharacterAndTheDomain(string email, string masked) =>
+        Assert.Equal(masked, FreeCheckEmailRules.Mask(email));
+
+    [Fact]
+    public void AFailedEmailIsTriedFourTimesInAll()
+    {
+        Assert.Equal([TimeSpan.FromMinutes(1), TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(30), null, null],
+            Enumerable.Range(1, 5).Select(FreeCheckEmailRules.RetryDelay));
+        Assert.Null(FreeCheckEmailRules.RetryDelay(0));
+        // PRD R1.9 and the privacy statement name this number.
+        Assert.Equal(180, FreeCheckEmailRules.ContactRetentionDays);
+    }
+
+    // PRD R1.2: one check a day per mailbox. A tag is only another spelling of the same one.
+    [Theory]
+    [InlineData("buyer@example.test", "buyer@example.test")]
+    [InlineData("buyer+geo@example.test", "buyer@example.test")]
+    [InlineData("buyer+a+b@example.test", "buyer@example.test")]
+    [InlineData("b.uyer@example.test", "b.uyer@example.test")]
+    [InlineData("+tag@example.test", "+tag@example.test")]
+    public void SpellingsOfOneMailboxShareTheDailyLimit(string email, string counted) => Assert.Equal(counted, FreeCheckEmailRules.QuotaAddress(email));
+
     [Theory]
     [InlineData(0, true), InlineData(240, true), InlineData(-1, false), InlineData(241, false)]
     public void StallMinutesIsValidatedAtStartup(int minutes, bool valid) =>
         Assert.Equal(valid, new Jogeoai.Application.FreeCheckOptions { StallMinutes = minutes }.IsValid());
+
+    // PRD R6.10. The mail waits for the interpretation, so its limit must not grow without bound.
+    [Theory]
+    [InlineData(10, true), InlineData(300, true), InlineData(9, false), InlineData(301, false)]
+    public void TheTimeForAnInterpretationIsValidatedAtStartup(int seconds, bool valid)
+    {
+        Assert.Equal(valid, new Jogeoai.Application.FreeCheckOptions { InsightTimeoutSeconds = seconds }.IsValid());
+        Assert.Equal((true, 90), (new Jogeoai.Application.FreeCheckOptions().InsightEnabled, new Jogeoai.Application.FreeCheckOptions().InsightTimeoutSeconds));
+    }
 }

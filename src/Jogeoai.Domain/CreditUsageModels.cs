@@ -13,6 +13,8 @@ public enum CreditUsageType
     [JsonStringEnumMemberName("article_monitoring")] ArticleMonitoring,
     /// <summary>智能微调：关联微调操作（article_refine_operations，迁移 041）的结算流水，每次 40 积分。</summary>
     [JsonStringEnumMemberName("article_refine")] ArticleRefine,
+    /// <summary>官网诊断报告：关联报告（site_reports，迁移 097）的结算流水，每份 50 积分，含网页版和 PDF。</summary>
+    [JsonStringEnumMemberName("site_report")] SiteReport,
     /// <summary>其他结算流水；当前没有生产写入路径，仅作兜底。</summary>
     [JsonStringEnumMemberName("other")] Other
 }
@@ -26,7 +28,7 @@ public sealed record CreditUsageRequest(DateOnly? From = null, DateOnly? To = nu
 /// <summary>某操作类型的积分用量。</summary>
 /// <param name="Type">操作类型。</param>
 /// <param name="Credits">结算积分合计。</param>
-/// <param name="Count">结算笔数：文章类为篇数，提问监控为检测条数，文章链接监控为轮次数，智能微调为次数。</param>
+/// <param name="Count">结算笔数：文章类为篇数，提问监控为检测条数，文章链接监控为轮次数，智能微调为次数，官网诊断报告为份数。</param>
 /// <param name="PlatformKey">平台标识，只有提问监控（prompt_monitoring）有值，每个平台一条；取不到平台时与其他类型一样为空。</param>
 public sealed record CreditUsageItem(CreditUsageType Type, decimal Credits, int Count, [property: System.ComponentModel.DataAnnotations.Required] string? PlatformKey = null);
 
@@ -65,8 +67,9 @@ public sealed record CreditUsageView(DateOnly From, DateOnly To, string TimeZone
 /// <param name="IsArticleMonitoring">是否关联文章链接监控轮次。</param>
 /// <param name="IsArticleRefine">是否关联智能微调操作。</param>
 /// <param name="MonitoringEngine">关联的监控检测的模型代码，用来归到平台；不关联监控检测或检测已不存在时为空。</param>
+/// <param name="IsSiteReport">是否关联官网诊断报告。</param>
 public sealed record CreditUsageRecord(DateTimeOffset OccurredAt, bool IsArticle, bool IsMonitoring, decimal Credits,
-    bool IsArticleMonitoring = false, bool IsArticleRefine = false, string? MonitoringEngine = null);
+    bool IsArticleMonitoring = false, bool IsArticleRefine = false, string? MonitoringEngine = null, bool IsSiteReport = false);
 
 /// <summary>按团队时区自然日与操作类型聚合 capture 流水的纯函数。</summary>
 public static class CreditUsageAggregator
@@ -74,9 +77,10 @@ public static class CreditUsageAggregator
     /// <summary>自然日跨度上限（含两端）。</summary>
     public const int MaxDays = 366;
 
-    /// <summary>判定流水的操作类型：智能微调（只由 refine_operation_id 标记，不与其他关联并存）优先，其次文章生成、提问监控、文章链接监控，否则其他。</summary>
+    /// <summary>判定流水的操作类型：智能微调与官网诊断报告（只由各自的关联列标记，不与其他关联并存）优先，其次文章生成、提问监控、文章链接监控，否则其他。</summary>
     public static CreditUsageType TypeOf(CreditUsageRecord record)
         => record.IsArticleRefine ? CreditUsageType.ArticleRefine
+            : record.IsSiteReport ? CreditUsageType.SiteReport
             : record.IsArticle ? CreditUsageType.ArticleGeneration
             : record.IsMonitoring ? CreditUsageType.PromptMonitoring
             : record.IsArticleMonitoring ? CreditUsageType.ArticleMonitoring : CreditUsageType.Other;

@@ -86,7 +86,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// answer_mode_unconfirmed 只能在 pre_send 上报（其他阶段 400 INVALID_FAILURE）：绑定状态不变，任务重新排队，记为这台设备的一次未发题尝试，不扣积分。
     /// 领取响应带 citationRule 的任务，citation_incomplete 是明确失败：不再在本渠道重新提问，任务终态（taskDisposition 为 failed）；其余任务照常重新排队。
     /// 任务有可用的备用渠道时，明确失败、重试预算用尽或已过切换时刻的失败会把任务转到备用渠道，taskDisposition 为 requeued，本节点不会再领到它。
-    /// 任务转走之后才到的上报（本绑定持有过该 leaseVersion）返回 200，taskDisposition 为 stale。
+    /// 任务转走之后才到的上报（本绑定持有过该 leaseVersion），以及任务已被删除（访客要求删除体检）的上报，返回 200，taskDisposition 为 stale。
     /// </summary>
     [HttpPost("failures"), RequestSizeLimit(CollectorRequestLimits.SmallBody), ProducesResponseType<AppFailureResponse>(200)]
     public Task<ActionResult<AppFailureResponse>> Failure([FromBody] AppFailureRequest request, CancellationToken cancellationToken)

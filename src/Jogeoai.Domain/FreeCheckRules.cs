@@ -31,8 +31,8 @@ public static class FreeCheckRules
     /// <summary>
     /// 判断一份仍在生成的体检是否已经停滞：每条未结束的检测都至少被尝试过一次、当前没有设备在采集它，
     /// 并且整份体检的全部任务已经连续 <paramref name="stallMinutes"/> 分钟没有任何变化。
-    /// 每台设备对同一条任务只尝试一次，能试的设备都失败后任务不会再被领取，只能等到采集窗口结束；
-    /// 这种情况下继续等待不会带来新的回答。
+    /// 同一台设备隔 5 分钟（<see cref="AppPoolRules.SameTaskRetrySeconds"/>）就能重领同一条任务，失败后这么久都没有设备再领，
+    /// 说明能试的设备已经离线、暂停或做不了，继续等待多半不会带来新的回答。阈值因此应大于 5 分钟。
     /// </summary>
     /// <param name="open">尚未结束（pending / running）的检测对应的采集任务状态。</param>
     /// <param name="idleSeconds">距整份体检任意一条任务最近一次变化的秒数。</param>

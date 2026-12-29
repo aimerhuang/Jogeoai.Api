@@ -16,10 +16,13 @@ public static class FreeCheckDefinition
     /// <summary>每份体检的固定提问个数。</summary>
     public const int QuestionCount = 3;
 
-    /// <summary>免费体检支持的六个平台，实际参与的平台仍受 App 入口、暂停与模型开关控制。</summary>
+    /// <summary>
+    /// 免费体检实测的平台：豆包、DeepSeek、腾讯元宝（用户 2026-12-25 决定）。实际参与的平台仍受 App 入口、暂停与模型开关控制；
+    /// 某个平台不可用时用其余平台，不拿别的平台顶替。只影响新建的体检，已有报告的平台取自当时的任务。
+    /// </summary>
     public static IReadOnlySet<string> EligibleEngines { get; } = new[]
     {
-        "doubao", "deepseek", "tencent_yuanbao", "qwen", "kimi", "zhipu_qingyan",
+        "doubao", "deepseek", "tencent_yuanbao",
     }.ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>生成 256 位随机值的小写十六进制表示。</summary>

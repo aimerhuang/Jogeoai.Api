@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.RegularExpressions;
 
 namespace Jogeoai.Domain;
@@ -57,24 +56,6 @@ public static class FreeCheckReportProjector
 
     // Only the opening of an answer is summarised, so cleaning a bounded prefix is enough even for a 1 MiB answer.
     private const int SummarySourceLength = 4000;
-    private const string UrlCharacters = @"[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]";
-    private static readonly TimeSpan SummaryRegexTimeout = TimeSpan.FromSeconds(1);
-    private static Regex SummaryRegex(string pattern, RegexOptions options = RegexOptions.None) =>
-        new(pattern, options | RegexOptions.CultureInvariant, SummaryRegexTimeout);
-    // Fenced blocks (code, mermaid diagrams) are not prose. An unclosed fence runs to the end of the prefix.
-    private static readonly Regex FencedBlock = SummaryRegex(@"(```|~~~).*?(\1|\z)", RegexOptions.Singleline);
-    private static readonly Regex MarkdownLink = SummaryRegex(@"!?\[([^\]\n]*)\]\([^)\n]*\)");
-    private static readonly Regex EmailAddress = SummaryRegex(@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+");
-    private static readonly Regex SchemeUrl = SummaryRegex($@"(?:https?://|ftp://|www\.){UrlCharacters}*", RegexOptions.IgnoreCase);
-    // A bare host such as "shop.example.cn/path". Version numbers ("3.5mm") and single-letter abbreviations do not match.
-    private static readonly Regex BareHost = SummaryRegex(
-        $@"(?<![A-Za-z0-9-])(?:[A-Za-z0-9-]+[.\uFF0E])+[A-Za-z]{{2,}}(?![A-Za-z0-9])(?:[/?#]{UrlCharacters}*)?");
-    private static readonly Regex TableRule = SummaryRegex(@"^[ \t]*\|?[ \t]*:?-{3,}:?[ \t]*(?:\|[ \t]*:?-{3,}:?[ \t]*)*\|?[ \t]*$", RegexOptions.Multiline);
-    private static readonly Regex HorizontalRule = SummaryRegex(@"^[ \t]*([-*_])(?:[ \t]*\1){2,}[ \t]*$", RegexOptions.Multiline);
-    private static readonly Regex LineLead = SummaryRegex(@"^[ \t]*(?:#{1,6}[ \t]+|>+[ \t]*|[-*+\u2022\u00B7][ \t]+)", RegexOptions.Multiline);
-    private static readonly Regex InlineMarkup = SummaryRegex(@"\*+|__|~~|`+");
-    private static readonly Regex Whitespace = SummaryRegex(@"\s+");
-    private static readonly Regex SpaceBeforePunctuation = SummaryRegex(@"\s+(?=[\uFF0C\u3002\u3001\uFF1B\uFF1A\uFF01\uFF1F\uFF09\u3011\u300B,.;:!?)])");
 
     /// <summary>
     /// 访客可见的回答摘要：去掉代码块、Markdown 标记、链接与网址后取回答开头的一段，保留原有标点。
@@ -86,7 +67,7 @@ public static class FreeCheckReportProjector
         var preview = "";
         if (count > 0)
         {
-            try { preview = string.Concat(PlainOpening(answer).EnumerateRunes().Take(count)).Trim(); }
+            try { preview = string.Concat(FreeCheckAnswerText.OneLine(answer[..Math.Min(answer.Length, SummarySourceLength)]).EnumerateRunes().Take(count)).Trim(); }
             // A pathological answer must not fail the whole report; the mention sentence below is still truthful.
             catch (RegexMatchTimeoutException) { preview = ""; }
         }
@@ -99,21 +80,5 @@ public static class FreeCheckReportProjector
             (false, false) => "这条回答没有提及本品牌或竞品。",
             _ => "已采集回答，暂无可用的品牌提及分析。"
         };
-    }
-
-    private static string PlainOpening(string answer)
-    {
-        var text = answer.Length > SummarySourceLength ? answer[..SummarySourceLength] : answer;
-        text = FencedBlock.Replace(text, " ");
-        text = MarkdownLink.Replace(text, "$1");
-        text = EmailAddress.Replace(text, " ");
-        text = SchemeUrl.Replace(text, " ");
-        text = BareHost.Replace(text, " ");
-        text = TableRule.Replace(text, " ");
-        text = HorizontalRule.Replace(text, " ");
-        text = LineLead.Replace(text, "");
-        text = InlineMarkup.Replace(text, "").Replace('|', ' ');
-        text = Whitespace.Replace(text, " ");
-        return SpaceBeforePunctuation.Replace(text, "").Trim();
     }
 }

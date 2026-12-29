@@ -66,7 +66,7 @@ public interface ICitationDomainCandidateStore
     /// <summary>写入运行结束计数。</summary>
     Task FinishRunAsync(DateOnly runDate, CitationDomainRunResult result, CancellationToken cancellationToken = default);
 
-    /// <summary>统计 <paramref name="since"/> 之后成功回答中每个引用域名的不同回答数（全平台、全部已发布分析版本去重）。</summary>
+    /// <summary>统计 <paramref name="since"/> 之后成功回答中每个引用域名的不同回答数（全平台、全部已发布分析版本去重）；不计免费体检的回答。</summary>
     Task<IReadOnlyList<CitationDomainHostCount>> ReadRecentHostCountsAsync(DateTimeOffset since, CancellationToken cancellationToken = default);
 
     /// <summary>读取全部候选的状态（表规模与未分类域名数同级）。</summary>
@@ -83,7 +83,7 @@ public interface ICitationDomainCandidateStore
     /// <summary>按引用数降序读取待识别的候选。</summary>
     Task<IReadOnlyList<CitationDomainQueuedCandidate>> ReadQueuedAsync(int limit, CancellationToken cancellationToken = default);
 
-    /// <summary>读取 <paramref name="since"/> 之后引用该域名的文章标题（去重，最多 <paramref name="limit"/> 条，最近的优先）。</summary>
+    /// <summary>读取 <paramref name="since"/> 之后引用该域名的文章标题（去重，最多 <paramref name="limit"/> 条，最近的优先）；不取免费体检的回答。</summary>
     Task<IReadOnlyList<string>> ReadCitedTitlesAsync(string domain, DateTimeOffset since, int limit, CancellationToken cancellationToken = default);
 
     /// <summary>写入识别成功的建议并转为待审核；候选已不是待识别时不写，返回 false。</summary>

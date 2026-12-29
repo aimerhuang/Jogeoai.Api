@@ -11,9 +11,10 @@ public sealed partial class ManagementStore
     {
         var prompts = request.Prompts ?? [];
         var competitors = request.Competitors ?? [];
-        if (prompts.Count is < 1 or > 5)
-            throw Error("PROMPT_SELECTION_LIMIT", "请选择 1–5 个监控问题。", 400);
+        OnboardingPromptRules.RequireCount(prompts.Count);
         if (competitors.Count > 10) throw Error("COMPETITOR_SELECTION_LIMIT", "最多选择 10 个竞品。", 400);
+        if (request.Frequency is { } chosen && !Enum.IsDefined(chosen))
+            throw Error(MonitoringFrequencyRules.FrequencyInvalid, "frequency 只支持 daily、every_three_days 或 weekly。", 400);
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -34,6 +35,8 @@ public sealed partial class ManagementStore
         var enabledPromptIds = new List<Guid>();
         if (!Bool(state[0]))
         {
+            // Before anything is written: without migration 096 a frequency other than daily is refused (503).
+            var storesFrequency = await OnboardingFrequencySchema.RequireForAsync(connection, transaction, request.Frequency, cancellationToken);
             // 保留原有 1–5 提问 / ≤10 竞品校验；套餐上限按本次一次性写入的数量校验。
             await SubscriptionLimitGuard.EnsureCompetitorsAsync(connection, transaction, tenantId, siteId, competitors.Count, cancellationToken);
             await SubscriptionLimitGuard.EnsurePromptsAsync(connection, transaction, tenantId, prompts.Count(prompt => prompt.Enabled), cancellationToken);
@@ -57,12 +60,15 @@ public sealed partial class ManagementStore
                 if (prompt.Enabled) enabledPromptIds.Add(promptId);
                 promptsCreated++;
             }
-            await Exec(connection, transaction, """
-                UPDATE onboarding_progress SET current_step = 'complete', completed = TRUE, updated_at = UTC_TIMESTAMP(6)
+            // The website diagnosis claimed before the brand existed now belongs to it (097; nothing happens without it).
+            await SiteReports.SiteReportStore.AttachUnassignedAsync(connection, transaction, tenantId, siteId, site[0], cancellationToken);
+            await Exec(connection, transaction, $"""
+                UPDATE onboarding_progress SET current_step = 'complete', completed = TRUE,{(storesFrequency ? " monitoring_frequency = @frequency," : "")} updated_at = UTC_TIMESTAMP(6)
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);
                 UPDATE tenant_onboarding SET completed_at = COALESCE(completed_at, UTC_TIMESTAMP(6))
                 WHERE tenant_id = UUID_TO_BIN(@tenant) AND site_id = UUID_TO_BIN(@site);
-                """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
+                """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()),
+                ("@frequency", request.Frequency is { } frequency ? MonitoringFrequencyRules.ToStorage(frequency) : null));
         }
         await transaction.CommitAsync(cancellationToken);
         return new OnboardingCompletionView((await GetBrandAsync(tenantId, siteId, cancellationToken))!,

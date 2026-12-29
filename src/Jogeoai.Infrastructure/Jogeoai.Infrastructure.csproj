@@ -15,6 +15,9 @@
     <PackageReference Include="Microsoft.IdentityModel.Protocols.OpenIdConnect" Version="8.25.0" />
     <PackageReference Include="MySqlConnector" Version="2.6.2" />
     <PackageReference Include="PdfPig" Version="0.1.16" />
+    <!-- Exact pin: 6.2.4 is MIT, from 6.5 on PDFsharp is AGPL-3.0, which this hosted service must not use. Only creates documents (Pdf/).
+         It asks for System.Security.Cryptography.Pkcs 8.0.1 (GHSA-846f-f764-76mx); MailKit brings a fixed version. Without MailKit reference a fixed one here. -->
+    <PackageReference Include="PDFsharp" Version="[6.2.4]" />
   </ItemGroup>
 
   <ItemGroup>
@@ -24,6 +27,8 @@
   <ItemGroup>
     <!-- Verbatim skill texts for the three article types; read by ArticleSkills.cs. -->
     <EmbeddedResource Include="ArticleSkills\**\*.md" LogicalName="ArticleSkills/%(RecursiveDir)%(Filename)%(Extension)" />
+    <!-- Noto Sans SC (SIL OFL 1.1) and its licence, which has to travel with the font. The container image has no fonts; read by Pdf/PdfFonts.cs. -->
+    <EmbeddedResource Include="Fonts\*.ttf;Fonts\OFL.txt" LogicalName="Fonts/%(Filename)%(Extension)" />
   </ItemGroup>
 
   <PropertyGroup>

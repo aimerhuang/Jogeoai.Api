@@ -47,6 +47,7 @@ public sealed class CreditUsageTests
     {
         Assert.Equal(CreditUsageType.ArticleGeneration, CreditUsageAggregator.TypeOf(new(DateTimeOffset.UtcNow, true, true, 1)));
         Assert.Equal(CreditUsageType.PromptMonitoring, CreditUsageAggregator.TypeOf(new(DateTimeOffset.UtcNow, false, true, 1)));
+        Assert.Equal(CreditUsageType.SiteReport, CreditUsageAggregator.TypeOf(new(DateTimeOffset.UtcNow, false, false, 1, IsSiteReport: true)));
         Assert.Equal(CreditUsageType.Other, CreditUsageAggregator.TypeOf(new(DateTimeOffset.UtcNow, false, false, 1)));
     }
 

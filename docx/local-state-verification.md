@@ -2,6 +2,44 @@
 
 本文按日期保留证据，顶部为最近核对；历史进程、配置、库清单和测试结果不能外推为当前状态。功能合同仍在 [README](../README.md) 和各模块说明。
 
+## 2026-12-29 再次只重建 API（前两条来自不同维度）
+
+- **内容**：优先事项的第 2 条取其他维度里最严重的，规则见[官网诊断报告](site-reports.md)。没有迁移，Worker 没有变。
+- **部署**：同下一条的副本，只叠加 `SiteCheckService` 与 `SiteDiagnosisRules`。API `768150169189`，`/health/live`、`/health/ready` 200，未登录 401，启动后没有错误。
+- **真实试用**：szulink.com.cn 的前 2 条来自「品牌识别」和「内容可引用性」，5 条都是「重要」。
+- **回滚**：先确认没有生成中的报告，再把 `jogeoai-api:pre-site-severity-20261229b`（即下一条的版本）重新打成 `:local`，`up -d --no-build --no-deps api`。
+
+## 2026-12-29 只重建 API（优先事项按严重程度排序）
+
+- **内容**：官网诊断的优先事项最严重的在前，PDF 改用「严重 / 重要 / 一般」，规则见[官网诊断报告](site-reports.md)。没有迁移，Worker 没有变。
+- **部署**：由 `.local/site-check/deploy-src` 叠加 `SiteCheckService`、`SiteDiagnosisRules`、`SiteReportPdfRenderer` 三个文件构建（叠加前的在 `.local/site-severity/before.tgz`）。API `597fb4f73433`，`/health/live`、`/health/ready` 200，未登录 401，启动后没有错误。
+- **真实试用**：szulink.com.cn 诊断完成并锁定，5 条依次为 4 条「重要」、1 条「一般」，未登录只返回前 2 条，日志里没有网址。PDF 没有在本机真实下载。
+- **回滚**：先确认没有生成中的报告，再把 `jogeoai-api:pre-site-severity-20261229` 重新打成 `:local`，`up -d --no-build --no-deps api`。
+
+## 2026-12-28 18:08 执行 097 并只重建 API（官网诊断报告）
+
+- **内容**：首页锁定、报告管理、PDF 与 50 积分，见[官网诊断报告](site-reports.md)；同批带上谷歌新账号从诊断结果页注册后先回到结果页。Worker 没有变。
+- **备份与迁移**：全库备份 `.backups/jogeoai-before-097-20261228180713.sql.gz`（完整性已核对），应用账号执行 097 用时约 1 秒；账本 5,525 行、合计与各团队余额执行前后一致。
+- **部署**：由 `.local/site-check/deploy-src` 叠加构建（`ManagementStore.Onboarding`、`CreditUsageModels`、`CreditStore.Usage`、`Program.cs` 逐处补，不含未发布的 096 与主备渠道改动；叠加前的源码在 `.local/site-report/deploy-src-before.tgz`）。API `400bfe8c01e0`，`/health/ready` 200，未登录 401，启动后没有错误。
+- **真实试用**：szulink 诊断 93 秒，未登录只返回 2 条做法、没有介绍和技术明细，进行中也没有带出；快照保存 7 天，日志里没有网址。登录后领取、付费生成与下载待用户登录后核对。
+- **回滚**：先确认没有生成中的报告，再把 `jogeoai-api:pre-site-report-20261228` 重新打成 `:local`，`up -d --no-build --no-deps api`；前端须同时退回，097 保留即可。
+
+## 2026-12-28 只重建 API（官网诊断第二版）
+
+- **内容**：把 12 项检查改为六个维度的[官网诊断](site-readability-check.md)，内容分析使用本机已配置的模型网关。没有迁移，Worker 没有变。
+- **部署**：仍由 `.local/site-check/deploy-src` 构建，API `883c1881afea`。`/health/ready` 200，未登录 401，日志里没有网址。
+- **真实试用**：固德威 62 秒、szulink 73 秒，都有 6 个维度和 5 项优先提升。
+- **回滚**：把 `jogeoai-api:pre-site-diagnosis-20261228`（即下一条的版本）重新打成 `:local`，再 `up -d --no-build --no-deps api`；前端须同时退回。
+
+## 2026-12-28 12:01 只重建 API（首页官网 AI 可读性检测）
+
+- **内容**：只含[官网 AI 可读性检测](site-readability-check.md)的新文件和 `Program.cs` 两处注册。没有迁移，Worker 没有变。
+- **镜像由 `.local/site-check/deploy-src` 构建**：即下一条的 `deploy-src` 加本次文件，不含国内平台主备渠道与系统告警。执行 093 / 094 之前仍不要对当前源码运行 `up -d --build`。
+- **部署**：API `9440d87ba7ca`；`.local/docker/compose.local.yml` 的 api 加了 `SiteCheck__Enabled: "true"`。`/health/live`、`/health/ready` 200，未登录 401，日志里没有网址。
+- **真实试用**：经前端开发服务器检测有赞（12 项通过）、飞书（7 项有问题）、苏泊尔（拒绝访问）和不存在的域名，结果符合预期。
+- **旧体检**：`FreeCheck__Enabled` 没有改，接口仍开着，只是新首页不再有入口。
+- **回滚**：把 `jogeoai-api:pre-site-check-20261228` 重新打成 `:local`，去掉 compose 里的 `SiteCheck__Enabled`，再 `up -d --no-build --no-deps api`。
+
 ## 2026-12-24 16:17 重建 API / Worker（文章正文去掉引用与链接，v12）
 
 - **内容**：只含 v12（见[内容管理说明](content-management.md)「按文章类型生成」）。没有迁移。

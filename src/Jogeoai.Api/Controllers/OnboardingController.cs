@@ -66,13 +66,33 @@ public sealed class OnboardingController(IManagementStore management, IOnboardin
     }
 
     /// <summary>
-    /// 保存用户审核后的竞品和监控问题并完成引导。首次完成且新建了启用的提问时，提交后立即启动每日监控：品牌还没有监控目标时按默认规则
-    /// 启用团队目录中全部可用的平台，建立监控计划并采集首轮（与新建提问相同的立即采集，每次检测按每日监控计费），
-    /// 国内平台由后台随后开始采集。监控未能启动（例如没有可用模型、余额不足）不影响引导完成，响应不变；
-    /// 重复提交已完成的引导不会再次触发。
+    /// 引导完成前预估首轮采集：会采集哪些平台、多少条、需要多少积分，以及可用积分够几轮。与完成引导后实际开始的首轮口径相同，
+    /// 暂不可用的平台只列出，不计入合计。只读：不保存提问和平台，也不建立监控计划。
+    /// 提问数不在 1–5 返回 400 PROMPT_SELECTION_LIMIT；viewer 返回 403；品牌不存在、已归档或不属于当前团队返回 404。
     /// </summary>
     /// <param name="siteId">品牌站点标识。</param>
-    /// <param name="request">已选择的竞品和 Prompt。</param>
+    /// <param name="request">当前选中的监控问题正文。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    [HttpPost("brands/{siteId:guid}/first-round-estimate"), ProducesResponseType<OnboardingFirstRoundEstimateView>(200)]
+    [TenantFreezeExempt(TenantFreezeExemption.ReadOnly)]
+    public async Task<ActionResult<OnboardingFirstRoundEstimateView>> EstimateFirstRound(Guid siteId,
+        [FromBody] OnboardingFirstRoundEstimateRequest request, CancellationToken cancellationToken)
+        => await Query(() =>
+        {
+            var tenantId = Writer();
+            return monitoring is null
+                ? throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务尚未配置或不可用，请联系管理员。", 503)
+                : monitoring.EstimateFirstRoundAsync(tenantId, siteId, request, cancellationToken);
+        });
+
+    /// <summary>
+    /// 保存用户审核后的竞品和监控问题并完成引导。首次完成且新建了启用的提问时，提交后立即启动每日监控：品牌还没有监控目标时按默认规则
+    /// 启用团队目录中全部可用的平台，采集频率为 frequency（省略为 1天1次），建立监控计划并采集首轮（与新建提问相同的立即采集，每次检测按每日监控计费），
+    /// 国内平台由后台随后开始采集。监控未能启动（例如没有可用模型、余额不足）不影响引导完成，响应不变，之后启动时仍使用这次选择的频率；
+    /// 重复提交已完成的引导不会再次触发，也不改频率。首轮的平台、条数与积分可先用 first-round-estimate 预估。
+    /// </summary>
+    /// <param name="siteId">品牌站点标识。</param>
+    /// <param name="request">已选择的竞品、Prompt 和采集频率。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     [HttpPost("brands/{siteId:guid}/complete"), HttpPost("/api/v1/sites/{siteId:guid}/onboarding/complete")]
     [ProducesResponseType<OnboardingCompletionView>(200)]

@@ -108,6 +108,8 @@ public sealed class TenantFreezeEndpointTests(ITestOutputHelper output) : IAsync
         Add(readOnly, "PromptMonitoringController", "Estimate");
         Add(readOnly, "TeamController", "EstimateMonitoringConfig");
         Add(readOnly, "KnowledgeController", "Search");
+        // 引导完成前的首轮采集预估（12-25-homepage-lead-check-p1-api）：只计算，不保存提问和平台，不建计划。
+        Add(readOnly, "OnboardingController", "EstimateFirstRound");
         return result;
     }
 

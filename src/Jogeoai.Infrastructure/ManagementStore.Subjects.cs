@@ -175,6 +175,10 @@ public sealed partial class ManagementStore
             UPDATE tenant_onboarding SET site_id = COALESCE(site_id, UUID_TO_BIN(@site))
             WHERE tenant_id = UUID_TO_BIN(@tenant) AND completed_at IS NULL;
             """, cancellationToken, ("@tenant", tenantId.ToString()), ("@site", siteId.ToString()));
+        // During the onboarding the claimed website diagnosis waits for its end; afterwards a report without a brand belongs to the next one.
+        // Teams from before the onboarding existed have no row.
+        if (request.SiteId is null && status == "active" && (setup is null || !string.IsNullOrEmpty(setup[1])))
+            await SiteReports.SiteReportStore.AttachUnassignedAsync(connection, transaction, tenantId, siteId, name, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return (await GetBrandAsync(tenantId, siteId, cancellationToken))!;
     }

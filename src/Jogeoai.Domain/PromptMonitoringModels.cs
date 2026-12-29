@@ -328,21 +328,23 @@ public static class PromptMonitoringIdentity
 public static class PromptMonitoringDefaults
 {
     /// <summary>
-    /// 按租户目录生成默认目标：<see cref="TeamMonitoringRules.BaselineCells"/> 选出的每个单元格写成站点目标。
-    /// Cloro 行使用目录明确支持的采集地区（避免向 ChatGPT 等发送不支持的 CN）并保留提问语言，Provider 默认模式、1次/天，安卓行带设备；
-    /// App 行固定为 CN / zh-CN / app、快速回答、1次/天；网页端行固定为 CN / zh-CN / consumer_web、快速回答、1次/天。
+    /// 按租户目录生成默认目标：<see cref="TeamMonitoringRules.BaselineCells"/> 选出的每个单元格写成站点目标，频率都是 <paramref name="frequency"/>。
+    /// Cloro 行使用目录明确支持的采集地区（避免向 ChatGPT 等发送不支持的 CN）并保留提问语言，Provider 默认模式，安卓行带设备；
+    /// App 行固定为 CN / zh-CN / app、快速回答；网页端行固定为 CN / zh-CN / consumer_web、快速回答。
     /// 永不包含国内 API Provider 与旧桌面网页采集（domestic_collector）行。
     /// 没有任何可用行时抛出 503 MONITORING_PROVIDER_UNAVAILABLE。
     /// </summary>
     /// <param name="catalog">租户的 Provider 目标目录（已按套餐、全系统模型开关与渠道开关剔除；只有已开放 App 渠道的租户含 App 行；
     /// 「网页采集」渠道开启时全部租户都含网页端行）。</param>
     /// <param name="locale">品牌的提问语言（Cloro 行使用）。</param>
-    public static IReadOnlyList<SiteTargetWrite> Targets(IReadOnlyList<CollectionTargetView> catalog, string locale)
+    /// <param name="frequency">全部默认平台的采集频率：用户在引导里确认的频率，没有选择时为 1天1次。</param>
+    public static IReadOnlyList<SiteTargetWrite> Targets(IReadOnlyList<CollectionTargetView> catalog, string locale,
+        MonitoringFrequency frequency = MonitoringFrequency.Daily)
     {
         var cells = TeamMonitoringRules.BaselineCells(catalog);
         if (cells.Count == 0)
             throw new CollectorStoreException("MONITORING_PROVIDER_UNAVAILABLE", "监控服务尚未配置或不可用，请联系管理员。", 503);
-        return cells.Select(cell => Write(cell, catalog, locale)).ToArray();
+        return cells.Select(cell => Write(cell with { Frequency = frequency }, catalog, locale)).ToArray();
     }
 
     private static SiteTargetWrite Write(TeamMonitoringCellWrite cell, IReadOnlyList<CollectionTargetView> catalog, string locale)

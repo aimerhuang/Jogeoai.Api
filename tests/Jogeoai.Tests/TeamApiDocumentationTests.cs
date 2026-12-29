@@ -154,7 +154,7 @@ public sealed class TeamApiDocumentationTests
             var ledgerTypes = schemas.GetProperty("CreditLedgerEntryType").GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToArray();
             Assert.Contains("expire", ledgerTypes);
             var usageTypes = schemas.GetProperty("CreditUsageType").GetProperty("enum").EnumerateArray().Select(e => e.GetString()).ToArray();
-            Assert.Equal(["article_generation", "prompt_monitoring", "article_monitoring", "other"], usageTypes);
+            Assert.Equal(["article_generation", "prompt_monitoring", "article_monitoring", "article_refine", "site_report", "other"], usageTypes);
             Assert.True(HasChinese(schemas.GetProperty("CreditUsageType").GetProperty("description").GetString()));
         }
         finally { await app.StopAsync(); }

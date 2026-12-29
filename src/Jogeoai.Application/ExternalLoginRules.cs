@@ -99,6 +99,9 @@ public static class ExternalLoginRules
     /// <summary>新注册账号的落点。</summary>
     public const string NewAccountLanding = "/onboarding";
 
+    /// <summary>引导没有完成时也能打开的页面：新账号从这里来的，先回到原处。官网诊断结果登录后才显示全部内容。</summary>
+    private const string SiteCheckPage = "/site-check";
+
     /// <summary>已有账号缺省的落点。</summary>
     public const string DefaultLanding = "/overview";
 
@@ -169,6 +172,11 @@ public static class ExternalLoginRules
             if (string.Equals(path, forbidden, StringComparison.OrdinalIgnoreCase)) return null;
         return value;
     }
+
+    /// <summary>新账号的落点：从官网诊断结果来的回到那份结果，其余进入引导（其他页面在引导完成前打不开）。</summary>
+    /// <param name="returnTo">前端传入的回跳路径。</param>
+    public static string NewAccountReturnTo(string? returnTo) =>
+        SafeReturnTo(returnTo) is { } path && path.Split('?', '#')[0] == SiteCheckPage ? path : NewAccountLanding;
 
     /// <summary>邀请码按长度截断保存（去首尾空白，空串为空）；是否有效在注册时按 082 规则判断。</summary>
     /// <param name="value">原始邀请码。</param>

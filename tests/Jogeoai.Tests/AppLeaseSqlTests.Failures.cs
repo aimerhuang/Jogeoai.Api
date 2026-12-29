@@ -57,8 +57,9 @@ public sealed partial class AppLeaseSqlTests
         var wrong = new AppFailureCommand(node, wrongPlatform, AppFailureCode.AppCrashed, CollectorPhase.PreSend,
             new(next.Id, next.LeaseVersion), "not_sent");
         Assert.Equal(("APP_BINDING_FORBIDDEN", 403), Code(await Assert.ThrowsAsync<CollectorStoreException>(() => store.ReportFailureAsync(wrong))));
-        Assert.Equal(("TASK_NOT_FOUND", 404), Code(await Assert.ThrowsAsync<CollectorStoreException>(
-            () => store.ReportFailureAsync(wrong with { Task = new(Guid.NewGuid(), 1) }))));
+        // A task that is gone (its free check was deleted) counts as a lease that is over: on an error the collector would repeat the report for good.
+        Assert.Equal(Result(null, CollectorTaskDisposition.Stale), await store.ReportFailureAsync(wrong with { FailureCode = AppFailureCode.ChallengeRequired, Task = new(Guid.NewGuid(), 1) }));
+        Assert.Equal("active|-|0|0", await pool.BindingAsync(wrongPlatform));
     });
 
     // The safety baseline. A verification screen, an App that refuses the emulator and a rate limit close the task: the

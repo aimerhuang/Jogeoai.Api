@@ -58,8 +58,13 @@ services:
       context: ..
       dockerfile: deploy/Dockerfile.api
     restart: unless-stopped
+    # A report email in flight is finished before the process ends (SMTP limit 20 s); with Docker's default of 10 s it would be cut off and,
+    # because nobody can tell whether it arrived, never be sent again.
+    stop_grace_period: 40s
     environment:
       <<: *dotnet-env
+      SiteCheck__Enabled: ${SITE_CHECK_ENABLED:-false}
+      SiteCheck__AnalysisDailyLimit: ${SITE_CHECK_ANALYSIS_DAILY_LIMIT:-300}
       FreeCheck__Enabled: ${FREE_CHECK_ENABLED:-false}
       FreeCheck__DailyLimit: ${FREE_CHECK_DAILY_LIMIT:-20}
       FreeCheck__PerIpDailyLimit: ${FREE_CHECK_PER_IP_DAILY_LIMIT:-1}
@@ -67,11 +72,21 @@ services:
       FreeCheck__ReportRetentionDays: ${FREE_CHECK_REPORT_RETENTION_DAYS:-30}
       FreeCheck__SentimentGraceMinutes: ${FREE_CHECK_SENTIMENT_GRACE_MINUTES:-5}
       FreeCheck__StallMinutes: ${FREE_CHECK_STALL_MINUTES:-10}
+      FreeCheck__InsightEnabled: ${FREE_CHECK_INSIGHT_ENABLED:-true}
+      FreeCheck__InsightTimeoutSeconds: ${FREE_CHECK_INSIGHT_TIMEOUT_SECONDS:-90}
       FreeCheck__TimeZone: ${FREE_CHECK_TIME_ZONE:-Asia/Shanghai}
+      # Human verification before a free check is created (API only): none or aliyun.
+      FreeCheck__Captcha__Provider: ${FREE_CHECK_CAPTCHA_PROVIDER:-none}
+      FreeCheck__Captcha__SceneId: ${FREE_CHECK_CAPTCHA_SCENE_ID:-}
+      FreeCheck__Captcha__Prefix: ${FREE_CHECK_CAPTCHA_PREFIX:-}
+      FreeCheck__Captcha__Region: ${FREE_CHECK_CAPTCHA_REGION:-cn}
+      FreeCheck__Captcha__AccessKeyId: ${FREE_CHECK_CAPTCHA_ACCESS_KEY_ID:-}
+      FreeCheck__Captcha__AccessKeySecret: ${FREE_CHECK_CAPTCHA_ACCESS_KEY_SECRET:-}
       AppChannel__AutoApproveBindings: ${APP_CHANNEL_AUTO_APPROVE_BINDINGS:-true}
       AppChannel__TerminalStaleSeconds: ${APP_CHANNEL_TERMINAL_STALE_SECONDS:-180}
       Collector__RateLimit__ActivationPermitPerMinute: ${COLLECTOR_ACTIVATION_PERMIT_PER_MINUTE:-10}
-      # Frontend origin used in admin-triggered password reset links (API only, migration 073). Empty = resets answer 503.
+      # Frontend origin used in password reset links (migration 073) and in free-check report emails (096); API only.
+      # Empty = resets answer 503 and the free check stays closed.
       Auth__PasswordReset__SiteUrl: ${PASSWORD_RESET_SITE_URL:-}
       # Trusted forwarded headers (API only; the worker has no HTTP entry point, so these stay out of x-dotnet-env).
       # The host gateway reaches the container through the published port, so the peer the API sees is an

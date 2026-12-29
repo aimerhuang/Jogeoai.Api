@@ -20,6 +20,8 @@
 | `GET /auth/me` | — | 新增 `hasPassword`、`google: { linked, email }`（邮箱脱敏） |
 | `GET /admin/users`、`/admin/users/{id}` | 系统管理员 | 新增 `loginMethods`（`password` / `google`），详情另有谷歌邮箱、绑定时间、最近一次谷歌登录 |
 
+新注册的账号进入引导，`returnTo` 不生效；唯一例外是官网诊断结果页 `/site-check`，先回到原来的结果（2026-12-28）。
+
 回调错误码：`GOOGLE_LOGIN_UNAVAILABLE`、`GOOGLE_LOGIN_EXPIRED`（流程不存在、过期、已用或浏览器不符）、`GOOGLE_LOGIN_CANCELLED`、`GOOGLE_LOGIN_FAILED`、`GOOGLE_EMAIL_UNVERIFIED`、`GOOGLE_ADMIN_LINK_REQUIRED`、`ACCOUNT_UNAVAILABLE`、`GOOGLE_ALREADY_LINKED`、`GOOGLE_ALREADY_LINKED_OTHER`。085 未执行时绑定与后台接口返回 503 `EXTERNAL_IDENTITY_SCHEMA_NOT_MIGRATED`，登录按钮不显示。
 
 ## 账号匹配

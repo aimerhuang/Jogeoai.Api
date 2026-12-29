@@ -20,12 +20,17 @@ public sealed class FreeCheckOptions
     /// 0 表示关闭，始终等到采集窗口结束。
     /// </summary>
     public int StallMinutes { get; set; } = 10;
+    /// <summary>是否用模型生成体检解读；关闭后报告和邮件照常，只是没有解读。</summary>
+    public bool InsightEnabled { get; set; } = true;
+    /// <summary>生成一次解读最多等待的秒数。报告邮件在解读之后发出，最多尝试两次。</summary>
+    public int InsightTimeoutSeconds { get; set; } = 90;
     /// <summary>每日额度的自然日时区。</summary>
     public string TimeZone { get; set; } = "Asia/Shanghai";
 
     /// <summary>校验额度、窗口和时区。</summary>
     public bool IsValid() => DailyLimit is >= 1 and <= 10000 && PerIpDailyLimit is >= 1 and <= 100
         && CollectWindowMinutes is >= 15 and <= 1440 && ReportRetentionDays is >= 1 and <= 365
-        && SentimentGraceMinutes is >= 0 and <= 60 && StallMinutes is >= 0 and <= 240 && !string.IsNullOrWhiteSpace(TimeZone)
+        && SentimentGraceMinutes is >= 0 and <= 60 && StallMinutes is >= 0 and <= 240
+        && InsightTimeoutSeconds is >= 10 and <= 300 && !string.IsNullOrWhiteSpace(TimeZone)
         && TimeZoneInfo.TryFindSystemTimeZoneById(TimeZone, out var zone) && zone.HasIanaId;
 }

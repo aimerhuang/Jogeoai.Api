@@ -534,7 +534,7 @@ public sealed partial class ManagementStore
         IReadOnlyList<CollectionTargetView>? catalog = null;
         async Task<IReadOnlyList<CollectionTargetView>> Catalog() => catalog ??= await TargetCatalogAsync(exclusion, cancellationToken, tenantId);
         // Saved default ?? main brand ?? baseline. The baseline (every available App platform and Cloro model of the tenant
-        // catalog) is materialized like the other two, so the first start writes exactly what the team view shows; an empty
+        // catalog) is materialized like the other two, so the first start writes the platforms the team view shows; an empty
         // baseline is left to the caller (PromptMonitoringDefaults.Targets refuses it with 503).
         var teamDefault = await ReadTeamDefaultAsync(connection, null, tenantId, false, Catalog, cancellationToken);
         var cells = teamDefault.Cells.Where(c => !exclusion.IsExcluded(c.Engine, c.Provider, c.Device)).ToArray();
@@ -544,6 +544,12 @@ public sealed partial class ManagementStore
         if (await PlatformRouteSchema.IsConvertedAsync(connection, null, cancellationToken))
             existing = existing.Where(r => MonitoringProviders.IsMainPlan(r.Provider)).ToArray();
         if (existing.Any(r => r.Enabled) || enabledPlatforms.Count > 0) return null;
+        // The baseline starts with the frequency confirmed in the brand's onboarding; a saved default and the main brand's configuration are used as they are.
+        if (teamDefault.Source == TeamMonitoringDefaultSource.Baseline)
+        {
+            var frequency = await OnboardingFrequencySchema.ReadAsync(connection, null, tenantId, siteId, cancellationToken);
+            cells = cells.Select(c => c with { Frequency = frequency }).ToArray();
+        }
         var result = MaterializeCells(cells, existing, brand[2], await Catalog(), enabledPlatforms);
         // The team default names platforms, none of which is available now. The caller would take an empty list for "no default" and start the brand
         // on every other platform, collecting (and charging) what the team did not choose.

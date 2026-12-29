@@ -25,6 +25,19 @@ public interface IPromptMonitoringService
     Task<PromptMonitoringEstimateView> EstimateAsync(Guid tenantId, Guid siteId, PromptMonitoringEstimateRequest request,
         CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// 引导完成前预估首轮采集：平台、检测条数、所需积分与可用积分够几轮，与完成引导后首次启动监控实际采集的内容相同。
+    /// 平台按首次启动的规则确定：品牌已有启用的平台时用它们，否则为团队已保存的默认配置、主品牌配置或全部可用平台；暂不可用的只列出，不计数。
+    /// 只读，不保存提问与平台，也不创建计划或任务。
+    /// </summary>
+    /// <param name="tenantId">租户标识。</param>
+    /// <param name="siteId">品牌标识。</param>
+    /// <param name="request">当前选中的提问。</param>
+    /// <param name="cancellationToken">取消令牌。</param>
+    /// <exception cref="CollectorStoreException">提问数不在 1–5 时为 400 PROMPT_SELECTION_LIMIT，正文为空或过长时为 400 INVALID_PROMPT；品牌不存在或已归档时为 404 RESOURCE_NOT_FOUND。</exception>
+    Task<OnboardingFirstRoundEstimateView> EstimateFirstRoundAsync(Guid tenantId, Guid siteId, OnboardingFirstRoundEstimateRequest request,
+        CancellationToken cancellationToken = default) => Task.FromException<OnboardingFirstRoundEstimateView>(new NotSupportedException());
+
     /// <summary>预估品牌监控配置草稿（平台与采集频率）的每周与下一轮检测、积分，合计国内与国外，只读，不保存。</summary>
     Task<PlatformsEstimateView> EstimateTargetsAsync(Guid tenantId, Guid siteId, PlatformsEstimateRequest request,
         CancellationToken cancellationToken = default);

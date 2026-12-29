@@ -48,7 +48,10 @@ public sealed partial class AppCollectionStore
         // The free check never offers deep thinking (no site is passed, so no target reads as deep): its checks stay fast, and a
         // task only carries the required mode "fast" on a platform whose answer-mode switch is on.
         var modes = await AppAnswerModeControl.TaskModesAsync(c, t, FreeCheckDefinition.TenantId, null, ct);
-        var runId = await InsertAppRunAsync(c, t, run, selection, plan, new int[plan.Pairs.Length], _ => deadline, modes, ct);
+        // The same queue rank rule as a brand's cycle: the first question is rank 1, so a check waits its turn with every brand's first
+        // prompt (by creation time) and still goes before anyone's second one. It no longer jumps ahead of paying customers.
+        var ranks = AppCycleRules.FairRanks(promptIds, plan.Pairs.Select(pair => (pair.PromptId, plan.Targets[pair.TargetIndex].Engine)).ToArray());
+        var runId = await InsertAppRunAsync(c, t, run, selection, plan, ranks, _ => deadline, modes, ct);
         return (runId, platforms);
     }
 }

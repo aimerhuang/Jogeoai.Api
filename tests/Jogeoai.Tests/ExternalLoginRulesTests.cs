@@ -148,6 +148,8 @@ public sealed class ExternalLoginRulesTests
     [Fact]
     public void ReturnToHasALengthLimit()
     {
+        Assert.Equal("/site-check?url=a.test&check=1", ExternalLoginRules.NewAccountReturnTo("/site-check?url=a.test&check=1"));
+        Assert.All([null, "/brands", "/site-checks", "//site-check", "/overview?x=/site-check"], value => Assert.Equal("/onboarding", ExternalLoginRules.NewAccountReturnTo(value)));
         Assert.Equal(512, ExternalLoginRules.SafeReturnTo("/" + new string('a', 511))!.Length);
         Assert.Null(ExternalLoginRules.SafeReturnTo("/" + new string('a', 512)));
     }

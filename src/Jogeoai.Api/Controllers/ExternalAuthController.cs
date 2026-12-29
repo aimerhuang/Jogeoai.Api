@@ -161,7 +161,7 @@ public sealed class ExternalAuthController(IGoogleLoginSettingsStore settingsSto
                 return Redirect(ExternalLoginRules.SafeReturnTo(flow.ReturnTo) ?? ExternalLoginRules.DefaultLanding);
             case ExternalLoginAction.CreateAndSignIn:
                 SetSessionCookie(result.Session!);
-                return Redirect(ExternalLoginRules.NewAccountLanding);
+                return Redirect(ExternalLoginRules.NewAccountReturnTo(flow.ReturnTo));
             default:
                 return Fail(intent, result.ErrorCode ?? ExternalLoginCodes.Failed, (result.ErrorCode ?? "rejected").ToLowerInvariant());
         }

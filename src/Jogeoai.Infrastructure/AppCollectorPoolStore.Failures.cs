@@ -12,6 +12,7 @@ namespace Jogeoai.Infrastructure;
 /// 上报引用不合格，同样终态。需要登录仍停止绑定，但任务照常回到队列。
 /// 国内平台的主渠道任务（route_role = primary）在上述终态之前先尝试转备用渠道（<see cref="PlatformTaskTransfer"/>），转成时任务回到队列由备用渠道领取；
 /// 重试预算用尽，或上报时已过切换时刻，同样转备用。
+/// 租约已过期、任务已转走或已被删除（访客要求删除体检）时，迟到的上报只记事件，返回 stale，采集端据此不再重复上报。
 /// 迁移 052 起，还没有被运营批准的绑定的上报不生效（不写事件、不改任何状态），验证熔断和“全部绑定都被拒”只统计已批准的绑定。
 /// </summary>
 public sealed partial class AppCollectorPoolStore
@@ -57,6 +58,14 @@ public sealed partial class AppCollectorPoolStore
             ReportedTaskRow? task = null;
             if (command.Task is { } reported)
             {
+                // A report that comes too late is only logged. The collector drops it on this answer and goes on.
+                async Task<Outcome<AppFailureResult>> StaleAsync()
+                {
+                    await InsertEventAsync(c, t, new AppEvent("failure_stale", NodeActor(command.NodeId), command.NodeId, binding.Id,
+                        binding.PlatformCode, reported.TaskId, new { reported.LeaseVersion, failureCode = AppContractNames.ToStorage(command.FailureCode) }), ct);
+                    return Done(new AppFailureResult(current is null ? AppBindingStatus.Active : AppBindingStatus.Stopped, current,
+                        CollectorTaskDisposition.Stale, platform.Paused, !await EntryEnabledAsync(c, t, binding.PlatformCode, ct), null));
+                }
                 // Before 093 no task has a citation rule or a switch time and the columns are not referenced.
                 var routes = await PlatformRouteSchema.IsMigratedAsync(c, t, ct);
                 var row = await QuerySingleAsync(c, t, $"""
@@ -65,8 +74,10 @@ public sealed partial class AppCollectorPoolStore
                            lease_until > UTC_TIMESTAMP(6), required_web_executor,
                            {(routes ? "citation_rule, COALESCE(switch_at <= UTC_TIMESTAMP(6), FALSE)" : "NULL, FALSE")}
                     FROM collector_tasks WHERE id = UUID_TO_BIN(@id) FOR UPDATE;
-                    """, ct, ("@id", reported.TaskId.ToString()))
-                    ?? throw new CollectorStoreException("TASK_NOT_FOUND", "采集任务不存在。", 404);
+                    """, ct, ("@id", reported.TaskId.ToString()));
+                // The task is gone when a visitor had the free check deleted (scripts/free-check-delete.sql). On an error the collector would repeat the report
+                // for good, and after a login, captcha or rate-limit stop this phone would take no more questions of the platform.
+                if (row is null) return await StaleAsync();
                 // A task of another channel (App vs web node, 090) or of another platform is never touched by this binding. A task that
                 // left this channel for its backup is another matter: the late report of a lease this binding did hold is only stale.
                 var foreign = !TaskMatchesBinding(binding.Channel, row[10], row[13].Length == 0 ? null : row[13]) || row[11] != binding.PlatformCode;
@@ -84,12 +95,7 @@ public sealed partial class AppCollectorPoolStore
                     Flag(row[15]));
                 if (foreign || !(task.Status is "leased" or "collecting") || task.LeaseVersion != reported.LeaseVersion
                     || task.LeaseOwner != command.NodeId || task.LeaseBindingId != binding.Id || !Flag(row[12]))
-                {
-                    await InsertEventAsync(c, t, new AppEvent("failure_stale", NodeActor(command.NodeId), command.NodeId, binding.Id,
-                        binding.PlatformCode, reported.TaskId, new { reported.LeaseVersion, failureCode = AppContractNames.ToStorage(command.FailureCode) }), ct);
-                    return Done(new AppFailureResult(current is null ? AppBindingStatus.Active : AppBindingStatus.Stopped, current,
-                        CollectorTaskDisposition.Stale, platform.Paused, !await EntryEnabledAsync(c, t, binding.PlatformCode, ct), null));
-                }
+                    return await StaleAsync();
             }
             var code = AppContractNames.ToStorage(command.FailureCode);
             var phase = AppContractNames.ToStorage(command.Phase);

@@ -45,6 +45,43 @@ builder.Services.AddOptions<FreeCheckOptions>().Bind(builder.Configuration.GetSe
     .ValidateOnStart();
 builder.Services.AddSingleton<IFreeCheckStore, FreeCheckStore>();
 builder.Services.AddSingleton<IFreeCheckReportService, FreeCheckReportService>();
+// 首页官网 AI 可读性诊断（SiteCheck:Enabled，默认关闭）：匿名。完整的诊断存成快照（迁移 097）保留 7 天，公开接口只给锁定版；未执行 097 时不保存、不锁定。读取公开网页后用模型网关（openai-compatible，没有凭据时用 openai-api）分析内容，有每日名额。
+// 专用客户端：连接时再次校验公网地址；去掉自带的请求日志，访客填写的网址不进日志。
+builder.Services.AddOptions<SiteCheckOptions>().Bind(builder.Configuration.GetSection("SiteCheck"))
+    .Validate(options => options.IsValid(), "SiteCheck 并发、时长或缓存配置无效。").ValidateOnStart();
+builder.Services.AddSingleton<ISiteCheckSnapshotStore, Jogeoai.Infrastructure.SiteReports.SiteCheckSnapshotStore>();
+builder.Services.AddSingleton<Jogeoai.Infrastructure.SiteCheck.SiteCheckService>();
+builder.Services.AddSingleton<ISiteCheckService>(sp => sp.GetRequiredService<Jogeoai.Infrastructure.SiteCheck.SiteCheckService>());
+builder.Services.AddHttpClient(Jogeoai.Infrastructure.SiteCheck.SiteCheckService.ClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(sp => Jogeoai.Infrastructure.SiteCheck.SiteCheckService.CreateHandler(sp.GetRequiredService<ArticleSourceAddressPolicy>())).RemoveAllLoggers();
+// 官网诊断报告（迁移 097；未执行时接口返回 503）：领取首页报告、付费生成与付费下载，每份 50 积分。生成在本进程后台进行，与首页诊断共用并发上限，
+// 不受 SiteCheck:Enabled 影响；后台服务每分钟退回中断的预占、每小时删除过期快照。PDF 渲染失败时付费下载与下载返回 503，不扣积分。
+builder.Services.AddSingleton<ISiteDiagnosisRunner>(sp => sp.GetRequiredService<Jogeoai.Infrastructure.SiteCheck.SiteCheckService>());
+builder.Services.AddSingleton<ISiteReportStore, Jogeoai.Infrastructure.SiteReports.SiteReportStore>();
+builder.Services.AddSingleton<ISiteReportPdfRenderer, Jogeoai.Infrastructure.SiteReports.SiteReportPdfRenderer>();
+builder.Services.AddSingleton<ISiteReportService, Jogeoai.Infrastructure.SiteReports.SiteReportService>();
+builder.Services.AddHostedService<Jogeoai.Infrastructure.SiteReports.SiteReportCleanupService>();
+// 体检提交前的人机验证（FreeCheck:Captcha）：none 不验证；aliyun 用阿里云验证码 2.0，场景、身份标与子账号密钥缺失时应用不启动。
+// 只有 Provider = aliyun 时才会访问阿里云；验证服务故障时放行，由每日名额兜底。
+builder.Services.AddOptions<FreeCheckCaptchaOptions>().Bind(builder.Configuration.GetSection(FreeCheckCaptchaOptions.SectionName))
+    .Validate(options => options.IsValid(),
+        "FreeCheck:Captcha 配置无效：Provider 只能是 none 或 aliyun；aliyun 时 SceneId、Prefix、AccessKeyId、AccessKeySecret 必填，Region 只能是 cn 或 sgp。")
+    .ValidateOnStart();
+// 单次调用的超时由 AliyunHumanVerifier 控制。不跟随重定向：否则已签名的请求（含访客的验证参数）会被转发到别的主机，并采用那边的结论。
+builder.Services.AddHttpClient(AliyunHumanVerifier.ClientName, client => client.Timeout = Timeout.InfiniteTimeSpan)
+    .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false });
+builder.Services.AddSingleton<AliyunHumanVerifier>();
+builder.Services.AddSingleton<IHumanVerifier>(sp => sp.GetRequiredService<IOptions<FreeCheckCaptchaOptions>>().Value.Provider == FreeCheckCaptchaOptions.Aliyun
+    ? sp.GetRequiredService<AliyunHumanVerifier>() : new DisabledHumanVerifier());
+// 体检报告邮件（迁移 096）：后台服务推进没有人打开的体检，报告就绪后生成 PDF 并发到访客填写的邮箱。只在 API 注册：体检与发信服务都在 API，
+// Worker 不受影响。发件配置（Email）或站点地址（Auth:PasswordReset:SiteUrl）缺失时体检入口不可用；未执行 096 时后台服务不做任何事。
+// 体检解读：发信之前由同一个后台服务生成一次，复用模型网关（openai-compatible，没有凭据时用 openai-api）；FreeCheck:InsightEnabled=false 时不调用。
+builder.Services.AddSingleton<IFreeCheckInsightProvider, FreeCheckInsightProvider>();
+builder.Services.AddSingleton<IFreeCheckInsightStore, FreeCheckInsightStore>();
+builder.Services.AddSingleton<IFreeCheckInsightService, FreeCheckInsightService>();
+builder.Services.AddSingleton<IFreeCheckPdfRenderer, FreeCheckPdfRenderer>();
+builder.Services.AddSingleton<IFreeCheckEmailStore, FreeCheckEmailStore>();
+builder.Services.AddHostedService<FreeCheckEmailService>();
 builder.Services.AddSingleton<IManagementStore, ManagementStore>();
 // 统一后台审计日志（迁移 072）：订阅 / 积分 / 两个开关 Store 在写事务内经 AdminAuditWriter 追加记录；/api/v1/admin/audit-logs 只读查询。
 // 未迁移时写操作照常执行并记警告日志，查询接口返回 503 ADMIN_AUDIT_SCHEMA_NOT_MIGRATED。
@@ -137,6 +174,7 @@ builder.Services.Configure<RegistrationEmailOptions>(builder.Configuration.GetSe
 builder.Services.AddSingleton<RegistrationEmailSender>();
 builder.Services.AddSingleton<IRegistrationEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
 builder.Services.AddSingleton<IPasswordResetEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
+builder.Services.AddSingleton<IFreeCheckEmailSender>(sp => sp.GetRequiredService<RegistrationEmailSender>());
 // 后台用户管理（/api/v1/admin/users，仅系统管理员）与管理员触发的密码重置（迁移 073）。重置链接的站点地址 Auth:PasswordReset:SiteUrl
 // 没有默认值：未配置或无效时发送重置链接返回 503 PASSWORD_RESET_NOT_CONFIGURED。未执行 073 时两个重置接口返回 503，其余接口照常。
 builder.Services.AddOptions<PasswordResetOptions>().Bind(builder.Configuration.GetSection(PasswordResetOptions.SectionName));
@@ -204,6 +242,7 @@ builder.Services.AddRateLimiter(options =>
     options.AddPolicy(PromptSuggestionsRateLimit.Policy, PromptSuggestionsRateLimit.Partition);
     options.AddMcpTokenPolicy();
     options.AddFreeCheckPolicies();
+    options.AddSiteCheckPolicy();
     options.AddPublicRankingPolicies();
     // /internal/collector 下的全部接口（含 health）按客户端 IP 限流；分区键是转发头中间件处理后的 Connection.RemoteIpAddress。
     // 没有启用受信转发头，或处理后的地址仍是受信代理（网关没有给出客户端地址）时不限流，见 CollectorRateLimit.LimitedClient。
@@ -313,6 +352,10 @@ builder.Services.AddOpenApi(options => options.AddOperationTransformer<ObsoleteO
 var swaggerEnabled = builder.Configuration.GetValue("Swagger:Enabled", builder.Environment.IsDevelopment());
 
 var app = builder.Build();
+// 体检入口开放却没有人机验证时提醒：提交接口匿名、会占用采集设备并向所填邮箱发信。
+if (app.Services.GetRequiredService<IOptions<FreeCheckOptions>>().Value.Enabled
+    && app.Services.GetRequiredService<IOptions<FreeCheckCaptchaOptions>>().Value.Provider == FreeCheckCaptchaOptions.None)
+    app.Logger.LogWarning("免费体检已开放，但没有启用人机验证（FreeCheck:Captcha:Provider = none）。");
 // 启动时即计算站点图标 fake-ip 开关，非开发环境误配时立即记录警告。
 app.Services.GetRequiredService<SiteIconAddressPolicy>();
 // 同理计算网页读取 fake-ip 开关（开发环境生效时记录一行信息日志）。

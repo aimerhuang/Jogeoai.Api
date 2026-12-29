@@ -191,7 +191,7 @@ public sealed class LunaReputationSentimentClassifier(IHttpClientFactory clients
                 || !document.RootElement.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
                 return (null, null);
             static long? Read(JsonElement usage, string name)
-                => usage.TryGetProperty(name, out var value) && value.TryGetInt64(out var number) ? number : null;
+                => usage.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
             return (Read(usage, "prompt_tokens"), Read(usage, "completion_tokens"));
         }
         catch (JsonException) { return (null, null); }

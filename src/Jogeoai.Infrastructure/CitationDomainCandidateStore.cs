@@ -18,6 +18,9 @@ public sealed partial class CitationDomainCandidateStore(MySqlDatabase database,
 {
     private const int MaxTitleLength = 200;
 
+    // 免费体检的回答不参与：访客可以要求删除自己的体检，而候选会留下引用标题、网页摘录和模型写的理由，里面常有品牌名。
+    private static readonly string NotFreeCheck = $"c.tenant_id <> UUID_TO_BIN('{FreeCheckDefinition.TenantId}')";
+
     // 重新入队时清空上一轮的建议、证据与审核结果（引用数与首次发现时间保留）。
     private const string ResetColumns = """
         status = 'queued', attempts = 0, last_attempt_at = NULL, last_error_code = NULL,
@@ -97,12 +100,12 @@ public sealed partial class CitationDomainCandidateStore(MySqlDatabase database,
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        // 同一回答可能有多个分析版本，按回答去重；只计成功回答，不计管理员的网页节点测试回答。
+        // 同一回答可能有多个分析版本，按回答去重；只计成功回答，不计管理员的网页节点测试回答和免费体检。
         var rows = await QueryAsync(connection, null, $"""
             SELECT e.domain, COUNT(DISTINCT e.check_id)
             FROM citation_events e
             JOIN visibility_checks c ON c.id = e.check_id
-            WHERE c.captured_at >= @since AND c.status = 'succeeded' AND {TestRunSql.Exclude("c")}
+            WHERE c.captured_at >= @since AND c.status = 'succeeded' AND {NotFreeCheck} AND {TestRunSql.Exclude("c")}
             GROUP BY e.domain;
             """, r => (Domain: r.GetString(0), Answers: Convert.ToInt32(r.GetInt64(1))), cancellationToken, ("@since", since.UtcDateTime));
         var merged = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -207,7 +210,7 @@ public sealed partial class CitationDomainCandidateStore(MySqlDatabase database,
             FROM analysis_releases r
             JOIN citation_events e ON e.release_id = r.id AND e.domain = @domain
             JOIN visibility_checks c ON c.id = e.check_id
-            WHERE c.captured_at >= @since AND e.title IS NOT NULL AND TRIM(e.title) <> '' AND {TestRunSql.Exclude("c")}
+            WHERE c.captured_at >= @since AND e.title IS NOT NULL AND TRIM(e.title) <> '' AND {NotFreeCheck} AND {TestRunSql.Exclude("c")}
             GROUP BY e.title ORDER BY latest DESC, e.title LIMIT @limit;
             """, r => r.GetString(0), cancellationToken, ("@domain", domain), ("@since", since.UtcDateTime),
             ("@limit", Math.Clamp(limit, 1, 20)));

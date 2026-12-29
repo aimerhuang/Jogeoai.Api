@@ -18,7 +18,7 @@ namespace Jogeoai.Infrastructure;
 /// <param name="keyPool">可选 Cloro key 池；提供时，含 Cloro 目标且池耗尽的立即采集在预留积分前跳过（与时隙预检相同）。</param>
 /// <param name="appChannel">可选的 App 渠道开放范围（Collector:AppTenantIds 名单，或 AppChannel:OpenToAllTenants 对全部租户开放）；不提供时 App 渠道不对任何租户开放。</param>
 /// <param name="logger">记录未建主计划及部分采集的原因。</param>
-public sealed class PromptMonitoringService(MySqlDatabase database, IManagementStore management,
+public sealed partial class PromptMonitoringService(MySqlDatabase database, IManagementStore management,
     ICollectionScheduleStore schedules, ICloroVisibilityStore runs, IAnswerProviderSettingsStore? providerSettings = null,
     ICloroKeyPool? keyPool = null, IOptions<AppChannelOptions>? appChannel = null, ILogger<PromptMonitoringService>? logger = null) : IPromptMonitoringService
 {
@@ -73,14 +73,7 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
             var converted = await PlatformRouteSchema.IsConvertedAsync(connection, null, cancellationToken);
             var domesticPlan = converted
                 ? await FindSchedule(tenantId, siteId, cancellationToken, PromptMonitoringIdentity.DomesticScheduleName) : null;
-            var prompts = new List<PromptView>();
-            string? cursor = null;
-            do
-            {
-                var page = await management.ListPromptsAsync(tenantId, siteId, null, null, cursor, 100, cancellationToken);
-                prompts.AddRange(page.Items.Where(p => p.Enabled && p.ArchivedAt is null));
-                cursor = page.NextCursor;
-            } while (cursor is not null);
+            var prompts = await EnabledPromptsAsync(tenantId, siteId, cancellationToken);
             if (prompts.Count == 0)
             {
                 if (domesticPlan is null) return new PromptMonitoringView([], null, null);
@@ -91,29 +84,8 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
                 throw new CollectorStoreException("MONITORING_TOO_LARGE", "自动监控每个品牌最多支持 200 个问题。", 400);
 
             var catalog = await management.GetTargetCatalogAsync(cancellationToken, tenantId);
-            var targets = await management.GetSiteTargetsAsync(tenantId, siteId, cancellationToken);
-            // A following brand with no enabled monitoring target starts with the effective team default — saved ?? main brand ??
-            // baseline, the cells GET /team/monitoring-config shows (internal write: the follow flag is kept). Otherwise (an
-            // individually configured brand, unmigrated 048, an empty baseline) the same baseline rule below.
-            var domesticSide = domesticPlan is not null || converted
-                && (await AppMonitoringPlan.TargetsAsync(connection, null, tenantId, siteId, cancellationToken, CycleChannel.Platform)).Count > 0;
-            // Not converted: a brand that so far only used domestic channels is not a brand without targets, and is not given the default ones.
-            var configured = domesticSide || !converted && await HasLegacyDomesticAsync(connection, tenantId, siteId, cancellationToken);
-            var teamDefault = configured ? null : await management.MaterializeTeamDefaultAsync(tenantId, siteId, cancellationToken);
-            if (teamDefault is { Count: > 0 })
-            {
-                targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
-                    targets.ConfigVersion, teamDefault, SiteTargetsScope.Monitoring), cancellationToken);
-            }
-            // 057 / 060: rows of a model disabled system-wide or of a closed channel are hidden from Items but still stored; such a
-            // brand is not "without targets" and never gets the baseline target added while its own models / channels are hidden.
-            else if (!configured && targets.Items.Count == 0 && !await HasHiddenTargetsAsync(connection, tenantId, siteId, cancellationToken))
-            {
-                // 首次引导没有目标选择步骤：默认启用租户目录中全部可用的平台，每个平台一份（与团队默认的系统基线同一规则）；
-                // Cloro 地区采用 Provider 目录，中文问题仍保持原文。没有可用行时 503 MONITORING_PROVIDER_UNAVAILABLE。
-                targets = await management.PutSiteTargetsAsync(tenantId, siteId, new SiteTargetsWrite(
-                    targets.ConfigVersion, PromptMonitoringDefaults.Targets(catalog, brand.DefaultLocale)), cancellationToken);
-            }
+            var (targets, domesticSide, defaults) = await StartTargetsAsync(connection, tenantId, brand, catalog, converted, domesticPlan is not null, cancellationToken);
+            if (defaults is not null) targets = await management.PutSiteTargetsAsync(tenantId, siteId, defaults, cancellationToken);
             // The defaults just written may hold domestic platforms as well: the brand then has a domestic side from its first start.
             domesticSide |= converted && targets.Items.Any(t => t.Enabled && MonitoringProviders.IsDomesticPlatform(t.Provider));
             var selected = SelectMonitoringTargets(targets.Items);
@@ -215,6 +187,31 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
         }
     }
 
+    // The targets a brand without a main plan starts with: its own, whether it already has a domestic side, and the default ones to write first (null: it
+    // keeps its own). Shared by EnsureAsync, which writes them, and the estimate of the first round, which only counts them.
+    private async Task<(SiteTargetsView Targets, bool DomesticSide, SiteTargetsWrite? Defaults)> StartTargetsAsync(MySqlConnection connection, Guid tenantId,
+        BrandView brand, IReadOnlyList<CollectionTargetView> catalog, bool converted, bool domesticPlan, CancellationToken ct)
+    {
+        var siteId = brand.SiteId;
+        var targets = await management.GetSiteTargetsAsync(tenantId, siteId, ct);
+        var domesticSide = domesticPlan || converted
+            && (await AppMonitoringPlan.TargetsAsync(connection, null, tenantId, siteId, ct, CycleChannel.Platform)).Count > 0;
+        // Not converted: a brand that so far only used domestic channels is not a brand without targets, and is not given the default ones.
+        if (domesticSide || !converted && await HasLegacyDomesticAsync(connection, tenantId, siteId, ct)) return (targets, domesticSide, null);
+        // A following brand with no enabled monitoring target starts with the effective team default — saved ?? main brand ??
+        // baseline, the platforms GET /team/monitoring-config shows (internal write: the follow flag is kept). Otherwise (an
+        // individually configured brand, unmigrated 048, an empty baseline) the same baseline rule below.
+        if (await management.MaterializeTeamDefaultAsync(tenantId, siteId, ct) is { Count: > 0 } teamDefault)
+            return (targets, false, new SiteTargetsWrite(targets.ConfigVersion, teamDefault, SiteTargetsScope.Monitoring));
+        // 057 / 060: rows of a model disabled system-wide or of a closed channel are hidden from Items but still stored; such a
+        // brand is not "without targets" and never gets the baseline target added while its own models / channels are hidden.
+        if (targets.Items.Count > 0 || await HasHiddenTargetsAsync(connection, tenantId, siteId, ct)) return (targets, false, null);
+        // 首次引导没有目标选择步骤：默认启用租户目录中全部可用的平台，每个平台一份（与团队默认的系统基线同一规则），频率为引导里确认的频率；
+        // Cloro 地区采用 Provider 目录，中文问题仍保持原文。没有可用行时 503 MONITORING_PROVIDER_UNAVAILABLE。
+        return (targets, false, new SiteTargetsWrite(targets.ConfigVersion, PromptMonitoringDefaults.Targets(catalog, brand.DefaultLocale,
+            await OnboardingFrequencySchema.ReadAsync(connection, null, tenantId, siteId, ct))));
+    }
+
     private void LogPlanSkipped(Guid tenantId, Guid siteId, string code, LogLevel level = LogLevel.Warning) =>
         logger?.Log(level, "监控主计划未创建，租户 {TenantId} 品牌 {SiteId} 计划 {ScheduleName} 原因 {ReasonCode}",
             tenantId, siteId, PromptMonitoringIdentity.ScheduleName, code);
@@ -247,6 +244,20 @@ public sealed class PromptMonitoringService(MySqlDatabase database, IManagementS
     /// <inheritdoc />
     public async Task SyncAppPlanAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken = default)
         => await ReconcileDomesticPlanAsync(tenantId, siteId, false, cancellationToken);
+
+    // What a brand without a plan starts with, over all pages of its list.
+    private async Task<List<PromptView>> EnabledPromptsAsync(Guid tenantId, Guid siteId, CancellationToken cancellationToken)
+    {
+        var prompts = new List<PromptView>();
+        string? cursor = null;
+        do
+        {
+            var page = await management.ListPromptsAsync(tenantId, siteId, null, null, cursor, 100, cancellationToken);
+            prompts.AddRange(page.Items.Where(p => p.Enabled && p.ArchivedAt is null));
+            cursor = page.NextCursor;
+        } while (cursor is not null);
+        return prompts;
+    }
 
     // Best-effort reconcile of the domestic platform plan (12-23-domestic-channel-unify); before the stored configuration is converted it does
     // nothing. Returns what it decided about collecting now.

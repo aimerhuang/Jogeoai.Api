@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Jogeoai.Api;
 using Jogeoai.Api.Controllers;
 using Jogeoai.Application;
@@ -21,6 +22,8 @@ public sealed class OnboardingMonitoringStartTests
 {
     private static readonly Guid Tenant = Guid.NewGuid();
     private static readonly Guid Site = Guid.NewGuid();
+    // The JSON options of the API (Program.cs).
+    private static readonly JsonSerializerOptions Api = new(JsonSerializerDefaults.Web) { Converters = { new JsonStringEnumConverter() } };
 
     [Fact]
     public async Task TheFirstCompletionCollectsTheNewEnabledPromptsAndSyncsTheAppPlan()
@@ -38,6 +41,40 @@ public sealed class OnboardingMonitoringStartTests
         // The public JSON is unchanged: the internal prompt ids are never serialized.
         var json = JsonSerializer.SerializeToElement(ok.Value, new JsonSerializerOptions(JsonSerializerDefaults.Web));
         Assert.Equal(["brand", "competitorsCreated", "promptsCreated", "progress"], json.EnumerateObject().Select(member => member.Name));
+    }
+
+    // PRD R3.2 / R3.3: the frequency is stored with the completion, not handed to the start; an old client that sends none keeps the daily default.
+    [Theory]
+    [InlineData("""{"competitors":[],"prompts":[],"frequency":"every_three_days"}""", MonitoringFrequency.EveryThreeDays)]
+    [InlineData("""{"competitors":[],"prompts":[],"frequency":"weekly"}""", MonitoringFrequency.Weekly)]
+    [InlineData("""{"competitors":[],"prompts":[],"frequency":null}""", null)]
+    [InlineData("""{"competitors":[],"prompts":[]}""", null)]
+    public async Task TheConfirmedFrequencyReachesTheStoreWithTheCompletion(string body, MonitoringFrequency? expected)
+    {
+        var (controller, monitoring, _, store) = Build(Completion(1, [Guid.NewGuid()]));
+
+        var result = await controller.Complete(Site, JsonSerializer.Deserialize<OnboardingCompletionRequest>(body, Api)!, CancellationToken.None);
+
+        Assert.IsType<OkObjectResult>(result.Result);
+        var call = Assert.Single(store.Calls);
+        Assert.Equal((nameof(IManagementStore.CompleteOnboardingAsync), Tenant, Site), (call.Method, call.Args[0], call.Args[1]));
+        Assert.Equal(expected, Assert.IsType<OnboardingCompletionRequest>(call.Args[2]).Frequency);
+        Assert.Equal(["CollectNewPromptsAsync", "SyncAppPlanAsync"], monitoring.Calls.Select(item => item.Method));
+    }
+
+    [Fact]
+    public async Task AFrequencyThatCannotBeKeptRefusesTheCompletionAndStartsNothing()
+    {
+        var (controller, monitoring, _, store) = Build(Completion(1, [Guid.NewGuid()]));
+        store.Handlers[nameof(IManagementStore.CompleteOnboardingAsync)] = _ =>
+            Task.FromException<OnboardingCompletionView>(new CollectorStoreException("ONBOARDING_FREQUENCY_SCHEMA_NOT_MIGRATED", "暂时只能选择「1天1次」。", 503));
+
+        var refused = await controller.Complete(Site, new OnboardingCompletionRequest([], [], MonitoringFrequency.Weekly), CancellationToken.None);
+
+        Assert.Equal(503, Assert.IsAssignableFrom<ObjectResult>(refused.Result).StatusCode);
+        Assert.Empty(monitoring.Calls);
+        // An unknown value never reaches the action: it fails while the body is read (400).
+        Assert.Throws<JsonException>(() => JsonSerializer.Deserialize<OnboardingCompletionRequest>("""{"frequency":"twice_daily"}""", Api));
     }
 
     [Fact]

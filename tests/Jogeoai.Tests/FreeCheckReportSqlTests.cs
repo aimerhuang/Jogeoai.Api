@@ -1,7 +1,9 @@
+using System.Text.Json;
 using Jogeoai.Application;
 using Jogeoai.Domain;
 using Jogeoai.Infrastructure;
 using Microsoft.Extensions.Options;
+using MySqlConnector;
 using static Jogeoai.Tests.AppCreditSqlTests;
 using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 
@@ -22,7 +24,7 @@ public sealed class FreeCheckReportSqlTests
                 UPDATE collector_tasks SET deadline_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE run_id=UUID_TO_BIN(@run);
                 UPDATE free_checks SET collect_deadline_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE run_id=UUID_TO_BIN(@run);
                 """, ("@run", Run.ToString()));
-            await new AppCollectionStore(Pool.Database).ExpireOverdueTasksAsync();
+            await FreeCheckFakes.ExpireAsync(Pool, Run);
         }
 
         internal async Task<AppLeasedTask> Collect(string answer)
@@ -31,7 +33,7 @@ public sealed class FreeCheckReportSqlTests
             var (node, _) = await Pool.NodeAsync("free-check");
             var binding = await Pool.BindAsync(node, "AI_Apps_4KB", platform);
             await Pool.AgePlatformAsync(platform, 600);
-            // Put this fixture's first category prompt first among this tenant's priority-zero orders on repeat runs.
+            // Put this fixture's first category prompt first among this tenant's rank-one tasks on repeat runs.
             await Pool.ExecAsync("""
                 UPDATE collector_tasks SET created_at='2000-01-01' WHERE run_id=UUID_TO_BIN(@run) AND question_snapshot=@question;
                 """, ("@run", Run.ToString()), ("@question", FreeCheckRules.Prompts(Input)[0]));
@@ -49,18 +51,89 @@ public sealed class FreeCheckReportSqlTests
         }
     }
 
-    private static async Task<Fixture> CreateAsync(int stallMinutes = 10)
+    private static async Task<Fixture> CreateAsync(int stallMinutes = 10, FreeCheckContact? contact = null)
     {
         var cs = FreeCheckStoreSqlTests.ConnectionString();
         var pool = new AppLeaseSqlTests.Pool(cs);
         var settings = Options.Create(new FreeCheckOptions
             { Enabled = true, DailyLimit = 10000, SentimentGraceMinutes = 5, StallMinutes = stallMinutes });
-        var order = await new FreeCheckStore(pool.Database, settings).CreateAsync(Input, null, default);
+        var order = await new FreeCheckStore(pool.Database, settings, new FreeCheckFakes.Mail()).CreateAsync(Input, contact ?? FreeCheckFakes.Contact(), null, default);
         var ids = Assert.Single(await RowsAsync(cs, "SELECT BIN_TO_UUID(run_id), BIN_TO_UUID(site_id) FROM free_checks WHERE token_hash=@hash;",
             ("@hash", FreeCheckDefinition.HashToken(order.Token))));
         var analysis = new AnalysisStore(pool.Database);
         return new(pool, order, Guid.Parse(ids[0]!), Guid.Parse(ids[1]!), analysis,
             new FreeCheckReportService(pool.Database, new AnalyticsQueryStore(pool.Database, analysis), settings));
+    }
+
+    // PRD R1.10 / AC5: the link can be passed on, so whoever holds it sees the address only in its masked form. The page and the PDF print both times.
+    [FreeCheckMySqlFact]
+    public async Task TheResultHoldsTheMaskedAddressAndTheTimesOfTheCheck()
+    {
+        var (contact, before) = (FreeCheckFakes.Contact(), DateTimeOffset.UtcNow);
+        var f = await CreateAsync(contact: contact);
+        foreach (var unlocked in new[] { false, true })
+        {
+            var result = await f.Read(unlocked);
+            Assert.Equal(new FreeCheckEmailDeliveryView("waiting", FreeCheckEmailRules.Mask(contact.Email)), result.EmailDelivery);
+            Assert.DoesNotContain(contact.Email, JsonSerializer.Serialize(result), StringComparison.OrdinalIgnoreCase);
+            Assert.InRange(result.RequestedAt, before.AddSeconds(-1), DateTimeOffset.UtcNow.AddSeconds(1));
+            Assert.Equal(f.Created.ExpiresAt, result.ExpiresAt, TimeSpan.FromMilliseconds(1));
+        }
+    }
+
+    // A check from before this change asked other platforms and has no email row.
+    [FreeCheckMySqlFact]
+    public async Task AnOlderCheckKeepsItsPlatformsAndHasNoDelivery()
+    {
+        var f = await CreateAsync();
+        await f.Pool.ExecAsync("""
+            DELETE e FROM free_check_emails e JOIN free_checks f ON f.id = e.check_id WHERE f.run_id = UUID_TO_BIN(@run);
+            UPDATE visibility_checks SET engine = 'kimi' WHERE run_id = UUID_TO_BIN(@run) AND engine = 'doubao';
+            """, ("@run", f.Run.ToString()));
+        var result = await f.Read();
+        Assert.Equal(["deepseek", "tencent_yuanbao", "kimi"], result.Platforms.Select(platform => platform.Engine));
+        Assert.Null(result.EmailDelivery);
+        await f.Deadline();
+    }
+
+    // PRD AC5, a database that has 059 but not 096 yet: the form is closed and says why, and what exists stays readable. The email table is out of the way for
+    // a moment; the other spelling of the host keeps this answer out of the cache the other cases use.
+    [FreeCheckMySqlFact]
+    public async Task Without096TheFormIsClosedAndExistingReportsStayReadable()
+    {
+        var cs = new MySqlConnectionStringBuilder(FreeCheckStoreSqlTests.ConnectionString());
+        await using (var c = new MySqlConnection(cs.ConnectionString))
+        {
+            // Put back what an earlier run that was killed half-way left behind.
+            await c.OpenAsync();
+            if (await RowsAsync(cs.ConnectionString, "SELECT 1 FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'free_check_emails_away';") is { Count: 1 })
+                await ExecAsync(cs.ConnectionString, "RENAME TABLE free_check_emails_away TO free_check_emails;");
+        }
+        var f = await CreateAsync();
+        cs.Server = cs.Server == "localhost" ? "127.0.0.1" : "localhost";
+        var database = new MySqlDatabase(cs.ConnectionString);
+        var settings = Options.Create(new FreeCheckOptions { Enabled = true, DailyLimit = 10000 });
+        var store = new FreeCheckStore(database, settings, new FreeCheckFakes.Mail());
+        await f.Pool.ExecAsync("RENAME TABLE free_check_emails TO free_check_emails_away;");
+        try
+        {
+            var form = await store.AvailabilityAsync(null, default);
+            Assert.Equal((false, "FREE_CHECK_SCHEMA_NOT_MIGRATED"), (form.Available, form.ReasonCode));
+            var refused = await Assert.ThrowsAsync<CollectorStoreException>(() => store.CreateAsync(Input, FreeCheckFakes.Contact(), null, default));
+            Assert.Equal(("FREE_CHECK_SCHEMA_NOT_MIGRATED", 503), (refused.Code, refused.StatusCode));
+            Assert.False(await new FreeCheckEmailStore(database).IsMigratedAsync(default));
+
+            var reports = new FreeCheckReportService(database, new AnalyticsQueryStore(database, new AnalysisStore(database)), settings);
+            var result = await reports.GetAsync(f.Created.Token, false, default);
+            Assert.Equal(("generating", 9, null), (result.Status, result.TotalChecks, result.EmailDelivery));
+            await store.ClaimAsync(f.Created.Token, Guid.NewGuid(), default);
+            // Without 096 there is no column for the first view either, so opening a finished report writes nothing.
+            await f.Pool.ExecAsync("UPDATE free_checks SET ready_at = UTC_TIMESTAMP(6) WHERE run_id = UUID_TO_BIN(@run);", ("@run", f.Run.ToString()));
+            await store.MarkViewedAsync(f.Created.Token, default);
+            Assert.Equal(1, await f.Pool.CountAsync("SELECT COUNT(*) FROM free_checks WHERE run_id = UUID_TO_BIN(@run) AND first_viewed_at IS NULL", ("@run", f.Run.ToString())));
+        }
+        finally { await f.Pool.ExecAsync("RENAME TABLE free_check_emails_away TO free_check_emails;"); }
+        await f.Deadline();
     }
 
     [FreeCheckMySqlFact]
@@ -96,6 +169,10 @@ public sealed class FreeCheckReportSqlTests
         Assert.True(full.Partial);
         Assert.Equal(new FreeCheckComparison(1, 1, 1), full.Comparison);
         Assert.Equal(f.Created.TotalChecks - 1, full.Matrix.Count(cell => cell.Status == "not_collected"));
+        // Question by question, the platforms in the order of the platform list.
+        Assert.Equal(["doubao", "deepseek", "tencent_yuanbao"], both[0].Platforms.Select(platform => platform.Engine));
+        Assert.Equal(Enumerable.Range(0, 3).SelectMany(index => both[0].Platforms.Select(platform => (index, platform.Engine))),
+            full.Matrix.Select(cell => (cell.PromptIndex, cell.Engine)));
         var cell = Assert.Single(full.Matrix, c => c.Status == "done");
         Assert.Equal((0, "doubao", answer, 2), (cell.PromptIndex, cell.Engine, cell.Answer, cell.BrandRank));
         Assert.Equal("https://example.test/detail", Assert.Single(cell.Citations!).Url);
@@ -171,7 +248,7 @@ public sealed class FreeCheckReportSqlTests
         // The original window is untouched; only the regular deadline pass closes the checks and the Run.
         Assert.Equal(1, await f.Pool.CountAsync(
             "SELECT COUNT(*) FROM free_checks WHERE run_id=UUID_TO_BIN(@run) AND collect_deadline_at>UTC_TIMESTAMP(6)+INTERVAL 60 MINUTE", run));
-        await new AppCollectionStore(f.Pool.Database).ExpireOverdueTasksAsync();
+        await FreeCheckFakes.ExpireAsync(f.Pool, f.Run);
         var ready = await f.Read();
         Assert.Equal(("ready", f.Created.TotalChecks), (ready.Status, ready.CompletedChecks));
         Assert.True(ready.Report!.Partial);

@@ -5,7 +5,7 @@ namespace Jogeoai.Application;
 /// <summary>租户内品牌、竞品、Prompt 和采集选择的持久化合同。</summary>
 public interface IManagementStore
 {
-    /// <summary>在单一事务中保存引导内容并完成引导，重复提交不会重复创建。</summary>
+    /// <summary>在单一事务中保存引导内容与所选的采集频率并完成引导；重复提交不会重复创建，也不改频率。</summary>
     Task<OnboardingCompletionView> CompleteOnboardingAsync(Guid tenantId, Guid siteId,
         OnboardingCompletionRequest request, CancellationToken cancellationToken = default);
 
@@ -116,7 +116,7 @@ public interface IManagementStore
         CancellationToken cancellationToken = default);
     /// <summary>
     /// 首次开启监控用：品牌跟随且没有启用的可监控目标时，返回有效团队默认配置（已保存 → 主品牌 → 系统基线，与 GET /team/monitoring-config
-    /// 显示的单元格相同）按该品牌物化的目标；系统基线按租户目录生成（每个可用平台一份），为空时返回空列表。
+    /// 显示的平台相同）按该品牌物化的目标；系统基线按租户目录生成（每个可用平台一份），频率为该品牌引导里确认的频率（没有选择时 1天1次），为空时返回空列表。
     /// 已保存的或主品牌的配置里没有任何平台可用时返回 503 MONITORING_PROVIDER_UNAVAILABLE，不改用系统基线。
     /// 品牌不跟随、已有启用目标或迁移 048 未部署时返回 null，调用方按同一基线规则（PromptMonitoringDefaults.Targets）写入。只读。
     /// </summary>
