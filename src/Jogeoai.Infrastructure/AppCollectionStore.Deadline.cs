@@ -51,7 +51,9 @@ public sealed partial class AppCollectionStore
     {
         await using var connection = database.CreateConnection();
         await connection.OpenAsync(cancellationToken);
-        return await PlatformTaskTransfer.SweepAsync(connection, appChannel?.Value.Scope() ?? AppTenantScope.Closed, cancellationToken);
+        var openTenants = appChannel?.Value.Scope() ?? AppTenantScope.Closed;
+        return await WebAccountRotation.SweepExpiredLeasesAsync(connection, openTenants, cancellationToken)
+            + await PlatformTaskTransfer.SweepAsync(connection, openTenants, cancellationToken);
     }
 
     /// <summary>截止前补齐阻塞原因时提前的秒数：截止时点在这之内的任务先补齐。</summary>
@@ -196,6 +198,18 @@ public sealed partial class AppCollectionStore
                 """, ct, [("@reason", reason), .. ids.Select((id, i) => (object)($"@id{i}", id))]);
             foreach (var id in ids) reasons[id] = reason;
         }
+        // Every usable account had asked the question already: no reason code of its own, only the evidence on the task.
+        var open = tasks.Where(task => task[5].Length == 0 && !reasons.ContainsKey(task[0])).Select(task => task[0]).ToArray();
+        var used = open.Length == 0 ? [] : (await QueryRowsAsync(c, t, $"""
+                SELECT BIN_TO_UUID(waiting.id) FROM collector_tasks waiting
+                WHERE waiting.id IN ({string.Join(", ", open.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) 
+                  AND {WebAccountRotationSql.AnyAccount("waiting")} AND NOT {WebAccountRotationSql.AccountLeft("waiting")};
+                """, ct, [.. open.Select((id, i) => (object)($"@id{i}", id))])).Select(row => row[0]).ToArray();
+        if (used.Length > 0)
+            await ExecuteAsync(c, t, $"""
+                UPDATE collector_tasks SET last_block_reason = @reason, updated_at = UTC_TIMESTAMP(6)
+                WHERE id IN ({string.Join(", ", used.Select((_, i) => $"UUID_TO_BIN(@id{i})"))});
+                """, ct, [("@reason", AppTaskBlockReasons.WebAccountsExhausted), .. used.Select((id, i) => (object)($"@id{i}", id))]);
         return reasons;
     }
 

@@ -16,22 +16,31 @@ internal static class AppAdminSql
         """;
 
     /// <summary>
-    /// 终端已登记的不同设备（node_id、device_id）的唯一口径：App 绑定的设备与设备行（collector_app_devices，含只跑网页采集、
-    /// 没有任何 App 绑定的设备）的并集，同一终端的同一 device_id 只算一台；去重由 UNION 按列的排序规则进行，与两张表的唯一键一致。
+    /// 终端已登记的不同模拟器（node_id、device_id）的唯一口径：App 绑定的设备与设备行（collector_app_devices，含没有任何绑定的旧设备）的并集，
+    /// 同一终端的同一 device_id 只算一台；去重由 UNION 按列的排序规则进行，与两张表的唯一键一致。网页账号（迁移 090，channel = 'web'）
+    /// 各用一个浏览器，不占模拟器配额，这里不算（Trellis 12-29-web-account-pool-rotation）；同一设备另有 App 绑定时照算。
     /// 设备配额判定、调低设备上限时的下限、终端视图的设备数都从这里计数。需要迁移 053 的设备表。
     /// </summary>
-    internal const string RegisteredDevices = """
-        SELECT node_id, device_id FROM collector_app_bindings
-        UNION
-        SELECT node_id, device_id FROM collector_app_devices
-        """;
+    /// <param name="webNode">是否已执行 090；之前没有 channel 列，所有绑定都是 App。</param>
+    internal static string RegisteredDevices(bool webNode) => webNode
+        ? """
+            SELECT node_id, device_id FROM collector_app_bindings WHERE channel = 'app'
+            UNION
+            SELECT known.node_id, known.device_id FROM collector_app_devices known
+            WHERE NOT EXISTS (SELECT 1 FROM collector_app_bindings web WHERE web.node_id = known.node_id AND web.device_id = known.device_id AND web.channel = 'web')
+            """
+        : """
+            SELECT node_id, device_id FROM collector_app_bindings
+            UNION
+            SELECT node_id, device_id FROM collector_app_devices
+            """;
 
     /// <summary>
-    /// 每个节点已登记的不同设备数（别名 r，列 devices），口径见 <see cref="RegisteredDevices"/>。与节点表按 node_id 左连接；
+    /// 每个节点已登记的不同模拟器数（别名 r，列 devices），口径见 <see cref="RegisteredDevices"/>。与节点表按 node_id 左连接；
     /// 没有登记任何设备的节点没有对应行，读取时按 0 处理。
     /// </summary>
-    internal const string NodeRegisteredDevicesJoin = $"""
-        LEFT JOIN (SELECT node_id, COUNT(*) AS devices FROM ({RegisteredDevices}) registered GROUP BY node_id) r ON r.node_id = n.node_id
+    internal static string NodeRegisteredDevicesJoin(bool webNode) => $"""
+        LEFT JOIN (SELECT node_id, COUNT(*) AS devices FROM ({RegisteredDevices(webNode)}) registered GROUP BY node_id) r ON r.node_id = n.node_id
         """;
 
     /// <summary>

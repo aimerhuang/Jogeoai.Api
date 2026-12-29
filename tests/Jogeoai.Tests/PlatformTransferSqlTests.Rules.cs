@@ -139,7 +139,8 @@ public sealed partial class PlatformTransferSqlTests
             await SetBalanceAsync(pool, tenant, 0);
             var store = pool.Store(tenant);
             var alone = await LeaseAsync(store, node, ernie.Web);
-            Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(Failure(node, ernie.Web, alone, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+            Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, ernie.Web, alone, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+            Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "ernie", alone.Id));
             await SetBalanceAsync(pool, tenant, 0);
             var web = await LeaseAsync(store, node, qwen.Web);
             Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, qwen.Web, web, AppFailureCode.RateLimited, "not_sent"))).TaskDisposition);
@@ -156,7 +157,7 @@ public sealed partial class PlatformTransferSqlTests
     });
 
     // PRD 4.2: after the transfer the backup follows its own rules and the task never goes back. App: retried on Apps, also behind the primary's
-    // clear failure; web: only a not-sent failure is retried, one that may have been sent is the end.
+    // clear failure; web: a not-sent failure is retried, one that may have been sent is another account's, and after three of them it is the end.
     [AppChannelMySqlFact]
     public Task TheBackupRetriesByItsOwnRulesAndNeverGoesBack() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -195,15 +196,17 @@ public sealed partial class PlatformTransferSqlTests
         Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, doubao.Web, onWeb, AppFailureCode.AppCrashed, "not_sent"))).TaskDisposition);
         Assert.StartsWith("consumer_web|web_node|backup|terminal_failure|retryable_failed|1|1|app_crashed|", await TaskOfAsync(pool, first.Id));
         Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, await pool.BindAsync(node, "AVD-back", "doubao"), 60))).Reason);
+        await pool.AgeTaskAttemptsAsync(first.Id);
         var sent = await LeaseAsync(store, node, doubao.Web);
         Assert.Equal((first.Id, 4), (sent.Id, sent.LeaseVersion));
-        Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(Failure(node, doubao.Web, sent, AppFailureCode.CollectionTimeout, "unknown"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, doubao.Web, sent, AppFailureCode.CollectionTimeout, "unknown"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "doubao", first.Id));
         Assert.Equal("cancelled|APP_NOT_COLLECTED_FAILED|0|0|released", await OutcomeAsync(pool, first));
         Assert.Equal("990.000|0.000|10.000", await AccountAsync(pool, tenant));
     });
 
     // Row 7 on the web: the switch comes while the web is collecting and keeps its lease alive; an answer stays, a not-sent failure moves by
-    // time, one that may have been sent is a clear failure.
+    // time, and so does one that may have been sent, although another account could still ask it.
     [AppChannelMySqlFact]
     public Task TheWebFinishesWhatItIsCollectingAtTheSwitchTime() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -227,7 +230,7 @@ public sealed partial class PlatformTransferSqlTests
         Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, bindings[0].Device, tasks[0]))).Disposition);
         await store.ReportFailureAsync(Failure(node, bindings[1].Id, tasks[1], AppFailureCode.AppCrashed, "not_sent"));
         await store.ReportFailureAsync(Failure(node, bindings[2].Id, tasks[2], AppFailureCode.AppCrashed, "unknown"));
-        Assert.Equal(["-", "web|app|switch_due|1|1|1|app_crashed", "web|app|terminal_failure|1|1|1|app_crashed"],
+        Assert.Equal(["-", "web|app|switch_due|1|1|1|app_crashed", "web|app|switch_due|1|1|1|app_crashed"],
             [await TransferOfAsync(pool, tasks[0].Id), await TransferOfAsync(pool, tasks[1].Id), await TransferOfAsync(pool, tasks[2].Id)]);
         Assert.Equal(0, await sweeper.TransferDueTasksAsync());
         Assert.Equal("970.000|20.000|10.000", await AccountAsync(pool, tenant));
@@ -276,6 +279,7 @@ public sealed partial class PlatformTransferSqlTests
         var app = await LeaseAsync(store, node, doubao.App);
         await store.ReportFailureAsync(Failure(node, doubao.App, app, AppFailureCode.ChallengeRequired, "not_sent"));
         await store.ReportFailureAsync(Failure(node, doubao.Web, await LeaseAsync(store, node, doubao.Web), AppFailureCode.CollectionTimeout, "sent"));
+        Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "doubao", app.Id));
         var web = await LeaseAsync(store, node, qwen.Web);
         await store.ReportFailureAsync(Failure(node, qwen.Web, web, AppFailureCode.CollectionTimeout, "sent"));
         Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(Result(node, await LeaseAsync(store, node, qwen.App)) with { DeviceId = "AVD-qwen" })).Disposition);

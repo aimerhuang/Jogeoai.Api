@@ -289,6 +289,12 @@ public static class AppTaskBlockReasons
     /// 截止时按「尝试采集但都失败」记为未采集；领取清空阻塞原因的步骤不清空它。
     /// </summary>
     public const string ContractRetryPaused = "contract_retry_paused";
+
+    /// <summary>
+    /// 到截止时，平台的全部可用网页账号都在避让期内问过这道题（<see cref="WebAccountRotationRules"/>）。只作排查依据，
+    /// 未采集原因仍按失败次数归为「多次失败」或「产能不足」，不新增客户可见的原因。
+    /// </summary>
+    public const string WebAccountsExhausted = "web_accounts_exhausted";
 }
 
 /// <summary>周期截止时仍未成功的 App 任务的未采集原因（design 4.3）。纯函数。</summary>

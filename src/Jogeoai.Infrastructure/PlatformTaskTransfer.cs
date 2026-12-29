@@ -47,16 +47,23 @@ internal static class PlatformTaskTransfer
           AND NOT EXISTS (SELECT 1 FROM collector_task_transfers done WHERE done.task_id = task.id)
         """;
 
-    // The two queries of the sweep: (index, condition, order), read in the order of their index.
-    private static readonly (string Index, string Due, string Order)[] Sweeps =
+    private static readonly string QueuedOnTheWeb = $"{AppCollectorPoolStore.WebNodeTaskSql("task")} AND task.status IN ('pending', 'retryable_failed')";
+    private const string SwitchIsDue = "task.switch_at <= UTC_TIMESTAMP(6) AND task.status IN ('pending', 'retryable_failed', 'leased', 'collecting')";
+
+    /// <summary>One query of the sweep. <paramref name="Recheck"/> is what is looked at again under the row lock.</summary>
+    private sealed record Sweep(string Index, string Due, string Recheck, string Order, string Reason, int Size, int Batches);
+
+    // The two queries of the sweep, read in the order of their index. A web lease that ran out without a report
+    // is settled before this sweep runs (WebAccountRotation.SweepExpiredLeasesAsync).
+    private static readonly Sweep[] Sweeps =
     [
-        // A web lease that ran out without a report: the question may have been sent, the web channel never dispatches it again.
-        ("ix_collector_tasks_lease_until", $"""
-            task.lease_until <= UTC_TIMESTAMP(6) AND task.status IN ('leased', 'collecting')
-              AND task.channel = '{WebChannelDefinition.CollectorChannel}' AND task.required_web_executor = '{WebChannelDefinition.Executor}'
-            """, "task.lease_until"),
-        ("ix_collector_tasks_switch",
-            "task.switch_at <= UTC_TIMESTAMP(6) AND task.status IN ('pending', 'retryable_failed', 'leased', 'collecting')", "task.switch_at"),
+        // Every usable web account of the platform has asked this question within its three days: nobody on the web may take the task, so it does not
+        // wait for its switch time (12-29-web-account-pool-rotation R4). A platform whose accounts are only offline is not meant.
+        // What the accounts have asked takes most of a second to work out with many accounts, so it is not repeated under the locks, and a pass takes a
+        // few large batches; the rest waits for the next pass. An account that became free in between only means one question more for the backup.
+        new("ix_collector_tasks_app_claim", $"{QueuedOnTheWeb} AND {WebAccountRotationSql.Exhausted("task")}", QueuedOnTheWeb, "task.created_at",
+            PlatformRouteRules.WebAccountsExhausted, 200, 3),
+        new("ix_collector_tasks_switch", SwitchIsDue, SwitchIsDue, "task.switch_at", PlatformRouteRules.SwitchDue, SweepBatchSize, MaxSweepBatches),
     ];
 
     /// <summary>
@@ -96,7 +103,7 @@ internal static class PlatformTaskTransfer
     }
 
     /// <summary>
-    /// 切换扫描的一遍：网页端租约到期而没有上报的，和到了切换时刻仍不在有效租约中的主渠道任务，备用渠道可用时转过去。备用不可用的任务在查询里就被排除，
+    /// 切换扫描的一遍：全部可用网页账号都在避让期内问过的，和到了切换时刻仍不在有效租约中的主渠道任务，备用渠道可用时转过去。备用不可用的任务在查询里就被排除，
     /// 不会占满批次，switch_at 保留，恢复后仍可转。可由多个 Worker 同时运行：正被别的事务处理的任务跳过，留给对方或下一遍。返回转换的任务数。
     /// </summary>
     /// <param name="c">数据库连接，不在事务中。</param>
@@ -107,16 +114,16 @@ internal static class PlatformTaskTransfer
         if (!await PlatformRouteSchema.IsMigratedAsync(c, null, ct)) return 0;
         var total = 0;
         foreach (var sweep in Sweeps)
-            for (var batch = 0; batch < MaxSweepBatches; batch++)
+            for (var batch = 0; batch < sweep.Batches; batch++)
             {
                 var (found, moved) = await SweepBatchAsync(c, sweep, openTenants, ct);
                 total += moved;
-                if (found < SweepBatchSize || moved == 0) break;
+                if (found < sweep.Size || moved == 0) break;
             }
         return total;
     }
 
-    private static async Task<(int Found, int Moved)> SweepBatchAsync(MySqlConnection c, (string Index, string Due, string Order) sweep,
+    private static async Task<(int Found, int Moved)> SweepBatchAsync(MySqlConnection c, Sweep sweep,
         AppTenantScope openTenants, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
@@ -142,7 +149,7 @@ internal static class PlatformTaskTransfer
                 if (found.Length == 0) return (0, 0);
                 var rows = await QueryRowsAsync(c, t, $"""
                     SELECT {Columns} FROM collector_tasks task FORCE INDEX (PRIMARY)
-                    WHERE task.id IN ({string.Join(", ", found.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND {sweep.Due} AND {Transferable}
+                    WHERE task.id IN ({string.Join(", ", found.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND {sweep.Recheck} AND {Transferable}
                     FOR UPDATE OF task SKIP LOCKED;
                     """, ct, [.. found.Select((id, i) => (object)($"@id{i}", id))]);
                 var controlled = await AppAnswerModeControl.ControlledPlatformsAsync(c, t, ct);
@@ -152,7 +159,7 @@ internal static class PlatformTaskTransfer
                 {
                     var lost = task.LeaseExpired && task.Channel == WebChannelDefinition.CollectorChannel;
                     if (!await MoveAsync(c, t, task, entries[task.Backup][task.Platform], controlled,
-                            lost ? PlatformRouteRules.LeaseLost : PlatformRouteRules.SwitchDue, Worker, ct)) continue;
+                            lost ? PlatformRouteRules.LeaseLost : sweep.Reason, Worker, ct)) continue;
                     runs.Add(task.RunId.ToString());
                     moved++;
                 }
@@ -171,7 +178,7 @@ internal static class PlatformTaskTransfer
         AppTenantScope openTenants)
         => (SweepSql(Sweeps[index], backups.Count, openTenants), SweepParameters(backups, openTenants));
 
-    private static string SweepSql((string Index, string Due, string Order) sweep, int backups, AppTenantScope openTenants) => $"""
+    private static string SweepSql(Sweep sweep, int backups, AppTenantScope openTenants) => $"""
         SELECT BIN_TO_UUID(task.id)
         FROM collector_tasks task FORCE INDEX ({sweep.Index})
         WHERE {sweep.Due}
@@ -179,7 +186,7 @@ internal static class PlatformTaskTransfer
           AND (task.platform_code, task.route_backup) IN ({string.Join(", ", Enumerable.Range(0, backups).Select(i => $"(@p{i}, @c{i})"))})
           AND (task.route_backup <> 'app' OR {(openTenants.IsEmpty ? "FALSE" : openTenants.Filter("task.tenant_id", "tenant"))})
         ORDER BY {sweep.Order}
-        LIMIT {SweepBatchSize};
+        LIMIT {sweep.Size};
         """;
 
     private static object[] SweepParameters(IReadOnlyList<(string Platform, CycleChannel Channel)> backups, AppTenantScope openTenants)

@@ -12,6 +12,16 @@ Jogeoai 是 AI 可见性服务的 .NET 后端，提供监控采集、品牌分�
 
 2026-12-03 本机 5260 的存活与就绪探针均返回 200，观察到 MySQL 和 Worker 进程。共享库 `jogeoai` 已有 054、062、064 对应结构，尚无 061 的文章表和 063 的回填表。各模块保留带日期的发布与验收记录；本机结构、服务状态和验证边界见[本机状态核对](docx/local-state-verification.md)。
 
+## 网页号池：账号不限量、3 天内同题不派同一账号、失败换号（2026-12-29，源码与隔离库测试完成，未发布）
+
+Trellis `12-29-web-account-pool-rotation`，没有迁移。规则与转备用的关系见[国内平台主备渠道](docx/platform-collection-routes.md)「网页账号怎么轮换」。
+
+- **账号数量**：网页账号不占终端的模拟器配额，每台终端最多 1000 个；App 模拟器的配额不变。
+- **避让与换号**：同一账号 3 个自然日内不重复回答同一条提问；一个账号采不到就换另一个，每题最多 3 个，之后转 App 备用，没有备用则等到截止，采不到不扣积分。
+- **后台**：终端视图新增 `webAccounts`（各平台账号数与可用数），采集告警新增 `webAccountShortages`（可用账号少于 3 个的平台）。前端设备管理页据此显示各平台账号数与不足提醒，网页终端不再有配额（分支 `feat/web-account-pool`，未提交）。
+- **发布**：**同时**发布 API 与 Worker，再重新生成类型并发布前端；采集端不用升级。上线前 3 天的领取记录也算「问过」。启用受信转发头的环境，账号多时要调高 `Collector:RateLimit:PermitPerMinute`，建议不低于「账号数 × 3 + 100」。
+- **回滚**：先退前端，再同时退回 API 与 Worker；已登记的超额账号可继续使用，只是不能新增。
+
 ## 国内平台主备渠道：客户只选平台（迁移 093 / 094；2026-12-24，后端源码与隔离库测试完成，发布与回滚演练通过；没有在任何运行库执行，未发布）
 
 Trellis `12-23-domestic-channel-unify`（子任务 `-api` / `-frontend`）。客户只选平台，不再看到 App、网页端、官方接口。每个国内平台由系统指定主渠道，采不到时自动用备用渠道补一次；同一提问在同一平台每个周期最多计一条回答、扣一次 10 积分。规则、接口、发布与回滚的完整说明见[国内平台主备渠道](docx/platform-collection-routes.md)。
@@ -743,7 +753,7 @@ Trellis `11-27-sec-app-node-binding-approval`（公网上线前安全修复的�
 **做了什么**
 
 - **新绑定要先批准**：采集节点新上报的绑定一律登记为 `stopped` / `disabled_by_operator`，并标记为未批准。上报什么健康状态都不能让它生效。系统管理员调用现有的恢复接口 `POST /api/v1/admin/collector-app/bindings/{bindingId}/resume` 就是批准，批准后才能领取任务。已批准的绑定再被停用、恢复，批准时间不变。
-- **每个节点有设备上限**：一个节点可登记的不同设备（AVD）数默认最多 4 台。超出的绑定在上报响应的 `rejected` 里返回，错误码 `device_limit_exceeded`，不入库。上限用新接口 `PUT /api/v1/admin/collector-app/nodes/{nodeId}/max-devices`（请求体 `{"maxDevices": n}`，1–64）调整，不能调到低于该节点已登记的设备数（409 `APP_NODE_MAX_DEVICES_BELOW_REGISTERED`）。
+- **每个节点有模拟器上限**（网页账号自 2026-12-29 起不受限，见上文「网页号池」）：一个节点可登记的不同设备（AVD）数默认最多 4 台。超出的绑定在上报响应的 `rejected` 里返回，错误码 `device_limit_exceeded`，不入库。上限用新接口 `PUT /api/v1/admin/collector-app/nodes/{nodeId}/max-devices`（请求体 `{"maxDevices": n}`，1–64）调整，不能调到低于该节点已登记的设备数（409 `APP_NODE_MAX_DEVICES_BELOW_REGISTERED`）。
 - **未批准的绑定不影响别人**：它不能领取任务；它的失败上报不写审计事件，不改绑定、任务和平台；平台的验证熔断和“全部绑定都被 App 拒绝”的判断只统计已批准的绑定。
 - **心跳有总时长上限**：一次租约从领取起最多续到 1800 秒（`AppChannel:MaxLeaseTotalSeconds`，900–86400，只有 API 读取），也不会超过任务的截止时点。超过后心跳返回 409 `STALE_LEASE`，租约按现有的截止时间自然到期。
 - **运营可见**：绑定列表增加 `approvalPending`、`approvedAt`，节点列表增加 `maxDevices`；告警视图和每日汇报增加“待批准的绑定”一类（`pendingApprovalBindings`），这些绑定不再出现在“停止的绑定”里。

@@ -29,7 +29,7 @@ public sealed class CollectionBackfillAppSqlTests
 
     internal static AppTenantScope Scope(Rig rig) => AppSiteTargetsSqlTests.OpenFor(rig.Tenant).Value.Scope();
 
-    private static Task<CollectionBackfillView?> BackfillAsync(Rig rig, Guid site, string key, string? engine = null, bool full = false, DateTimeOffset? now = null)
+    internal static Task<CollectionBackfillView?> BackfillAsync(Rig rig, Guid site, string key, string? engine = null, bool full = false, DateTimeOffset? now = null)
         => AppMonitoringPlan.InsertBackfillSlotAsync(rig.Database, rig.Tenant, site, Scope(rig), ModelBackfillTodayRules.KeyDigest(key), default, now ?? LaterClock(), engine, full);
 
     // platform:queued:requeued:leased:skipped for credits:reason of every platform listed.
@@ -185,16 +185,14 @@ public sealed class CollectionBackfillAppSqlTests
         Assert.Equal("app|primary|∅|collecting|0|∅|1|node-gone|1|running|app_collector|held", await TaskStateAsync(cs, run, p[4], "doubao"));
         Assert.Equal("web|primary|∅|retryable_failed|0|∅|1|∅|1|pending|web_collector|held", await TaskStateAsync(cs, run, p[1], "qwen"));
         Assert.Equal("web|primary|∅|pending|0|∅|1|∅|0|pending|web_collector|held", await TaskStateAsync(cs, run, p[1], "ernie"));
-        // Possibly sent: the same task and check go on, on the backup, or in the queue of the only channel there is.
-        Assert.Equal("app|backup|lease_lost|pending|0|∅|1|∅|2|pending|app_collector|held", await TaskStateAsync(cs, run, p[0], "qwen"));
-        Assert.Equal("app|backup|terminal_failure|pending|0|∅|1|∅|2|pending|app_collector|held", await TaskStateAsync(cs, run, p[4], "qwen"));
+        // Possibly sent by an account: the same task and check go on in the web queue, for an account that has not asked it.
+        Assert.Equal("web|primary|∅|pending|0|∅|1|∅|1|pending|web_collector|held", await TaskStateAsync(cs, run, p[0], "qwen"));
+        Assert.Equal("web|primary|∅|retryable_failed|0|∅|1|∅|1|pending|web_collector|held", await TaskStateAsync(cs, run, p[4], "qwen"));
         Assert.Equal("web|primary|∅|pending|0|∅|1|∅|1|pending|web_collector|held", await TaskStateAsync(cs, run, p[0], "ernie"));
         for (var i = 0; i < untouched.Length; i++) Assert.Equal(before[i], await TaskStateAsync(cs, run, untouched[i].Item1, untouched[i].Item2));
         // Nothing was written off to make room for a new task; nothing is reserved before the slot runs.
         Assert.Equal("880.000|120.000", await CreditsAsync(rig));
-        Assert.Equal((15, 2), (await TaskCountAsync(cs, site), await CountAsync(cs, "SELECT COUNT(*) FROM collector_task_transfers WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", rig.Tenant.ToString()))));
-        Assert.Equal("backfill|2", await RowAsync(cs, "SELECT MIN(actor), COUNT(*) FROM collector_app_events e JOIN collector_tasks t ON t.id = e.task_id WHERE t.run_id = UUID_TO_BIN(@run) AND e.event_kind = 'task_transferred';",
-            ("@run", run.ToString())));
+        Assert.Equal((15, 0), (await TaskCountAsync(cs, site), await CountAsync(cs, "SELECT COUNT(*) FROM collector_task_transfers WHERE tenant_id = UUID_TO_BIN(@tenant);", ("@tenant", rig.Tenant.ToString()))));
 
         // The same key answers from the slot; another key has to wait for it.
         var slots = await SlotCountAsync(cs, plan);
@@ -233,9 +231,12 @@ public sealed class CollectionBackfillAppSqlTests
         Assert.Equal("ernie:0:1:0:0:-", Platforms(await BackfillAsync(rig, site, "lost-backfill-0002")));
         Assert.Equal("pending|running", await pool.RowAsync("SELECT c.status, r.status FROM visibility_checks c JOIN visibility_runs r ON r.id = c.run_id WHERE r.id = UUID_TO_BIN(@id);", ("@id", run.ToString())));
         Assert.Equal(CollectorResultDisposition.Stale, (await store.SubmitResultAsync(WebResult(node, "web-ernie", old))).Disposition);
-        var again = (await store.LeaseAsync(new AppLeaseCommand(node, binding, 120))).Task!;
+        // Not by the account that may have asked it; by another one.
+        Assert.Null((await store.LeaseAsync(new AppLeaseCommand(node, binding, 120))).Task);
+        var other = await WebBindAsync(pool, node, "web-ernie-2", "ernie", $"web-{Guid.NewGuid():N}");
+        var again = (await store.LeaseAsync(new AppLeaseCommand(node, other, 120))).Task!;
         Assert.Equal((old.Id, old.CheckId, old.LeaseVersion + 1), (again.Id, again.CheckId, again.LeaseVersion));
-        Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, "web-ernie", again) with { IdempotencyKey = "lost-again-0001" })).Disposition);
+        Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, "web-ernie-2", again) with { IdempotencyKey = "lost-again-0001" })).Disposition);
         Assert.Equal("990.000|0.000|10.000", await AccountAsync(pool, rig.Tenant));
         Assert.Equal((CollectionBackfillStatus.NothingToBackfill, CollectionCoverageCodes.NothingToBackfill), Outcome(await BackfillAsync(rig, site, "lost-backfill-0003")));
     });
@@ -263,10 +264,12 @@ public sealed class CollectionBackfillAppSqlTests
         Assert.Equal(CollectorResultDisposition.Stale, (await store.SubmitResultAsync(WebResult(node, "web-1", lost))).Disposition);
         Assert.Equal(CollectorTaskDisposition.Stale, (await store.ReportFailureAsync(new(node, web, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
             new(lost.Id, lost.LeaseVersion), "sent", DateTimeOffset.UtcNow))).TaskDisposition);
-        var again = (await store.LeaseAsync(new AppLeaseCommand(node, web, 120))).Task!;
+        var second = await WebBindAsync(pool, node, "web-2", "doubao", $"web-{Guid.NewGuid():N}");
+        var again = (await store.LeaseAsync(new AppLeaseCommand(node, second, 120))).Task!;
         Assert.Equal((lost.Id, lost.LeaseVersion + 1), (again.Id, again.LeaseVersion));
-        Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(new(node, web, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
+        Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(new(node, second, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
             new(again.Id, again.LeaseVersion), "sent", DateTimeOffset.UtcNow))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Failed, await PlatformTransferSqlTests.UseUpWebAccountsAsync(pool, store, node, "doubao", first.Id, missing: 1));
         Assert.Equal(1, await CountAsync(pool.Cs, "SELECT COUNT(*) FROM collector_task_transfers WHERE task_id = UUID_TO_BIN(@id);", ("@id", first.Id.ToString())));
         Assert.Equal("1000.000|0.000|0.000", await AccountAsync(pool, tenant));
     });
@@ -284,7 +287,9 @@ public sealed class CollectionBackfillAppSqlTests
         var store = pool.Store(tenant);
         AppFailureCommand Failure(Guid binding, AppLeasedTask task, AppFailureCode code) => new(node, binding, code, CollectorPhase.PostSend, new(task.Id, task.LeaseVersion), "sent", DateTimeOffset.UtcNow);
         await store.ReportFailureAsync(Failure(app, (await store.LeaseAsync(new AppLeaseCommand(node, app, 120))).Task!, AppFailureCode.RateLimited));
-        await store.ReportFailureAsync(Failure(web, (await store.LeaseAsync(new AppLeaseCommand(node, web, 120))).Task!, AppFailureCode.CollectionTimeout));
+        var onWeb = (await store.LeaseAsync(new AppLeaseCommand(node, web, 120))).Task!;
+        await store.ReportFailureAsync(Failure(web, onWeb, AppFailureCode.CollectionTimeout));
+        Assert.Equal(CollectorTaskDisposition.Failed, await PlatformTransferSqlTests.UseUpWebAccountsAsync(pool, store, node, "doubao", onWeb.Id));
         Assert.Equal("1000.000|0.000|0.000", await AccountAsync(pool, tenant));
 
         Assert.Equal("doubao:1:0:0:0:-", Platforms(await BackfillAsync(rig, site, "used-backfill-0001")));

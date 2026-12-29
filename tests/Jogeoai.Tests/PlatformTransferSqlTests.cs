@@ -83,6 +83,21 @@ public sealed partial class PlatformTransferSqlTests
         => new(node, binding, code, state == "not_sent" ? CollectorPhase.PreSend : CollectorPhase.PostSend, new(task.Id, task.LeaseVersion), state,
             state == "sent" ? DateTimeOffset.UtcNow : null);
 
+    // The question leaves the web for good once three accounts have asked it (12-29-web-account-pool-rotation): the missing ones ask and fail.
+    // Returns what the last report was told.
+    internal static async Task<CollectorTaskDisposition?> UseUpWebAccountsAsync(Pool pool, AppCollectorPoolStore store, string node, string platform, Guid task, int missing = 2)
+    {
+        CollectorTaskDisposition? last = null;
+        for (var i = 1; i <= missing; i++)
+        {
+            var binding = await WebBindAsync(pool, node, $"web-{platform}-more-{i}", platform, $"web-{platform}-{Guid.NewGuid():N}");
+            var leased = await LeaseAsync(store, node, binding);
+            Assert.Equal(task, leased.Id);
+            last = (await store.ReportFailureAsync(Failure(node, binding, leased, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition;
+        }
+        return last;
+    }
+
     // channel | executor | role | route reason | status | attempts | failures | last error | block reason | lease version | switch set | required mode | binding.
     internal static Task<string> TaskOfAsync(Pool pool, Guid task) => pool.RowAsync("""
         SELECT channel, required_web_executor, route_role, route_reason, status, attempt_count, failure_count, last_error_code, last_block_reason,
@@ -121,7 +136,8 @@ public sealed partial class PlatformTransferSqlTests
         await ResumeAppAsync(pool.Cs, "doubao");
         var store = pool.Store(tenant);
         var task = await LeaseAsync(store, node, web);
-        Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(Failure(node, web, task, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, web, task, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "doubao", task.Id));
         Assert.Equal("-", await TransferOfAsync(pool, task.Id));
         Assert.Equal("1000.000|0.000|0.000", await AccountAsync(pool, tenant));
     });
@@ -251,7 +267,8 @@ public sealed partial class PlatformTransferSqlTests
         var first = await LeaseAsync(store, node, app);
         Assert.Equal("citation_unqualified", (await store.SubmitResultAsync(Result(node, first, "key-why-1") with { DeviceId = "AVD-doubao", Citations = [], CitationsStatus = AppCitationsStatus.Absent })).Reason);
         var second = await LeaseAsync(store, node, web);
-        Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(Failure(node, web, second, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, web, second, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "doubao", second.Id));
         Assert.Equal("cancelled|APP_NOT_COLLECTED_CITATIONS|0|0|released", await OutcomeAsync(pool, first));
         Assert.Equal("未采集：未获取到足够的引用来源。", await pool.RowAsync("SELECT reason FROM credit_ledger WHERE monitoring_check_id = UUID_TO_BIN(@check) AND entry_type = 'release';", ("@check", first.CheckId.ToString())));
 
@@ -365,10 +382,11 @@ public sealed partial class PlatformTransferSqlTests
         Assert.Equal(1, await Sweeper(pool, tenant).TransferDueTasksAsync());
         Assert.Equal("doubao:app:primary:web:- ernie:web:primary:-:- qwen:app:backup:app:switch_due", await RoutesAsync(rig, run));
 
-        // A clear failure without a backup ends the task at once and gives the credits back.
+        // Without a backup the task waits for another web account; the third one that fails ends it and gives the credits back.
         var ernie = await LeaseAsync(store, node, ernieWeb);
-        Assert.Equal(CollectorTaskDisposition.Failed, (await store.ReportFailureAsync(Failure(node, ernieWeb, ernie, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
-        Assert.StartsWith("consumer_web|web_node|primary|∅|terminal_failed|1|1|collection_timeout|∅|1|0|", await TaskOfAsync(pool, ernie.Id));
+        Assert.Equal(CollectorTaskDisposition.Requeued, (await store.ReportFailureAsync(Failure(node, ernieWeb, ernie, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+        Assert.Equal(CollectorTaskDisposition.Failed, await UseUpWebAccountsAsync(pool, store, node, "ernie", ernie.Id));
+        Assert.StartsWith("consumer_web|web_node|primary|∅|terminal_failed|3|3|collection_timeout|∅|3|0|", await TaskOfAsync(pool, ernie.Id));
         Assert.Equal("980.000|20.000|0.000", await AccountAsync(pool, tenant));
 
         // The deadline comes with doubao still waiting: past it nothing is transferred, however available the backup is.
@@ -380,7 +398,7 @@ public sealed partial class PlatformTransferSqlTests
         Assert.Equal("cancelled", await pool.RowAsync("SELECT status FROM visibility_runs WHERE id = UUID_TO_BIN(@id);", ("@id", run.ToString())));
     });
 
-    // A web lease that ran out without a report is never dispatched again on the web channel: it moves without waiting for the switch time.
+    // A web lease that ran out without a report, with no other web account to ask: it moves without waiting for the switch time.
     [AppChannelMySqlFact]
     public Task AWebLeaseThatRanOutWithoutAReportMovesAtOnce() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -442,6 +460,7 @@ public sealed partial class PlatformTransferSqlTests
             await pool.ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) WHERE tenant_id = UUID_TO_BIN(@tenant) AND platform_code = 'qwen';", ("@tenant", tenant.ToString()));
             var task = await LeaseAsync(PolicyStore(pool, tenant), node, qwen.Web);
             await PolicyStore(pool, tenant).ReportFailureAsync(Failure(node, qwen.Web, task, AppFailureCode.ContractChanged, "not_sent"));
+            await pool.AgeTaskAttemptsAsync(task.Id);
             await DueAsync(pool, task.Id);
             await pool.ExecAsync("UPDATE collector_tasks SET switch_at = IF(@last, switch_at, UTC_TIMESTAMP(6) + INTERVAL 1 HOUR) WHERE id = UUID_TO_BIN(@id);", ("@last", i == budget - 1), ("@id", task.Id.ToString()));
         }
@@ -609,6 +628,7 @@ public sealed partial class PlatformTransferSqlTests
         await pool.ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) + INTERVAL 1 HOUR WHERE run_id = UUID_TO_BIN(@run) AND fair_rank = 2;", ("@run", run.ToString()));
         var first = await LeaseAsync(store, node, qwen.Web);
         await store.ReportFailureAsync(Failure(node, qwen.Web, first, AppFailureCode.AppCrashed, "not_sent"));
+        await pool.AgeTaskAttemptsAsync(first.Id);
         var retried = await LeaseAsync(store, node, qwen.Web);
         Assert.Equal((first.Id, 2), (retried.Id, retried.LeaseVersion));
         await store.ReportFailureAsync(Failure(node, qwen.Web, retried, AppFailureCode.CollectionTimeout, "sent"));
@@ -621,7 +641,7 @@ public sealed partial class PlatformTransferSqlTests
         Assert.Equal(first.Id, (await LeaseAsync(store, node, qwen.App)).Id);
     });
 
-    // A task that moved from the App to the web is requeued in place although the App had sent the question; once the web may have sent it, no more.
+    // A task that moved from the App to the web is requeued in place while it waits there; not while an account holds it, nor behind a lease that ran out.
     [AppChannelMySqlFact]
     public Task ABackfillResetsAMovedTaskTheWebHasNotAskedYet() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -647,6 +667,7 @@ public sealed partial class PlatformTransferSqlTests
         await store.ReportFailureAsync(Failure(node, doubao.Web, web, AppFailureCode.AppCrashed, "not_sent"));
         await pool.ExecAsync("UPDATE collector_tasks SET next_attempt_at = UTC_TIMESTAMP(6) + INTERVAL 1 HOUR WHERE id = UUID_TO_BIN(@id);", ("@id", app.Id.ToString()));
         Assert.Equal(1, await ResetAsync());
+        await pool.AgeTaskAttemptsAsync(app.Id);
         var again = await LeaseAsync(store, node, doubao.Web);
         await ExpireLeaseAsync(pool, again.Id);
         Assert.Equal(0, await ResetAsync());
@@ -721,7 +742,8 @@ public sealed partial class PlatformTransferSqlTests
             """, ("@run", run.ToString())));
     });
 
-    // design §13: both queries of the sweep read their own index in order; every other table is looked up by a unique key.
+    // design §13: the switch query reads its own index in order; every other table is looked up by a unique key. What the accounts have asked
+    // (12-29-web-account-pool-rotation) is worked out once and not once per task.
     [AppChannelMySqlFact]
     public Task TheSweepReadsItsIndexesInOrder() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -730,7 +752,15 @@ public sealed partial class PlatformTransferSqlTests
         await AccountsAsync(pool, node, "doubao");
         await RunAsync(pool, tenant, 5, "doubao");
         (string, CycleChannel)[] backups = [("doubao", CycleChannel.Web), ("qwen", CycleChannel.App)];
-        foreach (var (index, key) in new[] { (0, "ix_collector_tasks_lease_until"), (1, "ix_collector_tasks_switch") })
+        var (exhausted, values) = PlatformTaskTransfer.SweepQuery(0, backups, AppTenantScope.AllTenants);
+        await using (var c = new MySqlConnection(pool.Cs))
+        {
+            await c.OpenAsync();
+            var plan = await DomesticCollectorStore.QueryRowsAsync(c, null, "EXPLAIN " + exhausted, default, values);
+            Assert.Equal("ix_collector_tasks_app_claim", plan.Single(row => row[2] == "task")[6]);
+            Assert.DoesNotContain(plan, row => row[1].StartsWith("DEPENDENT", StringComparison.Ordinal));
+        }
+        foreach (var (index, key) in new[] { (1, "ix_collector_tasks_switch") })
             foreach (var scope in new[] { AppTenantScope.AllTenants, AppTenantScope.Closed, new AppTenantScope(false, [tenant]) })
             {
                 var (sql, parameters) = PlatformTaskTransfer.SweepQuery(index, backups, scope);

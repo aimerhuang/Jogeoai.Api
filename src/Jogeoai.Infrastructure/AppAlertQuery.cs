@@ -1,5 +1,6 @@
 using Jogeoai.Application;
 using Jogeoai.Domain;
+using MySqlConnector;
 using static Jogeoai.Infrastructure.AppAdminSql;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
 
@@ -105,7 +106,7 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
 
         // 5. Leases, accepted results and failure reports of the last 24 hours (the rows of the node protocol are found through the
         // bindings), plus the leases that ran out without a report: for the App an audit event written when the next device takes the
-        // task, for the web, whose tasks are never handed out again, the device attempts nobody reported on.
+        // task, for the web the device attempts nobody reported on (the event of the Worker's sweep names its channel and is not counted twice).
         var attempts = (await QueryRowsAsync(c, null, $"""
                 SELECT b.platform_code, a.event_kind, COUNT(*), {channelB}
                 FROM collector_app_bindings b
@@ -116,6 +117,7 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
         var expired = (await QueryRowsAsync(c, null, $"""
                 SELECT platform_code, COUNT(*) FROM collector_app_events
                 WHERE event_kind = 'lease_expired' AND occurred_at > {Now} - INTERVAL 24 HOUR AND occurred_at <= {Now} AND platform_code IS NOT NULL
+                  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(detail, '$.channel')), 'app') = 'app'
                 GROUP BY platform_code;
                 """, ct, now)).ToDictionary(row => (row[0], "app"), row => Long(row[1]));
         if (await AppCollectorPoolStore.HasWebNodeAsync(c, null, ct))
@@ -193,10 +195,39 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
             .Select(item => new AppLowCitationAlert(item.Key.Platform, item.Key.Channel, item.Value.Judged, (double)item.Value.Qualified / item.Value.Judged,
                 item.Value.NoCitations, item.Value.BelowMinimum)).ToArray();
 
+        var shortages = await WebAccountShortagesAsync(c, routes, ct);
+
         return new AppAlertsView(ParseIso(clock[1]),
-            AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending, offlineDevices, lowCitations),
+            AppDailyReportRules.HasAlerts(offline, stopped, platforms, notCollected, usage, preSend, pending, offlineDevices, lowCitations, shortages),
             offline, stopped, platforms, notCollected, activity, usage)
-        { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices, LowCitationRates = lowCitations };
+        { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices, LowCitationRates = lowCitations, WebAccountShortages = shortages };
+    }
+
+    // 10. Platforms collected on the web (now, as main or backup channel) with fewer usable web accounts than the three-day rule needs for a daily
+    // question. Nothing while the web channel or its entry is off. Before 093 there are no routes: the platforms that have any web account.
+    private static async Task<AppWebAccountShortageAlert[]> WebAccountShortagesAsync(MySqlConnection c, bool routes, CancellationToken ct)
+    {
+        if (!await AppCollectorPoolStore.HasWebNodeAsync(c, null, ct)
+            || (await CollectionChannelStore.ReadDisabledChannelsAsync(c, null, ct)).Contains(CollectionChannelSwitch.Web)) return [];
+        var accounts = (await QueryRowsAsync(c, null, $"""
+                SELECT b.platform_code, COALESCE(SUM({WebAccountRotationSql.Usable("b", "n")}), 0)
+                FROM collector_app_bindings b JOIN collector_app_nodes n ON n.node_id = b.node_id
+                WHERE b.channel = '{WebChannelDefinition.BindingChannel}' GROUP BY b.platform_code;
+                """, ct)).ToDictionary(row => row[0], row => Int(row[1]), StringComparer.Ordinal);
+        var used = accounts.Keys.ToHashSet(StringComparer.Ordinal);
+        if (routes)
+        {
+            var versions = (await PlatformRouteResolver.ReadRoutesAsync(c, null, ct)).ToLookup(route => route.Platform, StringComparer.Ordinal);
+            used = [.. AppChannelDefinition.Engines.Where(engine => PlatformRouteRules.EffectiveRoute(versions[engine], DateTimeOffset.UtcNow) is { } route
+                && (route.Primary == CycleChannel.Web || route.Backup == CycleChannel.Web))];
+        }
+        var entries = await QueryRowsAsync(c, null, $"""
+            SELECT DISTINCT platform_code FROM collector_platform_entries
+            WHERE channel = '{WebChannelDefinition.CollectorChannel}' AND region = 'cn' AND enabled = TRUE;
+            """, ct);
+        used.IntersectWith(entries.Select(row => row[0]));
+        return [.. used.Where(platform => accounts.GetValueOrDefault(platform) < WebAccountRotationRules.MinimumAccounts).OrderBy(PlatformOrder)
+            .Select(platform => new AppWebAccountShortageAlert(platform, accounts.GetValueOrDefault(platform), WebAccountRotationRules.MinimumAccounts))];
     }
 
     private static int IndexOf(IReadOnlyList<string> values, string value)

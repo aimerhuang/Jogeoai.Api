@@ -8,8 +8,9 @@ namespace Jogeoai.Infrastructure;
 /// <summary>
 /// 失败上报的处理矩阵（implement 5.7，contract.md 第 9 节）与平台的恢复。任务的去向不取决于发送状态：当前租约的失败只结束这一次尝试，
 /// 任务回到队列，可由另一台设备领取（同一设备不再领取它）；没有失败次数上限，任务只受“每台设备尝试一次”和截止时点约束。
-/// 只有需要人工验证、App 拒绝模拟器和频率受限使任务终态并记为未采集；网页端发题后的失败，以及适用引用要求（迁移 093，citation_rule = 1）的任务
+/// App 任务只有需要人工验证、App 拒绝模拟器和频率受限使它终态并记为未采集；适用引用要求（迁移 093，citation_rule = 1）的任务
 /// 上报引用不合格，同样终态。需要登录仍停止绑定，但任务照常回到队列。
+/// 网页任务发题后的失败，以及上述三种账号自身的问题，换一个没有问过这道题的网页账号继续，换不了再转备用或结束（<see cref="WebAccountRotation"/>）。
 /// 国内平台的主渠道任务（route_role = primary）在上述终态之前先尝试转备用渠道（<see cref="PlatformTaskTransfer"/>），转成时任务回到队列由备用渠道领取；
 /// 重试预算用尽，或上报时已过切换时刻，同样转备用。
 /// 租约已过期、任务已转走或已被删除（访客要求删除体检）时，迟到的上报只记事件，返回 stale，采集端据此不再重复上报。
@@ -124,8 +125,8 @@ public sealed partial class AppCollectorPoolStore
 
             // A current failure ends just this attempt and the task goes back to the queue for another device, whatever the send
             // state (not sent, sent, unknown) and also after a login screen. Only a verification screen, an App that refuses the
-            // emulator and a rate limit close the task: the question is not asked again elsewhere. (Also a web task that may have been
-            // sent, and an answer that fails the task's citation rule; see below.)
+            // emulator and a rate limit close the task: the question is not asked again elsewhere. (A web task goes to another account
+            // instead; an answer that fails the task's citation rule is the end on either channel. See below.)
             CollectorTaskDisposition? disposition = null;
             if (task is not null && command.Task is { } reportedTask)
             {
@@ -156,22 +157,27 @@ public sealed partial class AppCollectorPoolStore
                     ("@verdict", AppContractNames.ToStorage(CitationQualityRules.FailureVerdict(command.CitationsDisplayed, command.Detail))),
                     ("@basis", AppContractNames.ToStorage(CitationBasis.Collector)));
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
-                // 090: a web node task that may have been sent (sent / unknown) is never queued again: another account would ask
-                // the question a second time, and nothing proves it was not answered (PRD 4.5). Only a not-sent failure is requeued.
-                var terminal = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected
-                    or AppFailureCode.RateLimited
-                    || binding.Channel == WebBindingChannel && state != "not_sent" || unqualified;
+                var web = binding.Channel == WebBindingChannel;
+                var refused = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected or AppFailureCode.RateLimited;
+                // A web task whose question may have been sent, or whose account cannot go on, is the next account's: this one is kept away from the
+                // question for its three days, and no task is asked by more than three (WebAccountRotationRules). A plain not-sent failure is requeued.
+                // An answer without enough sources is not another account's, also on a task without the citation rule.
+                var sourceless = web && command.FailureCode == AppFailureCode.CitationIncomplete && state != "not_sent";
+                var rotate = web && !unqualified && !sourceless && (refused || state != "not_sent");
+                var terminal = unqualified || sourceless || refused && !web;
                 await ExecuteAsync(c, t, $"""
                     UPDATE collector_tasks SET status = @status, lease_owner = NULL, lease_until = NULL,
-                        next_attempt_at = IF(@status = 'retryable_failed', UTC_TIMESTAMP(6) + INTERVAL ({AppDispatchSql.RetryMinutes}) MINUTE, UTC_TIMESTAMP(6)),
+                        next_attempt_at = IF(@status = 'retryable_failed' AND NOT @rotate, UTC_TIMESTAMP(6) + INTERVAL ({AppDispatchSql.RetryMinutes}) MINUTE, UTC_TIMESTAMP(6)),
                         failure_count = failure_count + 1, last_error_code = @code, last_error_message = @message, updated_at = UTC_TIMESTAMP(6)
                     WHERE id = UUID_TO_BIN(@id);
-                    """, ct, ("@status", terminal ? "terminal_failed" : "retryable_failed"), ("@code", code),
+                    """, ct, ("@status", terminal ? "terminal_failed" : "retryable_failed"), ("@rotate", rotate), ("@code", code),
                     ("@message", FailureMessage), ("@id", task.Id.ToString()));
                 // The backup channel is tried before the task is written off: once its credits are released they cannot be held again.
                 Task<bool> TransferAsync(string transferReason) => PlatformTaskTransfer.TryTransferAsync(c, t, task.Id, transferReason,
                     OpenTenants(), new(NodeActor(command.NodeId), command.NodeId, binding.Id), ct);
                 var transferred = terminal && await TransferAsync(unqualified ? PlatformRouteRules.CitationUnqualified : PlatformRouteRules.TerminalFailure);
+                if (rotate && !(await WebAccountRotation.ContinueAsync(c, t, task.Id, task.SwitchDue, PlatformRouteRules.TerminalFailure, TransferAsync, ct)).GoesOn)
+                    terminal = true;
                 if (terminal && !transferred)
                     await AppCollectionStore.MarkNotCollectedAsync(c, t, task.Id, task.TenantId, task.CheckId,
                         AppNotCollectedRules.Resolve(task.FailureCount + 1, task.LastBlockReason, code, task.CitationRule), ct);
@@ -192,14 +198,14 @@ public sealed partial class AppCollectorPoolStore
                 // AppChannel:RetryPolicy (from 079): a pre-send contract_changed counts towards the task's budget and the binding's streak.
                 // App bindings only: the web node does not go through the retry budget (090).
                 var retryPaused = false;
-                if (policy.Enabled && binding.Channel != WebBindingChannel && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
+                if (policy.Enabled && !web && !terminal && command.FailureCode == AppFailureCode.ContractChanged && command.Phase == CollectorPhase.PreSend)
                 {
                     retryPaused = await ApplyTaskContractBudgetAsync(c, t, command.NodeId, binding, task, policy, ct);
                     if (await ApplyBindingContractStreakAsync(c, t, command.NodeId, binding, policy, ct) is { } stoppedFor) next = stoppedFor;
                     await WarnPlatformContractChangesAsync(c, t, binding.PlatformCode, ct);
                 }
                 // An ordinary failure is retried on this channel, unless its budget is used up or the switch time has passed.
-                if (!terminal && (retryPaused || task.SwitchDue))
+                if (!terminal && !rotate && (retryPaused || task.SwitchDue))
                     await TransferAsync(retryPaused ? PlatformRouteRules.RetryPaused : PlatformRouteRules.SwitchDue);
                 // The run row is locked last (check → run).
                 await AppCollectionStore.UpdateRunStatusAsync(c, t, task.RunId, ct);

@@ -399,16 +399,9 @@ public sealed partial class AppCollectionStore
     /// <param name="Leasable">The task may be requeued in place (<see cref="LeasableSql"/>).</param>
     internal sealed record CycleTaskState(Guid TaskId, Guid PromptId, string Platform, string CheckStatus, bool LeaseValid, bool Leasable);
 
-    // A web node task never possibly sent (12-21-web-channel-monitoring): queued or waiting for a retry, and every device attempt of it ended in a
-    // not-sent failure. Only the attempts since it was transferred to the web channel count: the App attempts before that may well have
-    // sent the question; asking once more on the backup channel is what the transfer is for. Any other open web task may have reached the
-    // platform: a lease that ran out without a report, or an attempt reported sent / unknown.
-    private static readonly string WebNeverSentSql = $"""
-        (task.status IN ('pending', 'retryable_failed')
-         AND NOT EXISTS (SELECT 1 FROM collector_app_device_attempts sent WHERE sent.task_id = task.id
-                         AND NOT (sent.failed_at IS NOT NULL AND sent.sent_at IS NULL AND COALESCE(sent.send_state, '') = 'not_sent')
-                         AND {PlatformTaskTransfer.SinceTransferSql("sent")}))
-        """;
+    // A web node task in its queue, whether or not an account has asked it: the next lease keeps the accounts that did away from it
+    // (12-29-web-account-pool-rotation). A lease that ran out without a report is not in the queue; the backfill decides where it goes.
+    private const string WebQueuedSql = "(task.status IN ('pending', 'retryable_failed'))";
 
     private static readonly string AppLeasableSql = AppDispatchSql.LeasableStatus.Replace("status", "task.status", StringComparison.Ordinal)
         .Replace("lease_until", "task.lease_until", StringComparison.Ordinal);
@@ -416,9 +409,9 @@ public sealed partial class AppCollectionStore
     /// <summary>
     /// Whether an open task of the platform plan may be requeued in place by a backfill, a boolean SQL expression over the task aliased
     /// <c>task</c>, by the channel the task is on now: an App task in <see cref="AppDispatchSql.LeasableStatus"/> (queued, waiting for a
-    /// retry, or behind an expired lease), a web node task never possibly sent.
+    /// retry, or behind an expired lease), a web node task in its queue.
     /// </summary>
-    internal static readonly string LeasableSql = $"IF(task.channel = '{WebChannelDefinition.CollectorChannel}', {WebNeverSentSql}, {AppLeasableSql})";
+    internal static readonly string LeasableSql = $"IF(task.channel = '{WebChannelDefinition.CollectorChannel}', {WebQueuedSql}, {AppLeasableSql})";
 
     /// <summary>
     /// The tasks of the platform plan's coverage, a boolean SQL expression over <c>task</c> and its check <c>chk</c>: every App task, and

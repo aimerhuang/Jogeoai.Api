@@ -145,7 +145,7 @@ public sealed class AppDeviceStatusSqlTests
         Assert.Null(omitted.DetailChangedAt);
         Assert.False((await store.GetNodeAsync(node)).DeviceDetailSupported);
         Assert.Null((await store.GetNodeAsync(node)).ProcessStartedAt);
-        var oversized = await store.ReportBindingsAsync(command with { Devices = Enumerable.Repeat<AppDeviceReport?>(new("A", "booting", 0), 65).ToArray() });
+        var oversized = await store.ReportBindingsAsync(command with { Devices = Enumerable.Repeat<AppDeviceReport?>(new("A", "booting", 0), AppPoolRules.MaxReportedBindings + 1).ToArray() });
         Assert.Empty(oversized.IgnoredDevices);
         Assert.Equal(1, await pool.CountAsync("SELECT COUNT(*) FROM collector_app_events WHERE node_id=@n AND event_kind='device_report_rejected';", ("@n", node)));
         var fallback = Assert.Single(await store.ListDevicesAsync(node, AppDeviceState.Online));

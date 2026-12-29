@@ -39,6 +39,10 @@ public sealed partial class AppCollectorPoolStore
         return $"({p}channel = '{AppChannel}' OR ({p}channel = '{WebNodeTaskChannel}' AND {p}required_web_executor = '{WebNodeExecutor}'))";
     }
 
+    /// <summary>网页节点任务（<see cref="IsWebNodeTask"/> 的 SQL 形式）；<paramref name="alias"/> 为表别名。</summary>
+    internal static string WebNodeTaskSql(string alias)
+        => $"({alias}.channel = '{WebNodeTaskChannel}' AND {alias}.required_web_executor = '{WebNodeExecutor}')";
+
     /// <summary>任务是否属于这条绑定的渠道：App 绑定只碰 App 任务，网页绑定只碰网页节点任务。</summary>
     internal static bool TaskMatchesBinding(string bindingChannel, string taskChannel, string? executor)
         => bindingChannel == WebBindingChannel
@@ -76,9 +80,10 @@ public sealed partial class AppCollectorPoolStore
     /// <summary>
     /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；平台的 consumer_web 入口必须启用
     /// （否则返回 platform_unavailable），且该平台的网页端没有被运营暂停（否则返回 platform_paused）；只领 pending / retryable_failed、到了下次尝试时间、未过截止时间的网页节点任务，
-    /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。租约已过期的任务不会被重新派给别的账号
-    /// （无法证明它没有发出），到截止时由截止扫尾按未采集收尾（PRD 4.5）。领取时不预留积分：网页端监控任务在时隙展开时已整批预留，
-    /// 管理员测试运行不计费。
+    /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。这个账号在避让窗口内问过的题
+    /// （<see cref="WebAccountRotationRules"/>，按题目文字，跨品牌）一律跳过，继续看后面的题；刚刚没有发出的那一题先让给别的账号。
+    /// 租约已过期的任务由 Worker 的租约扫描放回队列、转备用或结束（<see cref="WebAccountRotation"/>），领取本身不接手。
+    /// 领取时不预留积分：网页端监控任务在时隙展开时已整批预留，管理员测试运行不计费。
     /// </summary>
     private static async Task<Outcome<AppLeaseResult>> WebLeaseAsync(MySqlConnection c, MySqlTransaction t, AppLeaseCommand command,
         BindingRow binding, CancellationToken ct)
@@ -99,18 +104,9 @@ public sealed partial class AppCollectorPoolStore
                 ("@platform", binding.PlatformCode)) is not null)
             return Empty(AppLeaseEmptyReason.PlatformPaused, null);
 
-        var pick = await QuerySingleAsync(c, t, $"""
-            SELECT BIN_TO_UUID(id) FROM collector_tasks
-            WHERE channel = '{WebNodeTaskChannel}' AND required_web_executor = '{WebNodeExecutor}' AND platform_code = @platform
-              AND status IN ('pending', 'retryable_failed') AND next_attempt_at <= UTC_TIMESTAMP(6)
-              AND (deadline_at IS NULL OR deadline_at > UTC_TIMESTAMP(6))
-            ORDER BY fair_rank, created_at, id
-            LIMIT 1
-            FOR UPDATE SKIP LOCKED;
-            """, ct, ("@platform", binding.PlatformCode));
-        if (pick is null) return Empty(AppLeaseEmptyReason.NoTask, AppPoolRules.NoTaskRetrySeconds);
+        if (await PickWebTaskAsync(c, t, binding, ct) is not { } picked) return Empty(AppLeaseEmptyReason.NoTask, AppPoolRules.NoTaskRetrySeconds);
 
-        var task = ("@task", (object)pick[0]);
+        var task = ("@task", (object)picked);
         await ExecuteAsync(c, t, """
             UPDATE collector_tasks
             SET status = 'leased', lease_version = lease_version + 1, lease_owner = @owner,
@@ -133,8 +129,42 @@ public sealed partial class AppCollectorPoolStore
             SELECT id, lease_version, lease_app_binding_id, lease_owner, @device, UTC_TIMESTAMP(6), lease_until
             FROM collector_tasks WHERE id = UUID_TO_BIN(@task);
             """, ct, task, ("@device", binding.DeviceId));
-        var leased = await ReadLeasedTaskAsync(c, t, Guid.Parse(pick[0]), binding.Id, await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct), ct);
+        var leased = await ReadLeasedTaskAsync(c, t, Guid.Parse(picked), binding.Id, await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct), ct);
         await AppCollectionStore.UpdateRunStatusAsync(c, t, leased.RunId, ct);
         return Done(new AppLeaseResult(leased, null, null));
+    }
+
+    // How many candidates one read takes, and how often it is read again when other accounts hold every one of them.
+    private const int WebCandidates = 50;
+    private const int WebCandidateReads = 3;
+
+    // The next web node task this account may take, locked. Found without a lock and then locked by primary key: a locking read of the queue index
+    // would keep the index entries of the tasks it passes over, which the sweeps of these tasks wait for. The caller holds the binding row, so what
+    // the account has asked cannot change in between; the state of the task can, and is checked again under its lock.
+    private static async Task<string?> PickWebTaskAsync(MySqlConnection c, MySqlTransaction t, BindingRow binding, CancellationToken ct)
+    {
+        var ready = $"""
+            {WebNodeTaskSql("task")} AND task.platform_code = @platform
+              AND task.status IN ('pending', 'retryable_failed') AND task.next_attempt_at <= UTC_TIMESTAMP(6)
+              AND (task.deadline_at IS NULL OR task.deadline_at > UTC_TIMESTAMP(6))
+            """;
+        for (var read = 0; read < WebCandidateReads; read++)
+        {
+            var candidates = await QueryRowsAsync(c, t, $"""
+                SELECT BIN_TO_UUID(task.id) FROM collector_tasks task
+                WHERE {ready}
+                  AND {WebAccountRotationSql.Question("task")} NOT IN ({WebAccountRotationSql.AskedQuestions("@node", "@device", "UUID_TO_BIN(@id)")})
+                  AND task.id NOT IN ({WebAccountRotationSql.JustFailedTasks("@node", "@device", "UUID_TO_BIN(@id)")})
+                ORDER BY task.fair_rank, task.created_at, task.id
+                LIMIT {WebCandidates};
+                """, ct, ("@platform", binding.PlatformCode), ("@node", binding.NodeId), ("@device", binding.DeviceId), ("@id", binding.Id.ToString()));
+            foreach (var candidate in candidates)
+                if (await QuerySingleAsync(c, t, $"""
+                        SELECT 1 FROM collector_tasks task FORCE INDEX (PRIMARY) WHERE task.id = UUID_TO_BIN(@task) AND {ready} FOR UPDATE SKIP LOCKED;
+                        """, ct, ("@task", candidate[0]), ("@platform", binding.PlatformCode)) is not null)
+                    return candidate[0];
+            if (candidates.Count < WebCandidates) return null;
+        }
+        return null;
     }
 }

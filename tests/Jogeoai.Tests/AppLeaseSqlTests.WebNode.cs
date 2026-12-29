@@ -111,32 +111,36 @@ public sealed partial class AppLeaseSqlTests
     });
 
     [AppChannelMySqlFact]
-    public Task AWebTaskThatMayHaveBeenSentIsNeverQueuedAgain() => PoolAsync(async (pool, seedTenant) =>
+    public Task AWebAccountNeverGetsATaskItMayHaveSentAgain() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var store = pool.Store(rig.Tenant);
         var (node, _) = await pool.NodeAsync("webnode-fail");
-        var cycle = await CycleAsync(rig, "网页失败", 2, "qwen");
+        var cycle = await CycleAsync(rig, "网页失败", 1, "qwen");
         var webBinding = await WebBindAsync(pool, node, "qwen-01", "qwen", $"web-qwen-{Guid.NewGuid():N}");
         await new DomesticCollectorStore(pool.Database).CreateRunAsync(new CreateVisibilityRunCommand(rig.Tenant, cycle.Site, cycle.Prompts,
             [new CollectorPlatformSelection("qwen", "qwen.consumer_web")], $"web-fail-{Guid.NewGuid():N}", RequiredWebExecutor: "web_node"));
 
-        // Not sent: back to the queue, and the same account gets it again.
+        // Not sent: back to the queue, left to other accounts for five minutes, then this one may take it again.
         var first = (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Task!;
         var notSent = await store.ReportFailureAsync(new AppFailureCommand(node, webBinding, AppFailureCode.ContractChanged, CollectorPhase.PreSend,
             new(first.Id, first.LeaseVersion), "not_sent"));
         Assert.Equal(CollectorTaskDisposition.Requeued, notSent.TaskDisposition);
         Assert.Equal("retryable_failed", await pool.RowAsync("SELECT status FROM collector_tasks WHERE id = UUID_TO_BIN(@id);", ("@id", first.Id.ToString())));
+        Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Reason);
+        await pool.AgeTaskAttemptsAsync(first.Id);
 
-        // Sent state unknown after the send: the task is closed and never leased again.
+        // Sent state unknown after the send: queued for another account, never for this one.
         var again = (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Task!;
+        Assert.Equal(first.Id, again.Id);
         var unknown = await store.ReportFailureAsync(new AppFailureCommand(node, webBinding, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
             new(again.Id, again.LeaseVersion), "unknown"));
-        Assert.Equal(CollectorTaskDisposition.Failed, unknown.TaskDisposition);
-        Assert.Equal("terminal_failed", await pool.RowAsync("SELECT status FROM collector_tasks WHERE id = UUID_TO_BIN(@id);", ("@id", again.Id.ToString())));
-        var next = (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Task;
-        Assert.NotEqual(again.Id, next?.Id);
-        if (next is not null) await pool.FinishAsync(next.Id);
+        Assert.Equal(CollectorTaskDisposition.Requeued, unknown.TaskDisposition);
+        await pool.AgeTaskAttemptsAsync(first.Id);
+        Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Reason);
+        var other = await WebBindAsync(pool, node, "qwen-02", "qwen", $"web-qwen-{Guid.NewGuid():N}");
+        Assert.Equal(first.Id, (await store.LeaseAsync(new AppLeaseCommand(node, other, 120))).Task?.Id);
+        await pool.FinishAsync(first.Id);
     });
 
     [AppChannelMySqlFact]

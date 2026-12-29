@@ -125,6 +125,12 @@ public sealed record AppPreSendFailureAlert(Guid BindingId, string NodeId, strin
 /// <param name="BelowMinimum">可用来源不足 80% 的尝试数。</param>
 public sealed record AppLowCitationAlert(string PlatformCode, string Channel, long Judged, double CitationRate, long NoCitations, long BelowMinimum);
 
+/// <summary>可用网页账号不足的一个平台（Trellis 12-29-web-account-pool-rotation）。</summary>
+/// <param name="PlatformCode">平台代码。</param>
+/// <param name="Usable">可用的网页账号数：已批准、没有需要人工处理的停止，也不在冷却中；暂时离线的也算。</param>
+/// <param name="Required">建议的最少账号数。</param>
+public sealed record AppWebAccountShortageAlert(string PlatformCode, int Usable, int Required);
+
 /// <summary>
 /// 国内平台两个采集渠道（App 与网页端）当前的告警信息（results.md 8.4 的六项，加上连续发题前失败的绑定、待批准的绑定、掉线的模拟器与引用合格率过低的平台），
 /// 按平台的各项都分渠道成行。运营接口的告警视图与每日汇报读同一个查询。
@@ -160,6 +166,12 @@ public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnl
 
     /// <summary>近 7 天引用合格率过低的平台与渠道；没有时为空数组（这一项加入之前存档的汇报、未执行迁移 093 时也是空数组）。只提示，不自动切换渠道。</summary>
     public IReadOnlyList<AppLowCitationAlert> LowCitationRates { get; init; } = [];
+
+    /// <summary>
+    /// 可用网页账号不足的平台：同一账号 3 个自然日内不重复回答同一条提问，少于 3 个时每天采集的提问会有轮不到账号的一天。
+    /// 只列此刻由网页端采集（主渠道或备用渠道）的平台；没有时为空数组（这一项加入之前存档的汇报里也是空数组）。只提示，不停止采集。
+    /// </summary>
+    public IReadOnlyList<AppWebAccountShortageAlert> WebAccountShortages { get; init; } = [];
 }
 
 /// <summary>每日告警汇报的历史列表中的一项（不含内容）。</summary>
@@ -243,13 +255,16 @@ public static class AppDailyReportRules
     /// <param name="pendingApproval">待批准的绑定；不提供时按没有处理。</param>
     /// <param name="offlineDevices">掉线超过 15 分钟且终端仍有活动的模拟器。</param>
     /// <param name="lowCitationRates">近 7 天引用合格率过低的平台与渠道。</param>
+    /// <param name="webAccountShortages">可用网页账号不足的平台。</param>
     public static bool HasAlerts(IReadOnlyCollection<AppOfflineNodeAlert> offline, IReadOnlyCollection<AppStoppedBindingAlert> stopped,
         IReadOnlyCollection<AppPlatformAlert> platforms, IEnumerable<AppNotCollectedCount> notCollected, IEnumerable<AppCapacityUsage> capacity,
         IReadOnlyCollection<AppPreSendFailureAlert> preSendFailures, IReadOnlyCollection<AppPendingApprovalBindingAlert>? pendingApproval = null,
-        IReadOnlyCollection<AppOfflineDeviceAlert>? offlineDevices = null, IReadOnlyCollection<AppLowCitationAlert>? lowCitationRates = null)
+        IReadOnlyCollection<AppOfflineDeviceAlert>? offlineDevices = null, IReadOnlyCollection<AppLowCitationAlert>? lowCitationRates = null,
+        IReadOnlyCollection<AppWebAccountShortageAlert>? webAccountShortages = null)
         => offline.Count > 0 || stopped.Count > 0 || platforms.Count > 0 || notCollected.Any(item => item.Count > 0)
            || capacity.Any(item => item.Capacity.ExpectedUncollected > 0) || preSendFailures.Count > 0 || pendingApproval is { Count: > 0 }
-           || offlineDevices is { Count: > 0 } || lowCitationRates is { Count: > 0 };
+           || offlineDevices is { Count: > 0 } || lowCitationRates is { Count: > 0 }
+           || webAccountShortages is { Count: > 0 };
 
     /// <summary>周需求占周容量的百分比（四舍五入为整数）；周容量不大于 0 时为空。</summary>
     /// <param name="capacity">平台的容量视图。</param>
@@ -284,6 +299,7 @@ public static class AppDailyReportRules
             if (alerts.OfflineDevices.Count > 0) parts.Add($"掉线的模拟器 {alerts.OfflineDevices.Count} 台");
             if (alerts.PendingApprovalBindings.Count > 0) parts.Add($"待批准的绑定 {alerts.PendingApprovalBindings.Count} 条");
             if (alerts.LowCitationRates.Count > 0) parts.Add($"引用合格率过低的平台 {alerts.LowCitationRates.Count} 个");
+            if (alerts.WebAccountShortages.Count > 0) parts.Add($"网页账号不足的平台 {alerts.WebAccountShortages.Count} 个");
             text.Append("结论：有告警（").Append(string.Join("，", parts)).AppendLine("）。");
         }
 
@@ -357,6 +373,12 @@ public static class AppDailyReportRules
             text.Append("  - ").Append(Platform(item.PlatformCode, item.Channel)).Append("：合格率 ")
                 .Append(Math.Round(item.CitationRate * 100, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)).Append("%（判定 ")
                 .Append(Count(item.Judged)).Append(" 次，无引用 ").Append(Count(item.NoCitations)).Append("，不足 80% ").Append(Count(item.BelowMinimum)).AppendLine("）");
+
+        text.AppendLine().AppendLine($"十一、网页账号不足的平台（同一账号 {WebAccountRotationRules.WindowDays} 天内不重复回答同一条提问，每天采集至少需要 {WebAccountRotationRules.MinimumAccounts} 个可用账号；只提示）");
+        if (alerts.WebAccountShortages.Count == 0) text.AppendLine("  无");
+        foreach (var item in alerts.WebAccountShortages)
+            text.Append("  - ").Append(Platform(item.PlatformCode, PlatformRouteRules.ChannelCode(CycleChannel.Web))).Append("：可用 ").Append(Count(item.Usable))
+                .Append(" 个，建议至少 ").Append(Count(item.Required)).AppendLine(" 个");
 
         var body = text.ToString();
         const string truncated = "\n……（正文过长，已截断；完整内容见汇报的告警信息）";

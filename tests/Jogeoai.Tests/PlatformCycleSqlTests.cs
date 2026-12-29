@@ -459,7 +459,7 @@ public sealed partial class PlatformCycleSqlTests
             ("@run", run.ToString()))).Select(row => row[0]));
     });
 
-    // The backup's requeue rule is judged per task, by the channel it is on now and, on the web channel, only since its transfer.
+    // The requeue rule is judged per task, by the channel it is on now: on the web a task in its queue, whoever asked it before.
     [AppChannelMySqlFact]
     public Task ATaskMayBeRequeuedInPlaceByTheRuleOfTheChannelItIsOnNow() => ConvertedAsync(async (cs, seedTenant) =>
     {
@@ -493,7 +493,7 @@ public sealed partial class PlatformCycleSqlTests
                 t.status = 'pending', t.lease_owner = NULL, t.lease_until = NULL, t.lease_version = 2, t.route_role = 'backup', c.provider = 'web_collector'
             WHERE t.run_id = UUID_TO_BIN(@run) AND t.platform_code = 'doubao';
             """, arg);
-        Assert.Equal("doubao:no qwen:leased", await States());
+        Assert.Equal("doubao:requeue qwen:leased", await States());
         await ExecAsync(cs, """
             INSERT INTO collector_task_transfers (task_id, tenant_id, platform_code, from_channel, to_channel, reason, from_lease_version, from_attempt_count, from_failure_count, transferred_at)
             SELECT id, tenant_id, platform_code, 'app', 'web', 'terminal_failure', 1, 1, 0, UTC_TIMESTAMP(6) FROM collector_tasks

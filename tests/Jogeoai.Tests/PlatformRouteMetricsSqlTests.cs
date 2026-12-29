@@ -58,10 +58,10 @@ public sealed class PlatformRouteMetricsSqlTests
         Assert.Equal(lost.Id, again.Id);
         Assert.Equal("accepted", await store.ReportSentAsync(new AppSentCommand(node, await BindingOfAsync(again), again.Id, again.LeaseVersion, DateTimeOffset.UtcNow)));
 
-        // An administrator's test run without sources on the same web account: not in the metrics.
+        // An administrator's test run without sources, by a web account that has not asked its question yet: not in the metrics.
         await TestRunAsync(pool, tenant, site, "doubao");
-        var test = await PlatformTransferSqlTests.LeaseAsync(store, node, doubao.Web);
-        Assert.Equal("citation_unqualified", (await store.SubmitResultAsync(WebResult(node, "web-doubao", test) with { Citations = [], CitationsStatus = AppCitationsStatus.Absent })).Reason);
+        var test = await PlatformTransferSqlTests.LeaseAsync(store, node, await WebBindAsync(pool, node, "web-doubao-2", "doubao", $"web-doubao-{Guid.NewGuid():N}"));
+        Assert.Equal("citation_unqualified", (await store.SubmitResultAsync(WebResult(node, "web-doubao-2", test) with { Citations = [], CitationsStatus = AppCitationsStatus.Absent })).Reason);
 
         var metrics = await MetricsAsync(pool, tenant, "doubao");
         var (app, web) = (metrics.Channels[0], metrics.Channels[1]);
@@ -115,9 +115,11 @@ public sealed class PlatformRouteMetricsSqlTests
         // A test run that failed is not a monitoring task that was not collected.
         await TestRunAsync(pool, tenant, site, "qwen");
         await pool.ExecAsync("UPDATE collector_tasks SET fair_rank = 0 WHERE run_id IN (SELECT id FROM visibility_runs WHERE site_id = UUID_TO_BIN(@site)) AND run_id <> UUID_TO_BIN(@run);", ("@site", site.ToString()), ("@run", run.ToString()));
-        var test = await PlatformTransferSqlTests.LeaseAsync(store, node, web);
+        // Its question was asked by the first account already.
+        var other = await WebBindAsync(pool, node, "web-qwen-2", "qwen", $"web-qwen-{Guid.NewGuid():N}");
+        var test = await PlatformTransferSqlTests.LeaseAsync(store, node, other);
         Assert.NotEqual(run, test.RunId);
-        await store.SubmitResultAsync(WebResult(node, "web-qwen", test) with { Citations = [], CitationsStatus = AppCitationsStatus.Absent });
+        await store.SubmitResultAsync(WebResult(node, "web-qwen-2", test) with { Citations = [], CitationsStatus = AppCitationsStatus.Absent });
 
         var view = await ops.Alerts.GetAlertsAsync();
         Assert.True(view.HasAlerts);

@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Jogeoai.Domain;
 using MySqlConnector;
 using static Jogeoai.Infrastructure.DomesticCollectorStore;
@@ -40,11 +41,13 @@ public sealed partial class AppCollectorPoolStore
             var node = await QuerySingleAsync(c, t, "SELECT max_devices FROM collector_app_nodes WHERE node_id = @node FOR UPDATE;", ct,
                 ("@node", command.NodeId)) ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集终端不存在。", 404);
             var maxDevices = Int(node[0]);
+            // 075: every report records the binding's declared answer-mode capability (absent = false, so a later report without
+            // it puts it back to 0). Without the column the report is unchanged and the field is ignored.
+            var answerModeColumn = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
+            // 090: the binding channel column (app / web). Before 090 a web binding is refused per item and App reports are unchanged.
+            var webColumn = await HasWebNodeAsync(c, t, ct);
             // Same order as a lease (uq_collector_app_bindings_device), taken before any binding is touched in request order.
-            await QueryRowsAsync(c, t, """
-                SELECT id FROM collector_app_bindings FORCE INDEX (uq_collector_app_bindings_device)
-                WHERE node_id = @node ORDER BY node_id, device_id, platform_code FOR UPDATE;
-                """, ct, ("@node", command.NodeId));
+            var known = await LockNodeBindingsAsync(c, t, command.NodeId, answerModeColumn, webColumn, ct);
             // The self-reported heartbeat interval (068) is recorded on every report: an older collector, or a value that is
             // not a sane integer, puts the column back to NULL. Without the 068 columns the report is unchanged. The web probe
             // interval column belongs to the web heartbeat and is not touched here. Probed after the node row is locked, so a
@@ -72,15 +75,12 @@ public sealed partial class AppCollectorPoolStore
             var time = await QuerySingleAsync(c, t, "SELECT DATE_FORMAT(last_seen_at, '%Y-%m-%d %H:%i:%s.%f') FROM collector_app_nodes WHERE node_id = @node;",
                 ct, ("@node", command.NodeId));
             var receivedAt = time![0];
-            // 075: every report records the binding's declared answer-mode capability (absent = false, so a later report without
-            // it puts it back to 0). Without the column the report is unchanged and the field is ignored.
-            var answerModeColumn = await AppChannelSchema.HasAnswerModeControlAsync(c, t, ct);
-            // 090: the binding channel column (app / web). Before 090 a web binding is refused per item and App reports are unchanged.
-            var webColumn = await HasWebNodeAsync(c, t, ct);
             // One node lock orders whole snapshots, including their omissions. Expected binding rejections remain per item.
             var accepted = new List<AppBindingState>();
             var rejected = new List<AppBindingRejection>();
             var observations = new List<ValidBinding>();
+            // Written by this report already, under whatever spelling of the device: the row read above no longer tells what is stored.
+            var touched = new HashSet<Guid>();
             foreach (var reported in command.Bindings)
             {
                 if (Validate(reported, out var binding) is { } invalid) { rejected.Add(invalid); continue; }
@@ -90,10 +90,12 @@ public sealed partial class AppCollectorPoolStore
                     continue;
                 }
                 observations.Add(binding!);
+                if (UnchangedWebAccount(known, touched, binding!, contractReview) is { } same) { accepted.Add(same); continue; }
                 var (state, rejection) = await UpsertBindingAsync(c, t, command.NodeId, maxDevices, binding!, answerModeColumn, contractReview, ct, webColumn);
-                if (state is not null) accepted.Add(state);
+                if (state is not null) { accepted.Add(state); touched.Add(state.BindingId); }
                 else rejected.Add(rejection!);
             }
+            await SeenAgainAsync(c, t, known, ct);
             var ignored = await RecordDevicesAsync(c, t, command.NodeId, observations, command.Devices, receivedAt, ct);
             // The intervals the terminal runs on from its next cycle (068; the defaults without it). Cached for 30 seconds.
             var runtime = (await CollectorRuntimeSettingsStore.CurrentAsync(database, c, t, ct)).ToRuntime();
@@ -105,10 +107,62 @@ public sealed partial class AppCollectorPoolStore
         }, cancellationToken));
     }
 
+    /// <summary>上报开始时该终端已登记的一条绑定，以及本次上报是否原样再次报到它。</summary>
+    private sealed record KnownBinding(string Id, string DeviceId, string PlatformCode, string Label, string Package, string Reviewed, string Installed,
+        string Android, string Status, string StopReason, bool Approved, string CooldownUntil, bool AnswerMode, string Channel)
+    {
+        internal bool SeenAgain { get; set; }
+    }
+
+    // Locks every binding of the node and reads it, by (device, platform) as they are stored.
+    private static async Task<Dictionary<(string Device, string Platform), KnownBinding>> LockNodeBindingsAsync(MySqlConnection c, MySqlTransaction t,
+        string nodeId, bool answerModeColumn, bool webColumn, CancellationToken ct)
+        => (await QueryRowsAsync(c, t, $"""
+                SELECT BIN_TO_UUID(id), device_id, platform_code, account_label, app_package, reviewed_app_version, installed_app_version, android_version,
+                       status, stop_reason, approved_at IS NOT NULL, {Iso("CASE WHEN cooldown_until > UTC_TIMESTAMP(6) THEN cooldown_until ELSE NULL END")},
+                       {(answerModeColumn ? "answer_mode_control" : "0")}, {(webColumn ? "channel" : $"'{AppBindingChannel}'")}
+                FROM collector_app_bindings FORCE INDEX (uq_collector_app_bindings_device)
+                WHERE node_id = @node ORDER BY node_id, device_id, platform_code FOR UPDATE;
+                """, ct, ("@node", nodeId)))
+            .Select(row => new KnownBinding(row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7], row[8], row[9], Flag(row[10]), row[11], Flag(row[12]), row[13]))
+            .ToDictionary(row => (row.DeviceId, row.PlatformCode));
+
     /// <summary>
-    /// 终端设备配额的唯一判定，App 绑定上报与网页终端的在线心跳共用：设备已在该终端登记过总是允许，新设备只在已登记的不同设备数
-    /// 还没有达到 max_devices 时允许。已登记的设备是该终端的 App 绑定与设备行（collector_app_devices，含只跑网页采集的设备）的并集，
-    /// 同一 device_id 只算一台（<see cref="RegisteredDevicesAsync"/>）。调用方必须已经持有终端行的锁。
+    /// 网页账号的上报与登记内容完全一致、状态也不会变时，返回它的当前状态，只留待 <see cref="SeenAgainAsync"/> 统一刷新出现时间，
+    /// 所以号池再大，无变化的上报 SQL 条数也不变。其余情况（新账号、任何变化、同一次上报里已经改过的）返回空值，走逐条处理。
+    /// App 绑定始终逐条处理。
+    /// </summary>
+    private AppBindingState? UnchangedWebAccount(Dictionary<(string Device, string Platform), KnownBinding> known, HashSet<Guid> touched,
+        ValidBinding binding, bool contractReview)
+    {
+        if (!known.TryGetValue((binding.DeviceId, binding.PlatformCode), out var row)) return null;
+        AppBindingStopReason? current = AppContractNames.TryParse<AppBindingStopReason>(row.StopReason, out var held) ? held : null;
+        if (touched.Contains(Guid.Parse(row.Id)) || binding.Channel != WebBindingChannel || row.Channel != WebBindingChannel || row.StopReason.Length > 0 && current is null
+            || contractReview && current == AppBindingStopReason.ContractChanged
+            || row.Label != binding.AccountLabel || row.Package != binding.AppPackage || row.Reviewed != (binding.Reviewed ?? "")
+            || row.Installed != (binding.Installed ?? "") || row.Android != (binding.Android ?? "") || row.AnswerMode != binding.AnswerModeControl
+            || AppPoolRules.StopReasonAfterReport(true, row.Approved, current, binding.Health, appChannel?.Value.AutoApproveBindings ?? true) != current)
+            return null;
+        row.SeenAgain = true;
+        return new AppBindingState(binding.DeviceId, binding.PlatformCode, Guid.Parse(row.Id), current is null ? AppBindingStatus.Active : AppBindingStatus.Stopped,
+            current, ParseIsoOrNull(row.CooldownUntil), AppPoolRules.DeviceCooldownSeconds, null);
+    }
+
+    private static async Task SeenAgainAsync(MySqlConnection c, MySqlTransaction t, Dictionary<(string Device, string Platform), KnownBinding> known, CancellationToken ct)
+    {
+        var ids = known.Values.Where(row => row.SeenAgain).Select(row => row.Id).ToArray();
+        if (ids.Length > 0)
+            await ExecuteAsync(c, t, """
+                UPDATE collector_app_bindings b
+                JOIN JSON_TABLE(@ids, '$[*]' COLUMNS (id CHAR(36) CHARACTER SET ascii PATH '$')) seen ON b.id = UUID_TO_BIN(seen.id)
+                SET b.last_seen_at = UTC_TIMESTAMP(6), b.updated_at = UTC_TIMESTAMP(6);
+                """, ct, ("@ids", JsonSerializer.Serialize(ids)));
+    }
+
+    /// <summary>
+    /// 终端模拟器配额的唯一判定，只用于 App 绑定：设备已在该终端登记过总是允许，新设备只在已登记的不同设备数
+    /// 还没有达到 max_devices 时允许。已登记的设备见 <see cref="AppAdminSql.RegisteredDevices"/>，网页账号不算
+    /// （<see cref="RegisteredDevicesAsync"/>）。调用方必须已经持有终端行的锁。
     /// </summary>
     internal static async Task<bool> DeviceWithinQuotaAsync(MySqlConnection c, MySqlTransaction t, string nodeId, string deviceId,
         int maxDevices, CancellationToken ct)
@@ -119,14 +173,14 @@ public sealed partial class AppCollectorPoolStore
 
     /// <summary>
     /// 一个终端已登记的不同设备数，以及其中是否有 <paramref name="deviceId"/> 这一台（传 null 时恒为 false）。口径只有一份
-    /// （<see cref="AppAdminSql.RegisteredDevices"/>：App 绑定的设备 ∪ 设备行），设备配额判定、调低设备上限时的下限与终端视图的设备数
+    /// （<see cref="AppAdminSql.RegisteredDevices"/>：App 绑定的设备 ∪ 没有网页账号的设备行），设备配额判定、调低设备上限时的下限与终端视图的设备数
     /// 都用它；比较与去重都在 SQL 里按列的排序规则进行，与唯一键一致。要让计数在事务内不被并发登记改变，调用方必须已经持有终端行的锁。
     /// </summary>
     internal static async Task<(int Count, bool Registered)> RegisteredDevicesAsync(MySqlConnection c, MySqlTransaction t, string nodeId,
         string? deviceId, CancellationToken ct)
     {
         var devices = (await QuerySingleAsync(c, t, $"""
-            SELECT COUNT(*), COALESCE(MAX(device_id = @device), 0) FROM ({AppAdminSql.RegisteredDevices}) registered WHERE node_id = @node;
+            SELECT COUNT(*), COALESCE(MAX(device_id = @device), 0) FROM ({AppAdminSql.RegisteredDevices(await HasWebNodeAsync(c, t, ct))}) registered WHERE node_id = @node;
             """, ct, ("@node", nodeId), ("@device", deviceId)))!;
         return (Int(devices[0]), Flag(devices[1]));
     }
@@ -180,7 +234,15 @@ public sealed partial class AppCollectorPoolStore
 
         // Devices are compared by the column's collation, as the unique key (node, device, platform) does. An over-cap
         // binding is refused before the account check: nothing is stored and no event is written for it.
-        if (existing is null && !await DeviceWithinQuotaAsync(c, t, nodeId, binding.DeviceId, maxDevices, ct))
+        // A web account takes no place of the terminal's devices (12-29-web-account-pool-rotation); only the guard against a leaked terminal credential counts.
+        if (existing is null && binding.Channel == WebBindingChannel)
+        {
+            if (Int((await QuerySingleAsync(c, t, "SELECT COUNT(*) FROM collector_app_bindings WHERE node_id = @node AND channel = @channel;", ct,
+                    ("@node", nodeId), ("@channel", WebBindingChannel)))![0]) >= WebAccountRotationRules.MaxAccountsPerNode)
+                return (null, new AppBindingRejection(binding.DeviceId, binding.PlatformCode, WebAccountRotationRules.AccountLimitExceededCode,
+                    $"该终端登记的网页账号数已达上限（{WebAccountRotationRules.MaxAccountsPerNode} 个）；需要更多账号时请增加终端。"));
+        }
+        else if (existing is null && !await DeviceWithinQuotaAsync(c, t, nodeId, binding.DeviceId, maxDevices, ct))
             return (null, new AppBindingRejection(binding.DeviceId, binding.PlatformCode, AppPoolRules.DeviceLimitExceededCode,
                 $"该节点可登记的设备数已达上限（{maxDevices} 台）；需要接入更多设备时，请系统管理员调高该节点的设备上限。"));
 
@@ -242,7 +304,7 @@ public sealed partial class AppCollectorPoolStore
                     "BINDING_REPORT_CONFLICT", "同一绑定正在被并发上报，请重试。"));
             }
             await InsertEventAsync(c, t, new AppEvent("binding_registered", actor, nodeId, id, binding.PlatformCode,
-                Detail: new { deviceId = binding.DeviceId, accountLabel = binding.AccountLabel, stopReason = reason, approvalPending = !autoApprove, approvedBy = autoApprove ? "device_quota" : null }), ct);
+                Detail: new { deviceId = binding.DeviceId, accountLabel = binding.AccountLabel, stopReason = reason, approvalPending = !autoApprove, approvedBy = !autoApprove ? null : binding.Channel == WebBindingChannel ? "web_account" : "device_quota" }), ct);
         }
         else
         {

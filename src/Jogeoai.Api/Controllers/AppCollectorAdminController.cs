@@ -83,9 +83,9 @@ public sealed class AppCollectorAdminController(IAppCollectorPoolStore pool, IAp
         => RunAsync(() => SetNodeStatusAsync(nodeId, AppNodeStatus.Active, cancellationToken), cancellationToken);
 
     /// <summary>
-    /// 设置节点可登记的不同设备（AVD）数上限，默认 4。节点上报的绑定里，超出上限的新设备会被拒绝（device_limit_exceeded）且不入库；
-    /// 已登记设备的绑定不受影响。不能调到低于该节点已登记的设备数（节点视图的 devices：有 App 绑定或有设备行的模拟器，
-    /// 含只跑网页采集的，同一台只算一次）。与现值相同时不做修改。
+    /// 设置节点可登记的不同模拟器（AVD）数上限，默认 4。节点上报的 App 绑定里，超出上限的新模拟器会被拒绝（device_limit_exceeded）且不入库；
+    /// 已登记模拟器的绑定不受影响，网页账号不占也不受这个上限限制。不能调到低于该节点已登记的模拟器数（节点视图的 devices，
+    /// 同一台只算一次）。与现值相同时不做修改。
     /// </summary>
     /// <param name="nodeId">节点标识。</param>
     /// <param name="request">新的设备上限。</param>

@@ -26,8 +26,8 @@ internal static partial class AppMonitoringPlan
     /// <item>a task under a live lease → counted as leased;</item>
     /// <item>an open task that may be asked again (<see cref="AppCollectionStore.LeasableSql"/>) → requeued in place
     /// (<see cref="RequeueOpenTasksAsync"/>), no new task and no credits;</item>
-    /// <item>an open task that may have been sent and has no live lease any more → moved to its backup channel, or put back in the queue
-    /// when it cannot move (<see cref="ReopenSentTasksAsync"/>);</item>
+    /// <item>an open task that may have been sent and has no live lease any more → back in the web queue for another account, else moved to its
+    /// backup channel, or put back in the queue when it cannot move (<see cref="ReopenSentTasksAsync"/>);</item>
     /// <item>only ended tasks, none collected, or no task at all → a new check in a backfill slot on the channel the platform is routed to
     /// now. A platform with neither channel available gets none (PLATFORM_UNAVAILABLE), and within 30 minutes of the plan's next regular
     /// slot nothing new is queued (SCHEDULED_SLOT_PENDING): a task of a platform due in that round would be past its deadline already.</item>
@@ -269,10 +269,12 @@ internal static partial class AppMonitoringPlan
     }
 
     /// <summary>
-    /// The open tasks whose question may have been sent and that nobody holds any more: a web lease that ran out without a report, a web
-    /// attempt reported sent / unknown, or an ended task whose check is still open. The task is the one to go on with (PRD 4.1), never
-    /// closed to make a new one: it moves to its backup channel (<see cref="PlatformTaskTransfer.TryTransferAsync"/>, the user accepted
-    /// that the question may be asked twice); a task without a usable backup goes back to the queue of its channel without a lease. Its
+    /// The open tasks whose question may have been sent and that nobody holds any more: a web lease that ran out without a report, or an ended
+    /// task whose check is still open. The task is the one to go on with (PRD 4.1), never closed to make a new one: a web task that another
+    /// account may take goes back to the web queue (<see cref="WebAccountRotation"/>); otherwise it moves to its backup channel
+    /// (<see cref="PlatformTaskTransfer.TryTransferAsync"/>, the user accepted that the question may be asked twice); a task without a usable
+    /// backup goes back to the queue of its channel without a lease, and waits there for an account that may ask it. A web task that three
+    /// accounts have asked and that cannot move is left to the Worker's sweep, which ends it. Its
     /// reservation and deadline stay either way. Locked and re-checked like <see cref="RequeueOpenTasksAsync"/>. A late report of the old
     /// lease is only audited. Returns the tasks handled.
     /// </summary>
@@ -287,8 +289,11 @@ internal static partial class AppMonitoringPlan
             const string notHeld = "task.status <> 'succeeded' AND NOT (task.status IN ('leased', 'collecting') AND task.lease_until > UTC_TIMESTAMP(6))";
             foreach (var task in await LockOpenTasksAsync(connection, tx, chunk, notHeld, ct))
             {
-                if (await PlatformTaskTransfer.TryTransferAsync(connection, tx, task.Id, task.Leased ? PlatformRouteRules.LeaseLost : PlatformRouteRules.TerminalFailure,
+                var web = await WebAccountRotation.StateAsync(connection, tx, task.Id, ct);
+                if ((web is not { } state || !WebAccountRotationRules.CanRotate(state.Asked, state.Available))
+                    && await PlatformTaskTransfer.TryTransferAsync(connection, tx, task.Id, task.Leased ? PlatformRouteRules.LeaseLost : PlatformRouteRules.TerminalFailure,
                         openTenants, BackfillTrigger, ct)) runs.Add(task.Run.ToString());
+                else if (task.Leased && web is { } used && WebAccountRotationRules.Exhausted(used.Asked)) continue;
                 else back.Add((task.Id, task.Check));
                 handled.Add(task.Id);
             }

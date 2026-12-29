@@ -136,7 +136,7 @@ public static class PlatformRouteRules
     /// <summary>任务原因：生成任务时主渠道不可用，直接使用备用渠道（collector_tasks.route_reason）。</summary>
     public const string PrimaryUnavailable = "primary_unavailable";
 
-    /// <summary>转备用原因：主渠道明确失败，不会再重试。</summary>
+    /// <summary>转备用原因：主渠道明确失败，不会再重试；网页端为发题后失败或账号不能继续，且不能换账号。</summary>
     public const string TerminalFailure = "terminal_failure";
 
     /// <summary>转备用原因：主渠道采到了回答，但引用来源不合格（<see cref="CitationQualityRules"/>）。</summary>
@@ -148,8 +148,11 @@ public static class PlatformRouteRules
     /// <summary>转备用原因：到切换时刻主渠道仍未采到。</summary>
     public const string SwitchDue = "switch_due";
 
-    /// <summary>转备用原因：网页端的租约到期而没有任何上报；提问可能已发出，网页端不会重新派发。</summary>
+    /// <summary>转备用原因：网页端的租约到期而没有任何上报，也不能换网页账号继续。</summary>
     public const string LeaseLost = "lease_lost";
+
+    /// <summary>转备用原因：平台的全部可用网页账号都在避让期内问过这道题（<see cref="WebAccountRotationRules"/>）。</summary>
+    public const string WebAccountsExhausted = "web_accounts_exhausted";
 
     /// <summary>渠道的存储代码：app 或 web。</summary>
     /// <param name="channel">渠道。</param>

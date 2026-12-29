@@ -18,7 +18,7 @@ public sealed partial class AppCollectorPoolStore : IAppCollectorAdminStore
     /// <summary>App 入口不是因为 App 拒绝模拟器而停用，运营接口不恢复它（409）。</summary>
     internal const string EntryNotRestorableCode = "APP_ENTRY_NOT_RESTORABLE";
 
-    /// <summary>运营要把节点的设备上限调到低于它已登记的不同设备数（App 绑定的设备与设备行的并集，与设备配额判定同一口径）（409）。</summary>
+    /// <summary>运营要把节点的设备上限调到低于它已登记的不同设备数（App 绑定的设备与设备行的并集，与设备配额判定同一口径；网页账号不算）（409）。</summary>
     internal const string MaxDevicesBelowRegisteredCode = "APP_NODE_MAX_DEVICES_BELOW_REGISTERED";
 
     private static readonly string OperatorStop = AppContractNames.ToStorage(AppBindingStopReason.DisabledByOperator);
@@ -38,7 +38,7 @@ public sealed partial class AppCollectorPoolStore : IAppCollectorAdminStore
                 ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集节点不存在。", 404);
             var from = Int(row[0]);
             if (from == maxDevices) return Done(false);
-            // The count the quota check uses (App bindings ∪ device rows): a device that only runs web collection holds a place too.
+            // The count the quota check uses: web accounts hold no place.
             var (registered, _) = await RegisteredDevicesAsync(c, t, nodeId, null, ct);
             if (maxDevices < registered)
                 throw new CollectorStoreException(MaxDevicesBelowRegisteredCode,

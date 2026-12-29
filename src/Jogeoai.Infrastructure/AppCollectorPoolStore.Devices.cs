@@ -26,7 +26,7 @@ public sealed partial class AppCollectorPoolStore
         }));
         var ignored = new List<AppIgnoredDevice>();
         var valid = new List<AppDeviceReport>();
-        if (devices is { Count: > 64 })
+        if (devices is { Count: > AppPoolRules.MaxReportedBindings })
             await InsertEventAsync(c, t, new AppEvent("device_report_rejected", NodeActor(nodeId), nodeId,
                 Detail: new { count = devices.Count }), ct);
         else if (devices is { Count: > 0 })
@@ -66,13 +66,25 @@ public sealed partial class AppCollectorPoolStore
                 SELECT device_id FROM collector_app_devices WHERE node_id = @node AND detail_state IS NOT NULL
             )
             SELECT a.device, COALESCE(s.state = 'ready', b.online, d.online), b.android, d.online, {Iso("d.status_changed_at")},
-                   d.detail_state, s.state, {Iso("d.detail_changed_at")}, s.age, b.device IS NOT NULL OR s.device IS NOT NULL
+                   d.detail_state, s.state, {Iso("d.detail_changed_at")}, s.age, b.device IS NOT NULL OR s.device IS NOT NULL,
+                   d.android_version
             FROM affected a
             LEFT JOIN observations b ON b.device = a.device LEFT JOIN details s ON s.device = a.device
             LEFT JOIN collector_app_devices d ON d.node_id = @node AND d.device_id = a.device
             WHERE EXISTS (SELECT 1 FROM collector_app_bindings k WHERE k.node_id = @node AND k.device_id = a.device);
             """, ct, ("@node", nodeId), ("@bindings", bindingJson), ("@devices", JsonSerializer.Serialize(valid, Web)));
-        foreach (var row in rows)
+        // Devices whose state did not change only get their report time, in one statement however many there are.
+        var same = rows.Where(row => row[3].Length > 0 && Flag(row[1]) == Flag(row[3]) && row[5] == row[6] && (row[2].Length == 0 || row[2] == row[10])).ToArray();
+        if (same.Length > 0)
+            await ExecuteAsync(c, t, """
+                UPDATE collector_app_devices d
+                JOIN JSON_TABLE(@same, '$[*]' COLUMNS (device VARCHAR(128) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.device',
+                    observed TINYINT PATH '$.observed')) j ON d.device_id = j.device
+                SET d.last_reported_at = IF(j.observed, @at, d.last_reported_at), d.updated_at = @at
+                WHERE d.node_id = @node;
+                """, ct, ("@node", nodeId), ("@at", receivedAt),
+                ("@same", JsonSerializer.Serialize(same.Select(row => new { device = row[0], observed = Flag(row[9]) ? 1 : 0 }))));
+        foreach (var row in rows.Except(same))
         {
             var device = row[0];
             var online = Flag(row[1]);

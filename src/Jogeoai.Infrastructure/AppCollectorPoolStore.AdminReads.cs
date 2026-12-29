@@ -28,7 +28,7 @@ public sealed partial class AppCollectorPoolStore
     }
 
     // reportedIntervals: whether the two self-reported interval columns of 068 exist; without them both members are read as NULL.
-    private static string NodeSelect(string where, bool reportedIntervals) => $"""
+    private static string NodeSelect(string where, bool reportedIntervals, bool webNode) => $"""
         SELECT n.node_id, n.status, {Iso("n.last_seen_at")}, {Iso(AppAdminSql.NodeLastActivity)},
                n.status = 'active' AND ({AppAdminSql.NodeLastActivity} IS NULL
                    OR {AppAdminSql.NodeLastActivity} <= UTC_TIMESTAMP(6) - INTERVAL {AppDailyReportRules.NodeOfflineMinutes} MINUTE),
@@ -40,7 +40,7 @@ public sealed partial class AppCollectorPoolStore
                {(reportedIntervals ? "n.reported_heartbeat_seconds, n.reported_web_probe_seconds" : "NULL, NULL")}
         FROM collector_app_nodes n
         {AppAdminSql.NodeBindingsJoin}
-        {AppAdminSql.NodeRegisteredDevicesJoin}
+        {AppAdminSql.NodeRegisteredDevicesJoin(webNode)}
         LEFT JOIN (SELECT node_id, SUM(online) AS online_count FROM collector_app_devices GROUP BY node_id) d ON d.node_id = n.node_id
         LEFT JOIN collector_app_enrollment_codes e ON e.id = (
             SELECT id FROM collector_app_enrollment_codes WHERE node_id = n.node_id AND consumed_at IS NULL
@@ -49,7 +49,18 @@ public sealed partial class AppCollectorPoolStore
         ORDER BY n.node_id;
         """;
 
-    private static AppNodeView NodeView(string[] row)
+    // The web accounts of each terminal by platform, in catalog order; before 090 there are none.
+    private static async Task<ILookup<string, WebAccountCount>> WebAccountsAsync(MySqlConnection c, bool webNode, string? nodeId, CancellationToken ct)
+        => (webNode ? await QueryRowsAsync(c, null, $"""
+                SELECT b.node_id, b.platform_code, COUNT(*), COALESCE(SUM({WebAccountRotationSql.Usable("b", "n")}), 0)
+                FROM collector_app_bindings b JOIN collector_app_nodes n ON n.node_id = b.node_id
+                WHERE b.channel = '{WebBindingChannel}' AND (@node IS NULL OR b.node_id = @node)
+                GROUP BY b.node_id, b.platform_code;
+                """, ct, ("@node", nodeId)) : [])
+            .OrderBy(row => AppAdminSql.PlatformOrder(row[1]))
+            .ToLookup(row => row[0], row => new WebAccountCount(row[1], Int(row[2]), Int(row[3])), StringComparer.Ordinal);
+
+    private static AppNodeView NodeView(string[] row, ILookup<string, WebAccountCount> webAccounts)
     {
         if (!AppContractNames.TryParse<AppTerminalState>(row[12], out var state))
             throw new InvalidOperationException("无法识别终端状态。");
@@ -58,7 +69,7 @@ public sealed partial class AppCollectorPoolStore
         return new(row[0], row[1] == "active" ? AppNodeStatus.Active : AppNodeStatus.Disabled, ParseIsoOrNull(row[2]), ParseIsoOrNull(row[3]),
             Flag(row[4]), AppAdminSql.Text(row[5]), Int(row[6]), Int(row[7]), ParseIso(row[8]), ParseIso(row[9]))
         {
-            MaxDevices = Int(row[10]), Name = AppAdminSql.Text(row[11]), State = state, Hostname = AppAdminSql.Text(row[13]),
+            WebAccounts = [.. webAccounts[row[0]]], MaxDevices = Int(row[10]), Name = AppAdminSql.Text(row[11]), State = state, Hostname = AppAdminSql.Text(row[13]),
             LastSeenIp = AppAdminSql.Text(row[14]), ActivatedAt = ParseIsoOrNull(row[15]), Devices = Int(row[16]),
             OnlineDevices = state == AppTerminalState.Online ? Int(row[17]) : 0,
             ClockSkewSeconds = row[18].Length == 0 ? null : AppAdminSql.Long(row[18]), PendingCode = pending,
@@ -83,8 +94,10 @@ public sealed partial class AppCollectorPoolStore
         await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
         var reported = await CollectorRuntimeSettingsSchema.HasNodeReportColumnsAsync(connection, null, cancellationToken);
-        return (await QueryRowsAsync(connection, null, NodeSelect("", reported), cancellationToken,
-            ("@stale", await TerminalStaleSecondsAsync(connection, cancellationToken)))).Select(NodeView).ToArray();
+        var webNode = await HasWebNodeAsync(connection, null, cancellationToken);
+        var webAccounts = await WebAccountsAsync(connection, webNode, null, cancellationToken);
+        return (await QueryRowsAsync(connection, null, NodeSelect("", reported, webNode), cancellationToken,
+            ("@stale", await TerminalStaleSecondsAsync(connection, cancellationToken)))).Select(row => NodeView(row, webAccounts)).ToArray();
     }
 
     /// <inheritdoc />
@@ -95,10 +108,11 @@ public sealed partial class AppCollectorPoolStore
         await AppChannelSchema.RequireEnrollmentAsync(connection, null, cancellationToken);
         await AppChannelSchema.RequireDeviceStatusAsync(connection, null, cancellationToken);
         var reported = await CollectorRuntimeSettingsSchema.HasNodeReportColumnsAsync(connection, null, cancellationToken);
-        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node", reported), cancellationToken, ("@node", nodeId),
+        var webNode = await HasWebNodeAsync(connection, null, cancellationToken);
+        var row = await QuerySingleAsync(connection, null, NodeSelect("WHERE n.node_id = @node", reported, webNode), cancellationToken, ("@node", nodeId),
                 ("@stale", await TerminalStaleSecondsAsync(connection, cancellationToken)))
             ?? throw new CollectorStoreException("APP_NODE_NOT_FOUND", "采集节点不存在。", 404);
-        return NodeView(row);
+        return NodeView(row, await WebAccountsAsync(connection, webNode, row[0], cancellationToken));
     }
 
     // channel: the binding channel expression (AppBindingChannelSql.ChannelColumnAsync; the constant 'app' before 090).

@@ -17,7 +17,7 @@ public sealed class AppCollectorController(IAppCollectorPoolStore store) : Contr
     /// 上报本节点的绑定（设备 × App × 账号）及其健康状态。返回每条被接受的绑定在控制面里的状态（限速值以控制面为准），
     /// 以及被拒绝的绑定和原因；一条被拒绝不影响其余各条。
     /// 新登记的绑定默认在配额内自动批准。关闭自动批准时和已有的待批准绑定一样，需要运营恢复。
-    /// 节点已登记的不同设备数达到上限（默认 4 台）时，新设备的绑定出现在 rejected 里，code 为 device_limit_exceeded，不会被登记。
+    /// 节点已登记的不同模拟器数达到上限（默认 4 台）时，新模拟器的绑定出现在 rejected 里，code 为 device_limit_exceeded，不会被登记。网页账号（channel = web）不占这个上限，每个终端最多登记 1000 个，超出时 code 为 web_account_limit_exceeded。
     /// 每条绑定可带 answerModeControl（合约声明了回答模式切换时为 true），每次上报覆盖上一次的取值，省略即为 false。
     /// </summary>
     [HttpPost("bindings/report"), RequestSizeLimit(CollectorRequestLimits.AppBindingReport), ProducesResponseType<AppBindingReportResponse>(200)]
@@ -446,7 +446,7 @@ public sealed record AppBindingReportRequest(string? NodeId, string? CollectorBu
 
 /// <summary>绑定上报的响应。bindings 与 rejected 合起来与请求里的绑定一一对应，用 deviceId 和 platformCode 对应。</summary>
 /// <param name="Bindings">被接受的绑定在控制面里的状态。</param>
-/// <param name="Rejected">被拒绝的绑定及原因；没有时为空数组。超出节点设备上限的绑定的 code 为 device_limit_exceeded。</param>
+/// <param name="Rejected">被拒绝的绑定及原因；没有时为空数组。超出节点模拟器上限的绑定的 code 为 device_limit_exceeded，超出每个终端网页账号数上限的为 web_account_limit_exceeded。</param>
 /// <param name="DispatchProtocol">设备级派单协议；采集器须核对此值后才领取。</param>
 public sealed record AppBindingReportResponse(IReadOnlyList<AppBindingResponse> Bindings, IReadOnlyList<AppBindingRejection> Rejected,
     string DispatchProtocol = AppPoolRules.DispatchProtocol)

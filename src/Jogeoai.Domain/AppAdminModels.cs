@@ -97,7 +97,8 @@ public sealed record AppNodeView(string NodeId, AppNodeStatus Status, [property:
     string? CollectorBuildRevision, int Bindings, int ActiveBindings, [property: AppUtcTimestamp] DateTimeOffset CreatedAt, [property: AppUtcTimestamp] DateTimeOffset UpdatedAt)
 {
     /// <summary>
-    /// 该节点可登记的不同设备（AVD）数上限，默认 4，范围 1–64；超出上限的新设备的绑定在上报时被拒绝（device_limit_exceeded），不入库。
+    /// 该节点可登记的不同模拟器（AVD）数上限，默认 4，范围 1–64；超出上限的新模拟器的绑定在上报时被拒绝（device_limit_exceeded），不入库。
+    /// 网页账号不受它限制。
     /// 用 PUT nodes/{nodeId}/max-devices 调整。
     /// </summary>
     public int MaxDevices { get; init; } = AppPoolRules.DefaultMaxDevicesPerNode;
@@ -113,12 +114,14 @@ public sealed record AppNodeView(string NodeId, AppNodeStatus Status, [property:
     [AppUtcTimestamp]
     public DateTimeOffset? ActivatedAt { get; init; }
     /// <summary>
-    /// 已占用配额的模拟器数：有 App 绑定的模拟器与有设备行的模拟器（含只跑网页采集、没有 App 绑定的）合并去重，同一台只算一次。
-    /// 与设备配额判定、调低设备上限时的下限是同一个数。
+    /// 已占用配额的模拟器数：有 App 绑定的模拟器与有设备行的模拟器合并去重，同一台只算一次。网页账号的浏览器不占配额，不算在内，
+    /// 见 webAccounts。与设备配额判定、调低设备上限时的下限是同一个数。
     /// </summary>
     public int Devices { get; init; }
-    /// <summary>终端在线时，上报为在线的模拟器数。</summary>
+    /// <summary>终端在线时，上报为在线的设备数：模拟器与网页账号的浏览器。</summary>
     public int OnlineDevices { get; init; }
+    /// <summary>这个终端登记的网页账号，按平台分列；没有网页账号的平台不列出，没有任何网页账号（或未执行迁移 090）时为空数组。</summary>
+    public IReadOnlyList<WebAccountCount> WebAccounts { get; init; } = [];
     /// <summary>服务器时间减终端时间的估计秒数。</summary>
     public long? ClockSkewSeconds { get; init; }
     /// <summary>时钟偏差绝对值是否超过 30 秒。</summary>

@@ -63,10 +63,10 @@ public static class AppPoolRules
     /// <summary>绑定超过这么多分钟没有上报或领取，视为离线（contract.md 第 9 节）；用于判断平台是否还有可用的绑定。</summary>
     public const int BindingOfflineMinutes = 15;
 
-    /// <summary>一次绑定上报最多包含的绑定数。</summary>
-    public const int MaxReportedBindings = 200;
+    /// <summary>一次绑定上报最多包含的绑定数，也是一次上报最多包含的设备状态数。</summary>
+    public const int MaxReportedBindings = 1000;
 
-    /// <summary>每个节点可登记的不同设备数的默认上限（迁移 052 的列默认值）；系统管理员可按节点调整。</summary>
+    /// <summary>每个节点可登记的不同模拟器数的默认上限（迁移 052 的列默认值）；系统管理员可按节点调整。网页账号不受它限制（<see cref="WebAccountRotationRules"/>）。</summary>
     public const int DefaultMaxDevicesPerNode = 4;
 
     /// <summary>每个节点设备上限可设置的最大值（迁移 052 的 CHECK：1–64）。</summary>
@@ -200,7 +200,7 @@ public sealed record AppBindingState(string DeviceId, string PlatformCode, Guid 
 /// <summary>一条没有被接受的绑定；控制面没有因为它做任何修改（账号重复时另写一条审计事件）。</summary>
 /// <param name="DeviceId">请求里的设备标识（原样返回，用于对应）。</param>
 /// <param name="PlatformCode">请求里的平台代码（原样返回，用于对应）。</param>
-/// <param name="Code">稳定错误码：INVALID_BINDING、INVALID_PLATFORM、INVALID_BINDING_HEALTH、APP_ACCOUNT_ALREADY_BOUND、BINDING_REPORT_CONFLICT，以及超出节点设备上限时的 device_limit_exceeded。</param>
+/// <param name="Code">稳定错误码：INVALID_BINDING、INVALID_PLATFORM、INVALID_BINDING_HEALTH、APP_ACCOUNT_ALREADY_BOUND、BINDING_REPORT_CONFLICT，超出节点模拟器上限时的 device_limit_exceeded，以及超出每个终端网页账号数上限时的 web_account_limit_exceeded。</param>
 /// <param name="Message">说明。</param>
 public sealed record AppBindingRejection(string? DeviceId, string? PlatformCode, string Code, string Message);
 
