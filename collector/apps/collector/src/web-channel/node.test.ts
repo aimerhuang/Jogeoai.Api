@@ -226,13 +226,14 @@ describe("web node spool", () => {
 
 describe("citation rule of a leased task (PRD 4.4)", () => {
   const rule = { minUsablePercent: 80 };
-  const row = (n: number, list: "inline" | "search_results", url?: string | null) => ({
+  type List = WebReadResult["citations"][number]["list"];
+  const row = (n: number, list: List, url?: string | null) => ({
     title: list === "inline" ? null : `来源${n}`,
     site: "source.example",
     url: url === undefined ? `https://source.example/${n}` : url,
     list,
   });
-  const range = (from: number, to: number, list: "inline" | "search_results") =>
+  const range = (from: number, to: number, list: List) =>
     Array.from({ length: to - from }, (_, i) => row(from + i, list));
   // `declared`: what the page states; the panel rows are those read from it.
   const judge = (
@@ -241,7 +242,7 @@ describe("citation rule of a leased task (PRD 4.4)", () => {
     declared: number | null,
     over: Partial<WebReadResult> = {},
   ) => {
-    const panel = citations.filter((c) => c.list === "search_results").length;
+    const panel = citations.filter((c) => c.list !== "inline").length;
     return judgeWebCitations(
       platform,
       read({ citations, declaredSources: declared, searchRead: panel, panelRows: panel, ...over }),
@@ -264,14 +265,7 @@ describe("citation rule of a leased task (PRD 4.4)", () => {
     expect(partialPanel.cause).toBeUndefined();
   });
 
-  const bodyOnly = [
-    "deepseek",
-    "kimi",
-    "tencent_yuanbao",
-    "qwen",
-    "ernie",
-    "zhipu_qingyan",
-  ] as const;
+  const bodyOnly = ["deepseek", "kimi", "tencent_yuanbao", "qwen", "zhipu_qingyan"] as const;
   it.each(bodyOnly)("takes only inline citations of %s", (platform) => {
     const panel = range(0, 14, "search_results");
     expect(judge(platform, panel, 14)).toMatchObject({
@@ -494,7 +488,7 @@ describe("citation rule of a leased task (PRD 4.4)", () => {
     expect(run.spool()).toBeNull();
   });
 
-  it.each([...bodyOnly, "doubao"] as const)(
+  it.each([...bodyOnly, "doubao", "ernie"] as const)(
     "rejects zero links on legacy %s leases without new count fields",
     async (platformCode) => {
       const run = await collect({ ...task, platformCode }, none);
@@ -523,6 +517,52 @@ describe("citation rule of a leased task (PRD 4.4)", () => {
       expect(body.citations).toHaveLength(1);
       expect(body.citations[0]?.list).toBe("inline");
       expect(body.citationsDisplayed).toBe(citationRule ? 1 : undefined);
+    },
+  );
+
+  it.each([
+    ["ernie", null],
+    ["ernie", rule],
+  ] as const)(
+    "%s accepts references, deduplicates inline links and rejects searches (rule %j)",
+    async (platformCode, citationRule) => {
+      const lease = { ...task, platformCode, citationRule };
+      const search = await collect(lease, read({ citations: range(0, 5, "search_results") }));
+      expect(search.submitResult).not.toHaveBeenCalled();
+      expect(search.reportFailure).toHaveBeenCalledOnce();
+      const panelOnly = await collect(
+        lease,
+        read({ citations: range(0, 2, "references"), inlineMarkers: 0 }),
+      );
+      expect(panelOnly.reportFailure).not.toHaveBeenCalled();
+      expect(panelOnly.submitResult).toHaveBeenCalledOnce();
+      const panelBody = appResultSubmissionSchema.parse(panelOnly.submitResult.mock.calls[0]?.[0]);
+      const label = citationRule ? "references" : "search_results";
+      expect(panelBody.citations.map((item) => item.list)).toEqual([label, label]);
+      expect(panelBody.citationsDisplayed).toBe(citationRule ? 2 : undefined);
+
+      const answer = await collect(
+        lease,
+        read({
+          citations: [row(0, "inline"), ...range(0, 2, "references"), row(2, "search_results")],
+        }),
+      );
+      expect(answer.reportFailure).not.toHaveBeenCalled();
+      expect(answer.submitResult).toHaveBeenCalledOnce();
+      const body = appResultSubmissionSchema.parse(answer.submitResult.mock.calls[0]?.[0]);
+      expect(body.citations).toHaveLength(2);
+      expect(body.citations[0]?.list).toBe("inline");
+      expect(body.citations[1]?.list).toBe(label);
+      expect(body.citationsDisplayed).toBe(citationRule ? 2 : undefined);
+    },
+  );
+
+  it.each(["ernie"] as const)(
+    "still enforces the usable link threshold on %s reference cards",
+    (platform) => {
+      const long = row(5, "references", `https://source.example/${"x".repeat(800)}`);
+      expect(judge(platform, [...range(0, 3, "references"), long], 4).cause).toBeDefined();
+      expect(judge(platform, [...range(0, 4, "references"), long], 5).cause).toBeUndefined();
     },
   );
 

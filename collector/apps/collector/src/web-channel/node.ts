@@ -153,7 +153,13 @@ export function judgeWebCitations(
   });
   const inline = read.citations.filter((citation) => citation.list === "inline").map(row);
   const panel = cited
-    ? read.citations.filter((citation) => citation.list !== "inline").map(row)
+    ? read.citations
+        .filter(
+          (citation) =>
+            citation.list === "references" ||
+            (platform === "doubao" && citation.list === "search_results"),
+        )
+        .map(row)
     : [];
   const rows = [...inline, ...panel];
   const links = rows.filter(({ url }) => url && /^https?:\/\//iu.test(url));
@@ -697,7 +703,7 @@ export class WebNode {
           outcome.sentAt,
         );
         rmSync(spoolFile(task.id, task.leaseVersion), { force: true });
-        this.options.log("task_timeout", { taskId: task.id });
+        this.options.log("task_timeout", { alias, taskId: task.id, detail: outcome.timeoutDetail });
         return;
       }
       if (account.platform === "doubao") this.options.log("task_reading_sources", { alias });

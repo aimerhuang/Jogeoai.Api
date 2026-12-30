@@ -68,8 +68,12 @@ The Web and App collectors send the approved question verbatim, including whites
 Only the resident Qwen App node may [continue a busy conversation](docs/runbooks/app-channel-node.md#qwen-busy-replies)
 on the original lease. It confirms the busy reply twice, checks for a late answer before sending
 again, and counts each refused turn when backing off after a failed task.
-For a task without a `citationRule`, a complete answer without citations is
-submitted with an empty list (except from Doubao on the App channel, where it fails).
+Web tasks always require a usable citation link. Doubao includes its reference
+list. Wenxin combines inline links with the current answer's
+reference cards and sources under 「任务规划执行完成 → 调用工具 → 搜索网页」, without copying the
+tool narration into the answer. The other five Web platforms use inline links only.
+On the App channel without a `citationRule`, a complete answer without citations is
+submitted with an empty list (except for Doubao, where it fails).
 A platform can answer without searching. For recovery of older Web results, questions
 sent between the introduction of the prefix on 2026-10-23 and its removal on 2026-11-16
 included a fixed instruction to clear context, treat the question independently and search

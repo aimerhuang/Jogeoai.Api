@@ -1,8 +1,9 @@
-import { currentTurn, TURNS } from "./turn.ts";
-import type { Locator, Page } from "playwright-core";
+import { currentTurn, ERNIE_IGNORE, ERNIE_PROCESS, ERNIE_QUESTION_TEXT, TURNS } from "./turn.ts";
+import type { Locator, Page, Route } from "playwright-core";
 import type { AppPlatformCode } from "@aivc/contracts";
 import { readAnswerMarkdown } from "../adapters/answer-markdown.ts";
 import { createWebHumanizer, type WebHumanizer } from "./humanize.ts";
+import { assertAccessible } from "./session.ts";
 import {
   INLINE_LINKS,
   MODE_WORDS,
@@ -25,11 +26,12 @@ export interface WebCitation {
   title: string | null;
   site: string | null;
   url: string | null;
-  list: "inline" | "search_results";
+  list: "inline" | "search_results" | "references";
 }
 
-/** Only Doubao combines the answer's links with its expanded reference list. */
-export const includeWebPanel = (platform: AppPlatformCode) => platform === "doubao";
+/** Platforms with identifiable answer references outside the final text. */
+export const includeWebPanel = (platform: AppPlatformCode) =>
+  platform === "doubao" || platform === "ernie";
 
 export interface WebReadResult {
   answerText: string;
@@ -101,9 +103,18 @@ export const ANSWER_BODIES = {
   },
   qwen: { ...TURNS.qwen, ignore: "button" },
   kimi: { ...TURNS.kimi, ignore: ".toolcall-container, .thinking-container" },
-  ernie: { ...TURNS.ernie, ignore: ".ai-agent-process, .cosd-agent-process" },
+  ernie: {
+    ...TURNS.ernie,
+    // The outer bubble mutates during capture. Prefer its text block, which follows
+    // the bubble in DOM order. Keep the bubble as a fallback for other layouts.
+    user: `${TURNS.ernie.user}, #im-container .c-bubble.ask ${ERNIE_QUESTION_TEXT}`,
+    ignore: ERNIE_IGNORE,
+  },
   zhipu_qingyan: { ...TURNS.zhipu_qingyan, ignore: ".markdown-table-copy, [class*='copy']" },
-} satisfies Record<AppPlatformCode, { message: string; body: string; ignore: string }>;
+} satisfies Record<
+  AppPlatformCode,
+  { user?: string; message: string; body: string; ignore: string }
+>;
 
 export async function readAnswer(
   page: Page,
@@ -171,6 +182,7 @@ interface Parts {
   answerText: string;
   inline: PageLink[];
   results: { url: string | null; title: string | null }[];
+  resultKind?: "search_results" | "references";
   /** Panel rows before this reader dropped repeated addresses (default: it dropped none). */
   panelRows?: number;
   declared: number | null;
@@ -195,7 +207,7 @@ function finish(parts: Parts): WebReadResult {
         title: norm(row.title) || null,
         site: host(row.url),
         url: row.url,
-        list: "search_results" as const,
+        list: parts.resultKind ?? ("search_results" as const),
       })),
     ],
     declaredSources: parts.declared,
@@ -656,40 +668,275 @@ const kimi: WebReader = async (
   });
 };
 
+// Wenxin's tool steps and the final answer can both contain Markdown. Read only
+// reference cards and links inside an identifiable source list, not narration.
+const ERNIE_SEARCH_CONTROL =
+  'button, [role="button"], [aria-expanded], [aria-controls], summary, [class*="header"], [class*="trigger"], [class*="title"], div:has(> svg), span:has(> svg)';
+const ERNIE_SOURCES = String.raw`({message, process, searchControl}) => {
+  const answer = [...document.querySelectorAll(message)].at(-1);
+  if (!answer) return [];
+  const visible = e => e.getClientRects().length && getComputedStyle(e).visibility === 'visible' &&
+    !e.closest('[aria-hidden="true"], [class*="_follow-up_"]');
+  const item = '[class*="_reference-item_"]';
+  const list = '[class*="_c-reference-search_"]';
+  const metadata = '[data-long-press-ext-info]';
+  const panels = new Set();
+  for (const e of answer.querySelectorAll(searchControl + ', div, span')) {
+    if (!e.closest(process) || !visible(e) ||
+        e.closest('a, :is(' + process + ') :is(.cosd-markdown-content, .marklang)')) continue;
+    const label = e.textContent.trim();
+    const search = label.startsWith('搜索网页') && e.matches(searchControl);
+    if (!search && label !== '调用工具') continue;
+    const control = search ? e : e.closest('button, [role="button"], [aria-controls]') || e;
+    if (control.getAttribute('aria-expanded') === 'false') continue;
+    const id = control.getAttribute('aria-controls');
+    const panel = id ? document.getElementById(id) : control.nextElementSibling;
+    // A tool can contain multiple collapsed search rows. Their captions are
+    // queries, not references; do not take all the links in the outer group.
+    if (!search && panel && [...panel.querySelectorAll(searchControl)].some(c =>
+        c.textContent.trim().startsWith('搜索网页'))) continue;
+    if (panel && answer.contains(panel) && panel.closest(process) &&
+        (id || panel.matches('.ai-search-card') || (search && panel.matches(list)))) panels.add(panel);
+  }
+  const rows = [];
+  for (const e of answer.querySelectorAll(item + ', ' + metadata + ', a[href]')) {
+    if (!visible(e) || e.parentElement.closest(item)) continue;
+    if (!e.matches(item) && !e.closest(list) && ![...panels].some(panel => panel.contains(e))) continue;
+    const card = e.matches(metadata) ? e : [...e.querySelectorAll(metadata)].find(visible);
+    let data;
+    if (card) try { data = JSON.parse(card.getAttribute('data-long-press-ext-info')); } catch {}
+    const a = e.matches('a[href]') ? e : [...e.querySelectorAll('a[href]')].find(visible);
+    const url = [data?.link, a?.getAttribute('href')].find(s =>
+      typeof s === 'string' && /^https?:\/\//i.test(s.trim()));
+    if (!url) continue;
+    const title = typeof data?.linkTitle === 'string' ? data.linkTitle.trim() : '';
+    rows.push({url: url.trim(), title: title || a?.title || a?.innerText.trim() || null});
+  }
+  return rows;
+}`;
+
+// The current desktop layout uses clickable list items with no href. Only
+// accept the URL of a popup opened by this page and fulfilled locally below.
+async function erniePopupUrl(page: Page, row: Locator, humanizer: WebHumanizer) {
+  const intercepted = new Set<string>();
+  const intercept = async (route: Route) => {
+    const request = route.request();
+    if (!request.isNavigationRequest()) return route.fallback();
+    // Camoufox may not have a frame yet on the popup's first request.
+    let owner: Page | undefined;
+    try {
+      owner = request.frame().page();
+    } catch {
+      // Attribute the navigation by matching the popup below, not by request order.
+    }
+    if (owner === page || request.method() !== "GET") return route.abort();
+    intercepted.add(request.url());
+    return route.fulfill({ contentType: "text/html", body: "<!doctype html><title>Local</title>" });
+  };
+  const context = page.context();
+  await context.route("**/*", intercept);
+  const opened = page.waitForEvent("popup", { timeout: 5000 }).catch(() => null);
+  try {
+    await humanizer.click(page, row, { timeout: 3500 });
+    const popup = await opened;
+    if (!popup || (await popup.opener()) !== page) return null;
+    await popup.waitForURL(/^https?:\/\//iu, { timeout: 1200, waitUntil: "domcontentloaded" });
+    const target = new URL(popup.url());
+    target.hash = "";
+    if (!intercepted.has(target.href) || target.origin === new URL(page.url()).origin) return null;
+    return target.href;
+  } catch (error) {
+    // A single stale or slow row must not discard the rest of the answer.
+    // Do not click it a second time: the first click may already have landed.
+    if (error instanceof Error && error.name === "TimeoutError") return null;
+    throw error;
+  } finally {
+    await (await opened)?.close().catch(() => undefined);
+    await context.unroute("**/*", intercept);
+  }
+}
+
+async function erniePlanReferences(
+  page: Page,
+  question: string,
+  humanizer: WebHumanizer,
+  header: Locator,
+) {
+  const plan = header.locator("..");
+  const deadline = Date.now() + 60_000;
+  const owned = async () => {
+    await assertAccessible(page, "ernie");
+    return (await currentTurn(page, "ernie", question)).owned;
+  };
+  let clicks = 0;
+  const expand = async (control: Locator) => {
+    await humanizer.click(page, control, { timeout: 4000 });
+    clicks++;
+  };
+  if (!(await owned())) return null;
+  if ((await header.getAttribute("class"))?.includes("_fold_")) await expand(header);
+  const steps = plan.locator('[class*="_step-content_"] [class*="_step-tool_"]:visible');
+  const tools = steps.filter({ hasText: /^\s*调用工具\s*$/u });
+  const expanded = (row: Locator) =>
+    row.locator('[class*="_group-arrow_"][class*="_expanded_"]').count();
+  await steps
+    .first()
+    .waitFor({ timeout: 1500 })
+    .catch(() => undefined);
+  for (const tool of await tools.all()) {
+    if (!(await owned())) return null;
+    if (!(await expanded(tool))) await expand(tool);
+  }
+  const searches = steps
+    .filter({
+      has: page.locator('[class*="_tool-title_"]').filter({ hasText: /^\s*搜索网页\s*$/u }),
+    })
+    .filter({ has: page.locator('[class*="_group-arrow_"]') });
+  await searches
+    .first()
+    .waitFor({ timeout: 1500 })
+    .catch(() => undefined);
+  const unique = new Map<string, { url: string; title: string }>();
+  let panelRows = 0;
+  for (const search of await searches.all()) {
+    if (Date.now() >= deadline) break;
+    if (!(await owned())) return null;
+    if (!(await expanded(search))) await expand(search);
+    const items = search
+      .locator('xpath=following-sibling::*[1][contains(@class,"_tool-detail_")]')
+      .locator('ol[class*="_ref-list_"] > li[class*="_ref-item_"]:visible');
+    await items
+      .first()
+      .waitFor({ timeout: 1200 })
+      .catch(() => undefined);
+    for (const item of await items.all()) {
+      if (Date.now() >= deadline) break;
+      if (!(await currentTurn(page, "ernie", question)).owned) return null;
+      const title = norm(await item.getAttribute("title")) || norm(await item.innerText());
+      const anchor = item.locator("a[href]").first();
+      const href = (await anchor.count()) ? await anchor.getAttribute("href") : null;
+      let url = href && /^https?:\/\//iu.test(href) ? href : null;
+      if (!href && title && !(await item.locator('a, button, input, [role="button"]').count())) {
+        url = await erniePopupUrl(page, item, humanizer);
+        clicks++;
+      }
+      if (url) {
+        panelRows++;
+        if (!unique.has(url)) unique.set(url, { url, title });
+      }
+    }
+  }
+  if (!(await owned())) return null;
+  return { results: [...unique.values()], panelRows, clicks };
+}
+
+async function ernieReferences(page: Page, question: string, humanizer: WebHumanizer) {
+  const { message } = TURNS.ernie;
+  const root = page.locator(message).last();
+  const header = root
+    .locator(
+      '[class*="_container_"] > [class*="_title_"]:visible:has(> [class*="_fold-btn_"]):not(.md-content *, [class*="_follow-up_"] *)',
+    )
+    .filter({ hasText: /^\s*任务规划执行完成\s*$/u });
+  if ((await header.count()) === 1) return erniePlanReferences(page, question, humanizer, header);
+  // Never click arbitrary text in the generated Markdown, a source or a follow-up.
+  const excluded = `a, button[type="submit"], :is(${ERNIE_PROCESS}) :is(.cosd-markdown-content, .marklang), [class*="_follow-up_"], [class*="_reference-item_"], [class*="_c-reference-search_"], [aria-hidden="true"]`;
+  const allowed = `:visible:not(:is(${excluded}), :is(${excluded}) *)`;
+  const disclosure = (label: string) =>
+    root.locator(`:is(${ERNIE_PROCESS}) :text-is("${label}")${allowed}`);
+  const plan = disclosure("任务规划执行完成");
+  const tools = disclosure("调用工具");
+  const searches = root
+    .locator(`:is(${ERNIE_PROCESS}) :is(${ERNIE_SEARCH_CONTROL})${allowed}`)
+    .filter({ hasText: /^\s*搜索网页/u });
+  let clicks = 0;
+  let openedPlan = false;
+  let nextTool = 0;
+  let nextSearch = 0;
+  const unique = new Map<string, { url: string; title: string | null }>();
+  let panelRows = 0;
+  let lastChange = 0;
+  // A disclosure can mount its children asynchronously. Share one bounded wait
+  // across all levels; never re-click an opener while its results load.
+  const maxPolls = 48;
+  for (let poll = 0; poll <= maxPolls; poll++) {
+    if (poll) await page.waitForTimeout(200);
+    if (!(await currentTurn(page, "ernie", question)).owned) return null;
+    const rows = await inPage<{ url: string; title: string | null }[]>(page, ERNIE_SOURCES, {
+      message,
+      process: ERNIE_PROCESS,
+      searchControl: ERNIE_SEARCH_CONTROL,
+    });
+    // Expanding the next tool may collapse the previous one. Keep its links,
+    // without counting the same list again on every poll.
+    for (const row of rows) {
+      if (!unique.has(row.url)) lastChange = poll;
+      if (!unique.get(row.url)?.title) unique.set(row.url, row);
+    }
+    panelRows = Math.max(panelRows, rows.length, unique.size);
+    if (poll === maxPolls) break;
+    const count = await tools.count();
+    const searchCount = await searches.count();
+    let opener: Locator | undefined;
+    const search = nextSearch < searchCount;
+    if (search) {
+      // Capture the previous group before the accordion replaces it.
+      if (nextSearch && poll - lastChange < 2) continue;
+      opener = searches.nth(nextSearch++);
+      if (count === 1) nextTool = 1;
+    } else if (nextTool < count) {
+      if (nextTool && poll - lastChange < 2) continue;
+      opener = tools.nth(nextTool++);
+    } else if (!searchCount && !count && !openedPlan && (await plan.count()) === 1) {
+      opener = plan;
+      openedPlan = true;
+    }
+    if (opener) {
+      const button = opener.locator(
+        'xpath=ancestor-or-self::*[@aria-expanded or self::button or @role="button"][1]',
+      );
+      const expanded = (await button.count())
+        ? await button.getAttribute("aria-expanded", { timeout: 500 })
+        : null;
+      if (expanded === "false" || (expanded === null && (search || !rows.length))) {
+        await humanizer.click(page, opener, { timeout: 2_000 });
+        clicks++;
+        lastChange = poll;
+      }
+      continue;
+    }
+    if (!openedPlan && !nextTool && !nextSearch) break;
+    if (poll - lastChange >= (unique.size ? 3 : 15)) break;
+  }
+  return { results: [...unique.values()], panelRows, clicks };
+}
+
 const ernie: WebReader = async (
   page,
   question,
   humanizer = createWebHumanizer(),
   readPanel = true,
 ) => {
-  const { message } = TURNS.ernie;
+  const { message, body } = TURNS.ernie;
   await humanizer.beforeRead(page);
   // The agent process panel (search steps and their narration) is not part of the answer.
   const answerText = await readAnswer(page, "ernie");
-  const refs = await inPage<{ url: string | null; title: string | null }[]>(
-    page,
-    `(message) => [...[...document.querySelectorAll(message)].at(-1).querySelectorAll("[class*='_reference-item_'][data-long-press-ext-info]")].map((e) => {
-      try { const x = JSON.parse(e.getAttribute("data-long-press-ext-info")); return { url: x.link || null, title: x.linkTitle || null }; }
-      catch { return { url: null, title: null }; } })`,
-    message,
-  );
-  const results = refs.filter(
-    (row, i, all) => !row.url || all.findIndex((x) => x.url === row.url) === i,
-  );
-  const inline = await inlineLinks(
-    page,
-    message,
-    '.ai-markdown .cosd-markdown-content a[href]:not(.ai-agent-process a, .cosd-agent-process a, [class*="_reference-item_"] a)',
-  );
-  return finish({
+  const refs = readPanel ? await ernieReferences(page, question, humanizer) : null;
+  if (readPanel && (!refs || (await readAnswer(page, "ernie")) !== answerText)) {
+    return finish({ answerText: "", inline: [], results: [], declared: null, ownership: false });
+  }
+  const inline = await inlineLinks(page, message, `${body} a[href]:not(:is(${ERNIE_IGNORE}) *)`);
+  const read = finish({
     answerText,
     inline,
-    results: readPanel ? results : [],
-    panelRows: readPanel ? refs.length : 0,
+    results: refs?.results ?? [],
+    resultKind: "references",
+    panelRows: refs?.panelRows ?? 0,
     declared: null,
-    webSearch: results.length > 0 ? "on" : "unknown",
+    webSearch: refs?.results.length ? "on" : "unknown",
     ownership: (await currentTurn(page, "ernie", question)).owned,
   });
+  return { ...read, sourceClicks: refs?.clicks ?? 0 };
 };
 
 const zhipu: WebReader = async (

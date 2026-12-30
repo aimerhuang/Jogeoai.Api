@@ -63,6 +63,9 @@ const ISOLATE = String.raw`({message, body, user, question, ignore, attr}) => {
       prompt + ' :is(' + media + ') {display:none!important}' +
       [prompt, prompt+' *'].flatMap(s => [s+'::before',s+'::after']).join(',') + ' {content:none!important}' +
       root + ' :is(' + exclude + ') {display:none!important}' +
+      // Wenxin's table controls have a higher-specificity display rule. Keep
+      // the table itself, and still reject the image if any control is visible.
+      '#im-container .c-bubble.answer ' + root + ' .custom-wrapper .custom-diagram-ops {display:none!important}' +
       root + ' * {transition:none!important; animation-play-state:paused!important; caret-color:transparent!important}' +
       nodes.map((_,i) => '[' + attr + '="' + i + '"] {width:' + widths[i] + 'px!important; left:' + (i ? 0 : width-widths[i]) + 'px!important; top:0!important}').join('');
     document.head.appendChild(style);

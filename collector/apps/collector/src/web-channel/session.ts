@@ -3,7 +3,7 @@ import type { AppPlatformCode } from "@aivc/contracts";
 import { WEB_PLATFORM_URLS } from "./browser.ts";
 import { createWebHumanizer, type WebHumanizer } from "./humanize.ts";
 import { COMPOSER_TEXT, GENERATION_STATE, inPage } from "./page-scripts.ts";
-import { currentTurn, TURNS } from "./turn.ts";
+import { inspectTurn, TURNS } from "./turn.ts";
 
 export const WEB_COMPOSERS: Record<AppPlatformCode, string> = {
   deepseek: "textarea",
@@ -12,7 +12,7 @@ export const WEB_COMPOSERS: Record<AppPlatformCode, string> = {
   zhipu_qingyan: "textarea.el-textarea__inner",
   doubao: ".ProseMirror",
   tencent_yuanbao: ".ql-editor",
-  ernie: "textarea.ci-textarea",
+  ernie: `textarea.ci-textarea, [class*="_input-box-inner_"] [class*="_web-editor_"][contenteditable="true"]`,
 };
 
 const TOOLTIP_LABELS = ["跳过", "我知道了", "知道了"];
@@ -40,6 +40,11 @@ export interface SendOutcome {
   sentAt: Date;
   completedAt: Date;
   settled: boolean;
+  timeoutDetail?:
+    | Awaited<ReturnType<typeof inspectTurn>>["problem"]
+    | "answer_echo"
+    | "answer_generating"
+    | "answer_unstable";
   conversationUrl: string;
 }
 
@@ -193,18 +198,24 @@ export async function sendAndSettle(
   let last: number | string | null = null;
   let since = Date.now();
   let settled = false;
+  let timeoutDetail: SendOutcome["timeoutDetail"];
   while (Date.now() - t0 < maxMs) {
     await page.waitForTimeout(2_000);
     await assertAccessible(page, platform);
     const state = await inPage<{ len: number; stop: boolean }>(page, GENERATION_STATE);
     // DeepSeek keeps its previously verified completion check. For the other six platforms
     // compare actual answer text: unrelated sidebar changes and equal-length rewrites are common.
-    const current =
-      platform === "deepseek" ? state.len : (await currentTurn(page, platform, question)).text;
+    const turn = platform === "deepseek" ? undefined : await inspectTurn(page, platform, question);
+    const current = turn?.text ?? state.len;
     const hasAnswer =
       typeof current === "number"
         ? current - start.len > 300
         : current.length > 0 && norm(current) !== norm(question);
+    if (platform === "ernie") {
+      timeoutDetail =
+        turn?.problem ??
+        (!hasAnswer ? "answer_echo" : state.stop ? "answer_generating" : "answer_unstable");
+    }
     if (!hasAnswer || current !== last || state.stop) {
       last = current;
       since = Date.now();
@@ -215,5 +226,11 @@ export async function sendAndSettle(
       break;
     }
   }
-  return { sentAt, completedAt: new Date(), settled, conversationUrl: page.url() };
+  return {
+    sentAt,
+    completedAt: new Date(),
+    settled,
+    conversationUrl: page.url(),
+    ...(!settled && timeoutDetail ? { timeoutDetail } : {}),
+  };
 }
