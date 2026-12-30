@@ -19,7 +19,7 @@ public sealed class WebAccountRotationRulesTests
     [InlineData(2, false)]
     [InlineData(3, true)]
     [InlineData(4, true)]
-    public void ThreeAccountsUseTheWebUp(int asked, bool exhausted) => Assert.Equal(exhausted, WebAccountRotationRules.Exhausted(asked));
+    public void ThreeAsksUseTheWebUp(int asked, bool exhausted) => Assert.Equal(exhausted, WebAccountRotationRules.Exhausted(asked));
 
     [Fact]
     public void TheUsableAccountSqlNamesExactlyTheReasonsThatRecoverByThemselves()
@@ -38,5 +38,6 @@ public sealed class WebAccountRotationRulesTests
         var body = AppDailyReportRules.Render(new DateOnly(2026, 12, 29), view);
         Assert.Contains("网页账号不足的平台 1 个", body, StringComparison.Ordinal);
         Assert.Contains("千问（qwen） 网页端：可用 1 个，建议至少 3 个", body, StringComparison.Ordinal);
+        Assert.Contains("只提示，不影响采集", body, StringComparison.Ordinal);
     }
 }

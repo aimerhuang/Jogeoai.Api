@@ -273,8 +273,8 @@ internal static partial class AppMonitoringPlan
     /// task whose check is still open. The task is the one to go on with (PRD 4.1), never closed to make a new one: a web task that another
     /// account may take goes back to the web queue (<see cref="WebAccountRotation"/>); otherwise it moves to its backup channel
     /// (<see cref="PlatformTaskTransfer.TryTransferAsync"/>, the user accepted that the question may be asked twice); a task without a usable
-    /// backup goes back to the queue of its channel without a lease, and waits there for an account that may ask it. A web task that three
-    /// accounts have asked and that cannot move is left to the Worker's sweep, which ends it. Its
+    /// backup goes back to the queue of its channel without a lease, and waits there for an account. A web task that was asked
+    /// three times and that cannot move is left to the Worker's sweep, which ends it. Its
     /// reservation and deadline stay either way. Locked and re-checked like <see cref="RequeueOpenTasksAsync"/>. A late report of the old
     /// lease is only audited. Returns the tasks handled.
     /// </summary>

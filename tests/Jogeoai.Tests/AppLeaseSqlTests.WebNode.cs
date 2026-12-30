@@ -111,7 +111,7 @@ public sealed partial class AppLeaseSqlTests
     });
 
     [AppChannelMySqlFact]
-    public Task AWebAccountNeverGetsATaskItMayHaveSentAgain() => PoolAsync(async (pool, seedTenant) =>
+    public Task AWebAccountLeavesATaskItMayHaveSentToTheOthersFirst() => PoolAsync(async (pool, seedTenant) =>
     {
         var rig = Build(pool.Cs, await seedTenant());
         var store = pool.Store(rig.Tenant);
@@ -130,15 +130,16 @@ public sealed partial class AppLeaseSqlTests
         Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Reason);
         await pool.AgeTaskAttemptsAsync(first.Id);
 
-        // Sent state unknown after the send: queued for another account, never for this one.
+        // Sent state unknown after the send: queued for another account first; this one waits five minutes and longer while another is online.
         var again = (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Task!;
         Assert.Equal(first.Id, again.Id);
         var unknown = await store.ReportFailureAsync(new AppFailureCommand(node, webBinding, AppFailureCode.CollectionTimeout, CollectorPhase.PostSend,
             new(again.Id, again.LeaseVersion), "unknown"));
         Assert.Equal(CollectorTaskDisposition.Requeued, unknown.TaskDisposition);
-        await pool.AgeTaskAttemptsAsync(first.Id);
         Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Reason);
+        await pool.AgeTaskAttemptsAsync(first.Id);
         var other = await WebBindAsync(pool, node, "qwen-02", "qwen", $"web-qwen-{Guid.NewGuid():N}");
+        Assert.Equal(AppLeaseEmptyReason.NoTask, (await store.LeaseAsync(new AppLeaseCommand(node, webBinding, 120))).Reason);
         Assert.Equal(first.Id, (await store.LeaseAsync(new AppLeaseCommand(node, other, 120))).Task?.Id);
         await pool.FinishAsync(first.Id);
     });

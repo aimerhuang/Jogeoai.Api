@@ -742,8 +742,7 @@ public sealed partial class PlatformTransferSqlTests
             """, ("@run", run.ToString())));
     });
 
-    // design §13: the switch query reads its own index in order; every other table is looked up by a unique key. What the accounts have asked
-    // (12-29-web-account-pool-rotation) is worked out once and not once per task.
+    // design §13: the switch query reads its own index in order; every other table is looked up by a unique key.
     [AppChannelMySqlFact]
     public Task TheSweepReadsItsIndexesInOrder() => RoutedAsync(async (pool, seedTenant) =>
     {
@@ -752,27 +751,18 @@ public sealed partial class PlatformTransferSqlTests
         await AccountsAsync(pool, node, "doubao");
         await RunAsync(pool, tenant, 5, "doubao");
         (string, CycleChannel)[] backups = [("doubao", CycleChannel.Web), ("qwen", CycleChannel.App)];
-        var (exhausted, values) = PlatformTaskTransfer.SweepQuery(0, backups, AppTenantScope.AllTenants);
-        await using (var c = new MySqlConnection(pool.Cs))
+        foreach (var scope in new[] { AppTenantScope.AllTenants, AppTenantScope.Closed, new AppTenantScope(false, [tenant]) })
         {
+            var (sql, parameters) = PlatformTaskTransfer.SweepQuery(backups, scope);
+            await using var c = new MySqlConnection(pool.Cs);
             await c.OpenAsync();
-            var plan = await DomesticCollectorStore.QueryRowsAsync(c, null, "EXPLAIN " + exhausted, default, values);
-            Assert.Equal("ix_collector_tasks_app_claim", plan.Single(row => row[2] == "task")[6]);
-            Assert.DoesNotContain(plan, row => row[1].StartsWith("DEPENDENT", StringComparison.Ordinal));
+            var plan = await DomesticCollectorStore.QueryRowsAsync(c, null, "EXPLAIN " + sql, default, parameters);
+            // id, select_type, table, partitions, type, possible_keys, key, key_len, ref, rows, filtered, Extra
+            if (scope == AppTenantScope.Closed && plan.Count == 1) continue;
+            var task = plan[0];
+            Assert.Equal(("task", "range", "ix_collector_tasks_switch"), (task[2], task[4], task[6]));
+            Assert.All(plan, row => Assert.DoesNotContain("filesort", row[11]));
+            Assert.All(plan.Skip(1), row => Assert.Contains(row[4], new[] { "eq_ref", "const", "ref" }));
         }
-        foreach (var (index, key) in new[] { (1, "ix_collector_tasks_switch") })
-            foreach (var scope in new[] { AppTenantScope.AllTenants, AppTenantScope.Closed, new AppTenantScope(false, [tenant]) })
-            {
-                var (sql, parameters) = PlatformTaskTransfer.SweepQuery(index, backups, scope);
-                await using var c = new MySqlConnection(pool.Cs);
-                await c.OpenAsync();
-                var plan = await DomesticCollectorStore.QueryRowsAsync(c, null, "EXPLAIN " + sql, default, parameters);
-                // id, select_type, table, partitions, type, possible_keys, key, key_len, ref, rows, filtered, Extra
-                if (scope == AppTenantScope.Closed && plan.Count == 1) continue;
-                var task = plan[0];
-                Assert.Equal(("task", "range", key), (task[2], task[4], task[6]));
-                Assert.All(plan, row => Assert.DoesNotContain("filesort", row[11]));
-                Assert.All(plan.Skip(1), row => Assert.Contains(row[4], new[] { "eq_ref", "const", "ref" }));
-            }
     });
 }

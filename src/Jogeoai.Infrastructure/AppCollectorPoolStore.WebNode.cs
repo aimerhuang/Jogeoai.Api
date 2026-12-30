@@ -80,8 +80,9 @@ public sealed partial class AppCollectorPoolStore
     /// <summary>
     /// 网页绑定的领取（绑定已加锁、已批准、active、不在冷却中）。一个账号同一时刻最多一单；平台的 consumer_web 入口必须启用
     /// （否则返回 platform_unavailable），且该平台的网页端没有被运营暂停（否则返回 platform_paused）；只领 pending / retryable_failed、到了下次尝试时间、未过截止时间的网页节点任务，
-    /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。这个账号在避让窗口内问过的题
-    /// （<see cref="WebAccountRotationRules"/>，按题目文字，跨品牌）一律跳过，继续看后面的题；刚刚没有发出的那一题先让给别的账号。
+    /// 按排队序号（fair_rank，每个品牌的第 1 条提问先于任何品牌的第 2 条）再按创建时间排。先找这个账号在避让窗口内
+    /// 没有问过的题（<see cref="WebAccountRotationRules"/>，按题目文字，跨品牌）；一条都没有时，再从问过的题里领没有别的在线账号可换、
+    /// 或已经等得够久的，所以避让不会让任务没人能领。刚刚问过或刚刚没有发出的那一题先让给别的账号。
     /// 租约已过期的任务由 Worker 的租约扫描放回队列、转备用或结束（<see cref="WebAccountRotation"/>），领取本身不接手。
     /// 领取时不预留积分：网页端监控任务在时隙展开时已整批预留，管理员测试运行不计费。
     /// </summary>
@@ -159,12 +160,31 @@ public sealed partial class AppCollectorPoolStore
                 LIMIT {WebCandidates};
                 """, ct, ("@platform", binding.PlatformCode), ("@node", binding.NodeId), ("@device", binding.DeviceId), ("@id", binding.Id.ToString()));
             foreach (var candidate in candidates)
-                if (await QuerySingleAsync(c, t, $"""
-                        SELECT 1 FROM collector_tasks task FORCE INDEX (PRIMARY) WHERE task.id = UUID_TO_BIN(@task) AND {ready} FOR UPDATE SKIP LOCKED;
-                        """, ct, ("@task", candidate[0]), ("@platform", binding.PlatformCode)) is not null)
-                    return candidate[0];
-            if (candidates.Count < WebCandidates) return null;
+                if (await LockAsync(candidate[0])) return candidate[0];
+            if (candidates.Count < WebCandidates) break;
         }
+        // Nothing new for this account. A question it has asked is its again when no other account that is online could take it, or when the task has
+        // waited long enough for one. Only the head of the queue is looked at: what is held back there is taken by the others, or free in a while.
+        // One by one, so that the first that may be taken ends the search: comparing a question with every account is the costly part.
+        var again = await QueryRowsAsync(c, t, $"""
+            SELECT BIN_TO_UUID(task.id), task.created_at <= UTC_TIMESTAMP(6) - INTERVAL {WebAccountRotationRules.HoldMinutes} MINUTE FROM collector_tasks task
+            WHERE {ready}
+              AND {WebAccountRotationSql.Question("task")} NOT IN ({WebAccountRotationSql.JustAskedQuestions("@node", "@device", "UUID_TO_BIN(@id)")})
+              AND task.id NOT IN ({WebAccountRotationSql.JustFailedTasks("@node", "@device", "UUID_TO_BIN(@id)")})
+            ORDER BY task.fair_rank, task.created_at, task.id
+            LIMIT {WebCandidates};
+            """, ct, ("@platform", binding.PlatformCode), ("@node", binding.NodeId), ("@device", binding.DeviceId), ("@id", binding.Id.ToString()));
+        foreach (var candidate in again)
+            if ((Flag(candidate[1]) || !await AnotherMayAskAsync(candidate[0])) && await LockAsync(candidate[0])) return candidate[0];
         return null;
+
+        async Task<bool> AnotherMayAskAsync(string task) => await QuerySingleAsync(c, t, $"""
+            SELECT 1 FROM collector_tasks task WHERE task.id = UUID_TO_BIN(@task)
+              AND {WebAccountRotationSql.AccountLeft("task", $" AND {WebAccountRotationSql.Online("b")}")};
+            """, ct, ("@task", task)) is not null;
+
+        async Task<bool> LockAsync(string task) => await QuerySingleAsync(c, t, $"""
+            SELECT 1 FROM collector_tasks task FORCE INDEX (PRIMARY) WHERE task.id = UUID_TO_BIN(@task) AND {ready} FOR UPDATE SKIP LOCKED;
+            """, ct, ("@task", task), ("@platform", binding.PlatformCode)) is not null;
     }
 }

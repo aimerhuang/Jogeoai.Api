@@ -11,7 +11,7 @@ using static Jogeoai.Tests.TeamMonitoringConfigSqlTests;
 namespace Jogeoai.Tests;
 
 /// <summary>
-/// 网页号池（Trellis 12-29-web-account-pool-rotation）：账号不占模拟器配额、上报批量刷新、3 个自然日同题避让、失败换号、全部账号都问过时转备用、
+/// 网页号池（Trellis 12-29-web-account-pool-rotation）：账号不占模拟器配额、上报批量刷新、同题优先换没问过的账号、没有别的账号时原账号可再问、失败换号、
 /// 并发领取与账号不足告警。隔离库须已执行 001–093。夹具与 <see cref="PlatformTransferSqlTests"/> 相同；日期靠改写时间戳推进。
 /// </summary>
 [Collection(AppChannelSqlCollection.Name)]
@@ -117,13 +117,15 @@ public sealed class WebAccountRotationSqlTests
         Assert.Equal(1, await pool.CountAsync("SELECT COUNT(*) FROM collector_app_events WHERE node_id = @node AND event_kind = 'binding_stopped';", ("@node", small.Node)));
     });
 
-    // R2: two brands ask the same words. The account takes the later question instead; on the fourth calendar day it may ask again.
+    // R2: two brands ask the same words. While another account could ask, the account takes the later question instead; from the fourth calendar day
+    // the question counts as new to it.
     [AppChannelMySqlFact]
-    public Task AnAccountIsKeptAwayFromAQuestionForThreeCalendarDaysWhicheverBrandAsks() => RoutedAsync(async (pool, seedTenant) =>
+    public Task AQuestionIsKeptForAnotherAccountForThreeCalendarDaysWhicheverBrandAsks() => RoutedAsync(async (pool, seedTenant) =>
     {
         var (mine, theirs) = (await seedTenant(), await seedTenant());
         var (node, _) = await pool.NodeAsync("days");
         var account = await AccountAsync(pool, node, "ernie", 1);
+        await AccountAsync(pool, node, "ernie", 2);
         var (_, _, _, first) = await RunAsync(pool, mine, 1, "ernie");
         var store = pool.Store(mine, theirs);
         var asked = await LeaseAsync(store, node, account);
@@ -225,39 +227,85 @@ public sealed class WebAccountRotationSqlTests
         Assert.Equal([0L, 3L], view.ActivityLast24Hours.Where(item => item.PlatformCode == "ernie").OrderBy(item => item.Channel, StringComparer.Ordinal).Select(item => item.LeaseExpirations));
     });
 
-    // R4: nobody on the web may ask it, so it does not wait for the switch time. An account that is only offline keeps it on the web; without a
-    // backup it waits until an account may ask it again.
+    // 2026-12-30: keeping an account away is only a preference. Alone, it answers the same words again five minutes later, on a platform with a backup
+    // too, and the task never leaves the web for it.
     [AppChannelMySqlFact]
-    public Task AQuestionEveryAccountHasAskedMovesToTheBackupAtOnce() => RoutedAsync(async (pool, seedTenant) =>
+    public Task AnAccountWithoutAnotherAsksTheSameQuestionAgain() => RoutedAsync(async (pool, seedTenant) =>
     {
         var (before, tenant) = (await seedTenant(), await seedTenant());
-        var (node, _) = await pool.NodeAsync("spent");
-        foreach (var platform in new[] { "qwen", "ernie" }) await AccountAsync(pool, node, platform, 1);
+        var (node, _) = await pool.NodeAsync("alone");
         await pool.BindAsync(node, "AVD-qwen", "qwen");
-        var (qwen, ernie) = (await IdAsync("qwen-01"), await IdAsync("ernie-01"));
-        await RunAsync(pool, before, 1, "qwen", "ernie");
         var (store, sweeper) = (pool.Store(before, tenant), Sweeper(pool, before, tenant));
-        foreach (var (binding, device) in new[] { (qwen, "qwen-01"), (ernie, "ernie-01") })
-            Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, device, await LeaseAsync(store, node, binding)))).Disposition);
+        foreach (var platform in new[] { "qwen", "ernie" })
+        {
+            var account = await AccountAsync(pool, node, platform, 1);
+            await RunAsync(pool, before, 1, platform);
+            var asked = await LeaseAsync(store, node, account);
+            Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, $"{platform}-01", asked))).Disposition);
+            var (_, _, _, run) = await RunAsync(pool, tenant, 1, platform);
+            Assert.Equal(0, await sweeper.TransferDueTasksAsync());
+            Assert.Equal(AppLeaseEmptyReason.NoTask, await NothingAsync(store, node, account));
+            await AskedAtAsync(pool, asked.Id, "(UTC_TIMESTAMP(6) - INTERVAL 299 SECOND)");
+            Assert.Equal(AppLeaseEmptyReason.NoTask, await NothingAsync(store, node, account));
+            await AskedAtAsync(pool, asked.Id, "(UTC_TIMESTAMP(6) - INTERVAL 301 SECOND)");
+            var again = await LeaseAsync(store, node, account);
+            Assert.Equal((run, asked.QuestionText), (again.RunId, again.QuestionText));
+            Assert.Equal(CollectorResultDisposition.Accepted, (await store.SubmitResultAsync(WebResult(node, $"{platform}-01", again))).Disposition);
+        }
+    });
 
-        var (rig, _, _, run) = await RunAsync(pool, tenant, 2, "qwen", "ernie");
-        // A second account, offline: it may ask when it is back.
-        var spare = await AccountAsync(pool, node, "qwen", 2);
-        await pool.ExecAsync("UPDATE collector_app_bindings SET status = 'stopped', stop_reason = 'device_offline', stopped_at = UTC_TIMESTAMP(6) WHERE id = UUID_TO_BIN(@id);", ("@id", spare.ToString()));
-        Assert.Equal(0, await sweeper.TransferDueTasksAsync());
-        // It needs a login: nobody is left for the first question, the second one stays.
-        await pool.ExecAsync("UPDATE collector_app_bindings SET stop_reason = 'login_required' WHERE id = UUID_TO_BIN(@id);", ("@id", spare.ToString()));
-        Assert.Equal(1, await sweeper.TransferDueTasksAsync());
-        Assert.Equal(0, await sweeper.TransferDueTasksAsync());
-        Assert.Equal("ernie:web:primary:-:- ernie:web:primary:-:- qwen:app:backup:app:web_accounts_exhausted qwen:web:primary:app:-", await PlatformCycleSqlTests.RoutesAsync(rig, run));
+    // The stuck case of 2026-12-30: one account, no backup, answers that cannot be read. The third failure ends the task and refunds it.
+    [AppChannelMySqlFact]
+    public Task ALoneAccountAsksATaskThreeTimesAtMost() => RoutedAsync(async (pool, seedTenant) =>
+    {
+        var tenant = await seedTenant();
+        var (node, _) = await pool.NodeAsync("stuck");
+        var account = await AccountAsync(pool, node, "ernie", 1);
+        await RunAsync(pool, tenant, 1, "ernie");
+        var store = pool.Store(tenant);
+        Guid? task = null;
+        for (var i = 1; i <= 3; i++)
+        {
+            var leased = await LeaseAsync(store, node, account);
+            Assert.Equal((task ??= leased.Id, i), (leased.Id, leased.LeaseVersion));
+            Assert.Equal(i < 3 ? CollectorTaskDisposition.Requeued : CollectorTaskDisposition.Failed,
+                (await store.ReportFailureAsync(Failure(node, account, leased, AppFailureCode.CollectionTimeout, "sent"))).TaskDisposition);
+            Assert.Equal(AppLeaseEmptyReason.NoTask, await NothingAsync(store, node, account));
+            await AskedAtAsync(pool, leased.Id, "(UTC_TIMESTAMP(6) - INTERVAL 6 MINUTE)");
+        }
+        Assert.Equal(AppLeaseEmptyReason.NoTask, await NothingAsync(store, node, account));
+        Assert.Equal("1000.000|0.000|0.000", await CreditsAsync(pool, tenant));
+    });
 
-        // ernie has no backup: the question waits, and is written off at the deadline with the evidence on the task.
-        var waiting = Guid.Parse(await pool.RowAsync("SELECT BIN_TO_UUID(id) FROM collector_tasks WHERE run_id = UUID_TO_BIN(@run) AND platform_code = 'ernie' AND fair_rank = 1;", ("@run", run.ToString())));
-        await pool.ExecAsync("UPDATE collector_tasks SET deadline_at = UTC_TIMESTAMP(6) - INTERVAL 1 SECOND WHERE id = UUID_TO_BIN(@id);", ("@id", waiting.ToString()));
-        Assert.Equal(1, await sweeper.ExpireOverdueTasksAsync());
-        Assert.Equal("web_accounts_exhausted|APP_NOT_COLLECTED_CAPACITY", await pool.RowAsync("SELECT t.last_block_reason, c.error_code FROM collector_tasks t JOIN visibility_checks c ON c.id = t.check_id WHERE t.id = UUID_TO_BIN(@id);", ("@id", waiting.ToString())));
-
-        async Task<Guid> IdAsync(string device) => Guid.Parse(await pool.RowAsync("SELECT BIN_TO_UUID(id) FROM collector_app_bindings WHERE node_id = @node AND device_id = @device;", ("@node", node), ("@device", device)));
+    // The question waits for another account only while that one is online and could take it, and never longer than half an hour.
+    [AppChannelMySqlFact]
+    public Task AQuestionIsNotHeldForAnAccountThatDoesNotCome() => RoutedAsync(async (pool, seedTenant) =>
+    {
+        foreach (var release in new[]
+                 {
+                     "UPDATE collector_app_bindings SET last_seen_at = UTC_TIMESTAMP(6) - INTERVAL 1 HOUR WHERE device_id = 'ernie-02';",
+                     "UPDATE collector_app_bindings SET status = 'stopped', stop_reason = 'device_offline', stopped_at = UTC_TIMESTAMP(6) WHERE device_id = 'ernie-02';",
+                     "UPDATE collector_app_bindings SET status = 'stopped', stop_reason = 'login_required', stopped_at = UTC_TIMESTAMP(6) WHERE device_id = 'ernie-02';",
+                     "UPDATE collector_app_bindings SET cooldown_until = UTC_TIMESTAMP(6) + INTERVAL 1 HOUR WHERE device_id = 'ernie-02';",
+                     "UPDATE collector_tasks SET created_at = UTC_TIMESTAMP(6) - INTERVAL 31 MINUTE WHERE status = 'retryable_failed';",
+                 })
+        {
+            var tenant = await seedTenant();
+            var (node, _) = await pool.NodeAsync("absent");
+            var account = await AccountAsync(pool, node, "ernie", 1);
+            await AccountAsync(pool, node, "ernie", 2);
+            await RunAsync(pool, tenant, 1, "ernie");
+            var store = pool.Store(tenant);
+            var task = await LeaseAsync(store, node, account);
+            await store.ReportFailureAsync(Failure(node, account, task, AppFailureCode.CollectionTimeout, "sent"));
+            await AskedAtAsync(pool, task.Id, "(UTC_TIMESTAMP(6) - INTERVAL 6 MINUTE)");
+            Assert.Equal(AppLeaseEmptyReason.NoTask, await NothingAsync(store, node, account));
+            await pool.ExecAsync(release);
+            Assert.Equal(task.Id, (await LeaseAsync(store, node, account)).Id);
+            // Out of the way of the next round, whose question is the same.
+            await pool.FinishAsync(task.Id);
+            await pool.ExecAsync("UPDATE collector_app_bindings SET status = 'stopped', stop_reason = 'disabled_by_operator', stopped_at = UTC_TIMESTAMP(6) WHERE node_id = @node;", ("@node", node));
+        }
     });
 
     // The other account cannot take it: the web is paused, its entry is off, or the account is offline and the task has no switch time to wait for.

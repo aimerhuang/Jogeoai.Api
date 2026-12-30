@@ -151,9 +151,6 @@ public static class PlatformRouteRules
     /// <summary>转备用原因：网页端的租约到期而没有任何上报，也不能换网页账号继续。</summary>
     public const string LeaseLost = "lease_lost";
 
-    /// <summary>转备用原因：平台的全部可用网页账号都在避让期内问过这道题（<see cref="WebAccountRotationRules"/>）。</summary>
-    public const string WebAccountsExhausted = "web_accounts_exhausted";
-
     /// <summary>渠道的存储代码：app 或 web。</summary>
     /// <param name="channel">渠道。</param>
     public static string ChannelCode(CycleChannel channel) => channel switch

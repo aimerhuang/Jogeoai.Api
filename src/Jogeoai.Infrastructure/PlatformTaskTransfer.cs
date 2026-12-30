@@ -18,7 +18,7 @@ internal static class PlatformTaskTransfer
     /// <summary>切换扫描每个事务处理的任务数。</summary>
     internal const int SweepBatchSize = 50;
 
-    // One pass handles at most this many batches per query; the rest waits for the next pass (30 s later).
+    // One pass handles at most this many batches; the rest waits for the next pass (30 s later).
     private const int MaxSweepBatches = 20;
 
     /// <summary>触发转换的一方，写入审计事件 task_transferred。</summary>
@@ -47,24 +47,7 @@ internal static class PlatformTaskTransfer
           AND NOT EXISTS (SELECT 1 FROM collector_task_transfers done WHERE done.task_id = task.id)
         """;
 
-    private static readonly string QueuedOnTheWeb = $"{AppCollectorPoolStore.WebNodeTaskSql("task")} AND task.status IN ('pending', 'retryable_failed')";
     private const string SwitchIsDue = "task.switch_at <= UTC_TIMESTAMP(6) AND task.status IN ('pending', 'retryable_failed', 'leased', 'collecting')";
-
-    /// <summary>One query of the sweep. <paramref name="Recheck"/> is what is looked at again under the row lock.</summary>
-    private sealed record Sweep(string Index, string Due, string Recheck, string Order, string Reason, int Size, int Batches);
-
-    // The two queries of the sweep, read in the order of their index. A web lease that ran out without a report
-    // is settled before this sweep runs (WebAccountRotation.SweepExpiredLeasesAsync).
-    private static readonly Sweep[] Sweeps =
-    [
-        // Every usable web account of the platform has asked this question within its three days: nobody on the web may take the task, so it does not
-        // wait for its switch time (12-29-web-account-pool-rotation R4). A platform whose accounts are only offline is not meant.
-        // What the accounts have asked takes most of a second to work out with many accounts, so it is not repeated under the locks, and a pass takes a
-        // few large batches; the rest waits for the next pass. An account that became free in between only means one question more for the backup.
-        new("ix_collector_tasks_app_claim", $"{QueuedOnTheWeb} AND {WebAccountRotationSql.Exhausted("task")}", QueuedOnTheWeb, "task.created_at",
-            PlatformRouteRules.WebAccountsExhausted, 200, 3),
-        new("ix_collector_tasks_switch", SwitchIsDue, SwitchIsDue, "task.switch_at", PlatformRouteRules.SwitchDue, SweepBatchSize, MaxSweepBatches),
-    ];
 
     /// <summary>
     /// 只看任务转备用之后的设备尝试（没有转过时为全部），SQL 布尔表达式；<paramref name="attempt"/> 是 collector_app_device_attempts 的别名。
@@ -103,7 +86,7 @@ internal static class PlatformTaskTransfer
     }
 
     /// <summary>
-    /// 切换扫描的一遍：全部可用网页账号都在避让期内问过的，和到了切换时刻仍不在有效租约中的主渠道任务，备用渠道可用时转过去。备用不可用的任务在查询里就被排除，
+    /// 切换扫描的一遍：到了切换时刻仍不在有效租约中的主渠道任务，备用渠道可用时转过去。备用不可用的任务在查询里就被排除，
     /// 不会占满批次，switch_at 保留，恢复后仍可转。可由多个 Worker 同时运行：正被别的事务处理的任务跳过，留给对方或下一遍。返回转换的任务数。
     /// </summary>
     /// <param name="c">数据库连接，不在事务中。</param>
@@ -113,18 +96,16 @@ internal static class PlatformTaskTransfer
     {
         if (!await PlatformRouteSchema.IsMigratedAsync(c, null, ct)) return 0;
         var total = 0;
-        foreach (var sweep in Sweeps)
-            for (var batch = 0; batch < sweep.Batches; batch++)
-            {
-                var (found, moved) = await SweepBatchAsync(c, sweep, openTenants, ct);
-                total += moved;
-                if (found < sweep.Size || moved == 0) break;
-            }
+        for (var batch = 0; batch < MaxSweepBatches; batch++)
+        {
+            var (found, moved) = await SweepBatchAsync(c, openTenants, ct);
+            total += moved;
+            if (found < SweepBatchSize || moved == 0) break;
+        }
         return total;
     }
 
-    private static async Task<(int Found, int Moved)> SweepBatchAsync(MySqlConnection c, Sweep sweep,
-        AppTenantScope openTenants, CancellationToken ct)
+    private static async Task<(int Found, int Moved)> SweepBatchAsync(MySqlConnection c, AppTenantScope openTenants, CancellationToken ct)
     {
         for (var attempt = 1; ; attempt++)
         {
@@ -144,12 +125,12 @@ internal static class PlatformTaskTransfer
                 // Found without a lock, then locked by primary key and checked again. A locking read of the index would also keep the index
                 // entries of the tasks it skips; the transaction working on those (the deadline pass) then waits for this one, and this one
                 // for the entries its scan keeps: a deadlock.
-                var found = (await QueryRowsAsync(c, t, SweepSql(sweep, backups.Length, openTenants), ct, SweepParameters(backups, openTenants)))
+                var found = (await QueryRowsAsync(c, t, SweepSql(backups.Length, openTenants), ct, SweepParameters(backups, openTenants)))
                     .Select(row => row[0]).ToArray();
                 if (found.Length == 0) return (0, 0);
                 var rows = await QueryRowsAsync(c, t, $"""
                     SELECT {Columns} FROM collector_tasks task FORCE INDEX (PRIMARY)
-                    WHERE task.id IN ({string.Join(", ", found.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND {sweep.Recheck} AND {Transferable}
+                    WHERE task.id IN ({string.Join(", ", found.Select((_, i) => $"UUID_TO_BIN(@id{i})"))}) AND {SwitchIsDue} AND {Transferable}
                     FOR UPDATE OF task SKIP LOCKED;
                     """, ct, [.. found.Select((id, i) => (object)($"@id{i}", id))]);
                 var controlled = await AppAnswerModeControl.ControlledPlatformsAsync(c, t, ct);
@@ -159,7 +140,7 @@ internal static class PlatformTaskTransfer
                 {
                     var lost = task.LeaseExpired && task.Channel == WebChannelDefinition.CollectorChannel;
                     if (!await MoveAsync(c, t, task, entries[task.Backup][task.Platform], controlled,
-                            lost ? PlatformRouteRules.LeaseLost : sweep.Reason, Worker, ct)) continue;
+                            lost ? PlatformRouteRules.LeaseLost : PlatformRouteRules.SwitchDue, Worker, ct)) continue;
                     runs.Add(task.RunId.ToString());
                     moved++;
                 }
@@ -173,20 +154,20 @@ internal static class PlatformTaskTransfer
         }
     }
 
-    /// <summary>切换扫描的两条查询（<paramref name="index"/> 为 0 或 1），供核对执行计划。</summary>
-    internal static (string Sql, object[] Parameters) SweepQuery(int index, IReadOnlyList<(string Platform, CycleChannel Channel)> backups,
+    /// <summary>切换扫描的查询，供核对执行计划。</summary>
+    internal static (string Sql, object[] Parameters) SweepQuery(IReadOnlyList<(string Platform, CycleChannel Channel)> backups,
         AppTenantScope openTenants)
-        => (SweepSql(Sweeps[index], backups.Count, openTenants), SweepParameters(backups, openTenants));
+        => (SweepSql(backups.Count, openTenants), SweepParameters(backups, openTenants));
 
-    private static string SweepSql(Sweep sweep, int backups, AppTenantScope openTenants) => $"""
+    private static string SweepSql(int backups, AppTenantScope openTenants) => $"""
         SELECT BIN_TO_UUID(task.id)
-        FROM collector_tasks task FORCE INDEX ({sweep.Index})
-        WHERE {sweep.Due}
+        FROM collector_tasks task FORCE INDEX (ix_collector_tasks_switch)
+        WHERE {SwitchIsDue}
           AND {Transferable}
           AND (task.platform_code, task.route_backup) IN ({string.Join(", ", Enumerable.Range(0, backups).Select(i => $"(@p{i}, @c{i})"))})
           AND (task.route_backup <> 'app' OR {(openTenants.IsEmpty ? "FALSE" : openTenants.Filter("task.tenant_id", "tenant"))})
-        ORDER BY {sweep.Order}
-        LIMIT {sweep.Size};
+        ORDER BY task.switch_at
+        LIMIT {SweepBatchSize};
         """;
 
     private static object[] SweepParameters(IReadOnlyList<(string Platform, CycleChannel Channel)> backups, AppTenantScope openTenants)

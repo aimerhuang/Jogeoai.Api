@@ -203,8 +203,8 @@ public sealed class AppAlertQuery(MySqlDatabase database, IAppCapacityQuery capa
         { PreSendFailures = preSend, PendingApprovalBindings = pending, OfflineDevices = offlineDevices, LowCitationRates = lowCitations, WebAccountShortages = shortages };
     }
 
-    // 10. Platforms collected on the web (now, as main or backup channel) with fewer usable web accounts than the three-day rule needs for a daily
-    // question. Nothing while the web channel or its entry is off. Before 093 there are no routes: the platforms that have any web account.
+    // 10. Platforms collected on the web (now, as main or backup channel) with fewer usable web accounts than it takes to ask a daily question
+    // of another account each day for three days. Nothing while the web channel or its entry is off. Before 093 there are no routes: the platforms that have any web account.
     private static async Task<AppWebAccountShortageAlert[]> WebAccountShortagesAsync(MySqlConnection c, bool routes, CancellationToken ct)
     {
         if (!await AppCollectorPoolStore.HasWebNodeAsync(c, null, ct)

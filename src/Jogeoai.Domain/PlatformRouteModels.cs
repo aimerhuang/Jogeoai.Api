@@ -85,7 +85,7 @@ public sealed record PlatformRouteChannelMetrics(PlatformRouteChannel Channel, l
 
 /// <summary>使用备用渠道的一种原因。</summary>
 /// <param name="Reason">原因：primary_unavailable（生成任务时主渠道不可用）、terminal_failure（主渠道明确失败）、citation_unqualified（引用不合格）、
-/// retry_paused（重试次数用尽）、switch_due（到切换时刻）、lease_lost（采集中断）或 web_accounts_exhausted（可用网页账号 3 天内都问过这条提问）。</param>
+/// retry_paused（重试次数用尽）、switch_due（到切换时刻）、lease_lost（采集中断）或 web_accounts_exhausted（2026-12-30 之前的旧记录：可用网页账号 3 天内都问过这条提问）。</param>
 /// <param name="Count">任务数。</param>
 public sealed record PlatformBackupReason(string Reason, long Count);
 

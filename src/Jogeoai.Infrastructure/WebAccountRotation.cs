@@ -9,8 +9,8 @@ namespace Jogeoai.Infrastructure;
 
 /// <summary>
 /// 网页任务失败后的去向（Trellis 12-29-web-account-pool-rotation，design §4）。失败上报、租约扫描与补采共用这一个判断：
-/// 能换号就回网页队列；不能换号（或已到切换时刻）先转备用渠道；都不行时，问过的账号不足 <see cref="WebAccountRotationRules.MaxAccountsPerTask"/> 个的
-/// 留在队列等待，已经达到的结束。同一检测始终只有一条任务和一笔预留，所以换号不会重复计费。
+/// 能换号就回网页队列；不能换号（或已到切换时刻）先转备用渠道；都不行时，问过不足 <see cref="WebAccountRotationRules.MaxAsksPerTask"/> 次的
+/// 留在队列，由问过的账号稍后再问；已经达到的结束。同一检测始终只有一条任务和一笔预留，所以换号不会重复计费。
 /// </summary>
 internal static class WebAccountRotation
 {
@@ -25,7 +25,7 @@ internal static class WebAccountRotation
         """;
 
     /// <summary>
-    /// 网页任务此刻能否换号：问过它的不同网页账号数，是否有可用账号在窗口内没有问过它的题，以及是否已过截止。普通读，调用方持有任务行锁，
+    /// 网页任务此刻能否换号：它在网页端问过几次，是否有可用账号在窗口内没有问过它的题，以及是否已过截止。普通读，调用方持有任务行锁，
     /// 并已写下刚结束的那次尝试和它对账号的影响（停用、冷却）。不是网页任务时返回空值。
     /// 网页平台已暂停或入口已停用时谁也领不到，视为没有可用账号。暂时离线的账号只在任务还有切换时刻时算数：没有切换时刻的任务
     /// 不会按时间转备用，等一个可能不回来的账号会一直等到截止。
@@ -36,10 +36,10 @@ internal static class WebAccountRotation
         var paused = routes
             ? "AND NOT EXISTS (SELECT 1 FROM collector_web_platform_states gate WHERE gate.platform_code = task.platform_code AND gate.paused_at IS NOT NULL)" : "";
         var reachable = routes ? $"""
-             AND (task.switch_at IS NOT NULL OR b.status = 'active' AND b.last_seen_at > UTC_TIMESTAMP(6) - INTERVAL {AppPoolRules.BindingOfflineMinutes} MINUTE)
+             AND (task.switch_at IS NOT NULL OR {WebAccountRotationSql.Online("b")})
             """ : "";
         var row = await QuerySingleAsync(c, t, $"""
-            SELECT (SELECT COUNT(DISTINCT used.binding_id) FROM collector_app_device_attempts used
+            SELECT (SELECT COUNT(*) FROM collector_app_device_attempts used
                     JOIN collector_app_bindings mine ON mine.id = used.binding_id AND mine.channel = '{AppCollectorPoolStore.WebBindingChannel}'
                     WHERE used.task_id = task.id AND ({AppDispatchSql.LastPossibleSendOf("used")}) IS NOT NULL),
                    EXISTS (SELECT 1 FROM collector_platform_entries e WHERE e.platform_code = task.platform_code

@@ -159,8 +159,8 @@ public sealed partial class AppCollectorPoolStore
                 if (updated == 0) throw new CollectorStoreException("ATTEMPT_CONFLICT", "设备尝试不存在或与已发送事实不符。", 409);
                 var web = binding.Channel == WebBindingChannel;
                 var refused = command.FailureCode is AppFailureCode.ChallengeRequired or AppFailureCode.EmulatorRejected or AppFailureCode.RateLimited;
-                // A web task whose question may have been sent, or whose account cannot go on, is the next account's: this one is kept away from the
-                // question for its three days, and no task is asked by more than three (WebAccountRotationRules). A plain not-sent failure is requeued.
+                // A web task whose question may have been sent, or whose account cannot go on, is the next account's: this one asks it
+                // again only when no other can, and no task is asked more than three times (WebAccountRotationRules). A plain not-sent failure is requeued.
                 // An answer without enough sources is not another account's, also on a task without the citation rule.
                 var sourceless = web && command.FailureCode == AppFailureCode.CitationIncomplete && state != "not_sent";
                 var rotate = web && !unqualified && !sourceless && (refused || state != "not_sent");

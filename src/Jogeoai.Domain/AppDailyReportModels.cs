@@ -168,7 +168,7 @@ public sealed record AppAlertsView(DateTimeOffset AsOf, bool HasAlerts, IReadOnl
     public IReadOnlyList<AppLowCitationAlert> LowCitationRates { get; init; } = [];
 
     /// <summary>
-    /// 可用网页账号不足的平台：同一账号 3 个自然日内不重复回答同一条提问，少于 3 个时每天采集的提问会有轮不到账号的一天。
+    /// 可用网页账号不足的平台：少于 3 个时，每天采集的提问会由同一账号在 3 天内重复回答。只提示，不影响采集。
     /// 只列此刻由网页端采集（主渠道或备用渠道）的平台；没有时为空数组（这一项加入之前存档的汇报里也是空数组）。只提示，不停止采集。
     /// </summary>
     public IReadOnlyList<AppWebAccountShortageAlert> WebAccountShortages { get; init; } = [];
@@ -374,7 +374,7 @@ public static class AppDailyReportRules
                 .Append(Math.Round(item.CitationRate * 100, MidpointRounding.AwayFromZero).ToString(CultureInfo.InvariantCulture)).Append("%（判定 ")
                 .Append(Count(item.Judged)).Append(" 次，无引用 ").Append(Count(item.NoCitations)).Append("，不足 80% ").Append(Count(item.BelowMinimum)).AppendLine("）");
 
-        text.AppendLine().AppendLine($"十一、网页账号不足的平台（同一账号 {WebAccountRotationRules.WindowDays} 天内不重复回答同一条提问，每天采集至少需要 {WebAccountRotationRules.MinimumAccounts} 个可用账号；只提示）");
+        text.AppendLine().AppendLine($"十一、网页账号不足的平台（少于 {WebAccountRotationRules.MinimumAccounts} 个可用账号时，同一账号会在 {WebAccountRotationRules.WindowDays} 天内重复回答同一条提问；只提示，不影响采集）");
         if (alerts.WebAccountShortages.Count == 0) text.AppendLine("  无");
         foreach (var item in alerts.WebAccountShortages)
             text.Append("  - ").Append(Platform(item.PlatformCode, PlatformRouteRules.ChannelCode(CycleChannel.Web))).Append("：可用 ").Append(Count(item.Usable))
